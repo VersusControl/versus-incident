@@ -16,6 +16,7 @@ import (
 type partedSaveStore struct {
 	storage.Provider
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	storage.BlobCAS
 	between func()
 	parts   int
@@ -49,7 +50,7 @@ func TestLiveReadsRunBetweenThePartsOfALargeHistorySave(t *testing.T) {
 	t.Parallel()
 	base := storage.NewMemory()
 	t.Cleanup(func() { _ = base.Close() })
-	store := &partedSaveStore{Provider: base, EvidenceStore: base.(storage.EvidenceStore), BlobCAS: base.(storage.BlobCAS)}
+	store := &partedSaveStore{Provider: base, EvidenceStore: base.(storage.EvidenceStore), KubernetesInventoryStore: inventoryStoreOf(base), BlobCAS: base.(storage.BlobCAS)}
 	service := issueHistoryService(t, store)
 	service.client.credentials = &credentialSource{authorization: func(context.Context) (string, error) { return "Bearer live", nil }}
 	now := time.Now().UTC()

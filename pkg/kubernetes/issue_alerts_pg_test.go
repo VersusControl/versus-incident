@@ -88,7 +88,7 @@ func TestPostgresIssueAlertOptionalHistoryOutageAndLeaseFence(t *testing.T) {
 			Rule: "pod.crash_loop", Severity: severity, BrokeAt: time.Now().UTC().Add(time.Second),
 		}
 	}
-	provider.reads, provider.failAt = 0, 3
+	provider.reads, provider.failAt = 0, 1
 	var alerts []IssueAlert
 	s.SetIssueAlertSink(func(_ context.Context, alert IssueAlert) (Outcome, error) {
 		alerts = append(alerts, alert)

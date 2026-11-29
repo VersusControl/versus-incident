@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -51,6 +52,18 @@ type fileProvider struct {
 	analysesMu     sync.RWMutex
 	analyses       []*AnalysisRecord // newest last
 	analysesLoaded bool
+
+	// inventoryImageReads counts whole Kubernetes inventory images read, so
+	// a test can tell the per-second head check never reads one.
+	inventoryImageReads atomic.Int64
+
+	// kubernetesPruneClock, kubernetesPruneBeforeHeads and
+	// kubernetesPruneBeforeBlobRemove let a test move a cluster prune's
+	// clock, act between its blob and head passes, and act between judging
+	// a blob and taking its lock to remove it; nil outside tests.
+	kubernetesPruneClock            func() time.Time
+	kubernetesPruneBeforeHeads      func()
+	kubernetesPruneBeforeBlobRemove func(name string)
 }
 
 const fileBlobLockShardCount = 256
@@ -253,8 +266,7 @@ func (p *fileProvider) writeBlobRel(rel string, data []byte, mode os.FileMode) e
 // nothing. The longest names the stores write are under 200 bytes and 8
 // path elements: the alert record
 // kubernetes/agent-settings/<64 hex>.json.alert-window.<64 hex> (173 bytes),
-// the inventory data kubernetes/inventory/<id>/data/<owner>/<slot> (6
-// elements), ledger/<org>/runs/<run>/entries/<seq>.json (6 elements), each
+// ledger/<org>/runs/<run>/entries/<seq>.json (6 elements), each
 // with up to two more elements and the org ID when Enterprise prefixes
 // org/<org>/.
 const (
@@ -263,7 +275,7 @@ const (
 )
 
 // blobPath maps a blob name to its file under the data directory. Names may
-// nest with "/" (kubernetes/inventory/<key>), but a name that is empty, too
+// nest with "/" (kubernetes/inventory-lease/<key>), but a name that is empty, too
 // long or too deep, absolute, holds a NUL or a ".." element, or otherwise
 // resolves outside the data directory is refused, so no name can reach a
 // file the store does not own.

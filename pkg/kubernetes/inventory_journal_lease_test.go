@@ -15,6 +15,7 @@ import (
 // writes can be made to fail.
 type transactionStore struct {
 	storage.Provider
+	storage.KubernetesInventoryStore
 	transactions int
 	each         time.Duration
 	saved        atomic.Int32
@@ -88,7 +89,8 @@ func journalLease(t *testing.T, store *transactionStore, ttl time.Duration) (*Se
 // expiry it started with.
 func TestHistorySaveContinuesPastItsStartingExpiryWhileTheLeaseRenews(t *testing.T) {
 	ttl := 1200 * time.Millisecond
-	store := &transactionStore{Provider: storage.NewMemory(), transactions: 8, each: 300 * time.Millisecond}
+	base := storage.NewMemory()
+	store := &transactionStore{Provider: base, KubernetesInventoryStore: base.(storage.KubernetesInventoryStore), transactions: 8, each: 300 * time.Millisecond}
 	service, lease, generation := journalLease(t, store, ttl)
 	startingExpiry := lease.expiresAt()
 	if err := lease.commitJournal(t.Context(), service, generation); err != nil {
@@ -107,7 +109,8 @@ func TestHistorySaveContinuesPastItsStartingExpiryWhileTheLeaseRenews(t *testing
 func TestHistorySaveStopsWhenItCannotKeepItsLease(t *testing.T) {
 	ttl := 1200 * time.Millisecond
 	t.Run("renewal fails near expiry", func(t *testing.T) {
-		store := &transactionStore{Provider: storage.NewMemory(), transactions: 8, each: 300 * time.Millisecond}
+		base := storage.NewMemory()
+		store := &transactionStore{Provider: base, KubernetesInventoryStore: base.(storage.KubernetesInventoryStore), transactions: 8, each: 300 * time.Millisecond}
 		service, lease, generation := journalLease(t, store, ttl)
 		store.failLease.Store(true)
 		err := lease.commitJournal(t.Context(), service, generation)
@@ -119,7 +122,8 @@ func TestHistorySaveStopsWhenItCannotKeepItsLease(t *testing.T) {
 		}
 	})
 	t.Run("transaction outlasts the lease", func(t *testing.T) {
-		store := &transactionStore{Provider: storage.NewMemory(), transactions: 1, each: 3 * ttl}
+		base := storage.NewMemory()
+		store := &transactionStore{Provider: base, KubernetesInventoryStore: base.(storage.KubernetesInventoryStore), transactions: 1, each: 3 * ttl}
 		service, lease, generation := journalLease(t, store, ttl)
 		started := time.Now()
 		err := lease.commitJournal(t.Context(), service, generation)

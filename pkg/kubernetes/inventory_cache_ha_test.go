@@ -1,7 +1,9 @@
 package kubernetes
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -88,13 +90,8 @@ func TestInventoryUpgradeSyncFailureRetainsArchiveGeneration(t *testing.T) {
 	archiveScope := service.ActiveScope()
 	archiveScope.OrgID = "default"
 	baseline := inventoryGeneration{View: kubeindex.Snapshot{Records: []kubeindex.Record{{UID: "old-pod", Kind: "Pod", Namespace: "shop", Name: "old-pod"}}, Kinds: map[string]kubeindex.KindStatus{"Pod": {State: "ready", ObservedAt: time.Now().UTC().Add(-2 * time.Minute), Records: 1}}}}
-	raw, err := json.Marshal(baseline)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := provider.WriteBlob(inventoryKey(archiveScope), raw); err != nil {
-		t.Fatal(err)
-	}
+	seedStoredInventory(t, provider, archiveScope, baseline)
+	archived := storedInventory(t, provider, archiveScope)
 	service.startInventory(t.Context())
 	for wait := polling(t, "failed sync did not publish truthful status"); ; wait.next() {
 		view, status, err := service.CachedIndexSnapshot(t.Context(), "Pod")
@@ -108,9 +105,8 @@ func TestInventoryUpgradeSyncFailureRetainsArchiveGeneration(t *testing.T) {
 			break
 		}
 	}
-	after, err := provider.ReadBlob(inventoryKey(archiveScope))
-	if err != nil || string(after) != string(raw) {
-		t.Fatal("upgrade mutated archive")
+	if after := storedInventory(t, provider, archiveScope); after.Head.Seq != archived.Head.Seq || after.Head.Revision != archived.Head.Revision {
+		t.Fatalf("upgrade mutated archive: %+v, was %+v", after.Head, archived.Head)
 	}
 }
 
@@ -118,8 +114,12 @@ type inventoryCASAttempt struct {
 	won bool
 	err error
 }
+
+// inventoryCASProbe reports each lease compare-and-swap and each inventory
+// publish.
 type inventoryCASProbe struct {
 	storage.Provider
+	storage.KubernetesInventoryStore
 	cas      storage.BlobCAS
 	attempts chan inventoryCASAttempt
 }
@@ -128,6 +128,12 @@ func (probe *inventoryCASProbe) CompareAndSwapBlob(key string, expected, replace
 	won, err := probe.cas.CompareAndSwapBlob(key, expected, replacement)
 	probe.attempts <- inventoryCASAttempt{won, err}
 	return won, err
+}
+
+func (probe *inventoryCASProbe) PublishKubernetesInventory(ctx context.Context, publish storage.KubernetesInventoryPublish) (int64, error) {
+	seq, err := probe.KubernetesInventoryStore.PublishKubernetesInventory(ctx, publish)
+	probe.attempts <- inventoryCASAttempt{err == nil, err}
+	return seq, err
 }
 
 func TestInventoryExpiredOwnerCannotPublishOverSuccessor(t *testing.T) {
@@ -146,7 +152,7 @@ func TestInventoryExpiredOwnerCannotPublishOverSuccessor(t *testing.T) {
 	}))
 	defer server.Close()
 	base := storage.NewMemory()
-	probe := &inventoryCASProbe{Provider: base, cas: base.(storage.BlobCAS), attempts: make(chan inventoryCASAttempt, 8)}
+	probe := &inventoryCASProbe{Provider: base, KubernetesInventoryStore: base.(storage.KubernetesInventoryStore), cas: base.(storage.BlobCAS), attempts: make(chan inventoryCASAttempt, 8)}
 	service := newTestService(t, server.URL, Scope{OrgID: "default", ClusterID: "cluster"})
 	seedInventoryDiscovery(service)
 	service.SetChangeStorage(probe)
@@ -161,9 +167,9 @@ func TestInventoryExpiredOwnerCannotPublishOverSuccessor(t *testing.T) {
 		t.Fatal("no lease claim")
 	}
 	waitFor(t, podRead, "no Pod list")
-	// A successor's atomically published lease invalidates the previous
-	// generation's expected bytes, even while the old read is still in flight.
-	raw, err := base.ReadBlob(inventoryKey(service.ActiveScope()))
+	// A successor's lease fences the previous owner's publish, even while its
+	// read is still in flight.
+	raw, err := base.ReadBlob(inventoryLeaseKey(service.ActiveScope()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,20 +182,23 @@ func TestInventoryExpiredOwnerCannotPublishOverSuccessor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := base.WriteBlob(inventoryKey(service.ActiveScope()), raw); err != nil {
+	if err := base.WriteBlob(inventoryLeaseKey(service.ActiveScope()), raw); err != nil {
 		t.Fatal(err)
 	}
 	close(releasePod)
 	select {
 	case attempt := <-probe.attempts:
-		if attempt.won || attempt.err != nil {
+		if attempt.won || !errors.Is(attempt.err, storage.ErrKubernetesInventoryLeaseLost) {
 			t.Fatalf("stale owner published: %+v", attempt)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("no publish attempt")
 	}
-	got, err := base.ReadBlob(inventoryKey(service.ActiveScope()))
+	got, err := base.ReadBlob(inventoryLeaseKey(service.ActiveScope()))
 	if err != nil || string(got) != string(raw) {
 		t.Fatal("successor state was overwritten")
+	}
+	if _, found, err := base.(storage.KubernetesInventoryStore).KubernetesInventoryHead(t.Context(), storedInventoryScope(service.ActiveScope())); found || err != nil {
+		t.Fatalf("stale owner's generation was stored: found=%v err=%v", found, err)
 	}
 }

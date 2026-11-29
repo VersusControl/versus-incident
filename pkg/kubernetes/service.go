@@ -19,6 +19,7 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/kubernetes/breaklogs"
 
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
+	"github.com/VersusControl/versus-incident/pkg/storage"
 	"github.com/VersusControl/versus-incident/pkg/tenancy"
 	"golang.org/x/time/rate"
 )
@@ -269,10 +270,22 @@ type Service struct {
 	// leaseTTL replaces inventoryLeaseTTL when set; tests shorten it to
 	// exercise a takeover without waiting a production lease out.
 	leaseTTL time.Duration
+	// leaseClock is this process's clock for inventory lease decisions; nil
+	// is the wall clock. Expiry itself is judged on the store's clock where
+	// the store has one.
+	leaseClock func() time.Time
+	// leaseSkew is the last measure of how far the store's clock is ahead of
+	// leaseClock.
+	leaseSkew storage.StoreClockSkew
 	// optionalStartWindow bounds how long a cycle starts optional kind reads;
 	// zero means the default window.
 	optionalStartWindow time.Duration
-	workloadAuthority   inventoryAuthorityProofState
+	// restoreProofTime replaces the time a stored generation's restore proof
+	// may take, and readerProofTime the time a read waits for that proof,
+	// when set; tests use them to hold a proof open until an event.
+	restoreProofTime  time.Duration
+	readerProofTime   time.Duration
+	workloadAuthority inventoryAuthorityProofState
 	// namespaceReads holds one workload-read proof per namespace, for answers
 	// across all namespaces by an identity bound only inside namespaces.
 	namespaceReads *namespaceReadProofs
@@ -481,6 +494,13 @@ type ServiceRegistry struct {
 	// cancels it, so no rebuild keeps dialing after the registry closed.
 	lifetime     context.Context
 	stopLifetime context.CancelFunc
+	// stopSweep ends the removed-cluster sweep; removedSweepFailing is,
+	// per org, whether its last sweep failed.
+	stopSweep           context.CancelFunc
+	removedSweepFailing map[string]bool
+	// provider is the store SetChangeStorage installed; the removed-cluster
+	// sweep uses it even when no cluster service is built.
+	provider storage.Provider
 }
 
 func (registry *ServiceRegistry) isClosed() bool {

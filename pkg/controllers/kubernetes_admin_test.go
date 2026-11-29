@@ -1899,18 +1899,24 @@ func TestKubernetesSyncHealthIsCompleteAndAuthorized(t *testing.T) {
 
 // stalledInventoryStore fails every read of the stored Kubernetes inventory
 // with fault, as a database that stops answering does, and serves every
-// other blob normally.
+// blob normally.
 type stalledInventoryStore struct {
 	storage.Provider
 	storage.BlobCAS
-	fault error
+	inventory storage.KubernetesInventoryStore
+	fault     error
 }
 
-func (store stalledInventoryStore) ReadBlob(name string) ([]byte, error) {
-	if strings.HasPrefix(name, "kubernetes/inventory/") {
-		return nil, store.fault
-	}
-	return store.Provider.ReadBlob(name)
+func (store stalledInventoryStore) KubernetesInventoryHead(context.Context, storage.KubernetesInventoryScope) (storage.KubernetesInventoryHead, bool, error) {
+	return storage.KubernetesInventoryHead{}, false, store.fault
+}
+
+func (store stalledInventoryStore) ReadKubernetesInventory(context.Context, storage.KubernetesInventoryScope, int64) (storage.KubernetesInventoryRead, bool, error) {
+	return storage.KubernetesInventoryRead{}, false, store.fault
+}
+
+func (store stalledInventoryStore) PublishKubernetesInventory(ctx context.Context, publish storage.KubernetesInventoryPublish) (int64, error) {
+	return store.inventory.PublishKubernetesInventory(ctx, publish)
 }
 
 // A live view that waits on the stored inventory and runs out of time, or
@@ -1933,7 +1939,7 @@ func TestLiveViewsNameAStalledStoreNotTheCluster(t *testing.T) {
 			memory := storage.NewMemory()
 			t.Cleanup(func() { _ = memory.Close() })
 			service := kubernetes.NewService(client, kubernetes.Scope{OrgID: "default", ClusterID: "stalled"}, 0)
-			service.SetChangeStorage(stalledInventoryStore{Provider: memory, BlobCAS: memory.(storage.BlobCAS), fault: test.fault})
+			service.SetChangeStorage(stalledInventoryStore{Provider: memory, BlobCAS: memory.(storage.BlobCAS), inventory: memory.(storage.KubernetesInventoryStore), fault: test.fault})
 			app := fiber.New(fiber.Config{Immutable: true})
 			app.Use(func(ctx *fiber.Ctx) error {
 				middleware.MarkAuthorized(ctx)

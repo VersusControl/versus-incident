@@ -41,16 +41,18 @@ func storedObservedAt(at time.Time) sql.NullTime {
 func loadIssueState(t *testing.T, table issueTable, checkpoint EvidenceCheckpoint, batch EvidenceBatch, full bool) (evidenceState, int) {
 	t.Helper()
 	state := evidenceState{Checkpoint: checkpoint, Active: map[string]EvidenceIssue{}, Occurrences: map[string]EvidenceIssue{}, OccurrenceVersions: map[string]EvidenceIssue{}, OccurrenceHeads: map[string]string{}, storedIssues: map[string]storedIssue{}}
-	present := evidenceBatchIssueKeys(batch)
 	payloadless := 0
-	for _, row := range table.issueRows(t) {
-		if !full {
-			narrow := row
-			narrow.payload = nil
-			if !issueNeedsPayload(narrow, batch, present) {
-				row = narrow
-				payloadless++
-			}
+	all := table.issueRows(t)
+	narrowRows := make([]evidenceIssueRow, len(all))
+	for i, row := range all {
+		narrowRows[i] = row
+		narrowRows[i].payload = nil
+	}
+	wanted := issuePayloadsWanted(narrowRows, batch, checkpoint.At)
+	for _, row := range all {
+		if !full && !wanted[row.occurrenceID] {
+			row.payload = nil
+			payloadless++
 		}
 		if err := addStoredIssue(&state, row); err != nil {
 			t.Fatal(err)
@@ -131,7 +133,7 @@ func saveBothWays(t *testing.T, table issueTable, checkpoint EvidenceCheckpoint,
 	if err != nil {
 		t.Fatal(err)
 	}
-	if payloadlessIssuesTouched(state, batch.ObservationHeartbeat) {
+	if len(payloadlessIssuesTouched(state, batch.ObservationHeartbeat)) > 0 {
 		fellBack = true
 		state, _ = loadIssueState(t, table, checkpoint, batch, true)
 		if records, err = applyEvidence(&state, batch); err != nil {
@@ -242,7 +244,7 @@ func TestSaveNoticesACaptureThatChangesAPayloadlessIssue(t *testing.T) {
 	if _, err := applyEvidence(&state, batch); err != nil {
 		t.Fatal(err)
 	}
-	if !payloadlessIssuesTouched(state, batch.ObservationHeartbeat) {
+	if len(payloadlessIssuesTouched(state, batch.ObservationHeartbeat)) == 0 {
 		t.Fatal("a capture that resolved and updated issues read without their payload went unnoticed")
 	}
 
@@ -255,7 +257,7 @@ func TestSaveNoticesACaptureThatChangesAPayloadlessIssue(t *testing.T) {
 	if _, err := applyEvidence(&state, empty); err != nil {
 		t.Fatal(err)
 	}
-	if payloadlessIssuesTouched(state, empty.ObservationHeartbeat) {
+	if len(payloadlessIssuesTouched(state, empty.ObservationHeartbeat)) > 0 {
 		t.Fatal("a capture that left every issue alone was reported as touching one")
 	}
 	if rows, seen := occurrenceIssueRows(state, empty.ObservationHeartbeat); len(rows) != 0 || len(seen) != 0 {

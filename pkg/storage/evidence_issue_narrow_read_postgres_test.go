@@ -43,17 +43,23 @@ func TestPostgresNarrowIssueReadSavesWhatTheFullReadSaves(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			payloadless := 0
+			// The issues the save left without a payload: read without it,
+			// or not read at all.
+			var open int
+			if err = tx.QueryRowContext(t.Context(), `SELECT count(*) FROM kubernetes_evidence_issues WHERE scope_key=$1 AND closed_at IS NULL AND NOT observation_only`, key).Scan(&open); err != nil {
+				t.Fatal(err)
+			}
+			payloadless := open
 			for _, stored := range state.storedIssues {
-				if stored.payloadless {
-					payloadless++
+				if !stored.payloadless {
+					payloadless--
 				}
 			}
 			records, err := applyEvidence(&state, batch)
 			if err != nil {
 				t.Fatal(err)
 			}
-			return outcomeOf(t, state, records, batch.ObservationHeartbeat), payloadless, payloadlessIssuesTouched(state, batch.ObservationHeartbeat)
+			return outcomeOf(t, state, records, batch.ObservationHeartbeat), payloadless, len(payloadlessIssuesTouched(state, batch.ObservationHeartbeat)) > 0
 		}
 		full, _, _ := outcome(true)
 		narrow, payloadless, touched := outcome(false)
@@ -89,11 +95,18 @@ func TestPostgresNarrowIssueReadSavesWhatTheFullReadSaves(t *testing.T) {
 	if open != len(steadyIssues) || closed != 2 {
 		t.Fatalf("after the saves %d issues are open and %d resolved, want %d open and the 2 missing ones resolved", open, closed, len(steadyIssues))
 	}
-	var indexed bool
-	if err = p.db.QueryRowContext(t.Context(), `SELECT EXISTS(SELECT 1 FROM pg_indexes WHERE tablename='kubernetes_evidence_issues' AND indexname='kubernetes_evidence_open_issue')`).Scan(&indexed); err != nil {
+	// The save reads open issues through the open-issue sighting index, a
+	// valid one, and the older open-issue index it replaces is gone.
+	var seenValid, oldPresent bool
+	if err = p.db.QueryRowContext(t.Context(), `SELECT
+ COALESCE((SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid WHERE c.relname='kubernetes_evidence_open_issue_seen'),FALSE),
+ EXISTS(SELECT 1 FROM pg_indexes WHERE tablename='kubernetes_evidence_issues' AND indexname='kubernetes_evidence_open_issue')`).Scan(&seenValid, &oldPresent); err != nil {
 		t.Fatal(err)
 	}
-	if !indexed {
-		t.Fatal("the open issue index is missing after the migrations ran")
+	if !seenValid {
+		t.Fatal("the open-issue sighting index is missing or not valid after the migrations ran")
+	}
+	if oldPresent {
+		t.Fatal("the open-issue index the sighting index replaces is still there after the migrations ran")
 	}
 }

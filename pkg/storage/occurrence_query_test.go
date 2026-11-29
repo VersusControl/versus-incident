@@ -372,6 +372,11 @@ func TestPostgresEvidenceQueriesLeavePreexistingJournalUntouched(t *testing.T) {
 		t.Fatal("isolated database unavailable")
 	}
 	defer provider.Close()
+	// The background read-model conversion rewrites rows like the one this
+	// test plants; it is stopped so only queries and saves touch them.
+	background := provider.(*postgresProvider)
+	background.maintenanceCancel()
+	<-background.maintenanceDone
 	store := provider.(EvidenceStore)
 	db := provider.(SQLAccessor).DB()
 	scope := EvidenceScope{OrgID: "synthetic-no-import", ClusterID: fmt.Sprintf("cluster-%d", time.Now().UnixNano()), ClusterUID: "physical"}

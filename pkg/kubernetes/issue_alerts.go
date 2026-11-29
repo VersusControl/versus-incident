@@ -471,6 +471,28 @@ func (service *Service) evaluateIssueAlertsWithDeferred(items, deferred []kubebr
 	}()
 }
 
+// issueAlertStoreError is a failure of the alert run's own store reads and
+// writes (settings, lease, alert record), as opposed to the channel's.
+type issueAlertStoreError struct{ err error }
+
+func (e issueAlertStoreError) Error() string { return e.err.Error() }
+func (e issueAlertStoreError) Unwrap() error { return e.err }
+
+// storageTimedOut reports a store call that ran out of time: its deadline, or
+// the database's statement or lock timeout.
+func storageTimedOut(err error) bool {
+	var state interface{ SQLState() string }
+	return errors.Is(err, context.DeadlineExceeded) || errors.As(err, &state) && (state.SQLState() == "57014" || state.SQLState() == "55P03")
+}
+
+// issueAlertStore marks err as a failure of the alert run's store.
+func issueAlertStore(err error) error {
+	if err == nil {
+		return nil
+	}
+	return issueAlertStoreError{err}
+}
+
 // logIssueAlertDelivery warns when issue alerts could not be delivered, at
 // most once per throttle window while it lasts. A run ended by shutdown or by
 // another replica taking the lease is not a failure. Error text from a sink may
@@ -484,6 +506,15 @@ func (service *Service) logIssueAlertDelivery(err error) {
 		logging.Debugf("kubernetes: issue alert run for cluster %q ended early", service.scope.ClusterID)
 	case isHistoryStoreError(err):
 		problems().Fail(slog.LevelWarn, key, "storage unavailable", "kubernetes: cluster %q issue alerts paused (storage unavailable); they resume on the next cycle the history store answers; check that the storage backend is reachable", service.scope.ClusterID)
+	case errors.As(err, new(issueAlertStoreError)):
+		// The alert run's own reads and writes failed, before or around the
+		// channel: the channel is not at fault, and the alerts are evaluated
+		// again on the next cycle.
+		if storageTimedOut(err) {
+			problems().Fail(slog.LevelWarn, key, "database timeout", "kubernetes: cluster %q issue alerts are waiting: the database did not answer in time; they are sent once it answers; check the database's load and free connections", service.scope.ClusterID)
+			return
+		}
+		problems().Fail(slog.LevelWarn, key, "storage unavailable", "kubernetes: cluster %q issue alerts are waiting: the database is unavailable (storage unavailable); they are sent once it answers; check that the database is reachable", service.scope.ClusterID)
 	default:
 		cause := "delivery failed"
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -518,14 +549,14 @@ func brokenRoots(items, deferred []kubebreaks.Break) map[string]string {
 func (service *Service) emitIssueAlertCycle(ctx context.Context, items []kubebreaks.Break, roots map[string]string, listed map[string]bool, owner string, now time.Time, window *issueAlertWindow, complete bool) error {
 	settings, err := service.IssueAlertSettings(ctx)
 	if err != nil || !settings.Enabled {
-		return err
+		return issueAlertStore(err)
 	}
 	store := service.changeStore()
 	if store == nil {
 		return errors.New("kubernetes: issue alert storage unavailable")
 	}
 	if err := store.CheckCaptureLease(owner); err != nil {
-		return err
+		return issueAlertStore(err)
 	}
 	// The record is bound to the cluster UID once the cluster has one. Until
 	// then alerts run on the cluster's unscoped record, which may be for good:
@@ -536,7 +567,7 @@ func (service *Service) emitIssueAlertCycle(ctx context.Context, items []kubebre
 	clusterUID, known, err := service.alertClusterUID(ctx)
 	if err != nil {
 		logging.Debugf("kubernetes: cluster %q issue alert run skipped: history scope unreadable; retrying next cycle", service.scope.ClusterID)
-		return err
+		return issueAlertStore(err)
 	}
 	_, settingsKey := service.logSettingsStore()
 	unscoped := alertCheckpointKey(settingsKey, "")
@@ -544,7 +575,7 @@ func (service *Service) emitIssueAlertCycle(ctx context.Context, items []kubebre
 		window.key = alertCheckpointKey(settingsKey, clusterUID)
 	}
 	if err := service.loadAlertCheckpoint(window, unscoped); err != nil {
-		return err
+		return issueAlertStore(err)
 	}
 	if !window.enabledAt.Equal(settings.EnabledAt) {
 		// Alerts were turned off and on again: whatever an earlier baseline
@@ -618,12 +649,12 @@ func (service *Service) emitIssueAlertCycle(ctx context.Context, items []kubebre
 		}
 		window.start, window.baselining = now, !complete
 		if err := service.commitCredential(ctx, func(ctx context.Context) error { return service.alertCheckpoint(ctx, window, owner) }); err != nil {
-			return err
+			return issueAlertStore(err)
 		}
 		if !complete {
 			return nil
 		}
-		return service.recordAlertsEvaluated(ctx, settings.EnabledAt, now)
+		return issueAlertStore(service.recordAlertsEvaluated(ctx, settings.EnabledAt, now))
 	}
 	// Bound memory to current breaks while retaining severity-specific transitions.
 	active := map[string]bool{}
@@ -700,11 +731,11 @@ func (service *Service) emitIssueAlertCycle(ctx context.Context, items []kubebre
 			return err
 		}
 		if err := service.commitCredential(ctx, func(ctx context.Context) error { return store.CheckCaptureLeaseContext(ctx, owner) }); err != nil {
-			return err
+			return issueAlertStore(err)
 		}
 		latest, err := service.IssueAlertSettings(ctx)
 		if err != nil {
-			return err
+			return issueAlertStore(err)
 		}
 		if !latest.Enabled || !latest.EnabledAt.Equal(settings.EnabledAt) {
 			return nil
@@ -742,7 +773,7 @@ func (service *Service) emitIssueAlertCycle(ctx context.Context, items []kubebre
 			window.sent++
 			window.seen[keys[i]] = true
 			if err := service.commitCredential(ctx, func(ctx context.Context) error { return service.alertCheckpoint(ctx, window, owner) }); err != nil {
-				return err
+				return issueAlertStore(err)
 			}
 		}
 		if _, err := service.issueAlertSink(ctx, a); err != nil {
@@ -756,7 +787,7 @@ func (service *Service) emitIssueAlertCycle(ctx context.Context, items []kubebre
 				}
 			}
 			if err := service.alertCheckpoint(ctx, window, owner); err != nil {
-				return err
+				return issueAlertStore(err)
 			}
 			continue
 		}
@@ -765,10 +796,10 @@ func (service *Service) emitIssueAlertCycle(ctx context.Context, items []kubebre
 			window.enriched[keys[i]] = true
 		}
 		if err := service.alertCheckpoint(ctx, window, owner); err != nil {
-			return err
+			return issueAlertStore(err)
 		}
 	}
-	return service.alertCheckpoint(ctx, window, owner)
+	return issueAlertStore(service.alertCheckpoint(ctx, window, owner))
 }
 
 func (service *Service) issueAlert(b kubebreaks.Break) IssueAlert {

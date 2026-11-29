@@ -43,7 +43,7 @@ func newCaptureCadenceFixture(t *testing.T) *captureCadenceFixture {
 	service.changes.captures[scope] = fixture.loop
 	service.changes.inventories[scope] = fixture.cache
 	service.changes.mu.Unlock()
-	if err := service.changeStore().ClaimLease("owner", start, 5*time.Minute); err != nil {
+	if err := service.changeStore().ClaimLease("owner", start, time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	return fixture
@@ -69,7 +69,7 @@ func (fixture *captureCadenceFixture) tick() []string {
 	t.Helper()
 	var captured []string
 	// Keep the history lease, as the loop's renewal does.
-	if err := fixture.service.changeStore().RenewLease("owner", fixture.clock(), 5*time.Minute); err != nil {
+	if err := fixture.service.changeStore().RenewLease("owner", fixture.clock(), time.Minute); err != nil {
 		t.Fatal(err)
 	}
 	fixture.service.captureTick(fixture.loop, func(due []string) {

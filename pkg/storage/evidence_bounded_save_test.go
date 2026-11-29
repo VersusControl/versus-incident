@@ -164,8 +164,13 @@ func TestChangeLimitOpensFirstThenDueObservationsThenResolutions(t *testing.T) {
 	if types := recordTypes(records); types["issue_resolved"] != 2 || len(records) != 2 {
 		t.Fatalf("records %v, want 2 resolutions", types)
 	}
-	if open := fmt.Sprint(bounded.open()); open != "[n1 n2 n3 s3 s4 s5]" {
-		t.Fatalf("open issues %s, want s1 and s2 resolved first", open)
+	// Equal sightings resolve in occurrence order.
+	order := []string{"s1", "s2", "s3", "s4", "s5"}
+	sort.Slice(order, func(a, b int) bool { return evidenceDigest("c0", order[a]) < evidenceDigest("c0", order[b]) })
+	waiting := append([]string{"n1", "n2", "n3"}, order[2:]...)
+	sort.Strings(waiting)
+	if open := fmt.Sprint(bounded.open()); open != fmt.Sprint(waiting) {
+		t.Fatalf("open issues %s, want %s and %s resolved first", open, order[0], order[1])
 	}
 
 	// The reported issues are due on the heartbeat: their observations come
@@ -464,28 +469,29 @@ func TestPostgresTimedOutFinalRunsOncePerCaptureAndLaterSavesMatchAnUninterrupte
 	}
 }
 
-func TestPostgresFullIssueReadAfterTheNarrowReadIsCounted(t *testing.T) {
+func TestPostgresTouchedPayloadlessIssuesAreReadAgainById(t *testing.T) {
 	p := worstCaseProvider(t, worstCaseDatabase(t), PostgresOptions{})
 	scope := EvidenceScope{OrgID: "default", ClusterID: "full-read", ClusterUID: "physical"}
 	start := time.Now().UTC().Add(-time.Hour).Truncate(time.Microsecond)
 	commitTo(t, p, scope, "c0", start, steadyIssues, nil)
 	at := start.Add(time.Minute)
 	commitTo(t, p, scope, "c1", at, steadyIssues, nil)
-	if count := p.fullIssueReadCount(); count != 0 {
-		t.Fatalf("%d full re-reads for captures the narrow read predicts, want none", count)
+	if read := p.lastIssueRead(); read.rereads != 0 {
+		t.Fatalf("%d payload re-reads for captures the narrow read predicts, want none", read.rereads)
 	}
 	// A rule that loads no payload makes the resolution below touch issues
 	// read without theirs.
-	issuePayloadRule = func(evidenceIssueRow, EvidenceBatch, map[string]bool) bool { return false }
-	t.Cleanup(func() { issuePayloadRule = issueNeedsPayload })
+	issuePayloadRule = func([]evidenceIssueRow, EvidenceBatch, time.Time) map[string]bool { return nil }
+	t.Cleanup(func() { issuePayloadRule = issuePayloadsWanted })
 	at = at.Add(time.Minute)
 	commitTo(t, p, scope, "c2", at, map[string]string{}, func(batch *EvidenceBatch) { batch.CoveredThrough = at })
-	if count := p.fullIssueReadCount(); count != 1 {
-		t.Fatalf("%d full re-reads, want 1", count)
+	read := p.lastIssueRead()
+	if read.rereads != 1 || read.rereadIssues != len(steadyIssues) {
+		t.Fatalf("%d payload re-reads of %d issues, want 1 of the %d resolved issues only", read.rereads, read.rereadIssues, len(steadyIssues))
 	}
 	items, _ := issueRecordCounts(t, p, scope, "issue", start.Add(-time.Hour), start.Add(time.Hour))
 	if items["issue_resolved"] != len(steadyIssues) {
-		t.Fatalf("issue records %v after the full re-read, want every issue resolved", items)
+		t.Fatalf("issue records %v after the re-read, want every missing issue resolved", items)
 	}
 }
 

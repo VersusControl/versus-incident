@@ -153,7 +153,10 @@ func TestPostgresEveryPartIsBoundedByRecordsAndBytes(t *testing.T) {
 
 	t.Run("issues", func(t *testing.T) {
 		scope := EvidenceScope{OrgID: "default", ClusterID: "parts-issues", ClusterUID: "physical"}
-		const producer, limit = 50, 120
+		// The producer's own records do not fit one part, so they are
+		// written in parts; the issue records the save derives go to the
+		// final transaction.
+		const producer, limit = 150, 120
 		batch := savePartsBatch(t, p, scope, "issues", at, producer)
 		batch.ChangeLimit = limit
 		for i := 0; i < 300; i++ {
@@ -192,6 +195,32 @@ func TestPostgresEveryPartIsBoundedByRecordsAndBytes(t *testing.T) {
 		}
 		if counts := worstCounts(t, p, scope); counts.rows != producer+limit {
 			t.Fatalf("journal after the save: %+v, want the %d producer records and %d openings", counts, producer, limit)
+		}
+		worstJournalConsistent(t, p, scope)
+	})
+
+	t.Run("derived records alone", func(t *testing.T) {
+		// The producer's own records fit one part: the capture is saved in
+		// one transaction however many issue records it derives.
+		scope := EvidenceScope{OrgID: "default", ClusterID: "parts-derived", ClusterUID: "physical"}
+		const producer, limit = 50, 120
+		batch := savePartsBatch(t, p, scope, "derived", at, producer)
+		batch.ChangeLimit = limit
+		for i := 0; i < 300; i++ {
+			raw, _ := json.Marshal(map[string]any{"rule": "pod.crash_loop", "severity": "warning", "index": i})
+			batch.Issues = append(batch.Issues, EvidenceIssue{Key: fmt.Sprintf("issue-%03d", i), Namespace: "shop", Kind: "Pod", UID: fmt.Sprintf("pod-%03d", i), Rule: "pod.crash_loop", AuthorizationKind: "Pod", LastSeen: at, Payload: raw})
+		}
+		log := &savePartsLog{}
+		p.evidenceChunkFault = func(ctx context.Context, tx *sql.Tx, part, size int) error {
+			log.add(size)
+			return nil
+		}
+		defer func() { p.evidenceChunkFault = nil }()
+		if err := p.CommitEvidence(t.Context(), scope, batch); err != nil {
+			t.Fatal(err)
+		}
+		if fmt.Sprint(log.sizes) != fmt.Sprint([]int{producer + limit}) {
+			t.Fatalf("transaction sizes %v, want one transaction of the %d producer records and %d openings", log.sizes, producer, limit)
 		}
 		worstJournalConsistent(t, p, scope)
 	})
@@ -253,6 +282,9 @@ func TestPostgresTimedOutSingleTransactionSaveKeepsItsPartsAndAnswersTheTimeout(
 	}
 	if !evidenceSaveTimedOut(err) {
 		t.Fatalf("the save answered %v, want the final transaction's timeout", err)
+	}
+	if !errors.Is(err, ErrEvidenceSavedInParts) {
+		t.Fatalf("the save answered %v, want it marked as saved in parts for the next capture to adopt", err)
 	}
 	t.Logf("transaction sizes %v", log.sizes)
 	if len(log.sizes) != 3 || log.sizes[0] != 400 || log.sizes[1] != defaultEvidenceSaveChunk/2 || log.sizes[2] != 400-defaultEvidenceSaveChunk/2 {
@@ -369,8 +401,8 @@ func TestPostgresTimedOutSavePartResumesWithoutDuplicates(t *testing.T) {
 			}
 			return nil
 		}
-		if err := p.CommitEvidence(t.Context(), scope, batch); !errors.Is(err, broken) {
-			t.Fatalf("a failed final transaction answered %v", err)
+		if err := p.CommitEvidence(t.Context(), scope, batch); !errors.Is(err, broken) || !errors.Is(err, ErrEvidenceSavedInParts) {
+			t.Fatalf("a failed final transaction after every part was saved answered %v, want its failure marked as saved in parts", err)
 		}
 		if visible := savePartsVisible(t, p, scope, at); visible != 0 {
 			t.Fatalf("readers saw %d rows before the checkpoint landed", visible)
@@ -405,8 +437,8 @@ func TestPostgresTimedOutSavePartResumesWithoutDuplicates(t *testing.T) {
 			return nil
 		}
 		defer func() { p.evidenceChunkFault = nil }()
-		if err := p.CommitEvidence(ctx, scope, batch); err == nil {
-			t.Fatal("a save past its deadline reported success")
+		if err := p.CommitEvidence(ctx, scope, batch); err == nil || errors.Is(err, ErrEvidenceSavedInParts) {
+			t.Fatalf("a save that stopped before its last part answered %v, want a failure not marked as saved in parts", err)
 		}
 		if len(log.sizes) != 2 {
 			t.Fatalf("transaction sizes %v: a save past its deadline kept retrying smaller", log.sizes)
@@ -576,6 +608,9 @@ func TestPostgresNextSaveAdoptsTheRowsOfAnAbandonedSave(t *testing.T) {
 	}
 	if err = p.CommitEvidence(t.Context(), scope, abandoned); !errors.Is(err, rejected) {
 		t.Fatalf("the abandoned save answered %v", err)
+	}
+	if errors.Is(err, ErrEvidenceSavedInParts) {
+		t.Fatalf("a save abandoned before its last part answered %v, marked as fully saved in parts", err)
 	}
 	p.evidenceChunkFault = nil
 	var orphans int

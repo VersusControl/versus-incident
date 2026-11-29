@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/VersusControl/versus-incident/pkg/kubernetes/breaklogs"
-	"github.com/VersusControl/versus-incident/pkg/storage"
 	"time"
+
+	"github.com/VersusControl/versus-incident/pkg/kubernetes/breaklogs"
+	"github.com/VersusControl/versus-incident/pkg/logging"
+	"github.com/VersusControl/versus-incident/pkg/storage"
 )
 
 const breakSettleAdmissionKey = "kubernetes/break-settle-admission.json"
@@ -94,22 +96,79 @@ func (store *Store) BreakLogs(now time.Time) (breaklogs.State, error) {
 	return store.breakLogsContext(context.Background(), now)
 }
 
+// BreakLogsContext is BreakLogs with its store reads stopping when ctx ends.
+// A page passes a context from storage.EvidenceReadContext, so its read uses
+// the history read pool. A read never waits for a commit in progress: it
+// answers from the state last stored.
+func (store *Store) BreakLogsContext(ctx context.Context, now time.Time) (breaklogs.State, error) {
+	return store.breakLogsContext(ctx, now)
+}
+
+// loadBreakLogs returns the stored state, from the cache while the stored head
+// has not moved. A cache is never changed once made, so callers share it.
+func (store *Store) loadBreakLogs(ctx context.Context) (*breakLogCache, error) {
+	seq, found, err := store.logs.KubernetesBreakLogHead(ctx, store.scope)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return &breakLogCache{snapshots: map[string]rowDigest{}, records: map[storage.KubernetesBreakLogRecordKey]rowDigest{}, header: digestOf(nil)}, nil
+	}
+	store.cacheMu.Lock()
+	cached := store.cache
+	store.cacheMu.Unlock()
+	if cached != nil && cached.seq == seq {
+		return cached, nil
+	}
+	read, found, err := store.logs.ReadKubernetesBreakLogs(ctx, store.scope)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, storage.ErrKubernetesBreakLogBaseMoved
+	}
+	state, dropped := decodeBreakLogs(read, store.principal)
+	if dropped > 0 && store.unreadable.CompareAndSwap(false, true) {
+		logging.Debugf("kubernetes: %d stored break-log rows unreadable; they are left out and removed at the next commit", dropped)
+	}
+	logging.Debugf("kubernetes: break-log refresh full snapshots=%d records=%d seq=%d", len(read.Snapshots), len(read.Records), read.Seq)
+	loaded := cacheOfRead(read, state)
+	store.keepCache(loaded)
+	return loaded, nil
+}
+
+// keepCache keeps cache unless a newer state is already kept.
+func (store *Store) keepCache(cache *breakLogCache) {
+	store.cacheMu.Lock()
+	defer store.cacheMu.Unlock()
+	if store.cache == nil || store.cache.seq <= cache.seq {
+		store.cache = cache
+	}
+}
+
+func (store *Store) dropCache() {
+	store.cacheMu.Lock()
+	store.cache = nil
+	store.cacheMu.Unlock()
+}
+
 func (store *Store) breakLogsContext(ctx context.Context, now time.Time) (breaklogs.State, error) {
 	if store == nil {
 		return breaklogs.State{}, ErrStoreLimit
 	}
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	current, err := store.readContext(ctx)
-	if err != nil {
-		return breaklogs.State{}, err
+	state := breaklogs.State{}
+	if store.logs != nil {
+		cache, err := store.loadBreakLogs(ctx)
+		if err != nil {
+			return breaklogs.State{}, err
+		}
+		state = cloneBreakLogState(cache.state)
 	}
 	if afterRead := time.Now().UTC(); afterRead.After(now) {
 		now = afterRead
 	}
-	state := current.BreakLogs
 	for _, archive := range store.archives {
-		old, readErr := archive.BreakLogs(now)
+		old, readErr := archive.BreakLogsContext(ctx, now)
 		if readErr != nil {
 			return breaklogs.State{}, readErr
 		}
@@ -154,40 +213,85 @@ func (store *Store) breakLogsContext(ctx context.Context, now time.Time) (breakl
 	return state, nil
 }
 
+// commitBreakLogs applies update to the stored state and commits the rows
+// that changed. The commit is fenced by the capture lease: owner must hold it
+// (and keep the epoch read here), or, for an empty owner, no lease may be
+// held. A commit from a stale base is computed again from the stored state.
+func (store *Store) commitBreakLogs(ctx context.Context, owner string, update func(state *breaklogs.State, lease captureLease) error) error {
+	if store == nil {
+		return ErrStoreLimit
+	}
+	if store.logs == nil {
+		return ErrBreakLogStoreUnavailable
+	}
+	if _, ok := store.leaseCAS(); !ok {
+		return ErrStoreLimit
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	for attempt := 0; attempt < 64; attempt++ {
+		base, err := store.loadBreakLogs(ctx)
+		if errors.Is(err, storage.ErrKubernetesBreakLogBaseMoved) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		lease, _, err := store.readLease(ctx)
+		if err != nil {
+			return err
+		}
+		now := time.Now().UTC()
+		if err := leaseAdmits(lease, owner, store.storeTime(now)); err != nil {
+			return err
+		}
+		state := cloneBreakLogState(base.state)
+		if err := update(&state, lease); err != nil {
+			return err
+		}
+		rows, err := encodeBreakLogs(state, store.principal)
+		if err != nil {
+			return ErrStoreLimit
+		}
+		commit := storage.KubernetesBreakLogCommit{Scope: store.scope, LeaseKey: store.leaseKey, Owner: owner, BaseSeq: base.seq,
+			SnapshotsBefore: now.Add(-breaklogs.Retention - time.Hour), RecordsExpiredBefore: now.Add(-time.Hour)}
+		if owner != "" {
+			commit.Epoch = lease.Epoch
+		}
+		if !base.diff(rows, &commit) {
+			return nil
+		}
+		seq, err := store.logs.CommitKubernetesBreakLogs(ctx, commit)
+		switch {
+		case errors.Is(err, storage.ErrKubernetesBreakLogBaseMoved):
+			store.dropCache()
+			continue
+		case errors.Is(err, storage.ErrKubernetesBreakLogLeaseLost):
+			return ErrLeaseLost
+		case err != nil:
+			// The commit may or may not have landed: read again next time.
+			store.dropCache()
+			return err
+		}
+		logging.Debugf("kubernetes: break-log commit snapshots=%d records=%d removed=%d seq=%d", len(commit.Snapshots), len(commit.Records), len(commit.RemovedSnapshots)+len(commit.RemovedRecords), seq)
+		store.keepCache(cacheOfRows(seq, state, rows))
+		return nil
+	}
+	return ErrStoreLimit
+}
+
 func (store *Store) CommitBreakLogs(items []breaklogs.Snapshot, gaps []breaklogs.Gap, job, owner string, now time.Time, manifests ...breaklogs.Manifest) error {
 	return store.CommitBreakLogsContext(context.Background(), items, gaps, job, owner, now, manifests...)
 }
 
 // CommitBreakLogsContext is CommitBreakLogs with its store reads and writes stopping when ctx ends.
 func (store *Store) CommitBreakLogsContext(ctx context.Context, items []breaklogs.Snapshot, gaps []breaklogs.Gap, job, owner string, now time.Time, manifests ...breaklogs.Manifest) error {
-	if store == nil {
-		return ErrStoreLimit
-	}
-	if _, ok := store.provider.(storage.BlobCAS); !ok {
-		return ErrStoreLimit
-	}
-	return store.commitSnapshotContext(ctx, func(current *snapshot) error {
-		if owner == "" && current.Lease != nil {
-			if current.Lease.Expires.After(time.Now().UTC()) {
-				return ErrLeaseLost
-			}
-			current.Lease = nil
-		}
-		if owner != "" && (current.Lease == nil || current.Lease.Owner != owner || !current.Lease.Expires.After(time.Now().UTC())) {
-			return ErrLeaseLost
-		}
-		if err := breaklogs.MergeManifests(&current.BreakLogs, manifests, now); err != nil {
+	return store.commitBreakLogs(ctx, owner, func(state *breaklogs.State, _ captureLease) error {
+		if err := breaklogs.MergeManifests(state, manifests, now); err != nil {
 			return err
 		}
-		return breaklogs.Merge(&current.BreakLogs, items, gaps, job, now)
+		return breaklogs.Merge(state, items, gaps, job, now)
 	})
-}
-
-func validBreakLease(current *snapshot, owner string) bool {
-	if owner == "" {
-		return current.Lease == nil || !current.Lease.Expires.After(time.Now().UTC())
-	}
-	return current.Lease != nil && current.Lease.Owner == owner && current.Lease.Expires.After(time.Now().UTC())
 }
 
 func (store *Store) ObserveBreakPods(pods []breaklogs.ManifestPod, owner string, now time.Time) error {
@@ -204,21 +308,18 @@ func (store *Store) ObserveBreakPodsContext(ctx context.Context, pods []breaklog
 	if err != nil {
 		return err
 	}
-	return store.commitSnapshotContext(ctx, func(current *snapshot) error {
-		if !validBreakLease(current, owner) {
-			return ErrLeaseLost
-		}
+	return store.commitBreakLogs(ctx, owner, func(state *breaklogs.State, _ captureLease) error {
 		known := map[string]bool{}
-		for _, pod := range current.BreakLogs.PodHistory {
+		for _, pod := range state.PodHistory {
 			known[pod.UID] = true
 		}
 		for _, pod := range view.PodHistory {
 			if !known[pod.UID] {
-				current.BreakLogs.PodHistory = append(current.BreakLogs.PodHistory, pod)
+				state.PodHistory = append(state.PodHistory, pod)
 			}
 		}
-		breaklogs.ObservePods(&current.BreakLogs, pods, now)
-		return breaklogs.Merge(&current.BreakLogs, nil, nil, "", time.Now().UTC())
+		breaklogs.ObservePods(state, pods, now)
+		return breaklogs.Merge(state, nil, nil, "", time.Now().UTC())
 	})
 }
 
@@ -239,15 +340,12 @@ func (store *Store) ClaimBreakSettleContext(ctx context.Context, id, owner strin
 		return breaklogs.Manifest{}, err
 	}
 	var claimed breaklogs.Manifest
-	err = store.commitSnapshotContext(ctx, func(current *snapshot) error {
-		if !validBreakLease(current, owner) {
-			return ErrLeaseLost
-		}
-		if err := breaklogs.MergeManifests(&current.BreakLogs, view.Manifests, now); err != nil {
+	err = store.commitBreakLogs(ctx, owner, func(state *breaklogs.State, lease captureLease) error {
+		if err := breaklogs.MergeManifests(state, view.Manifests, now); err != nil {
 			return err
 		}
 		running := 0
-		for _, item := range current.BreakLogs.Manifests {
+		for _, item := range state.Manifests {
 			if item.SettlingUntil.After(now) {
 				running++
 			}
@@ -255,8 +353,8 @@ func (store *Store) ClaimBreakSettleContext(ctx context.Context, id, owner strin
 		if running >= 2 {
 			return ErrStoreLimit
 		}
-		for i := range current.BreakLogs.Manifests {
-			item := &current.BreakLogs.Manifests[i]
+		for i := range state.Manifests {
+			item := &state.Manifests[i]
 			if item.ID != id {
 				continue
 			}
@@ -264,7 +362,7 @@ func (store *Store) ClaimBreakSettleContext(ctx context.Context, id, owner strin
 				return ErrStoreLimit
 			}
 			item.Attempts++
-			item.SettleEpoch = current.Lease.Epoch
+			item.SettleEpoch = lease.Epoch
 			item.SettlingUntil = now.Add(30 * time.Second)
 			item.SettleAt = item.BreakAt.Add(10 * time.Minute)
 			if item.SettleAt.Before(item.SettlingUntil) {
@@ -287,49 +385,19 @@ func (store *Store) CommitBreakSettleContext(ctx context.Context, claim breaklog
 	if store == nil || owner == "" {
 		return ErrLeaseLost
 	}
-	return store.commitSnapshotContext(ctx, func(current *snapshot) error {
-		if !validBreakLease(current, owner) {
-			return ErrLeaseLost
-		}
-		for i := range current.BreakLogs.Manifests {
-			item := &current.BreakLogs.Manifests[i]
+	return store.commitBreakLogs(ctx, owner, func(state *breaklogs.State, lease captureLease) error {
+		for i := range state.Manifests {
+			item := &state.Manifests[i]
 			if item.ID != claim.ID {
 				continue
 			}
-			if item.Attempts != claim.Attempts || !item.SettlingUntil.Equal(claim.SettlingUntil) || !item.SettlingUntil.After(now) || !item.SettlingUntil.After(time.Now().UTC()) || !item.SettleEpoch.Equal(claim.SettleEpoch) || !claim.SettleEpoch.Equal(current.Lease.Epoch) {
+			if item.Attempts != claim.Attempts || !item.SettlingUntil.Equal(claim.SettlingUntil) || !item.SettlingUntil.After(now) || !item.SettlingUntil.After(time.Now().UTC()) || !item.SettleEpoch.Equal(claim.SettleEpoch) || !claim.SettleEpoch.Equal(lease.Epoch) {
 				return ErrLeaseLost
 			}
 			item.SettlingUntil = time.Time{}
 			item.Done = !retry || item.Attempts == 2
-			return breaklogs.Merge(&current.BreakLogs, items, nil, "", now)
+			return breaklogs.Merge(state, items, nil, "", now)
 		}
 		return ErrLeaseLost
 	})
-}
-
-func (store *Store) CheckCaptureLease(owner string) error {
-	return store.CheckCaptureLeaseContext(context.Background(), owner)
-}
-
-// CheckCaptureLeaseContext is CheckCaptureLease with its store reads and writes stopping when ctx ends.
-func (store *Store) CheckCaptureLeaseContext(ctx context.Context, owner string) error {
-	if store == nil {
-		return ErrStoreLimit
-	}
-	store.mu.Lock()
-	defer store.mu.Unlock()
-	current, err := store.readContext(ctx)
-	if err != nil {
-		return err
-	}
-	if owner == "" {
-		if current.Lease != nil && current.Lease.Expires.After(time.Now().UTC()) {
-			return ErrLeaseLost
-		}
-		return nil
-	}
-	if current.Lease == nil || current.Lease.Owner != owner || !current.Lease.Expires.After(time.Now().UTC()) {
-		return ErrLeaseLost
-	}
-	return nil
 }

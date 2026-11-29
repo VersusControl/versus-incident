@@ -26,7 +26,7 @@ func principalCredential(principal, token string) CredentialSource {
 // leaseRecord reads the current inventory lease record for one scope.
 func leaseRecord(t *testing.T, provider storage.Provider, scope Scope) inventoryLeaseRecord {
 	t.Helper()
-	raw, err := provider.ReadBlob(inventoryKey(scope))
+	raw, err := provider.ReadBlob(inventoryLeaseKey(scope))
 	if err != nil || len(raw) == 0 {
 		t.Fatalf("no inventory lease for cluster %s: %v", scope.ClusterID, err)
 	}
@@ -41,7 +41,7 @@ func leaseRecord(t *testing.T, provider storage.Provider, scope Scope) inventory
 // the owner, so a proof can move exactly one cluster to the other replica.
 func expireLease(t *testing.T, provider storage.Provider, scope Scope) {
 	t.Helper()
-	key := inventoryKey(scope)
+	key := inventoryLeaseKey(scope)
 	raw, err := provider.ReadBlob(key)
 	if err != nil || len(raw) == 0 {
 		t.Fatalf("no inventory lease for cluster %s: %v", scope.ClusterID, err)
@@ -124,7 +124,7 @@ func TestClusterOwnershipIsPerClusterAcrossReplicas(t *testing.T) {
 	leader.view.refuse(leaderEast.key)
 	expireLease(t, base, leaderEast.service.ActiveScope())
 	eventually(t, "the follower to take over the expired cluster", func() bool {
-		at, ok := broker.first("replica-2", leaderEast.key)
+		at, ok := broker.firstOwned("replica-2", leaderEast.key)
 		return ok && !at.IsZero()
 	})
 	// Exactly one owner, and it moved for one cluster only.

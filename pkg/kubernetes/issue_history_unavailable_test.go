@@ -16,6 +16,7 @@ import (
 type stageTimeoutStore struct {
 	storage.Provider
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	stage       string
 	scopeKey    string
 	hits        *atomic.Int32

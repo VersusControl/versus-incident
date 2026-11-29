@@ -53,7 +53,7 @@ func NewKubernetesRegistry(cfg config.KubernetesConnectorConfig, scope tenancy.O
 		if service == nil && err == nil && !cfg.Multiple {
 			continue
 		}
-		id := entry.ClusterID
+		id := strings.TrimSpace(entry.ClusterID)
 		if id == "" {
 			id = config.DefaultKubernetesClusterID
 		}

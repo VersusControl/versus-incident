@@ -720,7 +720,9 @@ func (service *Service) Workloads(ctx context.Context, options WorkloadListOptio
 		state := view.Kinds[resource.Kind]
 		requiresAuthority = requiresAuthority || state.State == "ready" || !state.ObservedAt.IsZero()
 	}
-	if requiresAuthority && (indexErr == nil || errors.Is(indexErr, ErrInventoryNotReady)) {
+	// A cluster whose stored generation awaits its restore check is warming:
+	// the page answers not ready without asking the cluster anything.
+	if requiresAuthority && !isRestoreCheckPending(indexErr) && (indexErr == nil || errors.Is(indexErr, ErrInventoryNotReady)) {
 		proved, err := service.authorizeWorkloadScope(ctx, options.Namespace)
 		if err != nil {
 			return WorkloadPage{}, err

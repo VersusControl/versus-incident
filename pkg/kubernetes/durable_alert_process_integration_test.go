@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -36,6 +35,7 @@ type notificationClaimProcessBarrier struct {
 	storage.Provider
 	storage.BlobCAS
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	storage.DetectionEpisodeStore
 	storage.ScopedDetectionEpisodeStore
 	storage.DetectionIncidentStore
@@ -53,12 +53,14 @@ func (p *notificationClaimProcessBarrier) RecordDetectionOccurrenceForOrg(org st
 	}
 	return d, e
 }
+
+// alertProcessKey addresses the cluster's capture lease or, without capture,
+// its inventory lease; both are keyed by org and cluster.
 func alertProcessKey(scope kubernetes.Scope, capture bool) string {
-	sum := sha256.Sum256([]byte(scope.OrgID + "\x00" + scope.ClusterID + "\x00" + scope.CredentialID))
 	if capture {
-		return "kubernetes/capture-state/" + hex.EncodeToString(sum[:]) + ".json"
+		return storage.KubernetesCaptureLeasePrefix + storage.KubernetesClusterDigest(scope.OrgID, scope.ClusterID)
 	}
-	return "kubernetes/inventory/" + base64.RawURLEncoding.EncodeToString(sum[:])
+	return storage.KubernetesInventoryLeasePrefix + storage.KubernetesClusterDigest(scope.OrgID, scope.ClusterID)
 }
 func TestDurableAlertWriterChild(t *testing.T) {
 	if os.Getenv("HARNESS_ALERT_CHILD") != "1" {
@@ -69,7 +71,7 @@ func TestDurableAlertWriterChild(t *testing.T) {
 		t.Fatal("own PG unavailable")
 	}
 	defer base.Close()
-	p := &notificationClaimProcessBarrier{Provider: base, BlobCAS: base.(storage.BlobCAS), EvidenceStore: base.(storage.EvidenceStore), DetectionEpisodeStore: base.(storage.DetectionEpisodeStore), ScopedDetectionEpisodeStore: base.(storage.ScopedDetectionEpisodeStore), DetectionIncidentStore: base.(storage.DetectionIncidentStore)}
+	p := &notificationClaimProcessBarrier{Provider: base, BlobCAS: base.(storage.BlobCAS), EvidenceStore: base.(storage.EvidenceStore), KubernetesInventoryStore: base.(storage.KubernetesInventoryStore), DetectionEpisodeStore: base.(storage.DetectionEpisodeStore), ScopedDetectionEpisodeStore: base.(storage.ScopedDetectionEpisodeStore), DetectionIncidentStore: base.(storage.DetectionIncidentStore)}
 	if e = config.LoadConfig(os.Getenv("HARNESS_ALERT_CONFIG")); e != nil {
 		t.Fatal(e)
 	}
@@ -112,13 +114,19 @@ func TestDurableAlertWriterChild(t *testing.T) {
 		clusters := out["clusters"].(map[string]any)
 		registry.Each(func(s *kubernetes.Service) {
 			scope := s.ActiveScope()
-			head, _ := p.ReadBlob(alertProcessKey(scope, false))
+			// The head is the inventory lease's owner and the revision of the
+			// stored generation.
+			leaseRaw, _ := p.ReadBlob(alertProcessKey(scope, false))
 			lease, _ := p.ReadBlob(alertProcessKey(scope, true))
 			cp, _ := p.EvidenceCheckpoint(c.UserContext(), storage.EvidenceScope{OrgID: scope.OrgID, ClusterID: scope.ClusterID, ClusterUID: "physical-" + scope.ClusterID})
-			var h, l any
-			_ = json.Unmarshal(head, &h)
+			h := map[string]any{}
+			var l any
+			_ = json.Unmarshal(leaseRaw, &h)
+			if stored, found, err := p.KubernetesInventoryHead(c.UserContext(), storage.KubernetesInventoryScope{OrgID: scope.OrgID, ClusterID: scope.ClusterID}); err == nil && found {
+				h["Revision"], h["Seq"] = stored.Revision, stored.Seq
+			}
 			_ = json.Unmarshal(lease, &l)
-			clusters[scope.ClusterID] = map[string]any{"scope": scope, "head": h, "capture_state": l, "capture": s.CaptureStatus(), "checkpoint": cp}
+			clusters[scope.ClusterID] = map[string]any{"scope": scope, "head": h, "capture_lease": l, "capture": s.CaptureStatus(), "checkpoint": cp}
 		})
 		return c.JSON(out)
 	})
@@ -464,9 +472,11 @@ func TestTwoOSWritersCaptureHistoryAndDeliverAlertsAcrossTakeover(t *testing.T) 
 		h, _ := clusterState(second, "alpha")["head"].(map[string]any)
 		v, _ := h["Revision"].(string)
 		owner, _ := h["Owner"].(string)
-		dataOwner, _ := h["DataOwner"].(string)
-		return v != "" && v != oldRevision && owner != "" && owner != oldOwner && dataOwner == owner
+		return v != "" && v != oldRevision && owner != "" && owner != oldOwner
 	})
+	// The inventory lease can move before the killed writer's notification
+	// claim runs out; the pending alert is delivered only once it has.
+	wait("the killed writer's notification claim to expire", 240, func() bool { return time.Now().After(claimed.ClaimExpires) })
 	code, out := request(second, "POST", "/__harness/replay", true)
 	if code != 200 {
 		t.Fatalf("actual production pending replay failed:%d %v", code, out)

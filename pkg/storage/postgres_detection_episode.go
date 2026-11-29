@@ -55,6 +55,14 @@ func (p *postgresProvider) RecordDetectionOccurrenceForOrg(orgID string, occurre
 	}
 	severity := canonicalDetectionSeverity(occurrence.Severity)
 
+	// An occurrence of a known incident also updates its incident row. Its
+	// incident write slot is taken before the transaction opens: a
+	// transaction waiting for a slot would hold a shared connection the
+	// bound is there to keep free.
+	if occurrence.ExistingOnly {
+		release := p.holdIncidentWrite()
+		defer release()
+	}
 	tx, err := p.db.BeginTx(context.Background(), nil)
 	if err != nil {
 		return DetectionEpisodeDecision{}, fmt.Errorf("storage: begin detection occurrence: %w", err)
@@ -320,6 +328,10 @@ func (p *postgresProvider) CompleteDetectionNotification(completion DetectionNot
 
 func (p *postgresProvider) CompleteDetectionNotificationForOrg(orgID string, completion DetectionNotificationCompletion) error {
 	orgID = NormalizeOrgID(orgID)
+	// The completion updates the incident row: its incident write slot is
+	// taken before the transaction opens, never inside it.
+	release := p.holdIncidentWrite()
+	defer release()
 	tx, err := p.db.BeginTx(context.Background(), nil)
 	if err != nil {
 		return fmt.Errorf("storage: begin detection completion: %w", err)

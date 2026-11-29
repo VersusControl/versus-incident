@@ -719,7 +719,7 @@ func recoveryReason(err error, stage string) string {
 	case errors.Is(err, ErrForbidden):
 		return "forbidden"
 	}
-	if stage == "payload" || stage == "cas" || stage == "journal" || stage == "lease" {
+	if stage == "payload" || stage == "journal" || stage == "lease" {
 		return "storage_unavailable"
 	}
 	return "collection_unavailable"

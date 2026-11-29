@@ -77,39 +77,55 @@ func (fixture *leaseFixture) startWith(provider storage.Provider) *Service {
 	return service
 }
 
-func (fixture *leaseFixture) record() inventoryLeaseRecord {
-	raw, err := fixture.provider.ReadBlob(inventoryKey(fixture.scope))
+// leaseState is the cluster's lease and the revision of its stored
+// generation.
+type leaseState struct {
+	Owner    string
+	Expires  time.Time
+	Revision string
+}
+
+func (fixture *leaseFixture) record() leaseState {
+	lease := inventoryLeaseOf(fixture.t, fixture.provider, fixture.scope)
+	head, _, err := inventoryStoreOf(fixture.provider).KubernetesInventoryHead(context.Background(), storedInventoryScope(fixture.scope))
 	if err != nil {
 		fixture.t.Fatal(err)
 	}
-	var record inventoryLeaseRecord
-	if len(raw) > 0 && json.Unmarshal(raw, &record) != nil {
-		fixture.t.Fatal("unreadable lease record")
-	}
-	return record
+	return leaseState{Owner: lease.Owner, Expires: lease.Expires, Revision: head.Revision}
 }
 
 // crash leaves the lease as a process killed right after renewing it would:
-// held by an owner that never releases it, for a whole lease.
-func (fixture *leaseFixture) crash() time.Time {
+// held by an owner that never releases it, for a whole lease. It returns when
+// the crash happened and the lease and stored revision it left. The owner keeps
+// running until the test stops it and may renew or publish while crash reads
+// the lease, so it retries the swap; once the swap lands the owner can publish
+// no more, and callers compare later records with the returned one, not with
+// one read earlier.
+func (fixture *leaseFixture) crash() (time.Time, leaseState) {
 	t := fixture.t
 	t.Helper()
-	key := inventoryKey(fixture.scope)
-	raw, err := fixture.provider.ReadBlob(key)
-	if err != nil {
-		t.Fatal(err)
+	key := inventoryLeaseKey(fixture.scope)
+	for wait := polling(t, "the crashed lease written over a live owner"); ; wait.next() {
+		raw, err := fixture.provider.ReadBlob(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var record inventoryLeaseRecord
+		if json.Unmarshal(raw, &record) != nil {
+			t.Fatal("unreadable lease record")
+		}
+		crashed := time.Now()
+		record.Owner, record.Expires = "crashed-process", crashed.Add(fixture.ttl)
+		replacement, _ := json.Marshal(record)
+		won, err := fixture.provider.(storage.BlobCAS).CompareAndSwapBlob(key, raw, replacement)
+		if err != nil {
+			t.Fatalf("could not leave the crashed lease: %v", err)
+		}
+		if won {
+			return crashed, fixture.record()
+		}
+		// The owner renewed or published between the read and the swap.
 	}
-	var record inventoryLeaseRecord
-	if json.Unmarshal(raw, &record) != nil {
-		t.Fatal("unreadable lease record")
-	}
-	crashed := time.Now()
-	record.Owner, record.Expires = "crashed-process", crashed.Add(fixture.ttl)
-	replacement, _ := json.Marshal(record)
-	if won, err := fixture.provider.(storage.BlobCAS).CompareAndSwapBlob(key, raw, replacement); err != nil || !won {
-		t.Fatalf("could not leave the crashed lease: won=%t %v", won, err)
-	}
-	return crashed
 }
 
 // published waits for the first publication and reports the worker's state
@@ -144,8 +160,8 @@ func TestCrashedOwnerLeaseIsTakenOverWhenItRunsOut(t *testing.T) {
 			if replicas == "restarted and running replica" {
 				running = fixture.start()
 			}
-			before := fixture.record().Revision
-			crashed := fixture.crash()
+			crashed, left := fixture.crash()
+			before := left.Revision
 			crashedOwner.StopCapture()
 			if owner := fixture.record().Owner; owner != "crashed-process" {
 				t.Fatalf("stopping the crashed process changed its lease owner to %q", owner)
@@ -321,23 +337,22 @@ func TestOnlyOneReplicaClaimsTheInventoryLease(t *testing.T) {
 	}
 }
 
-// failingFirstReads is a view of the shared store whose first reads of one
-// blob fail, as a database that is not reachable yet at start.
+// failingFirstReads is a view of the shared store whose first reads of the
+// stored inventory's head fail, as a database that is not reachable yet at
+// start.
 type failingFirstReads struct {
 	storage.Provider
-	key   string
+	storage.KubernetesInventoryStore
 	fails atomic.Int32
 	reads atomic.Int32
 }
 
-func (provider *failingFirstReads) ReadBlob(name string) ([]byte, error) {
-	if name == provider.key {
-		provider.reads.Add(1)
+func (provider *failingFirstReads) KubernetesInventoryHead(ctx context.Context, scope storage.KubernetesInventoryScope) (storage.KubernetesInventoryHead, bool, error) {
+	provider.reads.Add(1)
+	if provider.fails.Add(-1) >= 0 {
+		return storage.KubernetesInventoryHead{}, false, errors.New("database unavailable")
 	}
-	if name == provider.key && provider.fails.Add(-1) >= 0 {
-		return nil, errors.New("database unavailable")
-	}
-	return provider.Provider.ReadBlob(name)
+	return provider.KubernetesInventoryStore.KubernetesInventoryHead(ctx, scope)
 }
 
 func (provider *failingFirstReads) CompareAndSwapBlob(name string, expected, replacement []byte) (bool, error) {
@@ -351,14 +366,14 @@ func TestRestartGraceSurvivesAFailedFirstRestore(t *testing.T) {
 	fixture := newLeaseFixture(t, time.Minute)
 	crashedOwner := fixture.start()
 	fixture.published(crashedOwner)
-	saved := fixture.record().Revision
-	fixture.crash()
+	_, left := fixture.crash()
+	saved := left.Revision
 	crashedOwner.StopCapture()
-	view := &failingFirstReads{Provider: fixture.provider, key: inventoryKey(fixture.scope)}
+	view := &failingFirstReads{Provider: fixture.provider, KubernetesInventoryStore: fixture.provider.(storage.KubernetesInventoryStore)}
 	view.fails.Store(2)
 	restarted := fixture.startWith(view)
 	eventually(t, "the saved generation to be served after the failed restore", func() bool {
-		// Several passes after the failed ones, each reading the lease.
+		// Several passes after the failed ones, each reading the head.
 		return servedRevision(restarted) == saved && view.reads.Load() >= 10
 	})
 	if view.fails.Load() >= 0 {
@@ -379,6 +394,7 @@ type heldSaveStore struct {
 	storage.Provider
 	storage.BlobCAS
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	mu      sync.Mutex
 	saved   bool
 	once    sync.Once
@@ -414,7 +430,7 @@ func TestStoppingWorkerKeepsItsLeaseUntilItsSaveEnds(t *testing.T) {
 	endpoint := saveDelayCluster(t)
 	base := storage.NewMemory()
 	t.Cleanup(func() { _ = base.Close() })
-	store := &heldSaveStore{Provider: base, BlobCAS: base.(storage.BlobCAS), EvidenceStore: base.(storage.EvidenceStore),
+	store := &heldSaveStore{Provider: base, BlobCAS: base.(storage.BlobCAS), EvidenceStore: base.(storage.EvidenceStore), KubernetesInventoryStore: base.(storage.KubernetesInventoryStore),
 		entered: make(chan struct{}), release: make(chan struct{})}
 	var letGo sync.Once
 	free := func() { letGo.Do(func() { close(store.release) }) }
@@ -431,7 +447,7 @@ func TestStoppingWorkerKeepsItsLeaseUntilItsSaveEnds(t *testing.T) {
 		}
 	})
 	owner := func() string {
-		raw, err := base.ReadBlob(inventoryKey(service.scope))
+		raw, err := base.ReadBlob(inventoryLeaseKey(service.scope))
 		var record inventoryLeaseRecord
 		if err != nil || json.Unmarshal(raw, &record) != nil {
 			t.Fatalf("lease record unreadable: %v", err)
@@ -459,5 +475,36 @@ func TestStoppingWorkerKeepsItsLeaseUntilItsSaveEnds(t *testing.T) {
 	<-stopped
 	if owner() != "" {
 		t.Fatal("the lease was not released once the worker stopped")
+	}
+}
+
+// An inventory lease record expiring further ahead than an inventory lease
+// can run is held by no one: another replica's claim takes it over, and its
+// own owner's claim rewrites it to a lease the publish fence honors, so the
+// record cannot keep the cluster from being published until someone edits it.
+func TestInventoryClaimTakesOverALeaseExpiringTooFarAhead(t *testing.T) {
+	if inventoryLeaseTTL > storage.MaxKubernetesInventoryLeaseTerm {
+		t.Fatalf("inventory lease %s is longer than the store honors (%s)", inventoryLeaseTTL, storage.MaxKubernetesInventoryLeaseTerm)
+	}
+	for _, holder := range []string{"stuck", "owner"} {
+		t.Run(holder, func(t *testing.T) {
+			provider := storage.NewMemory()
+			t.Cleanup(func() { _ = provider.Close() })
+			service := newTestService(t, "http://127.0.0.1:1", Scope{OrgID: "default", ClusterID: "cluster", CredentialID: "credential"})
+			raw, err := json.Marshal(inventoryLeaseRecord{Owner: holder, Expires: time.Now().Add(24 * time.Hour)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := provider.WriteBlob(inventoryLeaseKey(service.scope), raw); err != nil {
+				t.Fatal(err)
+			}
+			lease, owned, err := service.claimInventory(t.Context(), provider, "owner")
+			if err != nil || !owned {
+				t.Fatalf("claim over a lease expiring a day ahead: owned %t, %v", owned, err)
+			}
+			if limit := time.Now().Add(storage.MaxKubernetesInventoryLeaseTerm + storage.KubernetesLeaseSkewLeeway); lease.record.Owner != "owner" || lease.record.Expires.After(limit) {
+				t.Fatalf("claimed record %+v, want owner expiring by %s", lease.record, limit)
+			}
+		})
 	}
 }

@@ -248,7 +248,7 @@ func (service *Service) rememberedNamespaces() []string {
 		return nil
 	}
 	generation, _, err := readInventoryGeneration(provider, service.scope, "")
-	if err != nil {
+	if err != nil || !service.mayRestoreStored(generation) {
 		return nil
 	}
 	seen := map[string]bool{}

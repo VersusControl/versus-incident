@@ -219,11 +219,13 @@ func TestAutonomousMalformedListAfterMaterialDenialRetainsDataAndHistory(t *test
 			// receipt. Fence the baseline on the same captured generation.
 			eventually(t, "complete inventory journal publication", func() bool {
 				stored, _, err := readInventoryGeneration(provider, scope, "")
-				if err != nil || stored.EvidenceBatch == nil {
+				// The capture is not stored with the generation; its marker
+				// names the newest capture prepared up to it.
+				if err != nil || stored.CaptureID == "" {
 					return false
 				}
 				checkpoint, err := store.EvidenceCheckpoint(t.Context(), evidenceScope)
-				return err == nil && checkpoint.ID == stored.EvidenceBatch.ID && health().PendingKinds == 0
+				return err == nil && checkpoint.ID == stored.CaptureID && health().PendingKinds == 0
 			})
 			catalogs := catalogReads.Load()
 			malformed.Store(true)

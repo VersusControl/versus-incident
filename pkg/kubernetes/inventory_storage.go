@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -48,48 +48,37 @@ const inventoryTakeoverBound = time.Minute + inventoryLeaseTTL + time.Second + 3
 // inventoryLeaseTTL is the lease length this service claims and renews.
 func (service *Service) inventoryLeaseTTL() time.Duration {
 	if service != nil && service.leaseTTL > 0 {
-		return service.leaseTTL
+		return min(service.leaseTTL, storage.MaxKubernetesInventoryLeaseTerm)
 	}
 	return inventoryLeaseTTL
 }
 
 var errInventoryLeaseLost = errors.New("kubernetes: inventory lease lost")
 
+// errInventoryBaseMoved is a publish diffed against a stored generation that
+// another writer has since replaced. Like a lost lease it is a race, not a
+// store failure: the next pass reads what changed and collects again.
+var errInventoryBaseMoved = fmt.Errorf("%w: stored inventory moved during the publish", errInventoryLeaseLost)
+
+// inventoryLeaseRecord is the cluster's inventory lease: who collects the
+// cluster and until when. Its blob is also the history save's guard.
 type inventoryLeaseRecord struct {
-	Owner     string
-	Expires   time.Time
-	DataOwner string
-	Slot      int
-	Revision  string
-	// FirstReadyAt is when this cluster first published a generation its own
-	// health report called ready. It lives with the cluster's inventory metadata,
-	// not with one generation, so it is written once and read back by every later
-	// claim, publish, restart, and re-index. Nothing in this codebase assigns it
-	// back to zero.
-	FirstReadyAt time.Time
+	Owner   string
+	Expires time.Time
 }
 
-// firstReadyAt is the cluster's recorded first ready moment. The metadata record
-// is the authority; a generation written before the record carried it still
-// supplies its own copy, which is the same moment.
-func firstReadyAt(record inventoryLeaseRecord, generation inventoryGeneration) time.Time {
-	if !record.FirstReadyAt.IsZero() {
-		return record.FirstReadyAt
-	}
-	return generation.FirstReadyAt
+// inventoryLeaseKey addresses a cluster's inventory lease. Like the stored
+// inventory it is keyed by org and cluster, not credential, so two credential
+// epochs of one cluster never collect and publish at once.
+func inventoryLeaseKey(scope Scope) string {
+	return storage.KubernetesInventoryLeasePrefix + storage.KubernetesClusterDigest(scope.OrgID, scope.ClusterID)
 }
 
-// withFirstReady carries the cluster's recorded first ready moment from the
-// metadata onto a generation read back from the store.
-func withFirstReady(generation inventoryGeneration, record inventoryLeaseRecord) inventoryGeneration {
-	generation.FirstReadyAt = firstReadyAt(record, generation)
-	return generation
-}
-
-// publicationKey addresses only the first-publication timestamp. Inventory and
-// leases remain credential-scoped; renewing credentials cannot grant data access.
+// publicationKey addresses the cluster's first-publication timestamp. It is
+// keyed by org and cluster, like the stored inventory; a renewed credential is
+// served stored inventory only as mayRestoreStored allows.
 func publicationKey(scope Scope) string {
-	return "kubernetes/first-publication/" + logIdentity(scope.OrgID+"\x00"+scope.ClusterID)
+	return storage.KubernetesFirstPublicationPrefix + storage.KubernetesClusterDigest(scope.OrgID, scope.ClusterID)
 }
 
 func readFirstPublication(provider storage.Provider, scope Scope) (time.Time, error) {
@@ -158,9 +147,9 @@ func preserveFirstPublication(ctx context.Context, provider storage.Provider, sc
 }
 
 // recordedFirstReadyAt is the cluster's first ready moment, read from local state
-// only. Cluster-scoped publication metadata survives credential renewal. The
-// in-memory generation and legacy credential-scoped metadata provide fallback
-// for an in-memory deployment and an existing installation, respectively.
+// only. Cluster-scoped publication metadata survives credential renewal; the
+// in-memory generation is the fallback for an in-memory deployment, and the
+// stored generation's header the fallback for a record that was never written.
 //
 // No credential is validated on this path and no cluster is read: the marker is
 // Versus's own record of a past success, so it has to stay readable exactly when
@@ -188,20 +177,30 @@ func (service *Service) recordedFirstReadyAtContext(ctx context.Context) (time.T
 	service.changes.mu.Lock()
 	provider := service.changes.provider
 	service.changes.mu.Unlock()
+	// A moment found under this service's own org repairs its missing
+	// publication record. One found under another org it only reads, so a
+	// read never writes under an org the service does not write to.
+	found := func(scope Scope, at time.Time) time.Time {
+		if scope.OrgID != service.scope.OrgID {
+			return at.UTC()
+		}
+		return preserveFirstPublication(ctx, provider, scope, at)
+	}
 	var storeErr error
 	for _, org := range service.inventoryReadOrgs() {
 		scope := service.scope
 		scope.OrgID = org
+		var publicationErr error
 		if provider != nil {
-			at, err := readFirstPublicationContext(ctx, provider, scope)
-			if err == nil && !at.IsZero() {
+			var at time.Time
+			at, publicationErr = readFirstPublicationContext(ctx, provider, scope)
+			if publicationErr == nil && !at.IsZero() {
 				return at, nil
 			}
-			if err != nil && storeErr == nil {
-				storeErr = err
+			if publicationErr != nil && storeErr == nil {
+				storeErr = publicationErr
 			}
 		}
-		// Finish this org's layouts before consulting an upgrade fallback org.
 		indexScope := service.indexScope()
 		indexScope.OrgID = org
 		service.changes.mu.Lock()
@@ -212,26 +211,22 @@ func (service *Service) recordedFirstReadyAtContext(ctx context.Context) (time.T
 			recorded := cache.generation.FirstReadyAt
 			cache.mu.RUnlock()
 			if !recorded.IsZero() {
-				return preserveFirstPublication(ctx, provider, scope, recorded), nil
+				return found(scope, recorded), nil
 			}
 		}
-		if provider == nil {
+		if provider == nil || publicationErr != nil {
 			continue
 		}
-		raw, err := storage.ReadBlobContext(ctx, provider, inventoryKey(scope))
-		if err != nil && storeErr == nil {
+		// A publish commits the generation before it writes the publication
+		// record, so when that write did not land the stored generation's
+		// header still carries the moment. Only the header is read.
+		generation, err := readInventoryHeader(storage.EvidenceReadContext(ctx), provider, scope)
+		var readErr inventoryStoreReadError
+		if errors.As(err, &readErr) && storeErr == nil {
 			storeErr = err
 		}
-		if err != nil || len(raw) == 0 {
-			continue
-		}
-		// Both legacy inventory layouts carry this field on the record.
-		var record inventoryLeaseRecord
-		if json.Unmarshal(raw, &record) != nil {
-			continue
-		}
-		if recorded := record.FirstReadyAt; !recorded.IsZero() {
-			return preserveFirstPublication(ctx, provider, scope, recorded), nil
+		if err == nil && !generation.FirstReadyAt.IsZero() {
+			return found(scope, generation.FirstReadyAt), nil
 		}
 	}
 	return time.Time{}, storeErr
@@ -268,7 +263,10 @@ func (service *Service) recordedSnapshotObservedAt(ctx context.Context) time.Tim
 	for _, org := range service.inventoryReadOrgs() {
 		scope := service.scope
 		scope.OrgID = org
-		generation, _, err := readInventoryGenerationContext(ctx, provider, scope, "")
+		// Only the observation time is taken, cluster metadata like the
+		// first ready moment, so no credential decides it. It is in the
+		// stored generation's header; its objects are not read.
+		generation, err := readInventoryHeader(storage.EvidenceReadContext(ctx), provider, scope)
 		if err != nil {
 			continue
 		}
@@ -294,6 +292,24 @@ func snapshotObservedAt(generation inventoryGeneration) time.Time {
 	return oldest.UTC()
 }
 
+// inventoryPublisher names the credential this service collects under, as a
+// digest, so a stored generation tells which credential published it.
+// Recovery generations are left out, as in every stored scope: a recovered
+// credential with the same principal is the same publisher.
+func (service *Service) inventoryPublisher() string {
+	return logIdentity("inventory-publisher\x00" + service.persistentCredentialID)
+}
+
+// mayRestoreStored reports whether a stored generation may go on to this
+// credential's restore. One its own credential published may. One another
+// credential published may only where a restore proof decides, which needs the
+// history store; without one it is not served, and the cluster is collected
+// afresh as on a first sync, so renewing a credential never widens what it
+// sees.
+func (service *Service) mayRestoreStored(generation inventoryGeneration) bool {
+	return len(generation.View.Kinds) == 0 || generation.PublishedUnder == service.inventoryPublisher() || service.evidenceStore() != nil
+}
+
 // inventoryReadOrgs is the set of org scopes this service may read a stored
 // generation from, in precedence order.
 func (service *Service) inventoryReadOrgs() []string {
@@ -307,10 +323,31 @@ type inventoryLease struct {
 	mu       sync.Mutex
 	provider storage.Provider
 	cas      storage.BlobCAS
+	store    storage.KubernetesInventoryStore
 	scope    Scope
 	record   inventoryLeaseRecord
 	expected []byte
 	ttl      time.Duration
+	// clock is this process's clock (nil is the wall clock), and skew is how
+	// far the store's clock is ahead of it. Expiries are written and compared
+	// in store time, so replicas whose clocks disagree still agree on when a
+	// lease runs out.
+	clock func() time.Time
+	skew  time.Duration
+}
+
+// now is the current time on the store's clock.
+func (lease *inventoryLease) now() time.Time {
+	local := time.Now()
+	if lease.clock != nil {
+		local = lease.clock()
+	}
+	return local.Add(lease.skew)
+}
+
+// remaining is how long the lease has left; the caller holds lease.mu.
+func (lease *inventoryLease) remaining() time.Duration {
+	return lease.record.Expires.Sub(lease.now())
 }
 
 func (lease *inventoryLease) leaseTTL() time.Duration {
@@ -320,44 +357,185 @@ func (lease *inventoryLease) leaseTTL() time.Duration {
 	return inventoryLeaseTTL
 }
 
-// expiresAt is when the lease runs out unless renewed.
+// expiresAt is when the lease runs out unless renewed, on this process's
+// clock.
 func (lease *inventoryLease) expiresAt() time.Time {
 	lease.mu.Lock()
 	defer lease.mu.Unlock()
-	return lease.record.Expires
+	return time.Now().Add(lease.remaining())
 }
 
-func inventoryDataKey(scope Scope, record inventoryLeaseRecord) (string, error) {
-	if !safeSegment(record.DataOwner) || len(record.DataOwner) > 64 || record.Slot < 0 || record.Slot > 1 || !safeSegment(record.Revision) || len(record.Revision) > 64 {
-		return "", ErrInvalidArguments
-	}
-	return inventoryKey(scope) + "/data/" + record.DataOwner + "/" + strconv.Itoa(record.Slot), nil
+// inventoryStoredHead names the stored generation a read found.
+type inventoryStoredHead struct {
+	Seq      int64
+	Revision string
 }
 
-func readInventoryGeneration(provider storage.Provider, scope Scope, revision string) (inventoryGeneration, inventoryLeaseRecord, error) {
+func readInventoryGeneration(provider storage.Provider, scope Scope, revision string) (inventoryGeneration, inventoryStoredHead, error) {
 	return readInventoryGenerationContext(context.Background(), provider, scope, revision)
 }
 
-// readInventoryGenerationContext reads the published generation and stops
-// when ctx ends, so a worker waiting on a database that does not answer can
-// still be stopped.
-func readInventoryGenerationContext(ctx context.Context, provider storage.Provider, scope Scope, revision string) (inventoryGeneration, inventoryLeaseRecord, error) {
-	for attempt := 0; attempt < 3; attempt++ {
-		generation, record, err := readInventoryGenerationOnce(ctx, provider, scope, revision)
-		var payloadErr inventoryPayloadError
-		if !errors.As(err, &payloadErr) {
-			return generation, record, err
+// readInventoryGenerationContext reads the stored generation of scope's org
+// and cluster in one consistent read, and stops when ctx ends, so a worker
+// waiting on a database that does not answer can still be stopped. When the
+// stored generation is revision it answers only the head: nothing new to
+// read. A cluster never published answers an empty generation.
+func readInventoryGenerationContext(ctx context.Context, provider storage.Provider, scope Scope, revision string) (inventoryGeneration, inventoryStoredHead, error) {
+	store := inventoryStoreOf(provider)
+	if store == nil {
+		return inventoryGeneration{}, inventoryStoredHead{}, nil
+	}
+	if revision != "" {
+		head, found, err := store.KubernetesInventoryHead(ctx, storedInventoryScope(scope))
+		if err != nil {
+			return inventoryGeneration{}, inventoryStoredHead{}, inventoryStoreReadError{err}
 		}
-		raw, readErr := storage.ReadBlobContext(ctx, provider, inventoryKey(scope))
-		if readErr != nil {
-			return generation, record, inventoryStoreReadError{readErr}
+		if !found {
+			return inventoryGeneration{}, inventoryStoredHead{}, nil
 		}
-		var latest inventoryLeaseRecord
-		if json.Unmarshal(raw, &latest) != nil || latest.Revision == record.Revision {
-			return generation, record, err
+		if head.Revision == revision {
+			return inventoryGeneration{}, inventoryStoredHead{Seq: head.Seq, Revision: head.Revision}, nil
 		}
 	}
-	return inventoryGeneration{}, inventoryLeaseRecord{}, inventoryPayloadError{ErrIncompleteInventory}
+	read, found, err := store.ReadKubernetesInventory(ctx, storedInventoryScope(scope), 0)
+	if err != nil {
+		return inventoryGeneration{}, inventoryStoredHead{}, inventoryStoreReadError{err}
+	}
+	if !found {
+		return inventoryGeneration{}, inventoryStoredHead{}, nil
+	}
+	head := inventoryStoredHead{Seq: read.Head.Seq, Revision: read.Head.Revision}
+	if head.Revision == revision {
+		return inventoryGeneration{}, head, nil
+	}
+	generation, _, err := decodeInventoryRead(read)
+	if err != nil {
+		return inventoryGeneration{}, head, err
+	}
+	return generation, head, nil
+}
+
+// readInventoryHeader reads the stored generation of scope's org and cluster
+// without its objects: the kinds, their observation times and the rest of the
+// header. It reads the head, then only the rows changed since that head, which
+// are none unless a publish lands in between. A cluster never published
+// answers an empty generation.
+func readInventoryHeader(ctx context.Context, provider storage.Provider, scope Scope) (inventoryGeneration, error) {
+	store := inventoryStoreOf(provider)
+	if store == nil {
+		return inventoryGeneration{}, nil
+	}
+	head, found, err := store.KubernetesInventoryHead(ctx, storedInventoryScope(scope))
+	if err != nil {
+		return inventoryGeneration{}, inventoryStoreReadError{err}
+	}
+	if !found {
+		return inventoryGeneration{}, nil
+	}
+	read, found, err := store.ReadKubernetesInventory(ctx, storedInventoryScope(scope), head.Seq)
+	if err != nil {
+		return inventoryGeneration{}, inventoryStoreReadError{err}
+	}
+	if !found {
+		return inventoryGeneration{}, nil
+	}
+	var generation inventoryGeneration
+	if err := json.Unmarshal(read.Head.Header, &generation); err != nil {
+		return inventoryGeneration{}, inventoryPayloadError{err}
+	}
+	generation.Revision = read.Head.Revision
+	return generation, nil
+}
+
+// refreshStoredInventory is the worker's read of its own scope's stored
+// generation. It asks the store for the head only and, when the head moved,
+// for the rows changed since the generation this replica holds, which it
+// applies to that generation. It reads everything only when it holds no
+// generation or the store no longer keeps the changes. Another org's
+// generation, read only to seed a fresh collection, is read in full. Like
+// readInventoryGeneration, it answers only the head when the stored generation
+// is revision.
+func (service *Service) refreshStoredInventory(ctx context.Context, cache *inventoryCache, provider storage.Provider, scope Scope, revision string) (inventoryGeneration, inventoryStoredHead, error) {
+	store := inventoryStoreOf(provider)
+	if store == nil || cache == nil || scope.OrgID != service.scope.OrgID || scope.ClusterID != service.scope.ClusterID {
+		return readInventoryGenerationContext(ctx, provider, scope, revision)
+	}
+	head, found, err := store.KubernetesInventoryHead(ctx, storedInventoryScope(scope))
+	if err != nil {
+		return inventoryGeneration{}, inventoryStoredHead{}, inventoryStoreReadError{err}
+	}
+	if !found {
+		return inventoryGeneration{}, inventoryStoredHead{}, nil
+	}
+	cache.mu.RLock()
+	var held inventoryStoredState
+	if cache.stored != nil && cache.stored.org == scope.OrgID {
+		held = *cache.stored
+		if held.generation == nil && cache.generation.Revision == held.revision {
+			// A publish of this process: the generation it committed is the
+			// one it serves.
+			current := cache.generation
+			held.generation = &current
+		}
+	}
+	cache.mu.RUnlock()
+	stored := inventoryStoredHead{Seq: head.Seq, Revision: head.Revision}
+	if held.hashes != nil && held.seq == head.Seq && held.revision == head.Revision {
+		if head.Revision == revision {
+			return inventoryGeneration{}, stored, nil
+		}
+		if held.generation != nil {
+			return *held.generation, stored, nil
+		}
+	}
+	since := int64(0)
+	if held.hashes != nil && held.generation != nil && held.seq < head.Seq {
+		since = held.seq
+	}
+	read, found, err := store.ReadKubernetesInventory(ctx, storedInventoryScope(scope), since)
+	if err != nil {
+		return inventoryGeneration{}, inventoryStoredHead{}, inventoryStoreReadError{err}
+	}
+	if !found {
+		return inventoryGeneration{}, inventoryStoredHead{}, nil
+	}
+	mode := "full"
+	var generation inventoryGeneration
+	var hashes map[inventoryRowID]inventoryRowHash
+	if read.Full {
+		generation, hashes, err = decodeInventoryRead(read)
+	} else {
+		mode = "delta"
+		generation, hashes, err = mergeInventoryDelta(held, read)
+		if errors.Is(err, errInventoryHeldMismatch) {
+			mode = "full"
+			read, found, err = store.ReadKubernetesInventory(ctx, storedInventoryScope(scope), 0)
+			if err != nil {
+				return inventoryGeneration{}, inventoryStoredHead{}, inventoryStoreReadError{err}
+			}
+			if !found {
+				return inventoryGeneration{}, inventoryStoredHead{}, nil
+			}
+			generation, hashes, err = decodeInventoryRead(read)
+		}
+	}
+	stored = inventoryStoredHead{Seq: read.Head.Seq, Revision: read.Head.Revision}
+	cache.mu.Lock()
+	if err != nil {
+		cache.stored = nil
+	} else {
+		loaded := generation
+		cache.stored = &inventoryStoredState{org: scope.OrgID, seq: read.Head.Seq, revision: read.Head.Revision, hashes: hashes, generation: &loaded}
+	}
+	cache.mu.Unlock()
+	if err != nil {
+		return inventoryGeneration{}, stored, err
+	}
+	logging.Debugf("kubernetes: inventory refresh mode=%s rows=%d", mode, len(read.Rows))
+	if stored.Revision == revision {
+		return inventoryGeneration{}, stored, nil
+	}
+	return generation, stored, nil
 }
 
 type inventoryPayloadError struct{ error }
@@ -383,55 +561,16 @@ func inventoryReadAnswer(err error) error {
 	return err
 }
 
-func readInventoryGenerationOnce(ctx context.Context, provider storage.Provider, scope Scope, revision string) (inventoryGeneration, inventoryLeaseRecord, error) {
-	raw, err := storage.ReadBlobContext(ctx, provider, inventoryKey(scope))
-	if err != nil {
-		return inventoryGeneration{}, inventoryLeaseRecord{}, inventoryStoreReadError{err}
-	}
-	if len(raw) == 0 {
-		return inventoryGeneration{}, inventoryLeaseRecord{}, nil
-	}
-	var lease inventoryLeaseRecord
-	if err := json.Unmarshal(raw, &lease); err != nil {
-		return inventoryGeneration{}, lease, err
-	}
-	if lease.Revision == "" {
-		// Read the previous snapshot format once during upgrade. New writes
-		// always use a small lease plus separately stored projected data.
-		var legacy inventoryGeneration
-		err := json.Unmarshal(raw, &legacy)
-		return legacy, lease, err
-	}
-	if lease.Revision == revision {
-		return inventoryGeneration{}, lease, nil
-	}
-	key, err := inventoryDataKey(scope, lease)
-	if err != nil {
-		return inventoryGeneration{}, lease, err
-	}
-	payload, err := storage.ReadBlobContext(ctx, provider, key)
-	if err != nil {
-		return inventoryGeneration{}, lease, inventoryStoreReadError{err}
-	}
-	var generation inventoryGeneration
-	if err := json.Unmarshal(payload, &generation); err != nil {
-		return inventoryGeneration{}, lease, inventoryPayloadError{err}
-	}
-	if generation.Revision != lease.Revision {
-		return inventoryGeneration{}, lease, inventoryPayloadError{ErrIncompleteInventory}
-	}
-	return generation, lease, nil
-}
-
 func (service *Service) claimInventory(ctx context.Context, provider storage.Provider, owner string) (*inventoryLease, bool, error) {
 	if provider == nil {
 		return &inventoryLease{record: inventoryLeaseRecord{Owner: owner}}, true, nil
 	}
 	cas, ok := provider.(storage.BlobCAS)
-	if !ok {
+	store := inventoryStoreOf(provider)
+	if !ok || store == nil {
 		return nil, false, errors.New("kubernetes: atomic inventory storage unavailable")
 	}
-	raw, err := storage.ReadBlobContext(ctx, provider, inventoryKey(service.scope))
+	raw, err := storage.ReadBlobContext(ctx, provider, inventoryLeaseKey(service.scope))
 	if err != nil {
 		return nil, false, storageStageFailure("lease", err)
 	}
@@ -439,16 +578,42 @@ func (service *Service) claimInventory(ctx context.Context, provider storage.Pro
 	if len(raw) > 0 && json.Unmarshal(raw, &record) != nil {
 		return nil, false, storageStageFailure("lease", ErrInvalidArguments)
 	}
-	if record.Owner != owner && record.Expires.After(time.Now()) {
+	// Expiry is judged on the store's clock where the store has one, the
+	// clock the store's own fences use, so a replica whose clock runs ahead
+	// cannot take a live lease and one running behind does not wait past
+	// its expiry.
+	lease := &inventoryLease{provider: provider, cas: cas, store: store, scope: service.scope, ttl: service.inventoryLeaseTTL(), clock: service.leaseClock}
+	now := time.Time{}
+	if clock := storeClockOf(provider); clock != nil {
+		storeNow, err := service.leaseSkew.Sample(ctx, clock, lease.now)
+		switch {
+		case errors.Is(err, storage.ErrUnsupported):
+			// A wrapper whose store keeps no clock: the local clock, as for
+			// memory and file stores.
+		case err != nil:
+			return nil, false, storageStageFailure("lease", err)
+		default:
+			// The decision uses the store's answer itself, so time spent
+			// waiting for it never makes a live lease look expired.
+			now = storeNow
+			lease.skew = service.leaseSkew.Skew()
+		}
+	}
+	if now.IsZero() {
+		now = lease.now()
+	}
+	// An expiry further ahead than an inventory lease can run is held by no
+	// one, as the store's publish fence judges it: the claim takes it over.
+	honored := storage.KubernetesLeaseExpiryHonored(record.Expires, now, storage.MaxKubernetesInventoryLeaseTerm)
+	if record.Owner != owner && record.Expires.After(now) && honored {
 		return nil, false, nil
 	}
-	ttl := service.inventoryLeaseTTL()
-	if record.Owner == owner && record.Expires.After(time.Now().Add(ttl-inventoryLeaseRenewAfter(ttl))) {
-		// The record read above already carries the cluster's first ready moment,
-		// so a renewed claim publishes generations that still have it.
-		return &inventoryLease{provider: provider, cas: cas, scope: service.scope, record: record, expected: raw, ttl: ttl}, true, nil
+	ttl := lease.ttl
+	if record.Owner == owner && honored && record.Expires.After(now.Add(ttl-inventoryLeaseRenewAfter(ttl))) {
+		lease.record, lease.expected = record, raw
+		return lease, true, nil
 	}
-	record.Owner, record.Expires = owner, time.Now().Add(ttl)
+	record.Owner, record.Expires = owner, now.Add(ttl)
 	replacement, err := json.Marshal(record)
 	if err != nil {
 		return nil, false, err
@@ -456,10 +621,11 @@ func (service *Service) claimInventory(ctx context.Context, provider storage.Pro
 	var won bool
 	err = service.commitStorage(ctx, "lease", func(ctx context.Context) error {
 		var err error
-		won, err = storage.CompareAndSwapBlobContext(ctx, cas, inventoryKey(service.scope), raw, replacement)
+		won, err = storage.CompareAndSwapBlobContext(ctx, cas, inventoryLeaseKey(service.scope), raw, replacement)
 		return err
 	})
-	return &inventoryLease{provider: provider, cas: cas, scope: service.scope, record: record, expected: replacement, ttl: ttl}, won, err
+	lease.record, lease.expected = record, replacement
+	return lease, won, err
 }
 
 func (lease *inventoryLease) renew(ctx context.Context, service *Service) error {
@@ -475,7 +641,7 @@ func (lease *inventoryLease) renew(ctx context.Context, service *Service) error 
 // renewHeld renews the lease under the credential epoch fence; the caller
 // holds lease.mu.
 func (lease *inventoryLease) renewHeld(ctx context.Context, service *Service) error {
-	if !lease.record.Expires.After(time.Now()) {
+	if lease.remaining() <= 0 {
 		return errInventoryLeaseLost
 	}
 	return service.commitStorage(ctx, "lease", func(ctx context.Context) error { return lease.renewFenced(ctx) })
@@ -484,16 +650,16 @@ func (lease *inventoryLease) renewHeld(ctx context.Context, service *Service) er
 // renewFenced renews the lease; the caller holds lease.mu and is already inside
 // the credential epoch fence, as a history save is.
 func (lease *inventoryLease) renewFenced(ctx context.Context) error {
-	if !lease.record.Expires.After(time.Now()) {
+	if lease.remaining() <= 0 {
 		return errInventoryLeaseLost
 	}
 	record := lease.record
-	record.Expires = time.Now().Add(lease.leaseTTL())
+	record.Expires = lease.now().Add(lease.leaseTTL())
 	replacement, err := json.Marshal(record)
 	if err != nil {
 		return err
 	}
-	won, err := storage.CompareAndSwapBlobContext(ctx, lease.cas, inventoryKey(lease.scope), lease.expected, replacement)
+	won, err := storage.CompareAndSwapBlobContext(ctx, lease.cas, inventoryLeaseKey(lease.scope), lease.expected, replacement)
 	if err == nil && !won {
 		return errInventoryLeaseLost
 	}
@@ -537,7 +703,7 @@ func (lease *inventoryLease) release() error {
 	}
 	lease.mu.Lock()
 	defer lease.mu.Unlock()
-	raw, err := lease.provider.ReadBlob(inventoryKey(lease.scope))
+	raw, err := lease.provider.ReadBlob(inventoryLeaseKey(lease.scope))
 	if err != nil {
 		return err
 	}
@@ -553,15 +719,15 @@ func (lease *inventoryLease) release() error {
 	if err != nil {
 		return err
 	}
-	_, err = lease.cas.CompareAndSwapBlob(inventoryKey(lease.scope), raw, replacement)
+	_, err = lease.cas.CompareAndSwapBlob(inventoryLeaseKey(lease.scope), raw, replacement)
 	return err
 }
 
 func (lease *inventoryLease) publish(ctx context.Context, service *Service, generation *inventoryGeneration) error {
 	generation.Revision = uuid.NewString()
 	// The first ready moment is stamped on the generation being published, so it
-	// holds for an in-memory cluster too; with a store the record below makes it
-	// the cluster's durable copy.
+	// holds for an in-memory cluster too; with a store the publication record
+	// written after the commit makes it the cluster's durable copy.
 	if lease.provider != nil {
 		at, err := readFirstPublicationContext(ctx, lease.provider, lease.scope)
 		if err != nil {
@@ -575,37 +741,17 @@ func (lease *inventoryLease) publish(ctx context.Context, service *Service, gene
 		generation.FirstReadyAt = service.recovery.firstPublication(service.scope.OrgID)
 	}
 	generation.markFirstReady(time.Now())
-	if lease.cas == nil {
+	generation.PublishedUnder = service.inventoryPublisher()
+	if lease.store == nil {
 		return ctx.Err()
 	}
 	lease.mu.Lock()
-	record := lease.record
-	if !record.Expires.After(time.Now()) {
+	owner := lease.record.Owner
+	if lease.remaining() <= 0 {
 		lease.mu.Unlock()
 		return errInventoryLeaseLost
 	}
 	lease.mu.Unlock()
-	// The publish is where a generation becomes durable, so it is also where the
-	// cluster's first ready moment is carried. The record keeps it across every
-	// later publish and ownership change; the generation mirrors it so a report can
-	// read it with the data it already has.
-	record.FirstReadyAt = firstReadyAt(record, *generation)
-	generation.FirstReadyAt = record.FirstReadyAt
-	retiredOwner := record.DataOwner
-	record.DataOwner, record.Revision = record.Owner, generation.Revision
-	record.Slot = 1 - record.Slot
-	key, err := inventoryDataKey(lease.scope, record)
-	if err != nil {
-		return err
-	}
-	published := false
-	defer func() {
-		if !published {
-			if err := lease.cleanupUnreferenced(record.DataOwner, record.Slot); err != nil {
-				logging.Debugf("kubernetes: orphan inventory cleanup deferred")
-			}
-		}
-	}()
 
 	service.changes.mu.Lock()
 	cache := service.changes.inventories[service.indexScope()]
@@ -623,88 +769,81 @@ func (lease *inventoryLease) publish(ctx context.Context, service *Service, gene
 			refusal = "reason=" + captureRefusalReason(evidenceErr) + " class=" + generation.EvidenceFailure
 		} else if generation.EvidenceBatch != nil {
 			generation.EvidenceBatch.ChangeLimit = historySaveChangeLimit(cache)
+			generation.CaptureID, generation.CaptureRevision = generation.EvidenceBatch.ID, generation.Revision
 		}
 		noteCaptureRefusal(service.scope, cache, refusal)
 	}
-	payload, err := json.Marshal(generation)
+	encoded, err := encodeInventoryGeneration(generation)
 	if err != nil {
 		return err
 	}
-	// Each owner alternates its own two slots. A stale owner cannot modify a
-	// successor's data, and the small CAS is the only publication point.
-	payloadStarted := time.Now()
-	writeErr := service.commitStorage(ctx, "payload", func(ctx context.Context) error { return storage.WriteBlobContext(ctx, lease.provider, key, payload) })
-	service.recovery.stage("payload", payloadStarted, writeErr)
-	if err := writeErr; err != nil {
-		return err
-	}
-	lease.mu.Lock()
-	defer lease.mu.Unlock()
-	if !lease.record.Expires.After(time.Now()) {
-		return errInventoryLeaseLost
-	}
-	record.Expires = time.Now().Add(lease.leaseTTL())
-	replacement, err := json.Marshal(record)
+	base, err := lease.publishBase(ctx, cache)
 	if err != nil {
-		return err
+		return storageStageFailure("read", err)
 	}
-	casStarted := time.Now()
-	err = service.commitStorage(ctx, "cas", func(ctx context.Context) error {
-		won, err := storage.CompareAndSwapBlobContext(ctx, lease.cas, inventoryKey(lease.scope), lease.expected, replacement)
-		if err == nil && !won {
+	rows, written, removed, sections, hashes := inventoryDelta(encoded, base.hashes)
+	var seq int64
+	started := time.Now()
+	// One transaction writes the changed rows and moves the head. It is fenced
+	// by the lease, and the commit is the only publication point.
+	err = service.commitStorage(ctx, "payload", func(ctx context.Context) error {
+		var err error
+		seq, err = lease.store.PublishKubernetesInventory(ctx, storage.KubernetesInventoryPublish{
+			Scope: storedInventoryScope(lease.scope), LeaseKey: inventoryLeaseKey(lease.scope), Owner: owner,
+			BaseSeq: base.seq, Revision: generation.Revision, Header: encoded.header, Rows: rows,
+			TombstoneAge: storage.DefaultKubernetesInventoryTombstoneAge,
+		})
+		switch {
+		case errors.Is(err, storage.ErrKubernetesInventoryLeaseLost):
 			return errInventoryLeaseLost
+		case errors.Is(err, storage.ErrKubernetesInventoryBaseMoved):
+			return errInventoryBaseMoved
 		}
 		return err
 	})
-	service.recovery.stage("cas", casStarted, err)
-	if err == nil {
-		lease.record, lease.expected = record, replacement
-		published = true
-		if _, markerErr := rememberFirstPublication(lease.provider, lease.scope, generation.FirstReadyAt); markerErr != nil {
-			return markerErr
+	service.recovery.stage("payload", started, err)
+	if cache != nil {
+		cache.mu.Lock()
+		if err != nil {
+			// Whether a failed commit landed is not known: the next publish
+			// reads the stored rows again rather than diff against a guess.
+			cache.stored = nil
+		} else {
+			cache.stored = &inventoryStoredState{org: lease.scope.OrgID, seq: seq, revision: generation.Revision, hashes: hashes}
 		}
-		if retiredOwner != "" && retiredOwner != record.DataOwner {
-			for slot := 0; slot < 2; slot++ {
-				if err := lease.cleanupUnreferenced(retiredOwner, slot); err != nil {
-					logging.Debugf("kubernetes: retired inventory cleanup deferred")
-				}
-			}
-		}
+		cache.mu.Unlock()
 	}
-
-	return err
+	if err != nil {
+		return err
+	}
+	logging.Debugf("kubernetes: inventory publish rows=%d removed=%d sections=%d seq=%d", written, removed, sections, seq)
+	if _, markerErr := rememberFirstPublication(lease.provider, lease.scope, generation.FirstReadyAt); markerErr != nil {
+		return markerErr
+	}
+	return nil
 }
 
-func (lease *inventoryLease) cleanupUnreferenced(owner string, slot int) error {
-	if lease.provider == nil || lease.cas == nil {
-		return nil
+// publishBase is the stored publish a new one is diffed against: the one this
+// process last read or wrote, or, when it knows of none, the store's current
+// rows, read now.
+func (lease *inventoryLease) publishBase(ctx context.Context, cache *inventoryCache) (inventoryStoredState, error) {
+	if cache != nil {
+		cache.mu.RLock()
+		held := cache.stored
+		cache.mu.RUnlock()
+		if held != nil && held.org == lease.scope.OrgID && held.hashes != nil {
+			return *held, nil
+		}
 	}
-	raw, err := lease.provider.ReadBlob(inventoryKey(lease.scope))
-	if err != nil {
-		return err
+	read, found, err := lease.store.ReadKubernetesInventory(ctx, storedInventoryScope(lease.scope), 0)
+	if err != nil || !found {
+		return inventoryStoredState{org: lease.scope.OrgID, hashes: map[inventoryRowID]inventoryRowHash{}}, err
 	}
-	var current inventoryLeaseRecord
-	if json.Unmarshal(raw, &current) != nil {
-		return ErrInvalidArguments
+	hashes := make(map[inventoryRowID]inventoryRowHash, len(read.Rows))
+	for _, row := range read.Rows {
+		hashes[inventoryRowID{row.Part, row.Scope, row.Key}] = hashInventoryRow(row.Data)
 	}
-	if current.DataOwner == owner && current.Slot == slot {
-		return nil
-	}
-	key, err := inventoryDataKey(lease.scope, inventoryLeaseRecord{DataOwner: owner, Slot: slot, Revision: "cleanup"})
-	if err != nil {
-		return err
-	}
-	// Exact-key CAS also makes a delayed stale write self-cleaning after its
-	// publication fence fails. A live pointer is never removed.
-	payload, err := lease.provider.ReadBlob(key)
-	if err != nil {
-		return err
-	}
-	if len(payload) == 0 {
-		return nil
-	}
-	_, err = lease.cas.CompareAndSwapBlob(key, payload, nil)
-	return err
+	return inventoryStoredState{org: lease.scope.OrgID, seq: read.Head.Seq, revision: read.Head.Revision, hashes: hashes}, nil
 }
 
 func hydrateInventory(view kubeindex.Snapshot) (*kubeindex.Index, error) {
@@ -717,9 +856,9 @@ func (lease *inventoryLease) commitJournal(parent context.Context, service *Serv
 	}
 	// The lease lock is held only to read and renew the lease, never while
 	// the store works: a cycle publishing live data takes the same lock.
-	short := func() bool { return lease.cas != nil && time.Until(lease.record.Expires) < lease.leaseTTL()/2 }
+	short := func() bool { return lease.cas != nil && lease.remaining() < lease.leaseTTL()/2 }
 	lease.mu.Lock()
-	if !lease.record.Expires.After(time.Now()) {
+	if lease.remaining() <= 0 {
 		lease.mu.Unlock()
 		return kubechanges.ErrLeaseLost
 	}
@@ -732,20 +871,20 @@ func (lease *inventoryLease) commitJournal(parent context.Context, service *Serv
 			return err
 		}
 	}
-	expires, expected, owner := lease.record.Expires, append([]byte(nil), lease.expected...), lease.record.Owner
+	left, expected, owner := lease.remaining(), append([]byte(nil), lease.expected...), lease.record.Owner
 	lease.mu.Unlock()
 	// The save stops when the lease runs out; each renewal between its
 	// transactions moves that point, so a long save that keeps its lease is
 	// not cut at the expiry it started with.
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
-	expiry := time.AfterFunc(time.Until(expires), cancel)
+	expiry := time.AfterFunc(left, cancel)
 	defer expiry.Stop()
 	batch := *generation.EvidenceBatch
 	// The save is fenced by who holds the lease, not by its bytes: this
 	// process's own publications and renewals rewrite the lease while the
 	// save runs and must never conflict with it.
-	batch.GuardKey, batch.GuardExpected, batch.GuardOwner = inventoryKey(lease.scope), expected, owner
+	batch.GuardKey, batch.GuardExpected, batch.GuardOwner = inventoryLeaseKey(lease.scope), expected, owner
 	// Called by the store inside the save, between its transactions.
 	batch.KeepLease = func(keepCtx context.Context) ([]byte, error) {
 		// Each transaction is admitted only while the proof that fenced the
@@ -760,14 +899,14 @@ func (lease *inventoryLease) commitJournal(parent context.Context, service *Serv
 		}
 		lease.mu.Lock()
 		defer lease.mu.Unlock()
-		if !lease.record.Expires.After(time.Now()) {
+		if lease.remaining() <= 0 {
 			return nil, kubechanges.ErrLeaseLost
 		}
 		if short() {
 			if err := lease.renewFenced(keepCtx); err != nil {
 				return nil, storageStageFailure("lease", err)
 			}
-			expiry.Reset(time.Until(lease.record.Expires))
+			expiry.Reset(lease.remaining())
 		}
 		return append([]byte(nil), lease.expected...), nil
 	}
@@ -882,12 +1021,16 @@ type pendingHistorySave struct {
 	// or a capture held while its cycle's authority proof is pending.
 	queued   *inventoryGeneration
 	inFlight string
+	// ended is the last capture whose save ended without saving it, so a
+	// generation still carrying it never queues it again.
+	ended    string
 	base     *inventoryGeneration
 	failures int
 	next     time.Time
 	dropped  int
 	// lost is set when a capture was dropped because the store failed it, so
-	// the next capture records the stretch as a gap.
+	// the next capture records the stretch as a gap. A capture whose journal
+	// the store kept in parts is not lost: the next save adopts the parts.
 	lost bool
 	// failing is set from a store failure until the next save succeeds.
 	failing bool
@@ -904,20 +1047,31 @@ func (pending *pendingHistorySave) now() time.Time {
 	return time.Now()
 }
 
+// followOwner forgets this replica's own save history once another replica
+// collects the scope: its captures now cover the cluster, so the next capture
+// this replica prepares, should it own the scope again, is diffed from that
+// owner's published generation, not from this replica's last saved one,
+// whose capture the newer checkpoint has moved past. The caller holds the
+// inventory cache's lock.
+func (pending *pendingHistorySave) followOwner() {
+	pending.base, pending.lost = nil, false
+}
+
 // captureDue reports whether a cycle publishing now prepares a capture: no
 // save runs or waits to start, and no store-failure backoff is pending.
 func (pending *pendingHistorySave) captureDue() bool {
 	return pending.inFlight == "" && pending.queued == nil && (!pending.failing || !pending.now().Before(pending.next))
 }
 
-// known reports whether batch is already saved, being saved or waiting.
+// known reports whether batch is already saved, being saved or waiting, or
+// is the last one whose save ended without saving it.
 func (pending *pendingHistorySave) known(batch string) bool {
 	for _, generation := range []*inventoryGeneration{pending.queued, pending.base} {
 		if generation != nil && generation.EvidenceBatch != nil && generation.EvidenceBatch.ID == batch {
 			return true
 		}
 	}
-	return pending.inFlight == batch
+	return pending.inFlight == batch || pending.ended == batch
 }
 
 // historySaveStoreFailure reports a save that failed in the store: slow,
@@ -1005,6 +1159,7 @@ func (service *Service) startHistorySave(lease *inventoryLease, cache *inventory
 	if cache == nil || lease == nil {
 		return
 	}
+	olderOwner := service.changeStore().OlderReplicaHoldsLease(time.Now())
 	cache.mu.Lock()
 	pending := &cache.historySave
 	allowed, refused := service.historySaveAuthorityLocked(cache)
@@ -1012,6 +1167,15 @@ func (service *Service) startHistorySave(lease *inventoryLease, cache *inventory
 		// A capture is never saved once the proof that fenced it failed.
 		pending.queued = nil
 		pending.dropped++
+	}
+	if olderOwner && pending.queued != nil && pending.inFlight == "" {
+		// A replica of the previous release owns the cluster's capture and
+		// saves its history; two writers would each find the other's
+		// capture saved last and record every interval as a gap. The
+		// capture is not saved, as one dropped for a lost lease: the first
+		// capture saved after that replica lets go covers the stretch.
+		logging.Debugf("kubernetes: cluster %q history save skipped while a replica of the previous release owns its capture", service.scope.ClusterID)
+		pending.ended, pending.queued = pending.queued.EvidenceBatch.ID, nil
 	}
 	if !allowed || pending.queued == nil || pending.inFlight != "" || pending.ctx == nil || pending.running == nil || pending.ctx.Err() != nil {
 		cache.mu.Unlock()
@@ -1030,12 +1194,19 @@ func (service *Service) startHistorySave(lease *inventoryLease, cache *inventory
 }
 
 // finishHistorySave records how a save ended. A saved capture becomes the
-// base of the next. A store failure drops the capture, sets the backoff and is
-// reported as history not saving; the next capture records the gap.
+// base of the next. A store failure drops the capture and sets the backoff;
+// the next capture records the gap unless the store kept the dropped
+// capture's journal in parts, which that capture's save adopts. A first
+// failed save whose journal the store kept in parts heals with the next
+// capture and is debug; any other store failure loses history and is reported
+// as not saving.
 func (service *Service) finishHistorySave(cache *inventoryCache, generation inventoryGeneration, err error) {
 	cache.mu.Lock()
 	pending := &cache.historySave
 	pending.inFlight = ""
+	if err != nil && generation.EvidenceBatch != nil {
+		pending.ended = generation.EvidenceBatch.ID
+	}
 	switch {
 	case err == nil:
 		pending.base = &generation
@@ -1054,11 +1225,17 @@ func (service *Service) finishHistorySave(cache *inventoryCache, generation inve
 		return
 	}
 	pending.dropped++
-	pending.lost, pending.failing = true, true
+	keptInParts := errors.Is(err, storage.ErrEvidenceSavedInParts)
+	pending.lost = pending.lost || !keptInParts
+	pending.failing = true
 	pending.failures++
 	pending.next = pending.now().Add(min(time.Second<<min(pending.failures-1, 9), historySaveRetryCeiling))
-	dropped := pending.dropped
+	dropped, failures := pending.dropped, pending.failures
 	cache.mu.Unlock()
+	if failures == 1 && keptInParts {
+		logging.Debugf("kubernetes: cluster %q history save failed (storage unavailable); the next capture is saved after a backoff, %d captures dropped", service.scope.ClusterID, dropped)
+		return
+	}
 	problems().Fail(slog.LevelWarn, problemKey(service.scope.OrgID, service.scope.ClusterID, "history_save"), "storage_unavailable",
 		"kubernetes: cluster %q history is not saving (storage unavailable); live views stay current and the next capture is saved after a backoff, %d captures dropped; check the history database is reachable and answering quickly", service.scope.ClusterID, dropped)
 }
@@ -1118,7 +1295,8 @@ func (lease *inventoryLease) adopt(claimed *inventoryLease) *inventoryLease {
 	if claimed.record.Expires.After(lease.record.Expires) {
 		lease.record, lease.expected = claimed.record, claimed.expected
 	}
-	lease.provider, lease.cas, lease.ttl = claimed.provider, claimed.cas, claimed.ttl
+	lease.provider, lease.cas, lease.store, lease.ttl = claimed.provider, claimed.cas, claimed.store, claimed.ttl
+	lease.clock, lease.skew = claimed.clock, claimed.skew
 	return lease
 }
 

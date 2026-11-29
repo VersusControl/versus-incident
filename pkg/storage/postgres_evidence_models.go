@@ -59,7 +59,7 @@ func (p *postgresProvider) SetEvidenceAuthority(parent context.Context, scope Ev
 	}
 	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
-	tx, err := p.db.BeginTx(ctx, nil)
+	tx, err := p.evidenceSaveDB().BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -335,10 +335,9 @@ type storedIssue struct {
 // rows the save read (state.storedIssues), an issue whose row would differ
 // only in last_seen, last_observed_at, or the payload fields that are
 // measurements rather than identity (the ones sameIssueEvidence ignores) gets
-// a narrow update of last_seen and last_observed_at alone. Those columns are
-// in no index, so the update stays on the row's page and touches no index,
-// and last_seen stays exact for every reader and for the next save's
-// decision to resolve an issue. The whole row, payload included, is rewritten
+// a narrow update of last_seen and last_observed_at alone, which leaves the
+// payload, the largest part of the row, as it is, and keeps last_seen exact
+// for every reader and for the next save's decision to resolve an issue. The whole row, payload included, is rewritten
 // when the issue's identity changes, when it opens or resolves, and at most
 // once per heartbeat otherwise, so its measurements trail by less than a
 // heartbeat. Without stored rows (the read-model conversion) every issue is
@@ -365,13 +364,13 @@ func writeOccurrenceReadModels(ctx context.Context, tx *sql.Tx, key string, stat
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO kubernetes_evidence_issues AS old
- (scope_key,occurrence_id,issue_key,first_seen,last_seen,closed_at,payload,payload_version,root_uid,namespace,kind,rule,authorization_kind,broken,severity,broke_at,last_observed_at,observation_only,model_ready)
+ (scope_key,occurrence_id,issue_key,first_seen,last_seen,closed_at,payload,payload_version,root_uid,namespace,kind,rule,authorization_kind,broken,severity,broke_at,last_observed_at,observation_only,payload_digest,model_ready)
  SELECT $1,x.*,TRUE FROM jsonb_to_recordset($2::jsonb) AS x(
  occurrence_id text,issue_key text,first_seen timestamptz,last_seen timestamptz,closed_at timestamptz,payload jsonb,
  payload_version text,root_uid text,namespace text,kind text,rule text,authorization_kind text,broken boolean,severity text,
- broke_at timestamptz,last_observed_at timestamptz,observation_only boolean)
+ broke_at timestamptz,last_observed_at timestamptz,observation_only boolean,payload_digest text)
  ON CONFLICT(scope_key,occurrence_id) DO UPDATE SET
- last_seen=EXCLUDED.last_seen,closed_at=EXCLUDED.closed_at,payload=EXCLUDED.payload,payload_version=EXCLUDED.payload_version,
+ last_seen=EXCLUDED.last_seen,closed_at=EXCLUDED.closed_at,payload=EXCLUDED.payload,payload_version=EXCLUDED.payload_version,payload_digest=EXCLUDED.payload_digest,
  root_uid=EXCLUDED.root_uid,namespace=EXCLUDED.namespace,kind=EXCLUDED.kind,rule=EXCLUDED.rule,
  authorization_kind=EXCLUDED.authorization_kind,broken=EXCLUDED.broken,severity=EXCLUDED.severity,
  broke_at=EXCLUDED.broke_at,last_observed_at=EXCLUDED.last_observed_at,observation_only=EXCLUDED.observation_only,model_ready=TRUE
@@ -414,7 +413,7 @@ func occurrenceIssueRows(state evidenceState, heartbeat time.Duration) (rows, se
 			"namespace": issue.Namespace, "kind": issue.Kind, "rule": issue.Rule,
 			"authorization_kind": issue.AuthorizationKind, "broken": issue.Broken, "severity": payload.Severity,
 			"broke_at": payload.BrokeAt, "last_observed_at": nullEvidenceTime(lastObserved),
-			"observation_only": issue.ObservationOnly,
+			"observation_only": issue.ObservationOnly, "payload_digest": issuePayloadDigest(version, issue.Payload),
 		})
 	}
 	return rows, seen

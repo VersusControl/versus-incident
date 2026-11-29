@@ -43,7 +43,7 @@ func evidenceJournalMonths(ctx context.Context, tx *sql.Tx) ([]time.Time, error)
 // bound what they search by it. Each step reads one month through the event
 // type index and is planned for that month alone.
 func (p *postgresProvider) scanObservedLag(ctx context.Context) (bool, error) {
-	tx, err := p.db.BeginTx(ctx, nil)
+	tx, err := p.evidenceSaveDB().BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}

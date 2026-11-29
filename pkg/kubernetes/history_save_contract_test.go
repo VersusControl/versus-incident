@@ -36,7 +36,7 @@ func TestStorageFailuresThroughTheSavePathNeverCloseTheCredentialGate(t *testing
 		"evidence limit":           {func(context.Context) error { return fmt.Errorf("batch: %w", storage.ErrEvidenceLimit) }, "storage_rejected"},
 		"unsupported store":        {func(context.Context) error { return fmt.Errorf("blob: %w", storage.ErrUnsupported) }, "storage_rejected"},
 	}
-	for _, stage := range []string{"payload", "cas", "journal", "lease", "read"} {
+	for _, stage := range []string{"payload", "journal", "lease", "read"} {
 		for name, failure := range failures {
 			t.Run(stage+"/"+name, func(t *testing.T) {
 				service := newTestService(t, "http://127.0.0.1:1", Scope{OrgID: "default", ClusterID: "save-gate", CredentialID: "unchanged"})

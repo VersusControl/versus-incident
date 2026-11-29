@@ -324,7 +324,7 @@ func TestPostgresAnswersNeverReachTheCredentialGate(t *testing.T) {
 		"lease deadline":        fmt.Errorf("timeout: %w", context.DeadlineExceeded),
 		"deadlock":              &pgconn.PgError{Severity: "ERROR", Code: "40P01", Message: "deadlock detected"},
 	} {
-		for _, stage := range []string{"journal", "payload", "cas"} {
+		for _, stage := range []string{"journal", "payload"} {
 			err := storageStageFailure(stage, answer)
 			if countsAgainstCredential(err) {
 				t.Errorf("%s at %s counts against the credential", name, stage)

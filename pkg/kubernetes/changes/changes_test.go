@@ -711,8 +711,9 @@ func testDemandCommitClearsExpiredLease(t *testing.T, provider storage.Provider)
 	}
 	data, err := provider.ReadBlob(store.key)
 	current, decodeErr := decodeSnapshot(data)
-	if err != nil || decodeErr != nil || current.Lease != nil || len(current.Changes) != 1 {
-		t.Fatal("demand commit did not atomically clear expired lease")
+	lease, _, leaseErr := store.readLease(t.Context())
+	if err != nil || decodeErr != nil || leaseErr != nil || lease.live(time.Now()) || len(current.Changes) != 1 {
+		t.Fatal("demand commit under an expired lease was refused or left a live lease")
 	}
 	if err := store.Commit(nil, nil, nil, "expired", now); !errors.Is(err, ErrLeaseLost) {
 		t.Fatal("expired owner was not fenced")
@@ -769,7 +770,8 @@ func testDemandExpiredLeaseCASRetryFencesTakeover(t *testing.T, base storage.Pro
 	}
 	data, err := base.ReadBlob(store.key)
 	current, decodeErr := decodeSnapshot(data)
-	if err != nil || decodeErr != nil || current.Lease == nil || current.Lease.Owner != "active" || len(current.Changes) != 0 {
+	lease, _, leaseErr := NewStore(base, scope).readLease(t.Context())
+	if err != nil || decodeErr != nil || leaseErr != nil || lease.Owner != "active" || len(current.Changes) != 0 {
 		t.Fatal("demand write escaped takeover fence")
 	}
 	if !bytes.Equal(successorBytes, data) {
@@ -1097,13 +1099,18 @@ func TestPostgresDemandLeaseAndWarningWindows(t *testing.T) {
 			defer provider.Close()
 			store := NewStore(provider, index.Scope{ClusterID: "cluster"})
 			defer func() {
-				data, readErr := provider.ReadBlob(store.key)
-				if readErr != nil {
-					t.Error(readErr)
-					return
-				}
-				if swapped, cleanupErr := provider.(storage.BlobCAS).CompareAndSwapBlob(store.key, data, nil); cleanupErr != nil || !swapped {
-					t.Errorf("cleanup swapped=%v err=%v", swapped, cleanupErr)
+				for _, key := range []string{store.key, store.leaseKey} {
+					data, readErr := provider.ReadBlob(key)
+					if readErr != nil {
+						t.Error(readErr)
+						return
+					}
+					if data == nil {
+						continue
+					}
+					if swapped, cleanupErr := provider.(storage.BlobCAS).CompareAndSwapBlob(key, data, nil); cleanupErr != nil || !swapped {
+						t.Errorf("cleanup %s swapped=%v err=%v", key, swapped, cleanupErr)
+					}
 				}
 			}()
 			test.run(t, provider)

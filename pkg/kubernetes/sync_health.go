@@ -118,6 +118,15 @@ type SyncKindProblem struct {
 // keep using err.
 func (service *Service) SyncHealth(ctx context.Context) (SyncHealth, error) {
 	generation, err := service.readInventory(ctx)
+	if isRestoreCheckPending(err) {
+		// The stored generation awaits its restore check: the cluster is
+		// warming, so the report is the collection this process runs, which
+		// says pending, and never the stored rows.
+		service.changes.mu.Lock()
+		cache := service.changes.inventories[service.indexScope()]
+		service.changes.mu.Unlock()
+		generation, err = service.collectingGeneration(cache), nil
+	}
 	if err != nil {
 		if !reportableSyncFailure(ctx, err) {
 			return SyncHealth{}, err
