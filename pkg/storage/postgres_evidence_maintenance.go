@@ -90,7 +90,7 @@ func nextEvidenceBackfillLimits(limits evidenceBackfillLimits, err error) eviden
 
 func (p *postgresProvider) pendingEvidenceScopes(ctx context.Context) (int, error) {
 	var pending int
-	err := p.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM kubernetes_evidence_scopes WHERE NOT read_model_ready`).Scan(&pending)
+	err := p.evidenceSaveDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM kubernetes_evidence_scopes WHERE NOT read_model_ready`).Scan(&pending)
 	return pending, err
 }
 
@@ -204,7 +204,7 @@ func (p *postgresProvider) noteMaintenanceResult(err error) {
 // supersession links commit together; a restart repeats an unfinished batch.
 // No history is deleted or expired by this upgrade.
 func (p *postgresProvider) backfillEvidenceBatch(ctx context.Context, limits evidenceBackfillLimits) (bool, error) {
-	tx, err := p.db.BeginTx(ctx, nil)
+	tx, err := p.evidenceSaveDB().BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
@@ -376,7 +376,7 @@ func (p *postgresProvider) backfillEvidenceBatch(ctx context.Context, limits evi
 // whose row is no longer a current journal row (after a restore, say) is
 // replaced by the current row the pass finds.
 func (p *postgresProvider) backfillEvidenceHeads(ctx context.Context, limit int) (bool, error) {
-	tx, err := p.db.BeginTx(ctx, nil)
+	tx, err := p.evidenceSaveDB().BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
@@ -449,7 +449,7 @@ func (p *postgresProvider) noteHeadsBackfill(ctx context.Context, completed bool
 		return
 	}
 	var pending int
-	if err := p.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM kubernetes_evidence_scopes WHERE heads_backfill IS NOT NULL`).Scan(&pending); err != nil {
+	if err := p.evidenceSaveDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM kubernetes_evidence_scopes WHERE heads_backfill IS NOT NULL`).Scan(&pending); err != nil {
 		return
 	}
 	if completed {

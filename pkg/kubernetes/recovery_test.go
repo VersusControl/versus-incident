@@ -65,8 +65,11 @@ func TestRegistryRenewsTwentyEpochsWithoutBrowserOrResolveRequests(t *testing.T)
 			if service.identity == previous.identity {
 				return false
 			}
+			// The stored inventory is keyed by org and cluster, so the
+			// predecessor's generation is already there: only one the
+			// successor's own credential published shows it took over.
 			generation, ok := publishedGeneration(fleet.view, service.ActiveScope())
-			return ok && len(podNames(generation)) == 1
+			return ok && len(podNames(generation)) == 1 && generation.PublishedUnder == service.inventoryPublisher()
 		})
 		if previous.identity.ctx.Err() == nil {
 			t.Fatal("retired epoch stayed active")
@@ -489,7 +492,7 @@ func TestCaptureStageLogsOnlyFailuresAndRecoveries(t *testing.T) {
 		}
 	}
 	for range 3 {
-		for _, stage := range []string{"discovery", "indexed", "additional", "namespace", "usage", "payload", "cas", "journal"} {
+		for _, stage := range []string{"discovery", "indexed", "additional", "namespace", "usage", "payload", "journal"} {
 			recovery.stage(stage, time.Now(), nil)
 		}
 	}

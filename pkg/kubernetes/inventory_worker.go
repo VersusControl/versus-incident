@@ -196,14 +196,14 @@ func (service *Service) inventoryWorker(ctx context.Context, cache *inventoryCac
 				}
 				scope := service.scope
 				scope.OrgID = org
-				candidate, record, readErr := readInventoryGenerationContext(ctx, provider, scope, generation.Revision)
+				candidate, record, readErr := service.refreshStoredInventory(ctx, cache, provider, scope, generation.Revision)
 				if readErr != nil {
 					err = inventoryReadFailure(readErr)
 					break
 				}
-				// The cluster's own metadata decides the first ready moment here,
-				// whichever branch below takes the data.
-				candidate = withFirstReady(candidate, record)
+				if !service.mayRestoreStored(candidate) {
+					candidate = inventoryGeneration{}
+				}
 				if org != service.scope.OrgID {
 					// Read-fallback inventory may seed a fresh collection, but
 					// its journal receipt belongs to its original writer. Never
@@ -213,7 +213,6 @@ func (service *Service) inventoryWorker(ctx context.Context, cache *inventoryCac
 					candidate.EvidenceFailure = ""
 				}
 				if record.Revision != "" && record.Revision == generation.Revision {
-					generation.FirstReadyAt = candidate.FirstReadyAt
 					break
 				}
 				if len(candidate.View.Kinds) > 0 {
@@ -309,16 +308,7 @@ func (service *Service) inventoryWorker(ctx context.Context, cache *inventoryCac
 					loadedRevision = generation.Revision
 				}
 			} else if err == nil {
-				cache.mu.Lock()
-				cache.generation, cache.failed = generation, false
-				// Another replica collects this scope; no proof of this
-				// replica is pending against its generation.
-				cache.authorityQuestioned = inventoryQuestionedKinds{}
-				// Its saves are what history now waits on, so a store
-				// failure of this replica's own last save no longer holds
-				// back the first capture it saves once it holds the lease.
-				cache.historySave.failing, cache.historySave.failures, cache.historySave.next = false, 0, time.Time{}
-				cache.mu.Unlock()
+				followOwner(cache, generation)
 			}
 		}
 		if ctx.Err() != nil {
@@ -391,6 +381,23 @@ func (service *Service) inventoryWorker(ctx context.Context, cache *inventoryCac
 		case <-timer.C:
 		}
 	}
+}
+
+// followOwner serves the generation another replica, which holds the lease,
+// published.
+func followOwner(cache *inventoryCache, generation inventoryGeneration) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	cache.generation, cache.failed = generation, false
+	// Another replica collects this scope; no proof of this replica is
+	// pending against its generation.
+	cache.authorityQuestioned = inventoryQuestionedKinds{}
+	// Its saves are what history now waits on, so a store failure of this
+	// replica's own last save no longer holds back the first capture it saves
+	// once it holds the lease, and this replica's own last saved generation
+	// is no longer what its next capture is diffed from.
+	cache.historySave.failing, cache.historySave.failures, cache.historySave.next = false, 0, time.Time{}
+	cache.historySave.followOwner()
 }
 
 // keepInventoryLease renews lease while a collection cycle runs, until ctx

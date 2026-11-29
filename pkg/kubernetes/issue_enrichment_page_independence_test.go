@@ -22,6 +22,7 @@ import (
 type historyReadFaultStore struct {
 	storage.Provider
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	storage.BlobCAS
 	failReads atomic.Bool
 }
@@ -188,7 +189,7 @@ func TestIssuesEnrichmentIsPageIndependent(t *testing.T) {
 func TestIssuesHistoryReadErrorMarksOnlyThePagePartial(t *testing.T) {
 	brokeAt := time.Now().UTC().Add(-time.Hour)
 	memory := storage.NewMemory()
-	fault := &historyReadFaultStore{Provider: memory, EvidenceStore: memory.(storage.EvidenceStore), BlobCAS: memory.(storage.BlobCAS)}
+	fault := &historyReadFaultStore{Provider: memory, EvidenceStore: memory.(storage.EvidenceStore), KubernetesInventoryStore: inventoryStoreOf(memory), BlobCAS: memory.(storage.BlobCAS)}
 	service := issueHistoryService(t, fault)
 	commitCappedChangeWindow(t, service, brokeAt)
 	seedInventory(t, service, []kubeindex.Record{brokenDeploymentRecord("target", "target", brokeAt)})

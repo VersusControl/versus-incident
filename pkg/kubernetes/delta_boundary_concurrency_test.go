@@ -58,57 +58,47 @@ func TestTimelineReservationRealCursorExpiresAndCanRestart(t *testing.T) {
 	}
 }
 
-type inventoryGCBarrier struct {
+// inventoryPublishBarrier holds the first inventory publish (write) or read
+// that reaches it until released.
+type inventoryPublishBarrier struct {
 	storage.Provider
-	key              string
+	storage.BlobCAS
+	store            storage.KubernetesInventoryStore
 	write            bool
 	armed            atomic.Bool
 	started, release chan struct{}
 }
 
-func (barrier *inventoryGCBarrier) wait(key string, write bool) {
-	if key == barrier.key && write == barrier.write && barrier.armed.CompareAndSwap(true, false) {
+func (barrier *inventoryPublishBarrier) wait(write bool) {
+	if write == barrier.write && barrier.armed.CompareAndSwap(true, false) {
 		close(barrier.started)
 		<-barrier.release
 	}
 }
-func (barrier *inventoryGCBarrier) ReadBlob(key string) ([]byte, error) {
-	barrier.wait(key, false)
-	return barrier.Provider.ReadBlob(key)
+func (barrier *inventoryPublishBarrier) KubernetesInventoryHead(ctx context.Context, scope storage.KubernetesInventoryScope) (storage.KubernetesInventoryHead, bool, error) {
+	return barrier.store.KubernetesInventoryHead(ctx, scope)
 }
-func (barrier *inventoryGCBarrier) WriteBlob(key string, value []byte) error {
-	barrier.wait(key, true)
-	return barrier.Provider.WriteBlob(key, value)
+func (barrier *inventoryPublishBarrier) ReadKubernetesInventory(ctx context.Context, scope storage.KubernetesInventoryScope, since int64) (storage.KubernetesInventoryRead, bool, error) {
+	barrier.wait(false)
+	return barrier.store.ReadKubernetesInventory(ctx, scope, since)
 }
-func (barrier *inventoryGCBarrier) CompareAndSwapBlob(key string, old, replacement []byte) (bool, error) {
-	return barrier.Provider.(storage.BlobCAS).CompareAndSwapBlob(key, old, replacement)
+func (barrier *inventoryPublishBarrier) PublishKubernetesInventory(ctx context.Context, publish storage.KubernetesInventoryPublish) (int64, error) {
+	barrier.wait(true)
+	return barrier.store.PublishKubernetesInventory(ctx, publish)
 }
 
-func expireInventoryLease(t *testing.T, provider storage.Provider, scope Scope) {
-	t.Helper()
-	raw, err := provider.ReadBlob(inventoryKey(scope))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var record inventoryLeaseRecord
-	if err := json.Unmarshal(raw, &record); err != nil {
-		t.Fatal(err)
-	}
-	record.Expires = time.Now().Add(-time.Second)
-	raw, _ = json.Marshal(record)
-	if err := provider.WriteBlob(inventoryKey(scope), raw); err != nil {
-		t.Fatal(err)
-	}
-}
 func boundaryGeneration(name string) inventoryGeneration {
 	return inventoryGeneration{View: kubeindex.Snapshot{Kinds: map[string]kubeindex.KindStatus{"Pod": {State: "ready", ObservedAt: time.Now(), Records: 1}}, Records: []kubeindex.Record{{Kind: "Pod", Name: name, UID: name, Namespace: "shop"}}}}
 }
 
-func TestInventoryOwnerGCRetriesConcurrentReaderAndCleansLateWriter(t *testing.T) {
+// A takeover while the old owner's publish or a reader's read is in flight:
+// the late publish is refused by the lease, and the reader sees one whole
+// generation.
+func TestInventoryTakeoverRefusesLateWriterAndKeepsReadersWhole(t *testing.T) {
 	for _, lateWrite := range []bool{false, true} {
 		t.Run(strconv.FormatBool(lateWrite), func(t *testing.T) {
 			base := storage.NewMemory()
-			barrier := &inventoryGCBarrier{Provider: base, write: lateWrite, started: make(chan struct{}), release: make(chan struct{})}
+			barrier := &inventoryPublishBarrier{Provider: base, BlobCAS: base.(storage.BlobCAS), store: base.(storage.KubernetesInventoryStore), write: lateWrite, started: make(chan struct{}), release: make(chan struct{})}
 			service := NewService(nil, Scope{ClusterID: "cluster"}, 0)
 			first, _, err := service.claimInventory(t.Context(), barrier, "first")
 			if err != nil {
@@ -118,11 +108,6 @@ func TestInventoryOwnerGCRetriesConcurrentReaderAndCleansLateWriter(t *testing.T
 			if err := first.publish(t.Context(), service, &old); err != nil {
 				t.Fatal(err)
 			}
-			record := first.record
-			if lateWrite {
-				record.Slot = 1 - record.Slot
-			}
-			barrier.key, _ = inventoryDataKey(service.ActiveScope(), record)
 			barrier.armed.Store(true)
 			result := make(chan error, 1)
 			var read inventoryGeneration
@@ -139,7 +124,7 @@ func TestInventoryOwnerGCRetriesConcurrentReaderAndCleansLateWriter(t *testing.T
 			waitFor(t, barrier.started, "barrier not reached")
 			expireInventoryLease(t, base, service.ActiveScope())
 			replica := NewService(nil, service.ActiveScope(), 0)
-			second, owned, err := replica.claimInventory(t.Context(), barrier, "second")
+			second, owned, err := replica.claimInventory(t.Context(), base, "second")
 			if err != nil || !owned {
 				t.Fatalf("claim=%v %v", owned, err)
 			}
@@ -148,20 +133,16 @@ func TestInventoryOwnerGCRetriesConcurrentReaderAndCleansLateWriter(t *testing.T
 				t.Fatal(err)
 			}
 			close(barrier.release)
-			select {
-			case err := <-result:
-				if lateWrite && err == nil {
-					t.Fatal("late stale owner published")
-				}
-				if !lateWrite && (err != nil || len(read.View.Records) != 1 || read.View.Records[0].UID != "fresh") {
-					t.Fatalf("reader lost last-good after GC: %+v %v", read, err)
-				}
-			case <-time.After(time.Second):
-				t.Fatal("concurrent operation did not finish")
+			err2 := waitFor(t, result, "the concurrent operation to finish")
+			if lateWrite && !errors.Is(err2, errInventoryLeaseLost) {
+				t.Fatalf("late stale owner published: %v", err2)
 			}
-			orphans, err := base.ListBlobs(inventoryKey(service.ActiveScope()) + "/data/first/")
-			if err != nil || len(orphans) != 0 {
-				t.Fatalf("retired writer resurrected slots: %d %v", len(orphans), err)
+			if !lateWrite && (err2 != nil || len(read.View.Records) != 1 || read.View.Records[0].UID != "fresh") {
+				t.Fatalf("reader saw a partial generation: %+v %v", read, err2)
+			}
+			got, _, err := readInventoryGeneration(base, service.ActiveScope(), "")
+			if err != nil || len(got.View.Records) != 1 || got.View.Records[0].UID != "fresh" {
+				t.Fatalf("stored generation after the takeover: %+v %v", got.View.Records, err)
 			}
 		})
 	}
@@ -177,7 +158,8 @@ func TestInventoryFailedSuccessorPublishRetainsLastGood(t *testing.T) {
 	}
 	expireInventoryLease(t, provider, service.ActiveScope())
 	second, _, _ := service.claimInventory(t.Context(), provider, "second")
-	second.expected = []byte("not-current")
+	// A claim that is not the lease's holder cannot publish.
+	second.record.Owner = "not-the-holder"
 	replacement := boundaryGeneration("replacement")
 	if err := second.publish(t.Context(), service, &replacement); err == nil {
 		t.Fatal("invalid fence published")
@@ -263,7 +245,7 @@ func TestNamespaceCandidateFloodHasOneSharedProbeBudgetAndValidScopesSurvive(t *
 		first.queueInventoryNamespace("missing-" + strconv.Itoa(i))
 		second.queueInventoryNamespace("other-" + strconv.Itoa(i))
 	}
-	key := inventoryKey(first.ActiveScope()) + "/namespace-candidates"
+	key := namespaceCandidatesKey(first.ActiveScope())
 	raw, _ := provider.ReadBlob(key)
 	var manifest namespaceCandidateManifest
 	if err := json.Unmarshal(raw, &manifest); err != nil {

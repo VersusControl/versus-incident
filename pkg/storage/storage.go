@@ -72,6 +72,13 @@ var answers = []error{
 	ErrEvidenceNotReady,
 	ErrInvalidDetectionOccurrence,
 	ErrDetectionClaimLost,
+	ErrKubernetesInventoryLeaseLost,
+	ErrKubernetesInventoryBaseMoved,
+	ErrInvalidKubernetesInventory,
+	ErrKubernetesBreakLogLeaseLost,
+	ErrKubernetesBreakLogBaseMoved,
+	ErrInvalidKubernetesBreakLogs,
+	ErrInvalidKubernetesClusterPrune,
 }
 
 // IsAnswer reports whether err is an answer the store gave rather than a sign

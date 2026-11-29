@@ -24,6 +24,7 @@ type completionObservedStore struct {
 	storage.Provider
 	storage.BlobCAS
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	mu     sync.Mutex
 	events []string
 }
@@ -34,15 +35,12 @@ func (p *completionObservedStore) event(s string) {
 	p.mu.Unlock()
 }
 
-func (p *completionObservedStore) CompareAndSwapBlob(key string, old, next []byte) (bool, error) {
-	won, err := p.BlobCAS.CompareAndSwapBlob(key, old, next)
-	if won && err == nil {
-		var a, b inventoryLeaseRecord
-		if json.Unmarshal(old, &a) == nil && json.Unmarshal(next, &b) == nil && b.Revision != "" && b.Revision != a.Revision {
-			p.event("data-head-CAS:" + b.Revision)
-		}
+func (p *completionObservedStore) PublishKubernetesInventory(ctx context.Context, publish storage.KubernetesInventoryPublish) (int64, error) {
+	seq, err := p.KubernetesInventoryStore.PublishKubernetesInventory(ctx, publish)
+	if err == nil {
+		p.event("data-head-CAS:" + publish.Revision)
 	}
-	return won, err
+	return seq, err
 }
 
 func (p *completionObservedStore) CommitEvidence(ctx context.Context, scope storage.EvidenceScope, batch storage.EvidenceBatch) error {
@@ -79,7 +77,7 @@ func TestAutonomousMixedAuthorityFiniteCompletion(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				observed := &completionObservedStore{Provider: base, BlobCAS: base.(storage.BlobCAS), EvidenceStore: base.(storage.EvidenceStore)}
+				observed := &completionObservedStore{Provider: base, BlobCAS: base.(storage.BlobCAS), EvidenceStore: base.(storage.EvidenceStore), KubernetesInventoryStore: base.(storage.KubernetesInventoryStore)}
 				resourceKinds := map[string]string{}
 				for kind, id := range indexedResourceIDs {
 					parts := strings.Split(id, "~")

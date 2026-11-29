@@ -77,6 +77,19 @@ func TestNewKubernetesRegistryKeepsFailedEntriesAndOwnCredentials(t *testing.T) 
 	}
 }
 
+// A cluster's catalog ID is trimmed as its scope ID is, so the removed-
+// cluster sweep keeps the ID the cluster's rows are written under.
+func TestNewKubernetesRegistryTrimsTheClusterID(t *testing.T) {
+	connector := config.KubernetesConnectorConfig{Multiple: true, Clusters: []config.KubernetesClusterConfig{
+		{KubernetesToolConfig: config.KubernetesToolConfig{ClusterID: " prod ", Endpoint: "https://prod.example", Auth: config.KubernetesAuthConfig{Mode: "invalid"}}},
+	}}
+	registry, _ := NewKubernetesRegistry(connector, tenancy.DefaultOrgScope())
+	t.Cleanup(registry.Close)
+	if clusters := registry.Clusters(); len(clusters) != 1 || clusters[0].ID != "prod" {
+		t.Fatalf("clusters %+v, want one with ID prod", clusters)
+	}
+}
+
 func TestNewKubernetesServiceIsOptionalAndRejectsUnsafeConfiguration(t *testing.T) {
 	service, err := NewKubernetesService(config.KubernetesToolConfig{}, tenancy.DefaultOrgScope())
 	if err != nil || service != nil {

@@ -15,6 +15,7 @@ import (
 	kubebreaks "github.com/VersusControl/versus-incident/pkg/kubernetes/breaks"
 	kubechanges "github.com/VersusControl/versus-incident/pkg/kubernetes/changes"
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
+	"github.com/VersusControl/versus-incident/pkg/storage"
 )
 
 type BreakLogWindow struct {
@@ -185,7 +186,7 @@ func (service *Service) BreakLogs(ctx context.Context, query breaklogs.Query) (B
 		// request. Retained manifests remain usable even with no live snapshot.
 	}
 	ctx = captureReadContext(ctx, "")
-	state, err := store.BreakLogs(now)
+	state, err := store.BreakLogsContext(storage.EvidenceReadContext(ctx), now)
 	if err != nil {
 		return BreakLogPage{}, err
 	}

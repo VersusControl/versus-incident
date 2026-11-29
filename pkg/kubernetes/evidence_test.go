@@ -1075,6 +1075,10 @@ func TestFirstCaptureIsBaselineAndRestartComparesWithCommittedGeneration(t *test
 			// generation to compare with. Its first capture is a baseline over
 			// saved coverage: nothing it could not compare is called created or
 			// unchanged, the stretch is a recorded gap.
+			// The replaced epoch gives the cluster's lease up as it stops.
+			if err := successor.release(); err != nil {
+				t.Fatal(err)
+			}
 			rotatedScope := scope
 			rotatedScope.CredentialID = "rotated"
 			rotated := newTestService(t, server.URL, rotatedScope)

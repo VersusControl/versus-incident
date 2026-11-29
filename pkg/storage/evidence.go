@@ -29,6 +29,12 @@ var ErrEvidenceCursorExpired = fmt.Errorf("%w: page cursor no longer matches the
 var ErrEvidenceConflict = errors.New("storage: evidence checkpoint conflict")
 var ErrEvidenceLimit = errors.New("storage: evidence operation exceeds budget")
 
+// ErrEvidenceSavedInParts accompanies a failed save that did not commit its
+// capture but had first saved every one of the capture's own journal records
+// in parts. The next capture's save adopts those parts, so no observed change
+// of the failed capture is lost. The error also wraps the failure itself.
+var ErrEvidenceSavedInParts = errors.New("storage: capture journal saved in parts for the next capture to adopt")
+
 // ErrEvidenceUnstorable is a save the store cannot hold as given, such as text
 // the database refuses. It is invalid evidence, and a retry of the same batch
 // cannot succeed.
@@ -45,6 +51,13 @@ type evidenceReadContextKey struct{}
 // Collection checkpoints and writes retain the writer pool.
 func EvidenceReadContext(ctx context.Context) context.Context {
 	return context.WithValue(ctx, evidenceReadContextKey{}, true)
+}
+
+// EvidenceReadRequested reports whether ctx marks a read made for a page or
+// a report (see EvidenceReadContext).
+func EvidenceReadRequested(ctx context.Context) bool {
+	requested, _ := ctx.Value(evidenceReadContextKey{}).(bool)
+	return requested
 }
 
 // EvidenceStore is optional. Scope is explicit even when a provider is wrapped.
@@ -220,6 +233,9 @@ type EvidenceBatch struct {
 	CaptureInterval time.Duration `json:",omitempty"`
 	Records         []EvidenceRecord
 	Issues          []EvidenceIssue
+	// catchUpBatch, set by a store for its own save, lowers
+	// MaxCatchUpResolutionsPerSave for this save; see catchUpLimit.
+	catchUpBatch int
 }
 
 // DefaultEvidenceChangeLimit is the most issue changes one save applies when
@@ -744,7 +760,8 @@ func applyEvidence(state *evidenceState, batch EvidenceBatch) ([]EvidenceRecord,
 			if !left.LastSeen.Equal(right.LastSeen) {
 				return left.LastSeen.Before(right.LastSeen)
 			}
-			return resolving[a] < resolving[b]
+			// The database store reads waiting issues in this order.
+			return left.OccurrenceID < right.OccurrenceID
 		})
 		caughtUp := 0
 		for _, key := range resolving {
@@ -755,7 +772,7 @@ func applyEvidence(state *evidenceState, batch EvidenceBatch) ([]EvidenceRecord,
 			active := state.Active[key]
 			closed, eventType := evidenceResolution(active.LastSeen, state.Checkpoint.At, batch)
 			if eventType == EvidenceIssueCaughtUp {
-				if caughtUp >= MaxCatchUpResolutionsPerSave {
+				if caughtUp >= batch.catchUpLimit() {
 					// A later save catches it up; the recent resolutions
 					// after it in this order still apply now.
 					resolutionWaits = true

@@ -48,14 +48,22 @@ type postgresProvider struct {
 	evidenceDeleting        int
 	db                      *sql.DB
 	historyDB               *sql.DB
-	maintenanceCancel       context.CancelFunc
-	maintenanceDone         chan struct{}
+	// historySaveDB holds the connections history saves and their
+	// maintenance use, carved out of the configured total; nil when the
+	// total is too small to split, and they share db.
+	historySaveDB     *sql.DB
+	maintenanceCancel context.CancelFunc
+	maintenanceDone   chan struct{}
 	// evidenceSingleStep reads the journal in one statement instead of a walk
 	// over months; tests compare the two.
 	evidenceSingleStep bool
 	// evidenceMonthsListed, when set, runs after a journal read has listed
 	// the months and before it reads any; tests change the months there.
 	evidenceMonthsListed func()
+	// kubernetesPruneBeforeHeads, when set, runs after a cluster prune has
+	// judged the blobs and before it deletes the row heads; tests change the
+	// heads there.
+	kubernetesPruneBeforeHeads func()
 	// maintenanceLogMu guards the times maintenance last logged progress.
 	maintenanceLogMu sync.Mutex
 	headsLoggedAt    time.Time
@@ -92,11 +100,24 @@ type postgresProvider struct {
 	// evidenceChunkFault lets in-package tests act inside one save
 	// transaction, before it writes, for example to fail or delay it.
 	evidenceChunkFault func(ctx context.Context, tx *sql.Tx, part, size int) error
-	// fullIssueReads counts saves that read every open issue in full after
-	// the narrow read; guarded by writeMu.
-	fullIssueReads int
+	// catchUpBatches is, per scope key, the catch-up batch the scope's next
+	// save applies, and catchUpStart, when set, the one a scope starts with;
+	// guarded by writeMu.
+	// inventoryReads joins overlapping page reads of one scope's inventory.
+	inventoryReads inventoryReadMerge
+	catchUpBatches map[string]catchUpState
+	catchUpStart   int
+	// evidenceSaveClock, when set, replaces time.Now for how long a save
+	// took; tests choose the time each save takes.
+	evidenceSaveClock func() time.Time
+	// issueRead is what the last evidence save read, and how often saves
+	// read issue payloads again after applying a capture; guarded by writeMu.
+	issueRead evidenceIssueRead
 	// sessionLocks counts the connections pinned by held session locks.
 	sessionLocks sessionLockPool
+	// incidentWrites holds one slot per incident write holding a shared
+	// connection; nil leaves them unbounded.
+	incidentWrites chan struct{}
 }
 
 var (
@@ -353,8 +374,30 @@ func NewPostgres(opts PostgresOptions) (Provider, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("storage: postgres migrate: %w", err)
 	}
+	// History saves get connections of their own, taken from the configured
+	// total so the database sees no more connections than before. Incident
+	// writes wait on the incident table without a time limit by design, so a
+	// stalled incident table holds their connections for as long as it
+	// lasts; saves must keep committing then.
+	shared := maxOpen
+	if saves := historySaveConnections(maxOpen); saves > 0 {
+		shared = maxOpen - saves
+		p.historySaveDB, err = sql.Open("pgx", opts.DSN)
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		p.historySaveDB.SetMaxOpenConns(saves)
+		p.historySaveDB.SetMaxIdleConns(saves)
+		db.SetMaxOpenConns(maxOpen - saves)
+		db.SetMaxIdleConns(min(defaultPostgresMaxIdleConns, maxOpen-saves))
+	}
+	// For the same reason incident writes hold at most part of the shared
+	// pool, so the rest stays free for the work that shares it.
+	p.incidentWrites = make(chan struct{}, IncidentWriteConnections(shared))
 	p.historyDB, err = sql.Open("pgx", opts.DSN)
 	if err != nil {
+		p.closeHistorySaveDB()
 		_ = db.Close()
 		return nil, err
 	}
@@ -367,6 +410,55 @@ func NewPostgres(opts PostgresOptions) (Provider, error) {
 	}
 	p.startEvidenceMaintenance()
 	return p, nil
+}
+
+// historySaveConnections is how many of the total configured connections
+// history saves and their maintenance get: a fifth, and at least two, so one
+// save and one maintenance step never wait on each other. A cluster saves one
+// capture at a time and a save holds its connection for well under a second
+// a minute, so the default four serve many clusters; the shared pool keeps
+// the other four fifths. A total under four is not split.
+func historySaveConnections(total int) int {
+	if total < 4 {
+		return 0
+	}
+	return max(2, total/5)
+}
+
+// IncidentWriteConnections is how many connections of a shared pool of
+// shared connections incident writes may hold at once: half, and at least
+// one. An incident write waits on the incident table without a time limit,
+// so on a stalled table, unbounded, they would take every shared connection
+// and the reads other work makes under a deadline (scheduled jobs' settings,
+// leases, counts) would time out waiting for one.
+func IncidentWriteConnections(shared int) int {
+	return max(1, shared/2)
+}
+
+// holdIncidentWrite waits for a free incident write slot and returns its
+// release. The wait has no time limit, as the write itself has none: a
+// caller is answered only once its row is written or the write failed.
+func (p *postgresProvider) holdIncidentWrite() func() {
+	if p.incidentWrites == nil {
+		return func() {}
+	}
+	p.incidentWrites <- struct{}{}
+	return func() { <-p.incidentWrites }
+}
+
+// evidenceSaveDB is the pool history saves and their maintenance use.
+func (p *postgresProvider) evidenceSaveDB() *sql.DB {
+	if p.historySaveDB != nil {
+		return p.historySaveDB
+	}
+	return p.db
+}
+
+func (p *postgresProvider) closeHistorySaveDB() error {
+	if p.historySaveDB == nil {
+		return nil
+	}
+	return p.historySaveDB.Close()
 }
 
 // defaultEvidenceRetention is how long Kubernetes history is kept when no
@@ -589,6 +681,37 @@ var blobTables = map[string]string{
 	"teams":   "vs_teams",
 }
 
+// historyBlobPrefixes name the blobs the Kubernetes inventory and history
+// save path writes: the inventory lease (also the saves' guard), the capture
+// lease and the break-log settle admission, the first-publication marker,
+// the namespace candidates a cycle probes, the capture state, the scope
+// pointer each committed save confirms, and the note of a capture the store
+// refused. History pages read the last two. The inventory and the break logs
+// are in their own tables, written on the same pool
+// (postgres_kubernetes_inventory.go, postgres_kubernetes_break_logs.go).
+var historyBlobPrefixes = []string{"kubernetes/inventory-lease/", "kubernetes/capture-lease/", "kubernetes/break-settle-admission", "kubernetes/first-publication/", "kubernetes/namespace-candidates/", "kubernetes/capture-state/", "kubernetes/history-scope/", "kubernetes/history-save/"}
+
+// blobDB returns the pool for a blob name or listing prefix: the history save
+// pool for historyBlobPrefixes, after an optional "org/<org>/" namespace, and
+// the shared pool for every other blob. A save is queued only after a
+// publication succeeds and renews its lease while it runs, so those blobs
+// share the saves' pool; on the shared pool, incident writes waiting on a
+// stalled incident table could hold every connection and stop history.
+func (p *postgresProvider) blobDB(name string) *sql.DB {
+	rest := name
+	if org, ok := strings.CutPrefix(rest, "org/"); ok {
+		if _, after, found := strings.Cut(org, "/"); found {
+			rest = after
+		}
+	}
+	for _, prefix := range historyBlobPrefixes {
+		if strings.HasPrefix(rest, prefix) {
+			return p.evidenceSaveDB()
+		}
+	}
+	return p.db
+}
+
 // blobTable returns the table backing name. The result is always one of
 // the constant table names above (or "vs_blobs"), so callers may safely
 // interpolate it into a query.
@@ -610,7 +733,7 @@ func (p *postgresProvider) ReadBlobContext(parent context.Context, name string) 
 	defer cancel()
 	var data []byte
 	q := fmt.Sprintf(`SELECT data FROM %s WHERE name = $1`, blobTable(name))
-	err := p.db.QueryRowContext(ctx, q, name).Scan(&data)
+	err := p.blobDB(name).QueryRowContext(ctx, q, name).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil // missing blob → nil,nil per Provider contract
 	}
@@ -635,7 +758,7 @@ func (p *postgresProvider) WriteBlobContext(parent context.Context, name string,
 		ON CONFLICT (name) DO UPDATE
 		SET data = EXCLUDED.data, updated_at = NOW()
 	`, blobTable(name))
-	if _, err := p.db.ExecContext(ctx, q, name, data); err != nil {
+	if _, err := p.blobDB(name).ExecContext(ctx, q, name, data); err != nil {
 		return fmt.Errorf("storage: write blob %q: %w", name, err)
 	}
 	return nil
@@ -658,7 +781,7 @@ func (p *postgresProvider) CreateBlobIfAbsent(name string, data []byte) (bool, e
 		VALUES ($1, $2, NOW())
 		ON CONFLICT (name) DO NOTHING
 	`, blobTable(name))
-	res, err := p.db.Exec(ins, name, data)
+	res, err := p.blobDB(name).Exec(ins, name, data)
 	if err != nil {
 		return false, fmt.Errorf("storage: create blob %q: %w", name, err)
 	}
@@ -674,7 +797,7 @@ func (p *postgresProvider) CreateBlobIfAbsent(name string, data []byte) (bool, e
 	// surviving value for every caller.
 	sel := fmt.Sprintf(`SELECT 1 FROM %s WHERE name = $1`, blobTable(name))
 	var present int
-	if err := p.db.QueryRow(sel, name).Scan(&present); err != nil {
+	if err := p.blobDB(name).QueryRow(sel, name).Scan(&present); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, fmt.Errorf("storage: create blob %q: row absent after write", name)
 		}
@@ -702,7 +825,7 @@ func (p *postgresProvider) CompareAndSwapBlobContext(parent context.Context, nam
 			VALUES ($1, $2, NOW())
 			ON CONFLICT (name) DO NOTHING
 		`, table)
-		result, err := p.db.ExecContext(ctx, query, name, replacement)
+		result, err := p.blobDB(name).ExecContext(ctx, query, name, replacement)
 		if err != nil {
 			return false, fmt.Errorf("storage: compare-and-swap blob %q: %w", name, err)
 		}
@@ -711,7 +834,7 @@ func (p *postgresProvider) CompareAndSwapBlobContext(parent context.Context, nam
 	}
 	if replacement == nil {
 		query := fmt.Sprintf(`DELETE FROM %s WHERE name = $1 AND data = $2`, table)
-		result, err := p.db.ExecContext(ctx, query, name, expected)
+		result, err := p.blobDB(name).ExecContext(ctx, query, name, expected)
 		if err != nil {
 			return false, fmt.Errorf("storage: compare-and-swap blob %q: %w", name, err)
 		}
@@ -725,7 +848,7 @@ func (p *postgresProvider) CompareAndSwapBlobContext(parent context.Context, nam
 		UPDATE %s SET data = $3, updated_at = NOW()
 		WHERE name = $1 AND data = $2
 	`, table)
-	result, err := p.db.ExecContext(ctx, query, name, expected, replacement)
+	result, err := p.blobDB(name).ExecContext(ctx, query, name, expected, replacement)
 	if err != nil {
 		return false, fmt.Errorf("storage: compare-and-swap blob %q: %w", name, err)
 	}
@@ -746,7 +869,7 @@ func (p *postgresProvider) ListBlobs(prefix string) ([]Blob, error) {
 	var out []Blob
 	for _, table := range allBlobTables() {
 		q := fmt.Sprintf(`SELECT name, data FROM %s WHERE name LIKE $1 ESCAPE '\'`, table)
-		rows, err := p.db.Query(q, like)
+		rows, err := p.blobDB(prefix).Query(q, like)
 		if err != nil {
 			return nil, fmt.Errorf("storage: list blobs %s: %w", table, err)
 		}
@@ -786,7 +909,7 @@ func (p *postgresProvider) ListBlobsPageBounded(ctx context.Context, prefix, cur
 		parts = append(parts, fmt.Sprintf(`SELECT name, data FROM %s WHERE name LIKE $1 ESCAPE '\' AND name > $2`, table))
 	}
 	query := `SELECT name, data FROM (` + strings.Join(parts, ` UNION ALL `) + `) AS blobs ORDER BY name LIMIT $3`
-	rows, err := p.db.QueryContext(ctx, query, like, cursor, limit)
+	rows, err := p.blobDB(prefix).QueryContext(ctx, query, like, cursor, limit)
 	if err != nil {
 		return BlobPage{}, fmt.Errorf("storage: page blobs: %w", err)
 	}
@@ -921,6 +1044,8 @@ func (p *postgresProvider) SaveIncident(rec *IncidentRecord) error {
 	if err != nil {
 		return fmt.Errorf("storage: marshal incident content: %w", err)
 	}
+	release := p.holdIncidentWrite()
+	defer release()
 	// Full-column upsert: this is the one incident write path (create, resolve,
 	// and ack all funnel through it), so every column is (re)written from the
 	// record ON CONFLICT and the row never drifts. Origin is persisted as the
@@ -1023,6 +1148,8 @@ func (p *postgresProvider) SaveDetectionIncident(rec *IncidentRecord) error {
 	if err != nil {
 		return fmt.Errorf("storage: marshal detection incident content: %w", err)
 	}
+	release := p.holdIncidentWrite()
+	defer release()
 	_, err = p.db.Exec(`
 		INSERT INTO vs_incidents (
 			id, created_at, acked_at, org_id, team_id, title, source, service,
@@ -1091,6 +1218,8 @@ func (p *postgresProvider) SaveDetectionIncident(rec *IncidentRecord) error {
 
 func (p *postgresProvider) UpdateIncidentAck(id string, ackedAt time.Time) error {
 	t := ackedAt.UTC()
+	release := p.holdIncidentWrite()
+	defer release()
 	res, err := p.db.Exec(
 		`UPDATE vs_incidents SET acked_at = $2 WHERE id = $1`, id, t,
 	)
@@ -1975,7 +2104,7 @@ func (p *postgresProvider) Close() error {
 	if p.historyDB != nil {
 		readErr = p.historyDB.Close()
 	}
-	return errors.Join(readErr, p.db.Close())
+	return errors.Join(readErr, p.closeHistorySaveDB(), p.db.Close())
 }
 
 // ---------------------------------------------------------------------------
@@ -2007,7 +2136,9 @@ func (p *postgresProvider) PurgeOlderThan(domain string, cutoff time.Time) (int,
 	cut := cutoff.UTC()
 	switch domain {
 	case DomainIncidents:
+		release := p.holdIncidentWrite()
 		res, err := p.db.Exec(`DELETE FROM vs_incidents WHERE created_at < $1`, cut)
+		release()
 		if err != nil {
 			return 0, fmt.Errorf("storage: purge incidents: %w", err)
 		}
@@ -2045,7 +2176,9 @@ func (p *postgresProvider) DeleteByID(domain, id string) error {
 	)
 	switch domain {
 	case DomainIncidents:
+		release := p.holdIncidentWrite()
 		res, err = p.db.Exec(`DELETE FROM vs_incidents WHERE id = $1`, id)
+		release()
 	case DomainAnalyses:
 		res, err = p.db.Exec(`DELETE FROM vs_analyses WHERE id = $1`, id)
 	case DomainBlobs:
