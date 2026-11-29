@@ -119,7 +119,9 @@ func (p *postgresProvider) noteCompactionSkipped(ctx context.Context) {
 
 // oldestEvidenceMonth returns the oldest month partition of the journal or the
 // observations, as YYYYMM, or "" when there is none. It reads only the
-// catalog, so it takes no lock that compaction or a save holds.
+// catalog, so it takes no lock that compaction or a save holds. It runs on the
+// shared pool: compaction calls it with its own transaction still open, and a
+// second connection from the history save pool would take one a save needs.
 func (p *postgresProvider) oldestEvidenceMonth(ctx context.Context) (string, error) {
 	var oldest sql.NullString
 	err := p.db.QueryRowContext(ctx, `SELECT min(right(c.relname,6)) FROM pg_inherits i JOIN pg_class c ON c.oid=i.inhrelid

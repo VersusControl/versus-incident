@@ -24,6 +24,7 @@ import (
 type pagingWindowCounter struct {
 	storage.Provider
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	storage.BlobCAS
 	windowReads atomic.Int64
 }
@@ -37,7 +38,7 @@ func (store *pagingWindowCounter) QueryEvidence(ctx context.Context, scope stora
 
 func newPagingWindowCounter() *pagingWindowCounter {
 	provider := storage.NewMemory()
-	return &pagingWindowCounter{Provider: provider, EvidenceStore: provider.(storage.EvidenceStore), BlobCAS: provider.(storage.BlobCAS)}
+	return &pagingWindowCounter{Provider: provider, EvidenceStore: provider.(storage.EvidenceStore), KubernetesInventoryStore: inventoryStoreOf(provider), BlobCAS: provider.(storage.BlobCAS)}
 }
 
 func pagingChangeRecord(t *testing.T, id, namespace, root string, at, observed time.Time) storage.EvidenceRecord {

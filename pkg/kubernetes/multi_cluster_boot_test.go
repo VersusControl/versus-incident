@@ -372,7 +372,8 @@ func fixtureObject(apiVersion, kind, namespace, name string) map[string]any {
 }
 
 // inventoryBroker records which replica published which scope generation and
-// when, so a proof can order publishes and attribute them to one replica.
+// when, and which replica took which scope's lease, so a proof can order
+// publishes and attribute ownership to one replica.
 type inventoryBroker struct {
 	mu     sync.Mutex
 	events []publishEvent
@@ -382,6 +383,8 @@ type publishEvent struct {
 	Replica string
 	Key     string
 	At      time.Time
+	// Claim marks a lease taken over rather than a generation published.
+	Claim bool
 }
 
 func (broker *inventoryBroker) record(event publishEvent) {
@@ -391,6 +394,18 @@ func (broker *inventoryBroker) record(event publishEvent) {
 }
 
 func (broker *inventoryBroker) first(replica, key string) (time.Time, bool) {
+	broker.mu.Lock()
+	defer broker.mu.Unlock()
+	for _, event := range broker.events {
+		if event.Replica == replica && event.Key == key && !event.Claim {
+			return event.At, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// firstOwned reports when replica first took or published key.
+func (broker *inventoryBroker) firstOwned(replica, key string) (time.Time, bool) {
 	broker.mu.Lock()
 	defer broker.mu.Unlock()
 	for _, event := range broker.events {
@@ -406,14 +421,14 @@ func (broker *inventoryBroker) count(key string) int {
 	defer broker.mu.Unlock()
 	total := 0
 	for _, event := range broker.events {
-		if event.Key == key {
+		if event.Key == key && !event.Claim {
 			total++
 		}
 	}
 	return total
 }
 
-// replicas lists, in order, the replicas that published one scope.
+// replicas lists, in order, the replicas that took or published one scope.
 func (broker *inventoryBroker) replicas(key string) []string {
 	broker.mu.Lock()
 	defer broker.mu.Unlock()
@@ -436,7 +451,7 @@ func (broker *inventoryBroker) lastPublished(key string) (time.Time, bool) {
 	defer broker.mu.Unlock()
 	var at time.Time
 	for _, event := range broker.events {
-		if event.Key == key {
+		if event.Key == key && !event.Claim {
 			at = event.At
 		}
 	}
@@ -449,6 +464,7 @@ func (broker *inventoryBroker) lastPublished(key string) (time.Time, bool) {
 type replicaStorage struct {
 	storage.Provider
 	cas     storage.BlobCAS
+	store   storage.KubernetesInventoryStore
 	broker  *inventoryBroker
 	replica string
 
@@ -457,7 +473,7 @@ type replicaStorage struct {
 }
 
 func newReplicaStorage(replica string, base storage.Provider, broker *inventoryBroker) *replicaStorage {
-	return &replicaStorage{Provider: base, cas: base.(storage.BlobCAS), broker: broker, replica: replica, deny: map[string]bool{}}
+	return &replicaStorage{Provider: base, cas: base.(storage.BlobCAS), store: base.(storage.KubernetesInventoryStore), broker: broker, replica: replica, deny: map[string]bool{}}
 }
 
 func (view *replicaStorage) refuse(key string) {
@@ -466,27 +482,48 @@ func (view *replicaStorage) refuse(key string) {
 	view.deny[key] = true
 }
 
-func (view *replicaStorage) CompareAndSwapBlob(key string, expected, replacement []byte) (bool, error) {
+func (view *replicaStorage) denied(key string) bool {
 	view.mu.Lock()
-	denied := view.deny[key]
-	view.mu.Unlock()
-	if denied {
+	defer view.mu.Unlock()
+	return view.deny[key]
+}
+
+// CompareAndSwapBlob records a claim that moves a cluster's lease to a new
+// owner: from then on this replica is the cluster's writer.
+func (view *replicaStorage) CompareAndSwapBlob(key string, expected, replacement []byte) (bool, error) {
+	if view.denied(key) {
 		return false, nil
 	}
 	won, err := view.cas.CompareAndSwapBlob(key, expected, replacement)
-	if err != nil || !won || !isInventoryPointer(key) {
+	if err != nil || !won || !strings.HasPrefix(key, "kubernetes/inventory-lease/") {
 		return won, err
 	}
-	var record inventoryLeaseRecord
-	if json.Unmarshal(replacement, &record) != nil || record.Revision == "" {
-		return won, err
+	var before, after inventoryLeaseRecord
+	if json.Unmarshal(replacement, &after) == nil && after.Owner != "" && (expected == nil || json.Unmarshal(expected, &before) == nil && before.Owner != after.Owner) {
+		view.broker.record(publishEvent{Replica: view.replica, Key: key, At: time.Now(), Claim: true})
 	}
-	view.broker.record(publishEvent{Replica: view.replica, Key: key, At: time.Now()})
 	return won, err
 }
 
-func isInventoryPointer(key string) bool {
-	return strings.HasPrefix(key, "kubernetes/inventory/") && !strings.Contains(key, "/data/")
+func (view *replicaStorage) KubernetesInventoryHead(ctx context.Context, scope storage.KubernetesInventoryScope) (storage.KubernetesInventoryHead, bool, error) {
+	return view.store.KubernetesInventoryHead(ctx, scope)
+}
+
+func (view *replicaStorage) ReadKubernetesInventory(ctx context.Context, scope storage.KubernetesInventoryScope, since int64) (storage.KubernetesInventoryRead, bool, error) {
+	return view.store.ReadKubernetesInventory(ctx, scope, since)
+}
+
+// PublishKubernetesInventory records this replica's publication point, keyed
+// by the cluster's lease key.
+func (view *replicaStorage) PublishKubernetesInventory(ctx context.Context, publish storage.KubernetesInventoryPublish) (int64, error) {
+	if view.denied(publish.LeaseKey) {
+		return 0, storage.ErrKubernetesInventoryLeaseLost
+	}
+	seq, err := view.store.PublishKubernetesInventory(ctx, publish)
+	if err == nil {
+		view.broker.record(publishEvent{Replica: view.replica, Key: publish.LeaseKey, At: time.Now()})
+	}
+	return seq, err
 }
 
 // bootedCluster is one configured cluster inside a fleet proof.
@@ -550,7 +587,7 @@ func (fleet *bootFleet) adopt(id string, fixture *fakeCluster, client *Client, d
 	service := NewService(client, Scope{OrgID: fleet.org, ClusterID: id, CredentialID: id + "-configured"}, discoveryTTL)
 	service.SetChangeStorage(fleet.view)
 	fleet.t.Cleanup(service.StopCapture)
-	cluster := &bootedCluster{id: id, fixture: fixture, service: service, key: inventoryKey(service.ActiveScope())}
+	cluster := &bootedCluster{id: id, fixture: fixture, service: service, key: inventoryLeaseKey(service.ActiveScope())}
 	fleet.clusters = append(fleet.clusters, cluster)
 	return cluster
 }
@@ -943,7 +980,7 @@ func TestCredentialRotationTouchesOnlyItsOwnCluster(t *testing.T) {
 	steadyLists := steady.listCount("pods")
 	alphaService := fleet.resolve(alphaCluster)
 	alphaScope := alphaService.ActiveScope()
-	alphaKey := inventoryKey(alphaScope)
+	alphaKey := inventoryLeaseKey(alphaScope)
 
 	// The credential provider stops answering: this cluster's epoch is retired
 	// and cannot serve a read.
@@ -970,9 +1007,12 @@ func TestCredentialRotationTouchesOnlyItsOwnCluster(t *testing.T) {
 	if rotatedScope.ClusterID != alphaScope.ClusterID || rotatedScope.OrgID != alphaScope.OrgID {
 		t.Fatalf("rotation moved the cluster or org scope: %+v", rotatedScope)
 	}
-	rotatedKey := inventoryKey(rotatedScope)
-	if rotatedKey == alphaKey || rotatedKey == steadyCluster.key {
-		t.Fatal("rotation reused another scope's storage key")
+	// The cluster's stored inventory is keyed by org and cluster, so the
+	// renewed credential publishes over the same rows; it never shares another
+	// cluster's.
+	rotatedKey := inventoryLeaseKey(rotatedScope)
+	if rotatedKey != alphaKey || rotatedKey == steadyCluster.key {
+		t.Fatal("rotation moved the cluster's storage key")
 	}
 	eventually(t, "the rotated cluster to publish under its new scope", func() bool {
 		generation, ok := publishedGeneration(base, rotatedScope)
@@ -981,11 +1021,6 @@ func TestCredentialRotationTouchesOnlyItsOwnCluster(t *testing.T) {
 		}
 		return len(podNames(generation)) == 1 && podNames(generation)[0] == "alpha-api"
 	})
-	// The retired scope's last generation is retained, not rewritten.
-	retiredGeneration, ok := publishedGeneration(base, alphaScope)
-	if !ok || retiredGeneration.Revision == "" {
-		t.Fatal("rotation erased the retired scope's last good generation")
-	}
 	// The untouched cluster kept its instance, its scope, its cache and its data.
 	if fleet.resolve(steadyCluster) != steadyService {
 		t.Fatal("another cluster's credential change replaced the steady service")

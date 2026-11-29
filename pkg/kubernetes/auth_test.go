@@ -1265,9 +1265,8 @@ func TestUnverifiedProjectedTokensExplicitDemand(t *testing.T) {
 				}
 			}
 			service.StopCapture()
-			blobs, err := provider.ListBlobs("kubernetes/changes/")
-			if err != nil || len(blobs) != 0 {
-				t.Fatal("unverified token acquired lease")
+			if written := captureWrites(t, provider); len(written) != 0 {
+				t.Fatalf("unverified token acquired lease: %v", written)
 			}
 		})
 	}

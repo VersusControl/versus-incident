@@ -195,6 +195,9 @@ func TestStoreAnswersAreNotStoreFailures(t *testing.T) {
 		{name: "checkpoint conflict", answer: fmt.Errorf("commit: %w", storage.ErrEvidenceConflict)},
 		{name: "cursor expired", answer: fmt.Errorf("page: %w", storage.ErrEvidenceCursorExpired)},
 		{name: "caller cancelled", answer: fmt.Errorf("storage: read blob: %w", context.Canceled)},
+		{name: "capture lease not held", answer: storage.ErrKubernetesBreakLogLeaseLost},
+		{name: "break logs moved", answer: storage.ErrKubernetesBreakLogBaseMoved},
+		{name: "break-log commit refused", answer: storage.ErrInvalidKubernetesBreakLogs},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var err error
@@ -240,6 +243,13 @@ func TestStoreBoundaryKeepsEveryCapabilityThePackageAsksFor(t *testing.T) {
 		"EvidenceStore":          func(p any) bool { _, ok := p.(storage.EvidenceStore); return ok },
 		"EvidenceAuthorityStore": func(p any) bool { _, ok := p.(storage.EvidenceAuthorityStore); return ok },
 		"EvidenceScopeLookup":    func(p any) bool { _, ok := p.(storage.EvidenceScopeLookup); return ok },
+		// The inventory store is reached behind the boundary through
+		// inventoryStoreOf, which classifies its errors the same way.
+		"KubernetesInventoryStore": func(p any) bool { provider, _ := p.(storage.Provider); return inventoryStoreOf(provider) != nil },
+		"StoreClock":               func(p any) bool { provider, _ := p.(storage.Provider); return storeClockOf(provider) != nil },
+		// The removed-cluster sweep reaches the pruner through
+		// clusterPrunerOf, which classifies its errors the same way.
+		"KubernetesClusterPruner": func(p any) bool { provider, _ := p.(storage.Provider); return clusterPrunerOf(provider) != nil },
 	}
 	// ContextBlobCAS is kept as a capability of compare-and-swap: the boundary
 	// routes it to the provider's own context form or the plain one.

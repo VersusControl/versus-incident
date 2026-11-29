@@ -694,7 +694,7 @@ func TestIssueAlertEnrichmentSharedOnceAndHistoryFailureDegradesOnlyOptionalCont
 	if provider.reads != 1 {
 		t.Fatal("per-break history rereads", provider.reads)
 	}
-	provider.reads, provider.failAt, provider.failure = 0, 3, errors.New("CANARY sensitive upstream detail")
+	provider.reads, provider.failAt, provider.failure = 0, 1, errors.New("CANARY sensitive upstream detail")
 	var logged bytes.Buffer
 	previous := log.Writer()
 	log.SetOutput(&logged)
@@ -1529,6 +1529,7 @@ type scopeReadFailingStore struct {
 	storage.Provider
 	storage.BlobCAS
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	uid  string
 	fail atomic.Bool
 }
@@ -1547,7 +1548,7 @@ func (store *scopeReadFailingStore) FindEvidenceScope(_ context.Context, orgID, 
 // once the store answers again, while a new break alerts.
 func TestIssueAlertsSkipACycleWhoseHistoryScopeCannotBeRead(t *testing.T) {
 	memory := storage.NewMemory()
-	provider := &scopeReadFailingStore{Provider: memory, BlobCAS: memory.(storage.BlobCAS), EvidenceStore: memory.(storage.EvidenceStore), uid: "uid-1"}
+	provider := &scopeReadFailingStore{Provider: memory, BlobCAS: memory.(storage.BlobCAS), EvidenceStore: memory.(storage.EvidenceStore), KubernetesInventoryStore: inventoryStoreOf(memory), uid: "uid-1"}
 	keepHistory := func(s *Service) {
 		s.changes.mu.Lock()
 		s.changes.evidenceEnabled = true

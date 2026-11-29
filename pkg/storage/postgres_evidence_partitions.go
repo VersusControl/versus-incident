@@ -13,7 +13,7 @@ import (
 // writes and deletions. The final short lock only swaps names after both prefixes
 // are caught up. Retired originals remain available for operator rollback.
 func (p *postgresProvider) partitionEvidenceBatch(ctx context.Context) (bool, error) {
-	tx, err := p.db.BeginTx(ctx, nil)
+	tx, err := p.evidenceSaveDB().BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
@@ -163,7 +163,7 @@ func (p *postgresProvider) compactEvidenceBatch(ctx context.Context) (bool, erro
 	if p.evidenceRetention <= 0 {
 		return false, nil
 	}
-	tx, err := p.db.BeginTx(ctx, nil)
+	tx, err := p.evidenceSaveDB().BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}

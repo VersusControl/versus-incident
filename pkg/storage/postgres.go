@@ -49,14 +49,22 @@ type postgresProvider struct {
 	evidenceDeleting        int
 	db                      *sql.DB
 	historyDB               *sql.DB
-	maintenanceCancel       context.CancelFunc
-	maintenanceDone         chan struct{}
+	// historySaveDB holds the connections history saves and their
+	// maintenance use, carved out of the configured total; nil when the
+	// total is too small to split, and they share db.
+	historySaveDB     *sql.DB
+	maintenanceCancel context.CancelFunc
+	maintenanceDone   chan struct{}
 	// evidenceSingleStep reads the journal in one statement instead of a walk
 	// over months; tests compare the two.
 	evidenceSingleStep bool
 	// evidenceMonthsListed, when set, runs after a journal read has listed
 	// the months and before it reads any; tests change the months there.
 	evidenceMonthsListed func()
+	// kubernetesPruneBeforeHeads, when set, runs after a cluster prune has
+	// judged the blobs and before it deletes the row heads; tests change the
+	// heads there.
+	kubernetesPruneBeforeHeads func()
 	// maintenanceLogMu guards the times maintenance last logged progress.
 	maintenanceLogMu sync.Mutex
 	headsLoggedAt    time.Time
@@ -84,14 +92,33 @@ type postgresProvider struct {
 	// evidenceSaveChunk and evidenceSaveTimeout bound each save transaction.
 	evidenceSaveChunk   int
 	evidenceSaveTimeout time.Duration
+	// incidentCountTimeout, when set, replaces IncidentCountTimeout as the
+	// database limit for one incident count; tests shorten it.
+	incidentCountTimeout time.Duration
+	// incidentListTimeout, when set, replaces IncidentListTimeout; tests
+	// shorten it.
+	incidentListTimeout time.Duration
 	// evidenceChunkFault lets in-package tests act inside one save
 	// transaction, before it writes, for example to fail or delay it.
 	evidenceChunkFault func(ctx context.Context, tx *sql.Tx, part, size int) error
-	// fullIssueReads counts saves that read every open issue in full after
-	// the narrow read; guarded by writeMu.
-	fullIssueReads int
+	// catchUpBatches is, per scope key, the catch-up batch the scope's next
+	// save applies, and catchUpStart, when set, the one a scope starts with;
+	// guarded by writeMu.
+	// inventoryReads joins overlapping page reads of one scope's inventory.
+	inventoryReads inventoryReadMerge
+	catchUpBatches map[string]catchUpState
+	catchUpStart   int
+	// evidenceSaveClock, when set, replaces time.Now for how long a save
+	// took; tests choose the time each save takes.
+	evidenceSaveClock func() time.Time
+	// issueRead is what the last evidence save read, and how often saves
+	// read issue payloads again after applying a capture; guarded by writeMu.
+	issueRead evidenceIssueRead
 	// sessionLocks counts the connections pinned by held session locks.
 	sessionLocks sessionLockPool
+	// incidentWrites holds one slot per incident write holding a shared
+	// connection; nil leaves them unbounded.
+	incidentWrites chan struct{}
 }
 
 var (
@@ -426,8 +453,30 @@ func NewPostgres(opts PostgresOptions) (Provider, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	// History saves get connections of their own, taken from the configured
+	// total so the database sees no more connections than before. Incident
+	// writes wait on the incident table without a time limit by design, so a
+	// stalled incident table holds their connections for as long as it
+	// lasts; saves must keep committing then.
+	shared := maxOpen
+	if saves := historySaveConnections(maxOpen); saves > 0 {
+		shared = maxOpen - saves
+		p.historySaveDB, err = sql.Open("pgx", opts.DSN)
+		if err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		p.historySaveDB.SetMaxOpenConns(saves)
+		p.historySaveDB.SetMaxIdleConns(saves)
+		db.SetMaxOpenConns(maxOpen - saves)
+		db.SetMaxIdleConns(min(defaultPostgresMaxIdleConns, maxOpen-saves))
+	}
+	// For the same reason incident writes hold at most part of the shared
+	// pool, so the rest stays free for the work that shares it.
+	p.incidentWrites = make(chan struct{}, IncidentWriteConnections(shared))
 	p.historyDB, err = sql.Open("pgx", opts.DSN)
 	if err != nil {
+		p.closeHistorySaveDB()
 		_ = db.Close()
 		return nil, err
 	}
@@ -440,6 +489,55 @@ func NewPostgres(opts PostgresOptions) (Provider, error) {
 	}
 	p.startEvidenceMaintenance()
 	return p, nil
+}
+
+// historySaveConnections is how many of the total configured connections
+// history saves and their maintenance get: a fifth, and at least two, so one
+// save and one maintenance step never wait on each other. A cluster saves one
+// capture at a time and a save holds its connection for well under a second
+// a minute, so the default four serve many clusters; the shared pool keeps
+// the other four fifths. A total under four is not split.
+func historySaveConnections(total int) int {
+	if total < 4 {
+		return 0
+	}
+	return max(2, total/5)
+}
+
+// IncidentWriteConnections is how many connections of a shared pool of
+// shared connections incident writes may hold at once: half, and at least
+// one. An incident write waits on the incident table without a time limit,
+// so on a stalled table, unbounded, they would take every shared connection
+// and the reads other work makes under a deadline (scheduled jobs' settings,
+// leases, counts) would time out waiting for one.
+func IncidentWriteConnections(shared int) int {
+	return max(1, shared/2)
+}
+
+// holdIncidentWrite waits for a free incident write slot and returns its
+// release. The wait has no time limit, as the write itself has none: a
+// caller is answered only once its row is written or the write failed.
+func (p *postgresProvider) holdIncidentWrite() func() {
+	if p.incidentWrites == nil {
+		return func() {}
+	}
+	p.incidentWrites <- struct{}{}
+	return func() { <-p.incidentWrites }
+}
+
+// evidenceSaveDB is the pool history saves and their maintenance use.
+func (p *postgresProvider) evidenceSaveDB() *sql.DB {
+	if p.historySaveDB != nil {
+		return p.historySaveDB
+	}
+	return p.db
+}
+
+func (p *postgresProvider) closeHistorySaveDB() error {
+	if p.historySaveDB == nil {
+		return nil
+	}
+	return p.historySaveDB.Close()
 }
 
 // defaultEvidenceRetention is how long Kubernetes history is kept when no
@@ -662,6 +760,37 @@ var blobTables = map[string]string{
 	"teams":   "vs_teams",
 }
 
+// historyBlobPrefixes name the blobs the Kubernetes inventory and history
+// save path writes: the inventory lease (also the saves' guard), the capture
+// lease and the break-log settle admission, the first-publication marker,
+// the namespace candidates a cycle probes, the capture state, the scope
+// pointer each committed save confirms, and the note of a capture the store
+// refused. History pages read the last two. The inventory and the break logs
+// are in their own tables, written on the same pool
+// (postgres_kubernetes_inventory.go, postgres_kubernetes_break_logs.go).
+var historyBlobPrefixes = []string{"kubernetes/inventory-lease/", "kubernetes/capture-lease/", "kubernetes/break-settle-admission", "kubernetes/first-publication/", "kubernetes/namespace-candidates/", "kubernetes/capture-state/", "kubernetes/history-scope/", "kubernetes/history-save/"}
+
+// blobDB returns the pool for a blob name or listing prefix: the history save
+// pool for historyBlobPrefixes, after an optional "org/<org>/" namespace, and
+// the shared pool for every other blob. A save is queued only after a
+// publication succeeds and renews its lease while it runs, so those blobs
+// share the saves' pool; on the shared pool, incident writes waiting on a
+// stalled incident table could hold every connection and stop history.
+func (p *postgresProvider) blobDB(name string) *sql.DB {
+	rest := name
+	if org, ok := strings.CutPrefix(rest, "org/"); ok {
+		if _, after, found := strings.Cut(org, "/"); found {
+			rest = after
+		}
+	}
+	for _, prefix := range historyBlobPrefixes {
+		if strings.HasPrefix(rest, prefix) {
+			return p.evidenceSaveDB()
+		}
+	}
+	return p.db
+}
+
 // blobTable returns the table backing name. The result is always one of
 // the constant table names above (or "vs_blobs"), so callers may safely
 // interpolate it into a query.
@@ -683,7 +812,7 @@ func (p *postgresProvider) ReadBlobContext(parent context.Context, name string) 
 	defer cancel()
 	var data []byte
 	q := fmt.Sprintf(`SELECT data FROM %s WHERE name = $1`, blobTable(name))
-	err := p.db.QueryRowContext(ctx, q, name).Scan(&data)
+	err := p.blobDB(name).QueryRowContext(ctx, q, name).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil // missing blob → nil,nil per Provider contract
 	}
@@ -708,7 +837,7 @@ func (p *postgresProvider) WriteBlobContext(parent context.Context, name string,
 		ON CONFLICT (name) DO UPDATE
 		SET data = EXCLUDED.data, updated_at = NOW()
 	`, blobTable(name))
-	if _, err := p.db.ExecContext(ctx, q, name, data); err != nil {
+	if _, err := p.blobDB(name).ExecContext(ctx, q, name, data); err != nil {
 		return fmt.Errorf("storage: write blob %q: %w", name, err)
 	}
 	return nil
@@ -731,7 +860,7 @@ func (p *postgresProvider) CreateBlobIfAbsent(name string, data []byte) (bool, e
 		VALUES ($1, $2, NOW())
 		ON CONFLICT (name) DO NOTHING
 	`, blobTable(name))
-	res, err := p.db.Exec(ins, name, data)
+	res, err := p.blobDB(name).Exec(ins, name, data)
 	if err != nil {
 		return false, fmt.Errorf("storage: create blob %q: %w", name, err)
 	}
@@ -747,7 +876,7 @@ func (p *postgresProvider) CreateBlobIfAbsent(name string, data []byte) (bool, e
 	// surviving value for every caller.
 	sel := fmt.Sprintf(`SELECT 1 FROM %s WHERE name = $1`, blobTable(name))
 	var present int
-	if err := p.db.QueryRow(sel, name).Scan(&present); err != nil {
+	if err := p.blobDB(name).QueryRow(sel, name).Scan(&present); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, fmt.Errorf("storage: create blob %q: row absent after write", name)
 		}
@@ -775,7 +904,7 @@ func (p *postgresProvider) CompareAndSwapBlobContext(parent context.Context, nam
 			VALUES ($1, $2, NOW())
 			ON CONFLICT (name) DO NOTHING
 		`, table)
-		result, err := p.db.ExecContext(ctx, query, name, replacement)
+		result, err := p.blobDB(name).ExecContext(ctx, query, name, replacement)
 		if err != nil {
 			return false, fmt.Errorf("storage: compare-and-swap blob %q: %w", name, err)
 		}
@@ -784,7 +913,7 @@ func (p *postgresProvider) CompareAndSwapBlobContext(parent context.Context, nam
 	}
 	if replacement == nil {
 		query := fmt.Sprintf(`DELETE FROM %s WHERE name = $1 AND data = $2`, table)
-		result, err := p.db.ExecContext(ctx, query, name, expected)
+		result, err := p.blobDB(name).ExecContext(ctx, query, name, expected)
 		if err != nil {
 			return false, fmt.Errorf("storage: compare-and-swap blob %q: %w", name, err)
 		}
@@ -798,7 +927,7 @@ func (p *postgresProvider) CompareAndSwapBlobContext(parent context.Context, nam
 		UPDATE %s SET data = $3, updated_at = NOW()
 		WHERE name = $1 AND data = $2
 	`, table)
-	result, err := p.db.ExecContext(ctx, query, name, expected, replacement)
+	result, err := p.blobDB(name).ExecContext(ctx, query, name, expected, replacement)
 	if err != nil {
 		return false, fmt.Errorf("storage: compare-and-swap blob %q: %w", name, err)
 	}
@@ -819,7 +948,7 @@ func (p *postgresProvider) ListBlobs(prefix string) ([]Blob, error) {
 	var out []Blob
 	for _, table := range allBlobTables() {
 		q := fmt.Sprintf(`SELECT name, data FROM %s WHERE name LIKE $1 ESCAPE '\'`, table)
-		rows, err := p.db.Query(q, like)
+		rows, err := p.blobDB(prefix).Query(q, like)
 		if err != nil {
 			return nil, fmt.Errorf("storage: list blobs %s: %w", table, err)
 		}
@@ -859,7 +988,7 @@ func (p *postgresProvider) ListBlobsPageBounded(ctx context.Context, prefix, cur
 		parts = append(parts, fmt.Sprintf(`SELECT name, data FROM %s WHERE name LIKE $1 ESCAPE '\' AND name > $2`, table))
 	}
 	query := `SELECT name, data FROM (` + strings.Join(parts, ` UNION ALL `) + `) AS blobs ORDER BY name LIMIT $3`
-	rows, err := p.db.QueryContext(ctx, query, like, cursor, limit)
+	rows, err := p.blobDB(prefix).QueryContext(ctx, query, like, cursor, limit)
 	if err != nil {
 		return BlobPage{}, fmt.Errorf("storage: page blobs: %w", err)
 	}
@@ -994,6 +1123,8 @@ func (p *postgresProvider) SaveIncident(rec *IncidentRecord) error {
 	if err != nil {
 		return fmt.Errorf("storage: marshal incident content: %w", err)
 	}
+	release := p.holdIncidentWrite()
+	defer release()
 	// Full-column upsert: this is the one incident write path (create, resolve,
 	// and ack all funnel through it), so every column is (re)written from the
 	// record ON CONFLICT and the row never drifts. Origin is persisted as the
@@ -1096,6 +1227,8 @@ func (p *postgresProvider) SaveDetectionIncident(rec *IncidentRecord) error {
 	if err != nil {
 		return fmt.Errorf("storage: marshal detection incident content: %w", err)
 	}
+	release := p.holdIncidentWrite()
+	defer release()
 	_, err = p.db.Exec(`
 		INSERT INTO vs_incidents (
 			id, created_at, acked_at, org_id, team_id, title, source, service,
@@ -1164,6 +1297,8 @@ func (p *postgresProvider) SaveDetectionIncident(rec *IncidentRecord) error {
 
 func (p *postgresProvider) UpdateIncidentAck(id string, ackedAt time.Time) error {
 	t := ackedAt.UTC()
+	release := p.holdIncidentWrite()
+	defer release()
 	res, err := p.db.Exec(
 		`UPDATE vs_incidents SET acked_at = $2 WHERE id = $1`, id, t,
 	)
@@ -1378,8 +1513,10 @@ func (p *postgresProvider) CountIncidentsForScope(scope tenancy.OrgScope) (Incid
 		FROM vs_incidents
 		WHERE org_id = ANY($1) AND resolved = false`
 	var c IncidentCounts
-	if err := p.db.QueryRow(q, scope.OrgIDs()).Scan(&c.AIDetect, &c.Webhook, &c.Total); err != nil {
-		return IncidentCounts{}, fmt.Errorf("storage: count incidents: %w", err)
+	if err := p.withCountDeadline(context.Background(), "count incidents", func(ctx context.Context, tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, q, scope.OrgIDs()).Scan(&c.AIDetect, &c.Webhook, &c.Total)
+	}); err != nil {
+		return IncidentCounts{}, err
 	}
 	return c, nil
 }
@@ -1399,26 +1536,7 @@ func (p *postgresProvider) CountIncidentsByStatus() (IncidentStatusCounts, error
 
 // CountIncidentsByStatusForScope counts each status across the read scope.
 func (p *postgresProvider) CountIncidentsByStatusForScope(scope tenancy.OrgScope) (IncidentStatusCounts, error) {
-	const q = `
-		SELECT
-			COUNT(*) FILTER (WHERE resolved = false AND acked_at IS NULL)     AS open_total,
-			COUNT(*) FILTER (WHERE resolved = false AND acked_at IS NOT NULL) AS acked_total,
-			COUNT(*) FILTER (WHERE resolved = true)                           AS resolved_total,
-			COUNT(*)                                                          AS all_total,
-			COUNT(*) FILTER (WHERE origin = 'ai_detect' AND resolved = false AND acked_at IS NULL)     AS open_ai,
-			COUNT(*) FILTER (WHERE origin = 'ai_detect' AND resolved = false AND acked_at IS NOT NULL) AS acked_ai,
-			COUNT(*) FILTER (WHERE origin = 'ai_detect' AND resolved = true)                           AS resolved_ai,
-			COUNT(*) FILTER (WHERE origin = 'ai_detect')                                               AS all_ai
-		FROM vs_incidents
-		WHERE org_id = ANY($1)`
-	var total, ai StatusCounts
-	if err := p.db.QueryRow(q, scope.OrgIDs()).Scan(
-		&total.Open, &total.Acked, &total.Resolved, &total.Total,
-		&ai.Open, &ai.Acked, &ai.Resolved, &ai.Total,
-	); err != nil {
-		return IncidentStatusCounts{}, fmt.Errorf("storage: count incidents by status: %w", err)
-	}
-	return AssembleStatusCounts(total, ai), nil
+	return p.CountIncidentsByStatusSinceForScopeContext(context.Background(), scope, time.Time{})
 }
 
 // CountIncidentsByStatusSince implements storage.IncidentWindowCounter: the
@@ -1430,29 +1548,7 @@ func (p *postgresProvider) CountIncidentsByStatusSince(since time.Time) (Inciden
 
 // CountIncidentsByStatusSinceForScope applies the same scope to a recent window.
 func (p *postgresProvider) CountIncidentsByStatusSinceForScope(scope tenancy.OrgScope, since time.Time) (IncidentStatusCounts, error) {
-	if since.IsZero() {
-		return p.CountIncidentsByStatusForScope(scope)
-	}
-	const q = `
-		SELECT
-			COUNT(*) FILTER (WHERE resolved = false AND acked_at IS NULL)     AS open_total,
-			COUNT(*) FILTER (WHERE resolved = false AND acked_at IS NOT NULL) AS acked_total,
-			COUNT(*) FILTER (WHERE resolved = true)                           AS resolved_total,
-			COUNT(*)                                                          AS all_total,
-			COUNT(*) FILTER (WHERE origin = 'ai_detect' AND resolved = false AND acked_at IS NULL)     AS open_ai,
-			COUNT(*) FILTER (WHERE origin = 'ai_detect' AND resolved = false AND acked_at IS NOT NULL) AS acked_ai,
-			COUNT(*) FILTER (WHERE origin = 'ai_detect' AND resolved = true)                           AS resolved_ai,
-			COUNT(*) FILTER (WHERE origin = 'ai_detect')                                               AS all_ai
-		FROM vs_incidents
-		WHERE org_id = ANY($1) AND created_at >= $2`
-	var total, ai StatusCounts
-	if err := p.db.QueryRow(q, scope.OrgIDs(), since.UTC()).Scan(
-		&total.Open, &total.Acked, &total.Resolved, &total.Total,
-		&ai.Open, &ai.Acked, &ai.Resolved, &ai.Total,
-	); err != nil {
-		return IncidentStatusCounts{}, fmt.Errorf("storage: count incidents by status since: %w", err)
-	}
-	return AssembleStatusCounts(total, ai), nil
+	return p.CountIncidentsByStatusSinceForScopeContext(context.Background(), scope, since)
 }
 
 func (p *postgresProvider) CountIncidentsByServiceSince(orgID, service string, since time.Time) (int, map[string]int, error) {
@@ -1474,24 +1570,28 @@ func (p *postgresProvider) CountIncidentsByServiceSinceForScope(scope tenancy.Or
 			WHERE org_id = ANY($1) AND service = $2 AND created_at >= $3
 		) scoped
 		GROUP BY severity`
-	rows, err := p.db.Query(q, scope.OrgIDs(), service, since.UTC())
-	if err != nil {
-		return 0, nil, fmt.Errorf("storage: count incidents by service since: %w", err)
-	}
-	defer rows.Close()
-	count := 0
-	severities := make(map[string]int)
-	for rows.Next() {
-		var severity string
-		var n int
-		if err := rows.Scan(&severity, &n); err != nil {
-			return 0, nil, fmt.Errorf("storage: scan service severity count: %w", err)
+	var count int
+	var severities map[string]int
+	err := p.withCountDeadline(context.Background(), "count incidents by service since", func(ctx context.Context, tx *sql.Tx) error {
+		count, severities = 0, make(map[string]int)
+		rows, err := tx.QueryContext(ctx, q, scope.OrgIDs(), service, since.UTC())
+		if err != nil {
+			return err
 		}
-		severities[severity] += n
-		count += n
-	}
-	if err := rows.Err(); err != nil {
-		return 0, nil, fmt.Errorf("storage: count incidents by service since rows: %w", err)
+		defer rows.Close()
+		for rows.Next() {
+			var severity string
+			var n int
+			if err := rows.Scan(&severity, &n); err != nil {
+				return fmt.Errorf("scan service severity count: %w", err)
+			}
+			severities[severity] += n
+			count += n
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return 0, nil, err
 	}
 	return count, severities, nil
 }
@@ -1516,26 +1616,29 @@ func (p *postgresProvider) CountIncidentsByServicesInRangeForScope(scope tenancy
 	if !end.IsZero() {
 		upperBound = end.UTC()
 	}
-	rows, err := p.db.Query(`
+	err := p.withCountDeadline(context.Background(), "count incidents by services in range", func(ctx context.Context, tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
 		SELECT service, COUNT(*)
 		FROM vs_incidents
 		WHERE org_id = ANY($1) AND service = ANY($2) AND created_at >= $3
 		  AND ($4::timestamptz IS NULL OR created_at < $4)
 		GROUP BY service`, scope.Normalized().OrgIDs(), services, start.UTC(), upperBound)
-	if err != nil {
-		return nil, fmt.Errorf("storage: count incidents by services in range: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var service string
-		var count int
-		if err := rows.Scan(&service, &count); err != nil {
-			return nil, fmt.Errorf("storage: scan ranged service incident count: %w", err)
+		if err != nil {
+			return err
 		}
-		out[service] = count
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("storage: count incidents by services in range rows: %w", err)
+		defer rows.Close()
+		for rows.Next() {
+			var service string
+			var count int
+			if err := rows.Scan(&service, &count); err != nil {
+				return fmt.Errorf("scan ranged service incident count: %w", err)
+			}
+			out[service] = count
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -1578,33 +1681,47 @@ func (p *postgresProvider) ListIncidentsPage(origin string, offset, limit int) (
 
 // ListIncidentsPageForScope returns one globally ordered page from the scope.
 func (p *postgresProvider) ListIncidentsPageForScope(scope tenancy.OrgScope, origin string, offset, limit int) ([]*IncidentRecord, error) {
+	return p.ListIncidentsPageForScopeContext(context.Background(), scope, origin, offset, limit)
+}
+
+// ListIncidentsPageContext implements ContextIncidentPager.
+func (p *postgresProvider) ListIncidentsPageContext(ctx context.Context, origin string, offset, limit int) ([]*IncidentRecord, error) {
+	return p.ListIncidentsPageForScopeContext(ctx, tenancy.DefaultOrgScope(), origin, offset, limit)
+}
+
+// ListIncidentsPageForScopeContext reads one scoped page, newest first, and
+// never runs in the database past the list limit.
+func (p *postgresProvider) ListIncidentsPageForScopeContext(ctx context.Context, scope tenancy.OrgScope, origin string, offset, limit int) ([]*IncidentRecord, error) {
 	if limit <= 0 {
 		limit = DefaultIncidentPageSize
 	}
 	if offset < 0 {
 		offset = 0
 	}
-	var (
-		rows *sql.Rows
-		err  error
-	)
+	q := `SELECT ` + incidentColumns + ` FROM vs_incidents WHERE org_id = ANY($1) ORDER BY created_at DESC LIMIT $2 OFFSET $3`
+	args := []any{scope.OrgIDs(), limit, offset}
 	if origin == OriginAIDetect || origin == OriginWebhook {
-		rows, err = p.db.Query(`
-			SELECT `+incidentColumns+` FROM vs_incidents
+		q = `
+			SELECT ` + incidentColumns + ` FROM vs_incidents
 			WHERE org_id = ANY($1) AND origin = $2
 			ORDER BY created_at DESC
-			LIMIT $3 OFFSET $4`, scope.OrgIDs(), origin, limit, offset)
-	} else {
-		rows, err = p.db.Query(
-			`SELECT `+incidentColumns+` FROM vs_incidents WHERE org_id = ANY($1) ORDER BY created_at DESC LIMIT $2 OFFSET $3`,
-			scope.OrgIDs(), limit, offset,
-		)
+			LIMIT $3 OFFSET $4`
+		args = []any{scope.OrgIDs(), origin, limit, offset}
 	}
+	var out []*IncidentRecord
+	err := p.withListDeadline(ctx, "list incidents page", func(ctx context.Context, tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, q, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		out, err = scanIncidentRows(rows)
+		return err
+	})
 	if err != nil {
-		return nil, fmt.Errorf("storage: list incidents page: %w", err)
+		return nil, err
 	}
-	defer rows.Close()
-	return scanIncidentRows(rows)
+	return out, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -1910,8 +2027,10 @@ func (p *postgresProvider) CountIncidentsMatchingForScope(scope tenancy.OrgScope
 		  AND (%[1]s)
 		  AND resolved = false`, scopedSearchIncidentsWhereSQL)
 	var c IncidentCounts
-	if err := p.db.QueryRow(q, scope.OrgIDs(), pattern).Scan(&c.AIDetect, &c.Webhook, &c.Total); err != nil {
-		return IncidentCounts{}, fmt.Errorf("storage: count matching incidents: %w", err)
+	if err := p.withCountDeadline(context.Background(), "count matching incidents", func(ctx context.Context, tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, q, scope.OrgIDs(), pattern).Scan(&c.AIDetect, &c.Webhook, &c.Total)
+	}); err != nil {
+		return IncidentCounts{}, err
 	}
 	return c, nil
 }
@@ -1946,11 +2065,13 @@ func (p *postgresProvider) CountIncidentsMatchingByStatusForScope(scope tenancy.
 		FROM vs_incidents
 		WHERE org_id = ANY($1) AND (%[1]s)`, scopedSearchIncidentsWhereSQL)
 	var total, ai StatusCounts
-	if err := p.db.QueryRow(q, scope.OrgIDs(), pattern).Scan(
-		&total.Open, &total.Acked, &total.Resolved, &total.Total,
-		&ai.Open, &ai.Acked, &ai.Resolved, &ai.Total,
-	); err != nil {
-		return IncidentStatusCounts{}, fmt.Errorf("storage: count matching incidents by status: %w", err)
+	if err := p.withCountDeadline(context.Background(), "count matching incidents by status", func(ctx context.Context, tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, q, scope.OrgIDs(), pattern).Scan(
+			&total.Open, &total.Acked, &total.Resolved, &total.Total,
+			&ai.Open, &ai.Acked, &ai.Resolved, &ai.Total,
+		)
+	}); err != nil {
+		return IncidentStatusCounts{}, err
 	}
 	return AssembleStatusCounts(total, ai), nil
 }
@@ -1967,8 +2088,19 @@ func (p *postgresProvider) SearchIncidentsPage(query, origin string, offset, lim
 
 // SearchIncidentsPageForScope returns one bounded scoped search page.
 func (p *postgresProvider) SearchIncidentsPageForScope(scope tenancy.OrgScope, query, origin string, offset, limit int) ([]*IncidentRecord, error) {
+	return p.SearchIncidentsPageForScopeContext(context.Background(), scope, query, origin, offset, limit)
+}
+
+// SearchIncidentsPageContext implements ContextIncidentSearchPager.
+func (p *postgresProvider) SearchIncidentsPageContext(ctx context.Context, query, origin string, offset, limit int) ([]*IncidentRecord, error) {
+	return p.SearchIncidentsPageForScopeContext(ctx, tenancy.DefaultOrgScope(), query, origin, offset, limit)
+}
+
+// SearchIncidentsPageForScopeContext reads one scoped search page, newest
+// first, and never runs in the database past the list limit.
+func (p *postgresProvider) SearchIncidentsPageForScopeContext(ctx context.Context, scope tenancy.OrgScope, query, origin string, offset, limit int) ([]*IncidentRecord, error) {
 	if query == "" {
-		return p.ListIncidentsPageForScope(scope, origin, offset, limit)
+		return p.ListIncidentsPageForScopeContext(ctx, scope, origin, offset, limit)
 	}
 	if limit <= 0 {
 		limit = DefaultIncidentPageSize
@@ -1977,32 +2109,36 @@ func (p *postgresProvider) SearchIncidentsPageForScope(scope tenancy.OrgScope, q
 		offset = 0
 	}
 	pattern := "%" + escapeLikePattern(query) + "%"
+	q := fmt.Sprintf(`
+		SELECT %[2]s FROM vs_incidents
+		WHERE org_id = ANY($1) AND (%[1]s)
+		ORDER BY created_at DESC
+		LIMIT $3 OFFSET $4`, scopedSearchIncidentsWhereSQL, incidentColumns)
+	args := []any{scope.OrgIDs(), pattern, limit, offset}
 	if origin == OriginAIDetect || origin == OriginWebhook {
-		q := fmt.Sprintf(`
+		q = fmt.Sprintf(`
 			SELECT %[2]s FROM vs_incidents
 			WHERE org_id = ANY($1)
 			  AND (%[1]s)
 			  AND origin = $3
 			ORDER BY created_at DESC
 			LIMIT $4 OFFSET $5`, scopedSearchIncidentsWhereSQL, incidentColumns)
-		rows, err := p.db.Query(q, scope.OrgIDs(), pattern, origin, limit, offset)
+		args = []any{scope.OrgIDs(), pattern, origin, limit, offset}
+	}
+	var out []*IncidentRecord
+	err := p.withListDeadline(ctx, "search incidents page", func(ctx context.Context, tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, q, args...)
 		if err != nil {
-			return nil, fmt.Errorf("storage: search incidents page: %w", err)
+			return err
 		}
 		defer rows.Close()
-		return scanIncidentRows(rows)
-	}
-	q := fmt.Sprintf(`
-		SELECT %[2]s FROM vs_incidents
-		WHERE org_id = ANY($1) AND (%[1]s)
-		ORDER BY created_at DESC
-		LIMIT $3 OFFSET $4`, scopedSearchIncidentsWhereSQL, incidentColumns)
-	rows, err := p.db.Query(q, scope.OrgIDs(), pattern, limit, offset)
+		out, err = scanIncidentRows(rows)
+		return err
+	})
 	if err != nil {
-		return nil, fmt.Errorf("storage: search incidents page: %w", err)
+		return nil, err
 	}
-	defer rows.Close()
-	return scanIncidentRows(rows)
+	return out, nil
 }
 
 // SearchAnalyses matches the query (case-insensitive) against the whole
@@ -2047,7 +2183,7 @@ func (p *postgresProvider) Close() error {
 	if p.historyDB != nil {
 		readErr = p.historyDB.Close()
 	}
-	return errors.Join(readErr, p.db.Close())
+	return errors.Join(readErr, p.closeHistorySaveDB(), p.db.Close())
 }
 
 // ---------------------------------------------------------------------------
@@ -2079,7 +2215,9 @@ func (p *postgresProvider) PurgeOlderThan(domain string, cutoff time.Time) (int,
 	cut := cutoff.UTC()
 	switch domain {
 	case DomainIncidents:
+		release := p.holdIncidentWrite()
 		res, err := p.db.Exec(`DELETE FROM vs_incidents WHERE created_at < $1`, cut)
+		release()
 		if err != nil {
 			return 0, fmt.Errorf("storage: purge incidents: %w", err)
 		}
@@ -2117,7 +2255,9 @@ func (p *postgresProvider) DeleteByID(domain, id string) error {
 	)
 	switch domain {
 	case DomainIncidents:
+		release := p.holdIncidentWrite()
 		res, err = p.db.Exec(`DELETE FROM vs_incidents WHERE id = $1`, id)
+		release()
 	case DomainAnalyses:
 		res, err = p.db.Exec(`DELETE FROM vs_analyses WHERE id = $1`, id)
 	case DomainBlobs:

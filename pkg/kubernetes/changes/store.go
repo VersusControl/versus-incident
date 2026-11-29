@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/kubernetes/breaklogs"
@@ -23,6 +24,10 @@ var (
 	ErrInvalidQuery = errors.New("kubernetes changes: invalid query")
 	ErrStoreLimit   = errors.New("kubernetes changes: stored snapshot exceeds limit")
 	ErrLeaseLost    = errors.New("kubernetes changes: capture lease lost")
+	// ErrBreakLogStoreUnavailable is a break-log commit to a storage
+	// provider that keeps no break-log rows: every built-in backend keeps
+	// them, so it names a provider wrapper that does not pass them through.
+	ErrBreakLogStoreUnavailable = errors.New("kubernetes changes: storage provider keeps no break-log rows")
 )
 
 const (
@@ -58,12 +63,13 @@ type Page struct {
 	Coverage map[string]Gap `json:"coverage,omitempty"`
 }
 
+// snapshot is the part of the capture-state document this package owns. The
+// document also holds keys it does not own, such as the lease an older
+// replica reads; every write keeps those byte for byte (snapshotKeys).
 type snapshot struct {
-	BreakLogs      breaklogs.State              `json:"break_logs,omitempty"`
 	Changes        []Change                     `json:"changes"`
 	Gaps           []Gap                        `json:"gaps,omitempty"`
 	Coverage       map[string]Gap               `json:"coverage,omitempty"`
-	Lease          *Lease                       `json:"lease,omitempty"`
 	WarningEvents  map[string]warningCheckpoint `json:"warning_events,omitempty"`
 	WarningWindows map[string]warningCheckpoint `json:"warning_windows,omitempty"`
 	Crashes        []CrashEvent                 `json:"crashes,omitempty"`
@@ -77,11 +83,8 @@ type warningCheckpoint struct {
 	At    time.Time `json:"at"`
 }
 
-type Lease struct {
-	Owner   string    `json:"owner"`
-	Expires time.Time `json:"expires"`
-	Epoch   time.Time `json:"epoch,omitempty,omitzero"`
-}
+// snapshotKeys are the document keys snapshot owns.
+var snapshotKeys = []string{"changes", "gaps", "coverage", "warning_events", "warning_windows", "crashes", "crash_sequence", "crash_started_at", "crash_gaps"}
 
 type Store struct {
 	mu        sync.Mutex
@@ -89,6 +92,35 @@ type Store struct {
 	key       string
 	retention time.Duration
 	archives  []*Store
+	// logs keeps the break logs of scope, fenced by the lease at leaseKey.
+	// mu orders this process's commits; cache, the state last read or
+	// committed, is guarded by cacheMu alone, so a read never waits for a
+	// commit in progress.
+	logs      storage.KubernetesBreakLogStore
+	scope     storage.KubernetesBreakLogScope
+	principal string
+	leaseKey  string
+	cacheMu   sync.Mutex
+	cache     *breakLogCache
+	// leaseMu orders this process's lease writes; mirrors remembers when
+	// the current owner's mirror expires; skew is how far the store's clock
+	// is ahead of this process's, the clock the lease record is kept in.
+	leaseMu sync.Mutex
+	mirrors map[string]time.Time
+	// mirrorVersion is the document version the owner last wrote or read
+	// its own mirror at; "" when unknown.
+	mirrorVersion string
+	skew          storage.StoreClockSkew
+	// localClock is this process's clock as the lease reads it; nil is
+	// time.Now. Tests step it to stand for a clock that jumps.
+	localClock func() time.Time
+	// unreadable is set once an unreadable stored row was reported.
+	unreadable atomic.Bool
+	// olderOwnerUntil is when the live lease an older replica holds in the
+	// capture-state document expires, on this process's clock, as this
+	// process's last claim found it, in Unix nanoseconds; zero when that
+	// claim found none.
+	olderOwnerUntil atomic.Int64
 }
 
 func NewView(provider storage.Provider, scope index.Scope, archiveOrgs []string) (*Store, error) {
@@ -113,11 +145,16 @@ func NewStore(provider storage.Provider, scope index.Scope) *Store {
 		return nil
 	}
 	digest := sha256.Sum256([]byte(scope.OrgID + "\x00" + scope.ClusterID + "\x00" + scope.CredentialID))
-	return &Store{provider: provider, key: "kubernetes/changes/" + hex.EncodeToString(digest[:]) + ".json", retention: defaultRetention}
+	return &Store{provider: provider, key: "kubernetes/changes/" + hex.EncodeToString(digest[:]) + ".json", retention: defaultRetention,
+		logs: storage.KubernetesBreakLogStoreOf(provider), scope: storage.KubernetesBreakLogScope{OrgID: scope.OrgID, ClusterID: scope.ClusterID},
+		principal: breakLogPrincipal(scope.CredentialID), leaseKey: captureLeaseKey(scope.OrgID, scope.ClusterID)}
 }
 
-// NewCaptureState isolates leases and bounded sensitive capture controls from
-// the old timeline blob. Durable evidence is owned by the provider capability.
+// NewCaptureState keeps the capture controls apart from the old timeline
+// blob. Durable evidence is owned by the provider capability. The lease and
+// the break-log rows are keyed by org and cluster only; the break logs are
+// shown only to the principal of scope's credential, which stays the same
+// across renewals.
 func NewCaptureState(provider storage.Provider, scope index.Scope) *Store {
 	store := NewStore(provider, scope)
 	if store == nil {
@@ -125,6 +162,19 @@ func NewCaptureState(provider storage.Provider, scope index.Scope) *Store {
 	}
 	store.key = strings.Replace(store.key, "kubernetes/changes/", "kubernetes/capture-state/", 1)
 	return store
+}
+
+// markCluster names the capture-state document's org and cluster in it. The
+// document's name also covers the credential, so a prune of a cluster that
+// is no longer configured finds the document only by this field.
+func (store *Store) markCluster(document map[string]json.RawMessage) {
+	if !strings.HasPrefix(store.key, storage.KubernetesCaptureStatePrefix) {
+		return
+	}
+	marker, err := json.Marshal(storage.KubernetesClusterDigest(store.scope.OrgID, store.scope.ClusterID))
+	if err == nil {
+		document[storage.KubernetesCaptureStateClusterField] = marker
+	}
 }
 
 // Append adds projected changes and evicts only the oldest records as required by bounds.
@@ -182,20 +232,21 @@ func (store *Store) CommitCaptureContext(ctx context.Context, changes []Change, 
 			return ErrInvalidQuery
 		}
 	}
+	if store == nil {
+		return ErrStoreLimit
+	}
 	return store.commitSnapshotContext(ctx, func(current *snapshot) error {
-		if owner == "" && current.Lease != nil {
-			if current.Lease.Expires.After(time.Now().UTC()) {
-				return ErrLeaseLost
-			}
-			current.Lease = nil
-		}
-		if owner != "" && (current.Lease == nil || current.Lease.Owner != owner || !current.Lease.Expires.After(time.Now().UTC())) {
-			return ErrLeaseLost
-		}
-		if err := mergeCrashes(current, crashes, crashGaps, podRead, now, store.retention); err != nil {
+		// Checked again on every attempt: a claim always rewrites the
+		// document (its mirror), so a takeover between this check and the
+		// swap fails the swap and is seen here on the retry.
+		lease, _, err := store.readLease(ctx)
+		if err != nil {
 			return err
 		}
-		if err := breaklogs.Merge(&current.BreakLogs, nil, nil, "", now); err != nil {
+		if err := leaseAdmits(lease, owner, store.storeTime(time.Now().UTC())); err != nil {
+			return err
+		}
+		if err := mergeCrashes(current, crashes, crashGaps, podRead, now, store.retention); err != nil {
 			return err
 		}
 		cutoff := now.Add(-store.retention)
@@ -405,7 +456,6 @@ func accumulateWarning(current *snapshot, change Change, now time.Time) (Change,
 }
 
 func historySize(current snapshot) int {
-	current.BreakLogs = breaklogs.State{}
 	return encodedSize(current)
 }
 
@@ -422,7 +472,7 @@ func (store *Store) commitSnapshotContext(ctx context.Context, update func(*snap
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	for attempt := 0; attempt < 64; attempt++ {
-		expected, err := storage.ReadBlobContext(ctx, store.provider, store.key)
+		expected, document, err := store.readDocument(ctx)
 		if err != nil {
 			return err
 		}
@@ -437,11 +487,29 @@ func (store *Store) commitSnapshotContext(ctx context.Context, update func(*snap
 		if err := update(&current); err != nil {
 			return err
 		}
-		replacement, err := json.Marshal(current)
+		owned, err := json.Marshal(current)
+		if err != nil {
+			return ErrStoreLimit
+		}
+		if bytes.Equal(before, owned) {
+			return nil
+		}
+		fields := map[string]json.RawMessage{}
+		if err := json.Unmarshal(owned, &fields); err != nil {
+			return ErrStoreLimit
+		}
+		for _, key := range snapshotKeys {
+			delete(document, key)
+		}
+		for key, value := range fields {
+			document[key] = value
+		}
+		store.markCluster(document)
+		replacement, err := json.Marshal(document)
 		if err != nil || len(replacement) > maxStoreBytes {
 			return ErrStoreLimit
 		}
-		if bytes.Equal(before, replacement) || bytes.Equal(expected, replacement) {
+		if bytes.Equal(expected, replacement) {
 			return nil
 		}
 		if cas, ok := store.provider.(storage.BlobCAS); ok {
@@ -457,63 +525,6 @@ func (store *Store) commitSnapshotContext(ctx context.Context, update func(*snap
 		return storage.WriteBlobContext(ctx, store.provider, store.key, replacement)
 	}
 	return ErrStoreLimit
-}
-
-func (store *Store) ClaimLease(owner string, now time.Time, ttl time.Duration) error {
-	return store.ClaimLeaseContext(context.Background(), owner, now, ttl)
-}
-
-// ClaimLeaseContext is ClaimLease with its store reads and writes stopping when ctx ends.
-func (store *Store) ClaimLeaseContext(ctx context.Context, owner string, now time.Time, ttl time.Duration) error {
-	if owner == "" || len(owner) > 128 || ttl <= 0 || ttl > 5*time.Minute {
-		return ErrInvalidQuery
-	}
-	if store == nil {
-		return ErrStoreLimit
-	}
-	if _, ok := store.provider.(storage.BlobCAS); !ok {
-		return ErrLeaseLost
-	}
-	return store.commitSnapshotContext(ctx, func(current *snapshot) error {
-		if current.Lease != nil && current.Lease.Owner != owner && current.Lease.Expires.After(now) {
-			return ErrLeaseLost
-		}
-		epoch := time.Now().UTC()
-		if current.Lease != nil && current.Lease.Owner == owner && current.Lease.Expires.After(now) {
-			epoch = current.Lease.Epoch
-		}
-		current.Lease = &Lease{Owner: owner, Expires: now.Add(ttl), Epoch: epoch}
-		return nil
-	})
-}
-
-func (store *Store) RenewLease(owner string, now time.Time, ttl time.Duration) error {
-	return store.RenewLeaseContext(context.Background(), owner, now, ttl)
-}
-
-// RenewLeaseContext is RenewLease with its store reads and writes stopping when ctx ends.
-func (store *Store) RenewLeaseContext(ctx context.Context, owner string, now time.Time, ttl time.Duration) error {
-	return store.commitSnapshotContext(ctx, func(current *snapshot) error {
-		if current.Lease == nil || current.Lease.Owner != owner || !current.Lease.Expires.After(now) {
-			return ErrLeaseLost
-		}
-		current.Lease.Expires = now.Add(ttl)
-		return nil
-	})
-}
-
-func (store *Store) ReleaseLease(owner string) error {
-	return store.ReleaseLeaseContext(context.Background(), owner)
-}
-
-// ReleaseLeaseContext is ReleaseLease with its store reads and writes stopping when ctx ends.
-func (store *Store) ReleaseLeaseContext(ctx context.Context, owner string) error {
-	return store.commitSnapshotContext(ctx, func(current *snapshot) error {
-		if current.Lease != nil && current.Lease.Owner == owner {
-			current.Lease = nil
-		}
-		return nil
-	})
 }
 
 type changeCursor struct {
@@ -706,9 +717,6 @@ func decodeSnapshot(encoded []byte) (snapshot, error) {
 		if !safeFilter(kind) || interval.From.IsZero() || interval.To.Before(interval.From) {
 			return snapshot{}, ErrStoreLimit
 		}
-	}
-	if current.Lease != nil && (current.Lease.Owner == "" || len(current.Lease.Owner) > 128 || current.Lease.Expires.IsZero()) {
-		return snapshot{}, ErrStoreLimit
 	}
 	return current, nil
 }

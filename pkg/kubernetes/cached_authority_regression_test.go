@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -24,23 +23,20 @@ type authorityObservedStore struct {
 	storage.Provider
 	storage.BlobCAS
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	t    *testing.T
 	mode *atomic.Int32
 }
 
-func (p *authorityObservedStore) CompareAndSwapBlob(key string, old, next []byte) (bool, error) {
-	won, err := p.BlobCAS.CompareAndSwapBlob(key, old, next)
-	if won && err == nil {
-		var a, b inventoryLeaseRecord
-		if json.Unmarshal(old, &a) == nil && json.Unmarshal(next, &b) == nil && b.Revision != "" && b.Revision != a.Revision {
-			raw, readErr := p.ReadBlob(key + "/data/" + b.DataOwner + "/" + strconv.Itoa(b.Slot))
-			var generation inventoryGeneration
-			if readErr == nil && json.Unmarshal(raw, &generation) == nil {
-				p.t.Logf("durable head mode=%d revision=%s pod=%+v deployment=%+v", p.mode.Load(), b.Revision, generation.View.Kinds["Pod"], generation.View.Kinds["Deployment"])
-			}
+func (p *authorityObservedStore) PublishKubernetesInventory(ctx context.Context, publish storage.KubernetesInventoryPublish) (int64, error) {
+	seq, err := p.KubernetesInventoryStore.PublishKubernetesInventory(ctx, publish)
+	if err == nil {
+		var header inventoryGeneration
+		if json.Unmarshal(publish.Header, &header) == nil {
+			p.t.Logf("durable head mode=%d revision=%s pod=%+v deployment=%+v", p.mode.Load(), publish.Revision, header.View.Kinds["Pod"], header.View.Kinds["Deployment"])
 		}
 	}
-	return won, err
+	return seq, err
 }
 
 func (p *authorityObservedStore) CommitEvidence(ctx context.Context, scope storage.EvidenceScope, batch storage.EvidenceBatch) error {
@@ -123,7 +119,7 @@ func TestAutonomousCachedCatalogClassifiesCurrentMaterialAuthority(t *testing.T)
 						t.Fatal(err)
 					}
 				}
-				provider = &authorityObservedStore{Provider: provider, BlobCAS: provider.(storage.BlobCAS), EvidenceStore: provider.(storage.EvidenceStore), t: t, mode: &mode}
+				provider = &authorityObservedStore{Provider: provider, BlobCAS: provider.(storage.BlobCAS), EvidenceStore: provider.(storage.EvidenceStore), KubernetesInventoryStore: provider.(storage.KubernetesInventoryStore), t: t, mode: &mode}
 				service.SetChangeStorage(provider)
 				registry := NewServiceRegistry(service)
 				defer registry.Close()
@@ -169,7 +165,7 @@ func TestAutonomousCachedCatalogClassifiesCurrentMaterialAuthority(t *testing.T)
 				var checkpoint storage.EvidenceCheckpoint
 				eventually(t, "baseline data-head journal committed", func() bool {
 					checkpoint, err = store.EvidenceCheckpoint(t.Context(), evidenceScope)
-					return err == nil && before.EvidenceBatch != nil && checkpoint.ID == before.EvidenceBatch.ID
+					return err == nil && before.CaptureID != "" && checkpoint.ID == before.CaptureID
 				})
 				catalogs := catalogReads.Load()
 				t.Logf("baseline checkpoint=%s at=%s revision=%s revoke_at=%s", checkpoint.ID, checkpoint.At.Format(time.RFC3339Nano), record.Revision, time.Now().UTC().Format(time.RFC3339Nano))

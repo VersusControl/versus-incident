@@ -1091,8 +1091,9 @@ func TestPostgresDetectionIncidentConcurrentOperatorRace(t *testing.T) {
 func TestPostgresConnectionPoolBounds(t *testing.T) {
 	provider := newTestPostgres(t)
 	db := provider.(storage.SQLAccessor).DB()
-	if got := db.Stats().MaxOpenConnections; got != 20 {
-		t.Fatalf("max open connections=%d, want 20", got)
+	// Of the default 20, history saves hold four of their own.
+	if got := db.Stats().MaxOpenConnections; got != 16 {
+		t.Fatalf("max open connections=%d, want 16", got)
 	}
 	connections := make([]interface{ Close() error }, 0, 10)
 	for index := 0; index < 10; index++ {

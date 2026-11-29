@@ -81,6 +81,10 @@ func worstCaseProvider(t *testing.T, dsn string, options PostgresOptions) *postg
 	}
 	t.Cleanup(func() { _ = provider.Close() })
 	p := provider.(*postgresProvider)
+	// Saves apply the full catch-up batch from the first one, as a scope
+	// whose saves have stayed fast does; tests of the adaptive batch set
+	// their own start.
+	p.catchUpStart = MaxCatchUpResolutionsPerSave
 	p.maintenanceCancel()
 	<-p.maintenanceDone
 	settlePartitionCopy(t, p)
@@ -116,7 +120,8 @@ func worstCounts(t *testing.T, p *postgresProvider, scope EvidenceScope) worstRo
 	t.Helper()
 	key, _ := evidenceScopeKey(scope)
 	var counts worstRowCounts
-	if err := p.db.QueryRow(`SELECT (SELECT COUNT(*) FROM kubernetes_evidence_events WHERE scope_key=$1),
+	// Read through the history save pool, the one the saves under test use.
+	if err := p.evidenceSaveDB().QueryRow(`SELECT (SELECT COUNT(*) FROM kubernetes_evidence_events WHERE scope_key=$1),
 	 (SELECT COUNT(*) FROM kubernetes_evidence_events WHERE scope_key=$1 AND superseded_seq IS NULL),
 	 (SELECT COUNT(*) FROM kubernetes_evidence_event_heads WHERE scope_key=$1),
 	 (SELECT COUNT(DISTINCT event_id) FROM kubernetes_evidence_events WHERE scope_key=$1)`, key).Scan(&counts.rows, &counts.current, &counts.heads, &counts.distinct); err != nil {
@@ -131,7 +136,8 @@ func worstJournalConsistent(t *testing.T, p *postgresProvider, scope EvidenceSco
 	t.Helper()
 	key, _ := evidenceScopeKey(scope)
 	var manyCurrent, repeated, strayHeads, headless int
-	if err := p.db.QueryRow(`SELECT
+	// Read through the history save pool, the one the saves under test use.
+	if err := p.evidenceSaveDB().QueryRow(`SELECT
 	 (SELECT COUNT(*) FROM (SELECT event_id FROM kubernetes_evidence_events WHERE scope_key=$1 AND superseded_seq IS NULL GROUP BY event_id HAVING COUNT(*)>1) x),
 	 (SELECT COUNT(*) FROM (SELECT event_id,event_version FROM kubernetes_evidence_events WHERE scope_key=$1 GROUP BY event_id,event_version HAVING COUNT(*)>1) y),
 	 (SELECT COUNT(*) FROM kubernetes_evidence_event_heads h WHERE h.scope_key=$1 AND NOT EXISTS(SELECT 1 FROM kubernetes_evidence_events e WHERE e.scope_key=h.scope_key AND e.sequence=h.sequence AND e.event_at=h.event_at AND e.superseded_seq IS NULL)),
