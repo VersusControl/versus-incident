@@ -213,6 +213,7 @@ agent:
     base_url: ""
     api_key: ${AGENT_AI_API_KEY}
     model: "gpt-5.4-mini"
+    reasoning_effort: ""
     temperature: 0.2
     max_tokens: 4096
     max_calls_per_hour: 60

@@ -49,3 +49,30 @@ func TestIsFixedSamplingModel(t *testing.T) {
 		}
 	}
 }
+
+// TestOmitsOpenAITemperature pins when the OpenAI builder leaves temperature
+// out: always for the fixed-sampling families, and for gpt-6 models unless
+// reasoning_effort is "none" (the only effort at which they accept one).
+func TestOmitsOpenAITemperature(t *testing.T) {
+	cases := []struct {
+		model, effort string
+		want          bool
+	}{
+		{"gpt-6-luna", "", true},
+		{"gpt-6-luna", "medium", true},
+		{"gpt-6-luna", "none", false},
+		{"GPT-6-LUNA", " None ", false},
+		{"gpt-6.1-terra", "none", false},
+		{"gpt-6.1-sol", "low", true},
+		{"gpt-60", "", false}, // no separator boundary
+		{"gpt-5.4-mini", "none", true},
+		{"o3-mini", "", true},
+		{"gpt-4o-mini", "", false},
+		{"gpt-4o-mini", "none", false},
+	}
+	for _, c := range cases {
+		if got := omitsOpenAITemperature(c.model, c.effort); got != c.want {
+			t.Errorf("omitsOpenAITemperature(%q, %q) = %v, want %v", c.model, c.effort, got, c.want)
+		}
+	}
+}

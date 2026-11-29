@@ -200,6 +200,8 @@ func NewChatModel(ctx context.Context, cfg config.AgentAIConfig, opts Options) (
 		timeout:     timeout,
 		maxTokens:   maxCompletionTokens,
 		temperature: resolveTemperature(cfg.Temperature, 0.2),
+		// OpenAI only; empty sends no reasoning_effort.
+		reasoningEffort: strings.TrimSpace(cfg.ReasoningEffort),
 		// Force JSON-mode so ParseFinding can decode the reply with the
 		// same tolerance it had under the raw HTTP client.
 		jsonMode:    true,
@@ -245,8 +247,10 @@ func NewToolCallingChatModel(ctx context.Context, cfg config.AgentAIConfig, opts
 		timeout:     timeout,
 		maxTokens:   maxCompletionTokens,
 		temperature: resolveTemperature(cfg.Temperature, 0.2),
-		jsonMode:    false,
-		egressGuard: opts.EgressGuard,
+		// OpenAI only; empty sends no reasoning_effort.
+		reasoningEffort: strings.TrimSpace(cfg.ReasoningEffort),
+		jsonMode:        false,
+		egressGuard:     opts.EgressGuard,
 	})
 }
 

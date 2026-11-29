@@ -39,6 +39,9 @@ type chatModelRequest struct {
 	timeout     time.Duration
 	maxTokens   int
 	temperature *float32
+	// reasoningEffort is OpenAI's reasoning_effort; empty sends none. Other
+	// providers ignore it.
+	reasoningEffort string
 	// jsonMode forces structured JSON output. detect (NewChatModel) sets it;
 	// the tool-calling analyze path (NewToolCallingChatModel) does not, because
 	// JSON-mode and tool_calls are mutually exclusive on most providers.
@@ -149,6 +152,13 @@ func chatCredentialPolicy(provider string) credentialPolicy {
 // same beta-limitation; nothing else needs to change.
 var openAIFixedSamplingPrefixes = []string{"o1", "o3", "o4", "gpt-5"}
 
+// openAINoneEffortSamplingPrefixes lists the OpenAI families that take an
+// explicit temperature only with reasoning_effort "none". At their default
+// effort (medium) the API answers a temperature other than 1 with HTTP 400
+// ("Unsupported value: 'temperature' does not support 0.7 with this model.
+// Only the default (1) value is supported.").
+var openAINoneEffortSamplingPrefixes = []string{"gpt-6"}
+
 // isFixedSamplingModel reports whether the given OpenAI model id belongs to a
 // beta-limited / reasoning family that fixes the sampling parameters and
 // rejects an explicit temperature (see openAIFixedSamplingPrefixes). When it
@@ -162,8 +172,25 @@ var openAIFixedSamplingPrefixes = []string{"o1", "o3", "o4", "gpt-5"}
 // other providers do not share this limitation — so it lives beside the OpenAI
 // builder, the single chokepoint where req.model is known.
 func isFixedSamplingModel(model string) bool {
+	return hasModelFamilyPrefix(model, openAIFixedSamplingPrefixes)
+}
+
+// omitsOpenAITemperature reports whether the OpenAI builder must leave
+// temperature out: always for the fixed-sampling families, and for the gpt-6
+// families unless reasoning_effort is "none".
+func omitsOpenAITemperature(model, reasoningEffort string) bool {
+	if isFixedSamplingModel(model) {
+		return true
+	}
+	return hasModelFamilyPrefix(model, openAINoneEffortSamplingPrefixes) &&
+		!strings.EqualFold(strings.TrimSpace(reasoningEffort), "none")
+}
+
+// hasModelFamilyPrefix matches a model id against family prefixes,
+// case-insensitively, at a '-' or '.' boundary or the end of the id.
+func hasModelFamilyPrefix(model string, prefixes []string) bool {
 	m := strings.ToLower(strings.TrimSpace(model))
-	for _, p := range openAIFixedSamplingPrefixes {
+	for _, p := range prefixes {
 		if m == p {
 			return true
 		}
@@ -189,7 +216,7 @@ func isFixedSamplingModel(model string) bool {
 func buildOpenAIChatModel(ctx context.Context, req chatModelRequest) (model.ToolCallingChatModel, error) {
 	maxCompletionTokens := req.maxTokens
 	temperature := req.temperature
-	if isFixedSamplingModel(req.model) {
+	if omitsOpenAITemperature(req.model, req.reasoningEffort) {
 		// Beta-limited / reasoning model: send no explicit temperature so the
 		// provider uses its fixed default (the negative sentinel already does
 		// this for everyone else; this makes the omission automatic so an
@@ -204,6 +231,9 @@ func buildOpenAIChatModel(ctx context.Context, req chatModelRequest) (model.Tool
 		Model:               req.model,
 		MaxCompletionTokens: &maxCompletionTokens,
 		Temperature:         temperature,
+	}
+	if req.reasoningEffort != "" {
+		conf.ReasoningEffort = einoopenai.ReasoningEffortLevel(req.reasoningEffort)
 	}
 	if req.jsonMode {
 		conf.ResponseFormat = &einoopenai.ChatCompletionResponseFormat{

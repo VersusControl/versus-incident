@@ -198,7 +198,8 @@ data:
         provider: "openai"
         base_url: ""
         api_key: ${AGENT_AI_API_KEY}
-        model: "gpt-4o-mini"
+        model: "gpt-6-luna"
+        reasoning_effort: "none"
         temperature: 0.2
         max_tokens: 512
         max_calls_per_hour: 60
@@ -301,7 +302,7 @@ spec:
         app.kubernetes.io/name: versus-incident
         app.kubernetes.io/instance: versus-incident
       annotations:
-        checksum/config: 79df5379ce275eca6bade3a7b3fee262baa96909736a78129842df9f05bde4dc
+        checksum/config: 88772466290ab03cf54e5bdc4ed47ff767c575be5049de05c7f97f2d38a4cf5d
         checksum/secret: 1bbae06c42104dcc2bf3571635413ba7a461f6639b9b95bae74639c9aa777863
     spec:
       serviceAccountName: versus-incident
