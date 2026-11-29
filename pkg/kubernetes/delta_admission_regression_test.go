@@ -164,22 +164,14 @@ func TestTimelineReservationEquivalentReadsReuseAndRequesterFloodLeavesCapacity(
 	}
 }
 
-func TestInventoryRetiredOwnersDoNotAccumulateDataSlots(t *testing.T) {
+func TestInventorySuccessiveOwnersKeepOneStoredGeneration(t *testing.T) {
 	provider := storage.NewMemory()
 	service := NewService(nil, Scope{OrgID: "default", ClusterID: "cluster"}, 0)
 	generation := inventoryGeneration{View: kubeindex.Snapshot{Kinds: map[string]kubeindex.KindStatus{"Pod": {State: "ready", ObservedAt: time.Now()}}, Records: []kubeindex.Record{{UID: "pod", Kind: "Pod", Name: "pod", Namespace: "shop"}}}}
+	rows := 0
 	for i := 0; i < 6; i++ {
 		if i > 0 {
-			raw, _ := provider.ReadBlob(inventoryKey(service.ActiveScope()))
-			var record inventoryLeaseRecord
-			if err := json.Unmarshal(raw, &record); err != nil {
-				t.Fatal(err)
-			}
-			record.Expires = time.Now().Add(-time.Second)
-			raw, _ = json.Marshal(record)
-			if err := provider.WriteBlob(inventoryKey(service.ActiveScope()), raw); err != nil {
-				t.Fatal(err)
-			}
+			expireInventoryLease(t, provider, service.ActiveScope())
 		}
 		lease, owned, err := service.claimInventory(t.Context(), provider, "owner-"+strconv.Itoa(i))
 		if err != nil || !owned {
@@ -188,13 +180,16 @@ func TestInventoryRetiredOwnersDoNotAccumulateDataSlots(t *testing.T) {
 		if err := lease.publish(t.Context(), service, &generation); err != nil {
 			t.Fatal(err)
 		}
-		rows, err := provider.ListBlobs(inventoryKey(service.ActiveScope()) + "/data/")
-		if err != nil || len(rows) > 2 {
-			t.Fatalf("owner %d orphaned full inventories: blobs=%d err=%v", i, len(rows), err)
+		stored := storedInventory(t, provider, service.ActiveScope())
+		if i == 0 {
+			rows = len(stored.Rows)
+		}
+		if stored.Head.Seq != int64(i+1) || len(stored.Rows) != rows {
+			t.Fatalf("owner %d left seq %d with %d rows, want seq %d with %d", i, stored.Head.Seq, len(stored.Rows), i+1, rows)
 		}
 		got, _, err := readInventoryGeneration(provider, service.ActiveScope(), "")
 		if err != nil || len(got.View.Records) != 1 {
-			t.Fatalf("GC lost last-good: %+v %v", got, err)
+			t.Fatalf("takeover lost last-good: %+v %v", got, err)
 		}
 	}
 }
@@ -242,14 +237,11 @@ func TestInventoryPermanentPayloadFaultRecollectsOnlyAfterFencedClaim(t *testing
 			if err := lease.publish(t.Context(), service, &generation); err != nil {
 				t.Fatal(err)
 			}
-			key, _ := inventoryDataKey(service.ActiveScope(), lease.record)
 			if missing {
-				raw, _ := provider.ReadBlob(key)
-				if _, err := provider.(storage.BlobCAS).CompareAndSwapBlob(key, raw, nil); err != nil {
-					t.Fatal(err)
-				}
-			} else if err := provider.WriteBlob(key, []byte("{")); err != nil {
-				t.Fatal(err)
+				// A row the stored header does not account for.
+				corruptStoredInventory(t, provider, service.ActiveScope(), "retired", storage.KubernetesInventoryRow{Part: inventoryPartNamespaceRecord, Scope: "unknown", Key: "x", Data: []byte(`{}`)})
+			} else {
+				corruptStoredInventory(t, provider, service.ActiveScope(), "retired", storage.KubernetesInventoryRow{Part: inventoryPartRecord, Key: "old", Data: []byte("{")})
 			}
 			service.startInventory(t.Context())
 			defer service.StopCapture()
@@ -257,12 +249,7 @@ func TestInventoryPermanentPayloadFaultRecollectsOnlyAfterFencedClaim(t *testing
 			if reads.Load() != 0 {
 				t.Fatal("corrupt payload bypassed an active owner's fence")
 			}
-			record := lease.record
-			record.Expires = time.Now().Add(-time.Second)
-			raw, _ := json.Marshal(record)
-			if err := provider.WriteBlob(inventoryKey(service.ActiveScope()), raw); err != nil {
-				t.Fatal(err)
-			}
+			expireInventoryLease(t, provider, service.ActiveScope())
 			for wait := polling(t, "permanent payload fault prevented fenced re-collection"); ; wait.next() {
 				view, status, err := service.CachedIndexSnapshot(context.Background(), "Pod")
 				if err == nil && status.State == "ready" && len(view.Records) == 1 && view.Records[0].UID == "recovered" {

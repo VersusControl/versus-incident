@@ -17,12 +17,8 @@ import (
 func TestLegacyCaptureBlobsAndEncodedSizeBoundary(t *testing.T) {
 	for _, raw := range []string{``, `{}`, `{"changes":[],"gaps":[]}`, `{"changes":[],"break_logs":{"snapshots":[],"gaps":[],"jobs":{}}}`} {
 		t.Run(fmt.Sprintf("schema-%d", len(raw)), func(t *testing.T) {
-			current, err := decodeSnapshot([]byte(raw))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := breaklogs.Merge(&current.BreakLogs, nil, nil, "", time.Now().UTC()); err != nil {
-				t.Fatal("legacy missing manifest fields rejected", err)
+			if _, err := decodeSnapshot([]byte(raw)); err != nil {
+				t.Fatal("legacy capture document rejected", err)
 			}
 		})
 	}
@@ -205,5 +201,34 @@ func TestDeploymentSlotRaceAndExactExpiry(t *testing.T) {
 	var slots []breakSettleSlot
 	if err != nil || json.Unmarshal(raw, &slots) != nil || len(slots) != 1 || slots[0].Token != "at-expiry" {
 		t.Fatal("expired slots retained", string(raw), err)
+	}
+}
+
+// blobsOnlyProvider passes the blob and lease calls through and hides the
+// break-log row store, as a provider wrapper that forgets it would.
+type blobsOnlyProvider struct {
+	storage.Provider
+}
+
+// A break-log commit through a provider that keeps no break-log rows names
+// that cause, not a stored size limit, and stores nothing. The built-in
+// providers and the observed wrapper over each keep the rows.
+func TestBreakLogCommitWithoutARowStoreNamesTheMissingStore(t *testing.T) {
+	now := time.Now().UTC()
+	scope := index.Scope{OrgID: "default", ClusterID: "cluster", CredentialID: "credential"}
+	memory := storage.NewMemory()
+	for name, provider := range map[string]storage.Provider{"memory": memory, "observed memory": storage.Observe(memory, func(err error) error { return err })} {
+		if storage.KubernetesBreakLogStoreOf(provider) == nil {
+			t.Fatalf("%s provider keeps no break-log rows", name)
+		}
+	}
+	store := NewStore(blobsOnlyProvider{memory}, scope)
+	pod := breaklogs.ManifestPod{Namespace: "shop", RootUID: "root", Name: "api-0", UID: "uid-0", CreatedAt: now.Add(-time.Hour), Containers: []breaklogs.ManifestContainer{{Name: "app", StartedAt: now.Add(-time.Hour)}}}
+	err := store.ObserveBreakPods([]breaklogs.ManifestPod{pod}, "", now)
+	if !errors.Is(err, ErrBreakLogStoreUnavailable) || errors.Is(err, ErrStoreLimit) {
+		t.Fatalf("break-log commit without a row store: %v, want %v", err, ErrBreakLogStoreUnavailable)
+	}
+	if head, ok, err := storage.KubernetesBreakLogStoreOf(memory).KubernetesBreakLogHead(t.Context(), storage.KubernetesBreakLogScope{OrgID: "default", ClusterID: "cluster"}); err != nil || ok || head != 0 {
+		t.Fatalf("the refused commit stored break logs: head %d committed %t %v", head, ok, err)
 	}
 }

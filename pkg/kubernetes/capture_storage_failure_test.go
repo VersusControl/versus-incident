@@ -23,7 +23,7 @@ import (
 
 func TestStorageStageTimeoutIsAStorageFailure(t *testing.T) {
 	timeout := fmt.Errorf("journal statement: %w", context.DeadlineExceeded)
-	for _, stage := range []string{"payload", "cas", "journal"} {
+	for _, stage := range []string{"payload", "journal"} {
 		err := storageStageFailure(stage, timeout)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("%s lost its cause", stage)
@@ -102,6 +102,7 @@ type failingSaveStore struct {
 	storage.Provider
 	storage.BlobCAS
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	failure   error
 	readsDown atomic.Bool
 	failures  atomic.Int64
@@ -112,7 +113,7 @@ type failingSaveStore struct {
 
 func newFailingSaveStore(failure error, armed ...string) *failingSaveStore {
 	base := storage.NewMemory()
-	store := &failingSaveStore{Provider: base, BlobCAS: base.(storage.BlobCAS), EvidenceStore: base.(storage.EvidenceStore), failure: failure, armed: map[string]bool{}, first: map[string]string{}}
+	store := &failingSaveStore{Provider: base, BlobCAS: base.(storage.BlobCAS), EvidenceStore: base.(storage.EvidenceStore), KubernetesInventoryStore: inventoryStoreOf(base), failure: failure, armed: map[string]bool{}, first: map[string]string{}}
 	for _, cluster := range armed {
 		store.armed[cluster] = true
 	}
@@ -468,6 +469,7 @@ type conflictingSaveStore struct {
 	storage.Provider
 	storage.BlobCAS
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	conflicts atomic.Int64
 	saved     atomic.Bool
 }
@@ -488,7 +490,7 @@ func TestLeaseLossNeverReportsAnUnresolvedCredential(t *testing.T) {
 	t.Parallel()
 	endpoint := saveDelayCluster(t)
 	base := storage.NewMemory()
-	observed := &conflictingSaveStore{Provider: base, BlobCAS: base.(storage.BlobCAS), EvidenceStore: base.(storage.EvidenceStore)}
+	observed := &conflictingSaveStore{Provider: base, BlobCAS: base.(storage.BlobCAS), EvidenceStore: base.(storage.EvidenceStore), KubernetesInventoryStore: inventoryStoreOf(base)}
 	service, registry := saveDelayReplicaRegistry(t, endpoint, observed, "lease-loss", fixturePace)
 	eventually(t, "repeated lease conflicts on history saves", func() bool {
 		return observed.conflicts.Load() > 2
@@ -512,6 +514,7 @@ type rejectingSaveStore struct {
 	storage.Provider
 	storage.BlobCAS
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	mu        sync.Mutex
 	first     string
 	rejecting bool
@@ -545,7 +548,7 @@ func TestRejectedHistorySaveDoesNotStopCollection(t *testing.T) {
 	t.Parallel()
 	endpoint, fixture := saveDelayFixture(t)
 	base := storage.NewMemory()
-	observed := &rejectingSaveStore{Provider: base, BlobCAS: base.(storage.BlobCAS), EvidenceStore: base.(storage.EvidenceStore), rejecting: true, attempts: map[string]int{}}
+	observed := &rejectingSaveStore{Provider: base, BlobCAS: base.(storage.BlobCAS), EvidenceStore: base.(storage.EvidenceStore), KubernetesInventoryStore: inventoryStoreOf(base), rejecting: true, attempts: map[string]int{}}
 	service := saveDelayReplica(t, endpoint, observed, "save-rejected", fixturePace)
 	eventually(t, "a rejected history save reported to readers", func() bool {
 		save := historySaveOf(t, service)
@@ -637,6 +640,7 @@ func TestRejectedHistorySaveDoesNotStopCollection(t *testing.T) {
 // casTimeoutStore times out every lease swap.
 type casTimeoutStore struct {
 	storage.Provider
+	storage.KubernetesInventoryStore
 }
 
 func (casTimeoutStore) CompareAndSwapBlob(string, []byte, []byte) (bool, error) {
@@ -661,7 +665,8 @@ func TestLeaseClaimAndRenewalKeepCredentialFailures(t *testing.T) {
 
 func TestLeaseClaimStoreTimeoutIsAStorageFailure(t *testing.T) {
 	service := newTestService(t, "http://127.0.0.1:1", Scope{OrgID: "default", ClusterID: "lease-timeout", CredentialID: "unchanged"})
-	_, _, err := service.claimInventory(t.Context(), casTimeoutStore{Provider: storage.NewMemory()}, "owner")
+	base := storage.NewMemory()
+	_, _, err := service.claimInventory(t.Context(), casTimeoutStore{Provider: base, KubernetesInventoryStore: inventoryStoreOf(base)}, "owner")
 	if err == nil || countsAgainstCredential(err) || errorClass(err) != "storage_unavailable" {
 		t.Fatalf("a lease swap timeout reached the credential gate: %v (%s)", err, errorClass(err))
 	}
@@ -673,6 +678,7 @@ type checkpointOutageStore struct {
 	storage.Provider
 	storage.BlobCAS
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	down atomic.Bool
 }
 
@@ -687,7 +693,7 @@ func TestUnpreparedHistorySaveIsReportedAlikeByEveryReplica(t *testing.T) {
 	t.Parallel()
 	endpoint := saveDelayCluster(t)
 	base := storage.NewMemory()
-	observed := &checkpointOutageStore{Provider: base, BlobCAS: base.(storage.BlobCAS), EvidenceStore: base.(storage.EvidenceStore)}
+	observed := &checkpointOutageStore{Provider: base, BlobCAS: base.(storage.BlobCAS), EvidenceStore: base.(storage.EvidenceStore), KubernetesInventoryStore: inventoryStoreOf(base)}
 	// Production pacing keeps captures apart, so the outage below starts
 	// between them.
 	replicas := []*Service{saveDelayReplica(t, endpoint, observed, "save-unprepared", productionPace), saveDelayReplica(t, endpoint, observed, "save-unprepared", productionPace)}
@@ -874,6 +880,7 @@ type timingOutJournal struct {
 	storage.Provider
 	storage.BlobCAS
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	mu       sync.Mutex
 	attempts map[string]int
 }
@@ -900,7 +907,7 @@ func (store *timingOutJournal) attemptsOf(id string) (int, int) {
 func TestHistorySaveQueueStaysBoundedOverManyFailingCycles(t *testing.T) {
 	isolateProblems(t, 0, nil)
 	base := storage.NewMemory()
-	store := &timingOutJournal{Provider: base, BlobCAS: base.(storage.BlobCAS), EvidenceStore: base.(storage.EvidenceStore), attempts: map[string]int{}}
+	store := &timingOutJournal{Provider: base, BlobCAS: base.(storage.BlobCAS), EvidenceStore: base.(storage.EvidenceStore), KubernetesInventoryStore: inventoryStoreOf(base), attempts: map[string]int{}}
 	service := newTestService(t, "http://127.0.0.1:1", Scope{OrgID: "default", ClusterID: "save-queue", CredentialID: "unchanged"})
 	service.SetChangeStorage(store)
 	service.changes.evidenceEnabled = true
@@ -992,6 +999,7 @@ type partedJournal struct {
 	storage.Provider
 	storage.BlobCAS
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	betweenParts func()
 	written      atomic.Int32
 }
@@ -1015,7 +1023,7 @@ func (store *partedJournal) CommitEvidence(ctx context.Context, _ storage.Eviden
 // save stops the transactions that remain.
 func TestAuthorityFailureBetweenSavePartsStopsTheSave(t *testing.T) {
 	base := storage.NewMemory()
-	store := &partedJournal{Provider: base, BlobCAS: base.(storage.BlobCAS), EvidenceStore: base.(storage.EvidenceStore)}
+	store := &partedJournal{Provider: base, BlobCAS: base.(storage.BlobCAS), EvidenceStore: base.(storage.EvidenceStore), KubernetesInventoryStore: inventoryStoreOf(base)}
 	service := newTestService(t, "http://127.0.0.1:1", Scope{OrgID: "default", ClusterID: "save-parts", CredentialID: "unchanged"})
 	service.SetChangeStorage(store)
 	service.changes.evidenceEnabled = true
@@ -1042,6 +1050,7 @@ type countingJournal struct {
 	storage.Provider
 	storage.BlobCAS
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	mu        sync.Mutex
 	saves     int
 	conflicts int
@@ -1094,7 +1103,7 @@ func TestHealthyStoreSavesEveryCaptureWithoutConflictsOrGaps(t *testing.T) {
 				t.Cleanup(func() { _ = postgres.Close() })
 				provider = postgres
 			}
-			store := &countingJournal{Provider: provider, BlobCAS: provider.(storage.BlobCAS), EvidenceStore: provider.(storage.EvidenceStore)}
+			store := &countingJournal{Provider: provider, BlobCAS: provider.(storage.BlobCAS), EvidenceStore: provider.(storage.EvidenceStore), KubernetesInventoryStore: inventoryStoreOf(provider)}
 			endpoint, fixture := saveDelayFixture(t)
 			cluster := fmt.Sprintf("healthy-%s-%d", backend, time.Now().UnixNano())
 			service := saveDelayReplica(t, endpoint, store, cluster, fixturePace)
@@ -1141,6 +1150,7 @@ type hangingJournal struct {
 	storage.Provider
 	storage.BlobCAS
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	mu       sync.Mutex
 	saved    bool
 	running  int
@@ -1175,7 +1185,7 @@ func TestCollectionKeepsPublishingWhileAHistorySaveHangs(t *testing.T) {
 	t.Parallel()
 	endpoint, fixture := saveDelayFixture(t)
 	base := storage.NewMemory()
-	store := &hangingJournal{Provider: base, BlobCAS: base.(storage.BlobCAS), EvidenceStore: base.(storage.EvidenceStore)}
+	store := &hangingJournal{Provider: base, BlobCAS: base.(storage.BlobCAS), EvidenceStore: base.(storage.EvidenceStore), KubernetesInventoryStore: inventoryStoreOf(base)}
 	service := saveDelayReplica(t, endpoint, store, "save-hangs", fixturePace)
 	eventually(t, "a history save hanging", func() bool {
 		store.mu.Lock()
@@ -1218,12 +1228,13 @@ func TestCollectionKeepsPublishingWhileAHistorySaveHangs(t *testing.T) {
 	}
 }
 
-// hangingBlobStore answers blob reads only when their context ends once it is
-// armed, as a database that stopped answering does.
+// hangingBlobStore answers reads of the stored inventory only when their
+// context ends once it is armed, as a database that stopped answering does.
 type hangingBlobStore struct {
 	storage.Provider
 	storage.BlobCAS
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	armed   atomic.Bool
 	entered chan struct{}
 	once    sync.Once
@@ -1240,16 +1251,16 @@ func (store *hangingBlobStore) hang(ctx context.Context) error {
 	}
 }
 
-func (store *hangingBlobStore) ReadBlob(name string) ([]byte, error) {
-	if store.armed.Load() && strings.HasPrefix(name, "kubernetes/inventory/") {
-		return nil, store.hang(context.Background())
+func (store *hangingBlobStore) KubernetesInventoryHead(ctx context.Context, scope storage.KubernetesInventoryScope) (storage.KubernetesInventoryHead, bool, error) {
+	if store.armed.Load() {
+		return storage.KubernetesInventoryHead{}, false, store.hang(ctx)
 	}
-	return store.Provider.ReadBlob(name)
+	return store.KubernetesInventoryStore.KubernetesInventoryHead(ctx, scope)
 }
 
 func (store *hangingBlobStore) ReadBlobContext(ctx context.Context, name string) ([]byte, error) {
-	if store.armed.Load() && strings.HasPrefix(name, "kubernetes/inventory/") {
-		return nil, store.hang(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return store.Provider.ReadBlob(name)
 }
@@ -1274,7 +1285,7 @@ func TestRebuildStopsACollectionWaitingOnAHungBlobRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	base := storage.NewMemory()
-	store := &hangingBlobStore{Provider: base, BlobCAS: base.(storage.BlobCAS), EvidenceStore: base.(storage.EvidenceStore), entered: make(chan struct{}), release: make(chan struct{})}
+	store := &hangingBlobStore{Provider: base, BlobCAS: base.(storage.BlobCAS), EvidenceStore: base.(storage.EvidenceStore), KubernetesInventoryStore: inventoryStoreOf(base), entered: make(chan struct{}), release: make(chan struct{})}
 	service := NewService(client, Scope{OrgID: "org", ClusterID: "cluster", CredentialID: "configured"}, 0)
 	service.recovery = &clusterRecovery{cluster: "cluster"}
 	service.SetChangeStorage(store)

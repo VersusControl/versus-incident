@@ -1,6 +1,7 @@
 package kubernetes
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,38 +19,34 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/storage"
 )
 
+// processPublicationBarrier stops the process for good just before or just
+// after its inventory publish commits, so the parent can kill it there.
 type processPublicationBarrier struct {
 	storage.Provider
 	storage.EvidenceStore
 	storage.BlobCAS
-	armed                  bool
-	phase, marker, headKey string
+	storage.KubernetesInventoryStore
+	armed                   bool
+	phase, marker, leaseKey string
 }
 
-func (p *processPublicationBarrier) pause(key string) {
-	head, _ := p.Provider.ReadBlob(p.headKey)
-	raw, _ := json.Marshal(map[string]any{"pid": os.Getpid(), "phase": p.phase, "payload_key": key, "old_head": json.RawMessage(head)})
+func (p *processPublicationBarrier) pause(revision string) {
+	lease, _ := p.Provider.ReadBlob(p.leaseKey)
+	raw, _ := json.Marshal(map[string]any{"pid": os.Getpid(), "phase": p.phase, "revision": revision, "old_head": json.RawMessage(lease)})
 	if err := os.WriteFile(p.marker, raw, 0600); err != nil {
 		panic(err)
 	}
 	select {}
 }
-func (p *processPublicationBarrier) WriteBlob(key string, value []byte) error {
-	if p.armed && strings.Contains(key, "/data/") && p.phase == "before_payload" {
-		p.pause(key)
+func (p *processPublicationBarrier) PublishKubernetesInventory(ctx context.Context, publish storage.KubernetesInventoryPublish) (int64, error) {
+	if p.armed && p.phase == "before_publish" {
+		p.pause(publish.Revision)
 	}
-	err := p.Provider.WriteBlob(key, value)
-	if err == nil && p.armed && strings.Contains(key, "/data/") && p.phase == "after_payload" {
-		p.pause(key)
+	seq, err := p.KubernetesInventoryStore.PublishKubernetesInventory(ctx, publish)
+	if err == nil && p.armed && p.phase == "after_publish" {
+		p.pause(publish.Revision)
 	}
-	return err
-}
-func (p *processPublicationBarrier) CompareAndSwapBlob(key string, old, value []byte) (bool, error) {
-	won, err := p.BlobCAS.CompareAndSwapBlob(key, old, value)
-	if won && err == nil && p.armed && key == p.headKey && p.phase == "after_cas" {
-		p.pause(key)
-	}
-	return won, err
+	return seq, err
 }
 func processProvider(t *testing.T) storage.Provider {
 	t.Helper()
@@ -89,7 +86,7 @@ func processGeneration(label string) inventoryGeneration {
 	}
 	return inventoryGeneration{View: kubeindex.Snapshot{Kinds: kinds, Records: records}}
 }
-func checkProcessGeneration(t *testing.T, g inventoryGeneration, head inventoryLeaseRecord, label string) {
+func checkProcessGeneration(t *testing.T, g inventoryGeneration, head inventoryStoredHead, label string) {
 	t.Helper()
 	if g.Revision == "" || g.Revision != head.Revision {
 		t.Fatal("head/payload mismatch")
@@ -127,24 +124,20 @@ func TestDurableInventoryProcessChild(t *testing.T) {
 		if _, e = hydrateInventory(g.View); e != nil {
 			t.Fatal(e)
 		}
-		key, e := inventoryDataKey(s.ActiveScope(), head)
-		if e != nil {
-			t.Fatal(e)
-		}
-		raw, e := base.ReadBlob(key)
-		if e != nil || len(raw) == 0 {
-			t.Fatal("referenced payload missing")
-		}
 		t.Logf("next-process restore revision=%s pods=2 namespaceUID=process-physical", head.Revision)
 		return
 	}
 	if mode == "successor" {
-		g, head, e := readInventoryGeneration(base, s.ActiveScope(), "")
+		g, _, e := readInventoryGeneration(base, s.ActiveScope(), "")
 		if e != nil {
 			t.Fatal(e)
 		}
-		oldRaw, e := base.ReadBlob(inventoryKey(s.ActiveScope()))
+		oldRaw, e := base.ReadBlob(inventoryLeaseKey(s.ActiveScope()))
 		if e != nil {
+			t.Fatal(e)
+		}
+		var oldLease inventoryLeaseRecord
+		if e = json.Unmarshal(oldRaw, &oldLease); e != nil {
 			t.Fatal(e)
 		}
 		lease, owned, e := s.claimInventory(ctx, base, "successor-"+os.Getenv("HARNESS_PROCESS_CLUSTER"))
@@ -167,34 +160,27 @@ func TestDurableInventoryProcessChild(t *testing.T) {
 			t.Fatal(e)
 		}
 		checkProcessGeneration(t, current, currentHead, "successor")
-		// A replay actor carrying the pre-takeover expected head cannot win CAS.
-		won, e := base.(storage.BlobCAS).CompareAndSwapBlob(inventoryKey(s.ActiveScope()), oldRaw, oldRaw)
+		// A replay actor carrying the pre-takeover lease cannot win it back.
+		won, e := base.(storage.BlobCAS).CompareAndSwapBlob(inventoryLeaseKey(s.ActiveScope()), oldRaw, oldRaw)
 		if e != nil || won {
-			t.Fatalf("retired expected head was accepted: %v", e)
+			t.Fatalf("retired lease was accepted: %v", e)
 		}
-		currentKey, e := inventoryDataKey(s.ActiveScope(), currentHead)
-		if e != nil {
-			t.Fatal(e)
-		}
-		before, e := base.ReadBlob(currentKey)
-		if e != nil {
-			t.Fatal(e)
-		}
-		stale := &inventoryLease{provider: base, cas: base.(storage.BlobCAS), scope: s.ActiveScope(), record: head, expected: oldRaw}
+		stale := &inventoryLease{provider: base, cas: base.(storage.BlobCAS), store: inventoryStoreOf(base), scope: s.ActiveScope(), record: oldLease, expected: oldRaw}
 		stale.record.Expires = time.Now().Add(time.Minute)
 		staleGeneration := processGeneration("stale")
 		if e = stale.publish(ctx, s, &staleGeneration); !errors.Is(e, errInventoryLeaseLost) {
 			t.Fatalf("stale writer publish not fenced: %v", e)
 		}
-		after, e := base.ReadBlob(currentKey)
-		if e != nil || string(before) != string(after) {
-			t.Fatal("stale cleanup removed/changed referenced successor blob")
+		after, afterHead, e := readInventoryGeneration(base, s.ActiveScope(), "")
+		if e != nil || afterHead != currentHead {
+			t.Fatalf("stale writer changed the successor's generation: %+v %v", afterHead, e)
 		}
+		checkProcessGeneration(t, after, afterHead, "successor")
 		t.Logf("takeover/replay/fence/reference-safe revision=%s", currentHead.Revision)
 		return
 	}
 	marker := filepath.Join(os.Getenv("HARNESS_PROCESS_CASE"), "barrier.json")
-	wrapped := &processPublicationBarrier{Provider: base, EvidenceStore: base.(storage.EvidenceStore), BlobCAS: base.(storage.BlobCAS), phase: os.Getenv("HARNESS_PROCESS_PHASE"), marker: marker, headKey: inventoryKey(s.ActiveScope())}
+	wrapped := &processPublicationBarrier{Provider: base, EvidenceStore: base.(storage.EvidenceStore), BlobCAS: base.(storage.BlobCAS), KubernetesInventoryStore: base.(storage.KubernetesInventoryStore), phase: os.Getenv("HARNESS_PROCESS_PHASE"), marker: marker, leaseKey: inventoryLeaseKey(s.ActiveScope())}
 	s.SetChangeStorage(wrapped)
 	s.changes.evidenceEnabled = true
 	lease, owned, e := s.claimInventory(ctx, wrapped, "writer-"+os.Getenv("HARNESS_PROCESS_CLUSTER"))
@@ -242,7 +228,7 @@ func TestDurableInventoryOSKillPublicationBoundaries(t *testing.T) {
 		t.Fatal(e)
 	}
 	for _, backend := range []string{"file", "postgres"} {
-		for _, phase := range []string{"before_payload", "after_payload", "after_cas"} {
+		for _, phase := range []string{"before_publish", "after_publish"} {
 			t.Run(backend+"/"+phase, func(t *testing.T) {
 				t.Parallel()
 				dir := filepath.Join(os.Getenv("HARNESS_DATA_DIR"), "kill-"+backend+"-"+phase)
@@ -305,7 +291,7 @@ func TestDurableInventoryOSKillPublicationBoundaries(t *testing.T) {
 					t.Fatalf("writer not OS-killed: %v", exitErr)
 				}
 				expected := "baseline"
-				if phase == "after_cas" {
+				if phase == "after_publish" {
 					expected = "candidate"
 				}
 				run := func(mode, label string) {
@@ -321,7 +307,7 @@ func TestDurableInventoryOSKillPublicationBoundaries(t *testing.T) {
 					}
 				}
 				run("reader", expected)
-				// Preserve the real3min lease contract: all six cases wait in parallel,
+				// Preserve the real lease contract: all four cases wait in parallel,
 				// rather than mutating expiry or inventing a production clock hook.
 				expiry := receipt.OldHead.Expires
 				for time.Now().Before(expiry.Add(150 * time.Millisecond)) {

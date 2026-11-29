@@ -26,6 +26,15 @@ type memoryProvider struct {
 	episodes          map[string]*memoryDetectionEpisode
 	activeEpisodes    map[string]string
 	maxClosedEpisodes int
+	// inventories holds each cluster's Kubernetes inventory. It is guarded
+	// by mu, the lock the inventory lease blob is written under.
+	inventories map[KubernetesInventoryScope]*kubernetesInventoryImage
+	// breakLogs holds each cluster's Kubernetes break logs. It is guarded by
+	// mu, the lock the capture lease blob is written under.
+	breakLogs map[KubernetesBreakLogScope]*kubernetesBreakLogImage
+	// kubernetesPruneClock is the time a removed-cluster prune judges
+	// against; nil means the wall clock.
+	kubernetesPruneClock func() time.Time
 }
 
 type memoryDetectionEpisode struct {
@@ -61,6 +70,16 @@ func NewMemory() Provider {
 		activeEpisodes:    make(map[string]string),
 		maxClosedEpisodes: MaxClosedDetectionEpisodesDefault,
 	}
+}
+
+// NewMemoryWithKubernetesPruneClock returns a memory Provider whose
+// removed-cluster prune judges how long a cluster has been idle against
+// clock instead of the wall clock, so a test can make stored state old
+// without waiting.
+func NewMemoryWithKubernetesPruneClock(clock func() time.Time) Provider {
+	provider := NewMemory().(*memoryProvider)
+	provider.kubernetesPruneClock = clock
+	return provider
 }
 
 func (m *memoryProvider) RecordDetectionOccurrence(occurrence DetectionOccurrence) (DetectionEpisodeDecision, error) {

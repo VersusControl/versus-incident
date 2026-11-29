@@ -1,10 +1,13 @@
 package kubernetes
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -147,5 +150,135 @@ func TestPublishedCaptureCarriesTheHalvedChangeLimit(t *testing.T) {
 	}
 	if want := storage.DefaultEvidenceChangeLimit / 4; generation.EvidenceBatch.ChangeLimit != want {
 		t.Fatalf("the capture after 2 failed saves carries limit %d, want %d", generation.EvidenceBatch.ChangeLimit, want)
+	}
+}
+
+// One failed save whose journal the store kept in parts heals with the next
+// capture: it is debug and raises no problem. A second store failure in a row,
+// or a single failure that kept nothing, loses history and is reported as not
+// saving, once, by cluster.
+func TestHistorySaveWarnsUnlessOneFailureKeptItsJournal(t *testing.T) {
+	logs := captureLogLines(t, "debug")
+	service := NewService(nil, Scope{OrgID: "default", ClusterID: "saves"}, 0)
+	cache := historyCache(t)
+	generation := inventoryGeneration{EvidenceBatch: &storage.EvidenceBatch{ID: "capture:a"}}
+	slow := storageStageFailure("journal", fmt.Errorf("%w: %w", storage.ErrEvidenceSavedInParts, context.DeadlineExceeded))
+	notSaving := func(cluster string) []string {
+		var lines []string
+		for _, line := range visible(logs.all()) {
+			if strings.Contains(line, fmt.Sprintf("cluster %q history is not saving", cluster)) {
+				lines = append(lines, line)
+			}
+		}
+		return lines
+	}
+
+	for round := range 2 {
+		service.finishHistorySave(cache, generation, slow)
+		if shown := visible(logs.all()); len(shown) != 0 || problems().Len() != 0 {
+			t.Fatalf("round %d: one failed save showed %q and raised %d problems, want debug only", round, shown, problems().Len())
+		}
+		if debug := logs.all(); len(debug) != 1 || !strings.Contains(debug[0], `cluster "saves" history save failed`) {
+			t.Fatalf("round %d: one failed save logged %q, want one debug line", round, debug)
+		}
+		service.finishHistorySave(cache, generation, nil)
+		if shown := visible(logs.all()); len(shown) != 0 || problems().Len() != 0 {
+			t.Fatalf("round %d: a save after one failure showed %q and left %d problems", round, shown, problems().Len())
+		}
+		logs.reset()
+	}
+
+	service.finishHistorySave(cache, generation, slow)
+	service.finishHistorySave(cache, generation, slow)
+	warned := notSaving("saves")
+	if len(warned) != 1 || !strings.HasPrefix(warned[0], "WARN ") || !strings.Contains(warned[0], `cluster "saves" history is not saving (storage unavailable)`) || !strings.Contains(warned[0], "check the history database") {
+		t.Fatalf("two failed saves in a row logged %q, want one warning naming the cluster and what to check", warned)
+	}
+	service.finishHistorySave(cache, generation, slow)
+	if again := notSaving("saves"); len(again) != 1 {
+		t.Fatalf("a third failed save in a row warned again within the throttle: %q", again)
+	}
+	service.finishHistorySave(cache, generation, nil)
+	if problems().Len() != 1 || len(visible(logs.all())) != 1 {
+		t.Fatalf("a saved capture after the warning showed %q at default level", visible(logs.all()))
+	}
+	service.finishHistorySave(cache, generation, slow)
+	if again := notSaving("saves"); len(again) != 1 {
+		t.Fatalf("one failed save after a saved capture warned: %q", again)
+	}
+
+	lost := NewService(nil, Scope{OrgID: "default", ClusterID: "lost"}, 0)
+	lost.finishHistorySave(historyCache(t), generation, storageStageFailure("journal", context.DeadlineExceeded))
+	warned = notSaving("lost")
+	if len(warned) != 1 || !strings.HasPrefix(warned[0], "WARN ") || !strings.Contains(warned[0], "check the history database") {
+		t.Fatalf("one failed save that kept nothing logged %q, want one warning naming the cluster and what to check", warned)
+	}
+}
+
+// A save that failed after the store kept the capture's journal in parts
+// loses nothing: the next capture's save adopts the parts, so that capture
+// records no coverage gap. A save that failed with nothing kept, or after a
+// failure that kept nothing, leaves the gap for the next capture.
+func TestNextCaptureRecordsAGapOnlyWhenTheDroppedJournalWasNotKept(t *testing.T) {
+	isolateProblems(t, 0, nil)
+	timeout := storageStageFailure("journal", context.DeadlineExceeded)
+	keptInParts := storageStageFailure("journal", fmt.Errorf("%w: %w", storage.ErrEvidenceSavedInParts, context.DeadlineExceeded))
+	for _, test := range []struct {
+		name     string
+		failures []error
+		gap      bool
+	}{
+		{name: "journal kept in parts", failures: []error{keptInParts}},
+		{name: "journal kept in parts twice", failures: []error{keptInParts, keptInParts}},
+		{name: "nothing kept", failures: []error{timeout}, gap: true},
+		{name: "nothing kept, then kept in parts", failures: []error{timeout, keptInParts}, gap: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service := newTestService(t, "http://127.0.0.1:1", Scope{OrgID: "default", ClusterID: "gap", CredentialID: "unchanged"})
+			service.SetChangeStorage(storage.NewMemory())
+			service.changes.evidenceEnabled = true
+			started := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+			cycle := func(at time.Time) inventoryGeneration {
+				kinds := map[string]kubeindex.KindStatus{}
+				for kind := range indexedResourceIDs {
+					kinds[kind] = kubeindex.KindStatus{State: "ready", ObservedAt: at, CompletedAt: at.Add(time.Second)}
+				}
+				return inventoryGeneration{Revision: at.Format(time.RFC3339), View: kubeindex.Snapshot{Kinds: kinds, Records: []kubeindex.Record{
+					{Kind: "Namespace", Name: "kube-system", UID: "physical"},
+					{Kind: "Deployment", Namespace: "shop", Name: "api", UID: "api-root", CreatedAt: started.Add(-time.Hour)},
+				}}}
+			}
+			saved := cycle(started)
+			if err := service.prepareEvidence(t.Context(), &saved, inventoryGeneration{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := service.commitEvidence(t.Context(), saved); err != nil {
+				t.Fatal(err)
+			}
+			cache := historyCache(t)
+			service.finishHistorySave(cache, saved, nil)
+			for i, failure := range test.failures {
+				dropped := cycle(started.Add(time.Duration(i+1) * 10 * time.Second))
+				dropped.EvidenceBatch = &storage.EvidenceBatch{ID: fmt.Sprintf("capture:dropped-%d", i)}
+				service.finishHistorySave(cache, dropped, failure)
+			}
+
+			next := cycle(started.Add(time.Minute))
+			if err := service.prepareEvidence(t.Context(), &next, previousCapture(cache)); err != nil {
+				t.Fatal(err)
+			}
+			gaps := 0
+			for _, record := range next.EvidenceBatch.Records {
+				if record.Type == "coverage_gap" {
+					gaps++
+				}
+			}
+			if test.gap && gaps == 0 {
+				t.Fatal("the capture after a dropped one whose journal was not kept recorded no coverage gap")
+			}
+			if !test.gap && gaps != 0 {
+				t.Fatalf("the capture that adopts the dropped capture's journal parts recorded %d coverage gaps", gaps)
+			}
+		})
 	}
 }

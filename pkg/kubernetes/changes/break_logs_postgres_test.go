@@ -1,9 +1,10 @@
 package changes
 
 import (
-	"bytes"
+	"database/sql"
 	"errors"
 	"os"
+	"reflect"
 	"strconv"
 	"testing"
 	"time"
@@ -33,7 +34,7 @@ func TestPostgresBreakLogsPersistIsolateAndFenceStaleOwner(t *testing.T) {
 	leader, follower := NewStore(first, scope), NewStore(second, scope)
 	settingsKey := breaklogs.SettingsKey(scope.OrgID, scope.ClusterID)
 	t.Cleanup(func() {
-		for _, key := range []string{leader.key, settingsKey} {
+		for _, key := range []string{leader.key, leader.leaseKey, settingsKey} {
 			current, err := first.ReadBlob(key)
 			if errors.Is(err, storage.ErrNotFound) {
 				continue
@@ -81,7 +82,7 @@ func TestPostgresBreakLogsPersistIsolateAndFenceStaleOwner(t *testing.T) {
 	if err := follower.ClaimLease("owner-b", now.Add(2*time.Minute), time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	before, err := second.ReadBlob(follower.key)
+	before, err := NewStore(second, scope).BreakLogs(now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +95,7 @@ func TestPostgresBreakLogsPersistIsolateAndFenceStaleOwner(t *testing.T) {
 	if err := leader.CheckCaptureLease("owner-a"); !errors.Is(err, ErrLeaseLost) {
 		t.Fatalf("stale owner lease check admitted: %v", err)
 	}
-	if after, err := second.ReadBlob(follower.key); err != nil || !bytes.Equal(before, after) {
+	if after, err := NewStore(second, scope).BreakLogs(now); err != nil || !reflect.DeepEqual(before, after) {
 		t.Fatal("stale owner changed captured logs")
 	}
 
@@ -111,10 +112,15 @@ func TestPostgresBreakLogsPersistIsolateAndFenceStaleOwner(t *testing.T) {
 			}
 			isolated := NewStore(second, other)
 			state, err := isolated.BreakLogs(now)
-			if err != nil || isolated.key == follower.key || len(state.Snapshots) != 0 || len(state.Gaps) != 0 {
+			if err != nil || len(state.Snapshots) != 0 || len(state.Gaps) != 0 {
 				t.Fatalf("scope inherited captured logs: snapshots=%d gaps=%d err=%v", len(state.Snapshots), len(state.Gaps), err)
 			}
 			if dimension == "credential" {
+				// Another principal shares the cluster's lease and rows, never
+				// their contents.
+				if isolated.leaseKey != follower.leaseKey {
+					t.Fatal("another credential of the cluster has a lease of its own")
+				}
 				return
 			}
 			otherSettings, err := breaklogs.LoadSettings(second, breaklogs.SettingsKey(other.OrgID, other.ClusterID))
@@ -122,5 +128,68 @@ func TestPostgresBreakLogsPersistIsolateAndFenceStaleOwner(t *testing.T) {
 				t.Fatalf("scope inherited settings: %+v err=%v", otherSettings.Settings, err)
 			}
 		})
+	}
+}
+
+// Measures the write-ahead log a capture lease renewal and an unchanged pod
+// relist write on Postgres. WAL is counted for the whole server, so this runs
+// only against a server nothing else writes to, named by
+// TEST_POSTGRES_WAL_DSN.
+func TestPostgresCaptureLeaseRenewalAndRelistWAL(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_WAL_DSN")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_WAL_DSN not set")
+	}
+	provider, err := storage.NewPostgres(storage.PostgresOptions{DSN: dsn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = provider.Close() })
+	admin, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = admin.Close() })
+	measure := func(run func(i int)) float64 {
+		var before string
+		if err := admin.QueryRow(`SELECT pg_current_wal_insert_lsn()::text`).Scan(&before); err != nil {
+			t.Fatal(err)
+		}
+		const rounds = 60
+		for i := range rounds {
+			run(i)
+		}
+		var bytes float64
+		if err := admin.QueryRow(`SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(), $1::pg_lsn)`, before).Scan(&bytes); err != nil {
+			t.Fatal(err)
+		}
+		return bytes / rounds
+	}
+	scope := index.Scope{OrgID: "wal", ClusterID: "cluster-" + strconv.FormatInt(time.Now().UnixNano(), 10), CredentialID: "credential"}
+	store := NewCaptureState(provider, scope)
+	start := time.Now().UTC()
+	if err := store.ClaimLease("owner", start, 90*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	renewal := measure(func(i int) {
+		if err := store.RenewLease("owner", start.Add(time.Duration(i+1)*time.Second), 90*time.Second); err != nil {
+			t.Fatal(err)
+		}
+	})
+	pods := []breaklogs.ManifestPod{}
+	for i := range 600 {
+		pods = append(pods, breaklogs.ManifestPod{Namespace: "shop", RootUID: "root-" + strconv.Itoa(i%40), Name: "pod-" + strconv.Itoa(i), UID: "uid-" + strconv.Itoa(i), CreatedAt: start.Add(-time.Hour), Containers: []breaklogs.ManifestContainer{{Name: "app", Restarts: int32(i % 3)}}})
+	}
+	if err := store.ObserveBreakPods(pods, "owner", start.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	relist := measure(func(i int) {
+		if err := store.ObserveBreakPods(pods, "owner", start.Add(-time.Minute+time.Duration(i+1)*100*time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Logf("WAL per lease renewal %.0f B, per unchanged 600-pod relist commit %.0f B", renewal, relist)
+	if renewal >= 1024 {
+		t.Fatalf("a lease renewal wrote %.0f B of WAL, want under 1 KB", renewal)
 	}
 }

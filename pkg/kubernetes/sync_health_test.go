@@ -16,6 +16,7 @@ import (
 
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
 	"github.com/VersusControl/versus-incident/pkg/storage"
+	"github.com/VersusControl/versus-incident/pkg/tenancy"
 )
 
 // publishInventoryKinds installs one published generation for the service's
@@ -897,27 +898,7 @@ func TestSyncHealthFirstReadyNeverMovesBackwards(t *testing.T) {
 // metadata carried it looks.
 func stripStoredFirstReady(t *testing.T, provider storage.Provider, scope Scope) {
 	t.Helper()
-	record := leaseRecord(t, provider, scope)
-	key, err := inventoryDataKey(scope, record)
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := provider.ReadBlob(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	payload := map[string]json.RawMessage{}
-	if err := json.Unmarshal(raw, &payload); err != nil {
-		t.Fatal(err)
-	}
-	delete(payload, "FirstReadyAt")
-	replacement, err := json.Marshal(payload)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := provider.WriteBlob(key, replacement); err != nil {
-		t.Fatal(err)
-	}
+	rewriteStoredHeader(t, provider, scope, func(header map[string]json.RawMessage) { delete(header, "FirstReadyAt") })
 }
 
 // A stored generation can be older than the cluster's own memory of being ready:
@@ -1086,16 +1067,8 @@ func TestSyncHealthDeadCredentialNeverFabricatesFirstReady(t *testing.T) {
 	if strings.Contains(string(encoded), "first_ready_at") {
 		t.Fatalf("a never ready cluster rendered a first ready time: %s", encoded)
 	}
-	raw, err := cluster.provider.ReadBlob(inventoryKey(cluster.scope))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var record inventoryLeaseRecord
-	if err := json.Unmarshal(raw, &record); err != nil {
-		t.Fatal(err)
-	}
-	if !record.FirstReadyAt.IsZero() {
-		t.Fatalf("the failed read stamped the cluster record at %s", record.FirstReadyAt)
+	if recorded, err := readFirstPublication(cluster.provider, cluster.scope); err != nil || !recorded.IsZero() {
+		t.Fatalf("the failed read stamped the cluster record at %s (%v)", recorded, err)
 	}
 }
 
@@ -1270,10 +1243,15 @@ func TestSyncHealthFirstReadySurvivesCredentialRenewal(t *testing.T) {
 		if !ok || !report.FirstReadyAt.Equal(stamped) || report.State != "error" {
 			t.Fatalf("renewed unavailable credential lost publication or fault: %+v", report)
 		}
-		generation, _, err := readInventoryGeneration(cluster.provider, scope, "")
+		// The stored rows are the cluster's, but a renewed credential without
+		// a restore proof is not served what another credential published.
+		generation, err := reader.readInventory(t.Context())
 		if err != nil || generation.Revision != "" || !generation.FirstReadyAt.IsZero() {
 			t.Fatalf("renewal broadened inventory access: revision=%q err=%v", generation.Revision, err)
 		}
+		// The cluster's lease is shared by every credential; the earlier
+		// epoch has stopped and given it up.
+		expireInventoryLease(t, cluster.provider, cluster.scope)
 		published := publishDurableGeneration(t, cluster.provider, reader, "renewed-owner", inventoryGeneration{View: kubeindex.Snapshot{Kinds: fullySyncedKinds(time.Now().UTC())}})
 		if !published.FirstReadyAt.Equal(stamped) {
 			t.Fatalf("renewed publication reset original time: %s, want %s", published.FirstReadyAt, stamped)
@@ -1314,45 +1292,8 @@ func TestFirstPublicationStorageIsSetOnceAndNeverInvented(t *testing.T) {
 	}
 }
 
-func TestSyncHealthMigratesExistingPublicationMetadata(t *testing.T) {
-	cluster := newDurableSyncCluster(t)
-	original := time.Now().UTC().Add(-time.Hour)
-	// Model an existing installation using only the old credential-scoped record.
-	raw, err := json.Marshal(inventoryLeaseRecord{FirstReadyAt: original})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cluster.provider.WriteBlob(inventoryKey(cluster.scope), raw); err != nil {
-		t.Fatal(err)
-	}
-	revoked := revokedCredentialService(t, cluster.scope)
-	revoked.SetChangeStorage(cluster.provider)
-	_, failure := revoked.SyncHealth(t.Context())
-	if report, ok := SyncHealthReport(failure); !ok || !report.FirstReadyAt.Equal(original) {
-		t.Fatal("existing publication was lost during credential resolution failure")
-	}
-	renewedScope := cluster.scope
-	renewedScope.CredentialID = "renewed-before-successful-read"
-	renewed := NewService(nil, renewedScope, 0)
-	renewed.SetChangeStorage(cluster.provider)
-	if got := renewed.recordedFirstReadyAt(); !got.Equal(original) {
-		t.Fatalf("failed legacy read did not preserve publication for renewal: %s", got)
-	}
-	health := cluster.report(t)
-	if !health.FirstReadyAt.Equal(original) {
-		t.Fatalf("existing timestamp reset: %+v", health)
-	}
-	scope := cluster.scope
-	scope.CredentialID = "renewed"
-	reader := NewService(nil, scope, 0)
-	reader.SetChangeStorage(cluster.provider)
-	if got := reader.recordedFirstReadyAt(); !got.Equal(original) {
-		t.Fatalf("migration lost existing publication after renewal: %s", got)
-	}
-}
-
 func TestFirstPublicationResolvesEachOrgBeforeFallback(t *testing.T) {
-	for _, layout := range []string{"new", "cache", "legacy", "fallback"} {
+	for _, layout := range []string{"new", "cache", "fallback"} {
 		t.Run(layout, func(t *testing.T) {
 			provider := storage.NewMemory()
 			scope := Scope{OrgID: "active", ClusterID: "cluster", CredentialID: "credential"}
@@ -1374,14 +1315,6 @@ func TestFirstPublicationResolvesEachOrgBeforeFallback(t *testing.T) {
 			case "cache":
 				publishInventoryKinds(t, service, nil, nil)
 				service.changes.inventories[service.indexScope()].generation.FirstReadyAt = original
-			case "legacy":
-				raw, err := json.Marshal(inventoryLeaseRecord{FirstReadyAt: original})
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := provider.WriteBlob(inventoryKey(scope), raw); err != nil {
-					t.Fatal(err)
-				}
 			}
 			want := original
 			if layout == "fallback" {
@@ -1631,5 +1564,67 @@ func TestFailedSyncReportSaysHowLongUntilTheSnapshotTurnsStale(t *testing.T) {
 	now = observed.Add(200 * time.Second)
 	if report = syncReportJSON(t, service); report["stale_in_s"] != float64(0) {
 		t.Fatalf("failed report past the limit: stale_in_s=%v, want 0", report["stale_in_s"])
+	}
+}
+
+// The first ready moment read back from a stored generation's header repairs
+// the missing publication record only under the reader's own org. A service
+// that writes under a licensed org and reads the default org as a fallback
+// returns the default org's moment but writes no record under either org; a
+// service reading its own org still writes its record.
+func TestFirstReadyFromAnotherOrgsHeaderWritesNoRecord(t *testing.T) {
+	stamped := time.Date(2026, 10, 20, 9, 30, 0, 0, time.UTC)
+	for _, test := range []struct {
+		name       string
+		writeOrg   string
+		readOrgs   []string
+		wantRecord []string
+	}{
+		{name: "licensed org reading the default org", writeOrg: "licensed", readOrgs: []string{"licensed", "default"}},
+		{name: "default org reading its own", writeOrg: "default", wantRecord: []string{"default"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			provider := storage.NewMemory()
+			t.Cleanup(func() { _ = provider.Close() })
+			header, err := json.Marshal(inventoryGeneration{FirstReadyAt: stamped})
+			if err != nil {
+				t.Fatal(err)
+			}
+			lease, err := json.Marshal(inventoryLeaseRecord{Owner: "seed", Expires: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := provider.WriteBlob("seed/lease", lease); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := provider.(storage.KubernetesInventoryStore).PublishKubernetesInventory(t.Context(), storage.KubernetesInventoryPublish{
+				Scope: storage.KubernetesInventoryScope{OrgID: "default", ClusterID: "cluster"}, LeaseKey: "seed/lease", Owner: "seed", Revision: "seeded", Header: header,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			service := NewService(nil, Scope{OrgID: test.writeOrg, ClusterID: "cluster", CredentialID: "credential"}, 0)
+			service.SetChangeStorage(provider)
+			if test.readOrgs != nil {
+				registry := NewClusterRegistryWithScope(false, []ClusterEntry{{Info: ClusterInfo{ID: "cluster"}, Service: service}}, tenancy.NewOrgScope(test.readOrgs[0], test.readOrgs[1:]...))
+				service = registry.ResolveOrg(test.writeOrg)
+			}
+			at, err := service.recordedFirstReadyAtContext(t.Context())
+			if err != nil || !at.Equal(stamped) {
+				t.Fatalf("first ready = %v (err %v), want %s from the default org's header", at, err, stamped)
+			}
+			for _, org := range []string{"default", "licensed"} {
+				raw, err := provider.ReadBlob(publicationKey(Scope{OrgID: org, ClusterID: "cluster"}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := false
+				for _, recorded := range test.wantRecord {
+					want = want || recorded == org
+				}
+				if written := len(raw) > 0; written != want {
+					t.Fatalf("publication record under org %q written=%t, want %t", org, written, want)
+				}
+			}
+		})
 	}
 }

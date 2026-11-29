@@ -722,9 +722,8 @@ func TestUnavailableCaptureCredentialCannotAcquireOrPublish(t *testing.T) {
 	if err := service.commitCredential(t.Context(), func(context.Context) error { t.Fatal("unavailable credential published"); return nil }); !errors.Is(err, ErrCredentialUnavailable) || strings.Contains(err.Error(), "canary") {
 		t.Fatal("unavailable credential did not fail closed")
 	}
-	blobs, err := provider.ListBlobs("kubernetes/changes/")
-	if err != nil || len(blobs) != 0 {
-		t.Fatal("unavailable credential persisted a lease or history")
+	if written := captureWrites(t, provider); len(written) != 0 {
+		t.Fatalf("unavailable credential persisted a lease or history: %v", written)
 	}
 }
 
@@ -750,9 +749,8 @@ func TestUnknownPrincipalRenewalRetiresCaptureScope(t *testing.T) {
 	if old.CaptureStatus().Mode != "demand" {
 		t.Fatal("unknown rotating provider started competing continuous capture")
 	}
-	blobs, err := provider.ListBlobs("kubernetes/changes/")
-	if err != nil || len(blobs) != 0 {
-		t.Fatal("unknown rotating provider acquired a capture lease")
+	if written := captureWrites(t, provider); len(written) != 0 {
+		t.Fatalf("unknown rotating provider acquired a capture lease: %v", written)
 	}
 	if err := old.changeStore().Append([]Change{{ID: "old", Kind: "Pod", Cluster: "cluster", Name: "old", Type: kubechanges.Created, At: now}}, now); err != nil {
 		t.Fatal(err)
@@ -1387,18 +1385,11 @@ func TestCaptureDemandAndNoCASShutdown(t *testing.T) {
 		return service.recovery.attempts >= 2
 	})
 	registry.Close()
-	// A capture cycle, or the lease it runs under, writes the change history
-	// or the capture state; demand capture with nothing to settle writes
-	// neither.
-	for _, prefix := range []string{"kubernetes/changes/", "kubernetes/capture-state/"} {
-		blobs, err := provider.ListBlobs(prefix)
-		if err != nil || len(blobs) != 0 {
-			names := []string{}
-			for _, blob := range blobs {
-				names = append(names, blob.Name)
-			}
-			t.Fatalf("demand capture wrote capture history %v (%v)", names, err)
-		}
+	// A capture cycle, or the lease it runs under, writes the change history,
+	// the capture state or the capture lease; demand capture with nothing to
+	// settle writes none of them.
+	if written := captureWrites(t, provider); len(written) != 0 {
+		t.Fatalf("demand capture wrote capture history %v", written)
 	}
 	registry.Close()
 	if service.CaptureStatus().Mode != "demand" {
@@ -2044,4 +2035,21 @@ func TestSecretDenialDoesNotHideAuthorizedNamespaceMetadata(t *testing.T) {
 	if err != nil || !complete || len(records) != 1 || records[0].ResourceVersion != "42" {
 		t.Fatalf("authorized metadata suppressed: %+v %v", records, err)
 	}
+}
+
+// captureWrites lists what a capture claim or cycle stores: the capture lease
+// record, the capture-state document and the change history.
+func captureWrites(t *testing.T, provider storage.Provider) []string {
+	t.Helper()
+	names := []string{}
+	for _, prefix := range []string{storage.KubernetesCaptureLeasePrefix, storage.KubernetesCaptureStatePrefix, "kubernetes/changes/"} {
+		blobs, err := provider.ListBlobs(prefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, blob := range blobs {
+			names = append(names, blob.Name)
+		}
+	}
+	return names
 }

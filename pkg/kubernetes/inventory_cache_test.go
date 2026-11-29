@@ -691,13 +691,7 @@ func TestInventoryScopeUpgradeAndNamespaceDenial(t *testing.T) {
 		if denied {
 			state.State, state.Error, state.Partial = "error", "forbidden", true
 		}
-		raw, err := json.Marshal(inventoryGeneration{View: kubeindex.Snapshot{Kinds: map[string]kubeindex.KindStatus{"Namespace": state}, Records: []kubeindex.Record{{UID: name, Kind: "Namespace", Name: name}}}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := provider.WriteBlob(inventoryKey(scope), raw); err != nil {
-			t.Fatal(err)
-		}
+		seedStoredInventory(t, provider, scope, inventoryGeneration{View: kubeindex.Snapshot{Kinds: map[string]kubeindex.KindStatus{"Namespace": state}, Records: []kubeindex.Record{{UID: name, Kind: "Namespace", Name: name}}}})
 	}
 	archive := service.Scope()
 	archive.OrgID = "default"
