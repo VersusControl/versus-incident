@@ -188,7 +188,8 @@ alert:
 | `agent.ai.enable` | Enable LLM analysis in detect mode | `false` |
 | `agent.ai.provider` | Model backend: `openai`, `deepseek`, `qwen`, `ollama`, `claude`, `gemini` | `"openai"` |
 | `agent.ai.apiKey` | API key for the selected provider (stored in chart Secret) | `""` |
-| `agent.ai.model` | Model identifier | `"gpt-4o-mini"` |
+| `agent.ai.model` | Model identifier | `"gpt-6-luna"` |
+| `agent.ai.reasoningEffort` | OpenAI `reasoning_effort`, sent when set; empty sends none. `gpt-6-luna` takes tools in Chat Completions and an explicit temperature only with `"none"`; at any other effort the chart's temperature is left out for `gpt-6` models | `"none"` |
 | `agent.ai.temperature` | Randomness control. Set `-1` to omit the field for beta-limited / reasoning models that reject explicit temperature values. | `0.2` |
 | `agent.ai.maxCallsPerHour` | Per-hour AI call rate limit (`0` = unlimited) | `60` |
 | `agent.ai.analyze.model` | Override model for the on-demand analyze agent (empty inherits `agent.ai.model`) | `""` |

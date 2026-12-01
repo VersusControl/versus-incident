@@ -242,6 +242,7 @@ temperature at `1` and reject any explicit value.
 | `max_calls_per_hour` | int | `60` | Cap on detect AI calls. Past the cap, incidents are still raised with the templated summary. |
 | `cache_ttl` | duration | `1h` | The same pattern firing again within this time reuses the last AI finding. |
 | `temperature` | float | `0.2` | Randomness control. Set `-1` to omit the field for beta-limited / reasoning models that reject explicit temperature values. |
+| `reasoning_effort` | string | `""` | OpenAI `reasoning_effort` (`none`, `low`, `medium`, `high`, ...), sent when set; empty sends none. `gpt-6` models take an explicit `temperature` only with `none`, and `gpt-6-luna` takes tools in Chat Completions (the analyze agent) only with `none`; at any other effort `temperature` is left out for `gpt-6` models. Other providers ignore it. Env: `AGENT_AI_REASONING_EFFORT`. |
 | `analyze.model` | string | inherits `model` | Optional stronger model just for analyze. |
 
 For a custom server, configure its API base including any required prefix:

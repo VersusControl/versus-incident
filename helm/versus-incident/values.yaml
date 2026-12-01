@@ -351,7 +351,14 @@ agent:
     # API key for the selected provider. Stored in the chart Secret and
     # exposed as the AGENT_AI_API_KEY env var.
     apiKey: ""
-    model: "gpt-4o-mini"
+    # OpenAI shuts gpt-4o-mini down on 14 Jan 2027 and names gpt-6-luna as
+    # its replacement (https://developers.openai.com/api/docs/deprecations).
+    model: "gpt-6-luna"
+    # OpenAI reasoning_effort, sent when set; empty sends none. gpt-6-luna
+    # takes tools in Chat Completions (the analyze agent) and an explicit
+    # temperature only with "none"; at any other effort temperature is
+    # left out for gpt-6 models. Ignored by other providers.
+    reasoningEffort: "none"
     # Randomness control. Set -1 to omit temperature entirely for
     # beta-limited / reasoning models (gpt-5.*, o-series) that fix it
     # at 1 and reject any explicit value.

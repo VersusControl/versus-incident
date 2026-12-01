@@ -262,6 +262,11 @@ agent:
     base_url: ""                    # custom OpenAI-compatible endpoint; overrides provider (env: AGENT_AI_BASE_URL)
     api_key: ${AGENT_AI_API_KEY}
     model: "gpt-5.4-mini"
+    # reasoning_effort: sent to OpenAI as reasoning_effort when set (none |
+    # low | medium | high ...); empty sends none. gpt-6 models take an
+    # explicit temperature, and gpt-6-luna takes tools in Chat Completions,
+    # only with "none" (env: AGENT_AI_REASONING_EFFORT).
+    reasoning_effort: ""
     # temperature: 0.0–2.0 (default 0.2). Set a NEGATIVE value (e.g. -1) to
     # omit temperature so the provider uses its own default.
     temperature: 0.2

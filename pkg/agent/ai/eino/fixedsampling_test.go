@@ -156,3 +156,69 @@ func TestChatModel_NonOpenAIProviderUnaffected(t *testing.T) {
 		t.Errorf("non-openai provider must be unaffected and still send temperature, body keys: %v", body)
 	}
 }
+
+// TestChatModel_OpenAI_GPT6NoneEffortKeepsTemperature covers the chart's
+// default: gpt-6-luna with reasoning_effort "none" sends that effort and the
+// configured temperature, on the base and the tool-calling paths (the
+// analyze agent's tools need "none" on Chat Completions).
+func TestChatModel_OpenAI_GPT6NoneEffortKeepsTemperature(t *testing.T) {
+	for _, toolCalling := range []bool{false, true} {
+		cfg := config.AgentAIConfig{
+			Provider:        "openai",
+			APIKey:          "k",
+			Model:           "gpt-6-luna",
+			Temperature:     0.2,
+			ReasoningEffort: "none",
+			MaxTokens:       256,
+		}
+		body := runOpenAIEgress(t, cfg, toolCalling)
+		if got := body["reasoning_effort"]; got != "none" {
+			t.Errorf("toolCalling=%v: reasoning_effort = %v, want \"none\"", toolCalling, got)
+		}
+		temp, ok := body["temperature"]
+		if !ok {
+			t.Fatalf("toolCalling=%v: gpt-6 with effort none must send temperature, body keys: %v", toolCalling, body)
+		}
+		if f, _ := temp.(float64); f < 0.19 || f > 0.21 {
+			t.Errorf("toolCalling=%v: temperature = %v, want ~0.2", toolCalling, temp)
+		}
+		if _, ok := body["max_tokens"]; ok {
+			t.Errorf("toolCalling=%v: body must not carry max_tokens, got %v", toolCalling, body["max_tokens"])
+		}
+	}
+}
+
+// TestChatModel_OpenAI_GPT6DefaultEffortOmitsTemperature: with no
+// reasoning_effort configured, a gpt-6 model runs at its default effort, which
+// rejects an explicit temperature, so none is sent, and no effort either.
+func TestChatModel_OpenAI_GPT6DefaultEffortOmitsTemperature(t *testing.T) {
+	cfg := config.AgentAIConfig{
+		Provider:    "openai",
+		APIKey:      "k",
+		Model:       "gpt-6-luna",
+		Temperature: 0.2,
+		MaxTokens:   256,
+	}
+	body := runOpenAIEgress(t, cfg, false)
+	assertNoFixedSamplingFields(t, body)
+	if _, ok := body["reasoning_effort"]; ok {
+		t.Errorf("no configured effort must send no reasoning_effort, got %v", body["reasoning_effort"])
+	}
+}
+
+// TestChatModel_OpenAI_EmptyEffortSendsNoReasoningEffort keeps existing
+// configs byte-for-byte: a non-reasoning model with no effort configured sends
+// no reasoning_effort field.
+func TestChatModel_OpenAI_EmptyEffortSendsNoReasoningEffort(t *testing.T) {
+	cfg := config.AgentAIConfig{
+		Provider:    "openai",
+		APIKey:      "k",
+		Model:       "gpt-4o-mini",
+		Temperature: 0.2,
+		MaxTokens:   256,
+	}
+	body := runOpenAIEgress(t, cfg, false)
+	if _, ok := body["reasoning_effort"]; ok {
+		t.Errorf("empty effort must send no reasoning_effort, got %v", body["reasoning_effort"])
+	}
+}

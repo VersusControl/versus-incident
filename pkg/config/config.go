@@ -499,6 +499,9 @@ func loadConfigFromPath(path string) (*Config, error) {
 	if m := os.Getenv("AGENT_AI_MODEL"); m != "" {
 		loaded.Agent.AI.Model = m
 	}
+	if effort, ok := os.LookupEnv("AGENT_AI_REASONING_EFFORT"); ok {
+		loaded.Agent.AI.ReasoningEffort = effort
+	}
 
 	// Always load the sibling `agent_sources.yaml` file (same directory
 	// as the main config). The file is optional — a missing file means

@@ -205,7 +205,7 @@ spec:
             - name: AGENT_AI_PROVIDER
               value: {{ .Values.agent.ai.provider | default "openai" | quote }}
             - name: AGENT_AI_MODEL
-              value: {{ .Values.agent.ai.model | default "gpt-4o-mini" | quote }}
+              value: {{ .Values.agent.ai.model | default "gpt-6-luna" | quote }}
             - name: AGENT_AI_API_KEY
               valueFrom:
                 secretKeyRef:
