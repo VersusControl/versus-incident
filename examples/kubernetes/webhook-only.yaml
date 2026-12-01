@@ -27,10 +27,10 @@ metadata:
   name: versus-incident
   namespace: versus
   labels:
-    helm.sh/chart: versus-incident-1.4.36
+    helm.sh/chart: versus-incident-1.4.37
     app.kubernetes.io/name: versus-incident
     app.kubernetes.io/instance: versus-incident
-    app.kubernetes.io/version: "1.4.36"
+    app.kubernetes.io/version: "1.4.37"
     app.kubernetes.io/managed-by: Helm
 ---
 # Source: versus-incident/templates/configmap.yaml
@@ -40,10 +40,10 @@ metadata:
   name: versus-incident-config
   namespace: versus
   labels:
-    helm.sh/chart: versus-incident-1.4.36
+    helm.sh/chart: versus-incident-1.4.37
     app.kubernetes.io/name: versus-incident
     app.kubernetes.io/instance: versus-incident
-    app.kubernetes.io/version: "1.4.36"
+    app.kubernetes.io/version: "1.4.37"
     app.kubernetes.io/managed-by: Helm
 data:
   config.yaml: |
@@ -141,10 +141,10 @@ metadata:
   name: versus-incident
   namespace: versus
   labels:
-    helm.sh/chart: versus-incident-1.4.36
+    helm.sh/chart: versus-incident-1.4.37
     app.kubernetes.io/name: versus-incident
     app.kubernetes.io/instance: versus-incident
-    app.kubernetes.io/version: "1.4.36"
+    app.kubernetes.io/version: "1.4.37"
     app.kubernetes.io/managed-by: Helm
 spec:
   type: ClusterIP
@@ -164,10 +164,10 @@ metadata:
   name: versus-incident
   namespace: versus
   labels:
-    helm.sh/chart: versus-incident-1.4.36
+    helm.sh/chart: versus-incident-1.4.37
     app.kubernetes.io/name: versus-incident
     app.kubernetes.io/instance: versus-incident
-    app.kubernetes.io/version: "1.4.36"
+    app.kubernetes.io/version: "1.4.37"
     app.kubernetes.io/managed-by: Helm
 spec:
   replicas: 1
@@ -181,8 +181,8 @@ spec:
         app.kubernetes.io/name: versus-incident
         app.kubernetes.io/instance: versus-incident
       annotations:
-        checksum/config: f5ed3938ffb6cf60416691c9916d8be8d021f99d2e06a8218f3a47fcb39e2c62
-        checksum/secret: ec8fcf0c4dddb86d91954f4bf31a91b032a51848a4fa1ea0a24e221c068f23b6
+        checksum/config: 4f58679e7dcde8ec0bf7bc86795aa7754a881889589bc476e1fea92a3fee987d
+        checksum/secret: ffa4d351b4bbe260fdf1abe91f95f84d0c718d9b9017b49de2fe9f33238c3913
     spec:
       serviceAccountName: versus-incident
       terminationGracePeriodSeconds: 30
