@@ -91,9 +91,10 @@ const viewports = [
 
 const themes = ["dark", "light"] as const;
 
-// The kinds the Overview topology card always lists (OverviewTopology in
-// KubernetesExplorerViews.tsx); indexed extras may add more.
-const alwaysListedTopologyKinds = ["Namespace", "Node", "Ingress", "Gateway", "HTTPRoute", "Service", "Deployment", "ReplicaSet", "StatefulSet", "DaemonSet", "Job", "CronJob", "Pod", "HorizontalPodAutoscaler", "ConfigMap", "Secret", "PersistentVolumeClaim", "Event"];
+// The Overview Topology card lists at most six kinds, in this priority order
+// (OverviewTopology in KubernetesExplorerViews.tsx); the rest are one
+// "+N more kinds" button that opens the Topology tab.
+const overviewTopologyFirstKinds = ["Namespace", "Node", "Deployment", "StatefulSet", "DaemonSet", "Service"];
 
 test.describe("Kubernetes UI polish fakekube scale and states", () => {
   test.skip(mode !== "fakekube", "runs in fakekube scale mode");
@@ -115,7 +116,7 @@ test.describe("Kubernetes UI polish fakekube scale and states", () => {
         await expect(preparing.getByRole("progressbar")).toBeVisible();
         await expect(page.getByRole("status", { name: /^Cluster sync preparing/ })).toBeVisible();
         // Pending kinds during the first sync are not a coverage gap.
-        await expect(page.getByRole("button", { name: "Resource coverage", exact: true })).toHaveCount(0);
+        await expect(page.locator("button[data-coverage-marker]")).toHaveCount(0);
         await saveCapture(page, "kubernetes-polish-first-load", vp.width, theme, "syncing");
         await context.close();
       }
@@ -164,63 +165,64 @@ test.describe("Kubernetes UI polish fakekube scale and states", () => {
         ]);
 
         // At most 1 CoverageMarker on Overview (aggregated into TopBar, never duplicated in TimelineCard or BreakRow)
-        expect(await page.getByRole("button", { name: "Resource coverage", exact: true }).count()).toBeLessThanOrEqual(1);
-        await expect(page.getByRole("region", { name: "Break timeline", exact: true }).getByRole("button", { name: "Resource coverage", exact: true })).toHaveCount(0);
+        expect(await page.locator("button[data-coverage-marker]").count()).toBeLessThanOrEqual(1);
+        await expect(page.getByRole("region", { name: "Break timeline", exact: true }).locator("button[data-coverage-marker]")).toHaveCount(0);
 
-        // Overview Topology card two-column grid, 27 Namespaces, 800 ReplicaSets, 600 Pods, every kind reported, no overlap
+        // Overview Topology card: the first six kinds in the fixed order (27 Namespaces first), no overlap,
+        // and "+N more kinds"; the hidden counts (600 Pods, 800 ReplicaSets) come from the API.
         const overviewTopo = page.getByRole("region", { name: "Overview topology", exact: true });
         await overviewTopo.scrollIntoViewIfNeeded();
         await expect(overviewTopo).toBeVisible();
         const reportedList = overviewTopo.locator(`dl[aria-label="Reported resource counts"]`);
         await expect(reportedList).toBeVisible();
-        await expect.poll(async () => {
-          const text = await reportedList.innerText();
-          return text.includes("600") && text.includes("27");
-        }, { timeout: 30_000, intervals: [500, 1000] }).toBe(true);
-        // Verify all 800 ReplicaSets are cached with zero size truncation
-        let rsTotal = 0;
-        let rsCursor = "";
-        for (let pageIdx = 0; pageIdx < 15; pageIdx++) {
-          const rsRes = await page.request.get(`/api/admin/kubernetes/resources?resource_id=apps~v1~replicasets&limit=100${rsCursor ? `&continue=${encodeURIComponent(rsCursor)}` : ""}`);
-          expect(rsRes.ok()).toBe(true);
-          const rsPage = await rsRes.json();
-          expect(rsPage.partial_failures ?? []).toEqual([]);
-          rsTotal += (rsPage.items ?? []).length;
-          if (!rsPage.continue) break;
-          rsCursor = rsPage.continue;
-        }
-        expect(rsTotal).toBe(800);
+        await expect.poll(async () => (await reportedList.innerText()).includes("27"), { timeout: 30_000, intervals: [500, 1000] }).toBe(true);
+        const countAll = async (resourceId: string) => {
+          let total = 0;
+          let cursor = "";
+          for (let pageIdx = 0; pageIdx < 15; pageIdx++) {
+            const res = await page.request.get(`/api/admin/kubernetes/resources?resource_id=${resourceId}&limit=100${cursor ? `&continue=${encodeURIComponent(cursor)}` : ""}`);
+            expect(res.ok()).toBe(true);
+            const body = await res.json();
+            expect(body.partial_failures ?? []).toEqual([]);
+            total += (body.items ?? []).length;
+            if (!body.continue) break;
+            cursor = body.continue;
+          }
+          return total;
+        };
+        // All 800 ReplicaSets and 600 Pods are cached with zero size truncation.
+        expect(await countAll("apps~v1~replicasets")).toBe(800);
+        expect(await countAll("core~v1~pods")).toBe(600);
         // This cluster serves every kind, so nothing is collapsed into the
         // omission note and no row is shown as an unreported zero. The
         // collapsed note itself is proven on the limited-RBAC instance below.
-        await expect(overviewTopo.getByText(/^\+\d+ kinds not reported$/)).toHaveCount(0);
+        await expect(overviewTopo.getByText(/^\+\d+ kinds? not reported$/)).toHaveCount(0);
         await expect(overviewTopo.getByText("Not reported", { exact: true })).toHaveCount(0);
         await expect(overviewTopo.locator('dd[aria-label$="count not reported, displayed as zero"]')).toHaveCount(0);
 
         const topoLayout = await reportedList.evaluate((dl) => {
           const rows = [...dl.children] as HTMLElement[];
+          const order: string[] = [];
           const values: Record<string, string> = {};
           const overlaps: string[] = [];
           for (const row of rows) {
             const dt = row.querySelector("dt")!;
             const dd = row.querySelector("dd")!;
             const label = dt.textContent?.trim() ?? "";
-            const val = dd.textContent?.trim() ?? "";
-            values[label] = val;
+            order.push(label);
+            values[label] = dd.textContent?.trim() ?? "";
             const dtBox = dt.getBoundingClientRect();
             const ddBox = dd.getBoundingClientRect();
             if (dtBox.right > ddBox.left + 1) {
               overlaps.push(`${label}: dt.right(${dtBox.right}) > dd.left(${ddBox.left})`);
             }
           }
-          return { values, overlaps };
+          return { order, values, overlaps };
         });
         expect(topoLayout.overlaps).toEqual([]);
+        expect(topoLayout.order, "the first six kinds in the fixed order").toEqual(overviewTopologyFirstKinds);
         expect(topoLayout.values["Namespace"]).toBe("27");
-        expect(topoLayout.values["Pod"]).toBe("600");
-        expect(topoLayout.values["ReplicaSet"]).toBe("800");
-        const missingKinds = alwaysListedTopologyKinds.filter((kind) => topoLayout.values[kind] === undefined);
-        expect(missingKinds, "every kind must be listed as reported").toEqual([]);
+        await expect(overviewTopo.locator("[data-more-kinds]")).toHaveText(/^\+\d+ more kinds?$/);
         await saveCapture(page, "kubernetes-polish-overview", vp.width, theme, "complete-scale");
 
         // Navigate to Workloads (second tab), verify NamespaceSelect keyboard/search & free-text rejection
@@ -285,12 +287,13 @@ test.describe("Kubernetes UI polish fakekube scale and states", () => {
         expect(chartHeaderGeometry.rangeText).toContain("since opened");
         await saveCapture(page, "kubernetes-polish-workload-metrics", vp.width, theme, "long-name");
 
-        // Resource detail Timeline tab for empty history shows single short line "No changes or crashes in this range." and zero coverage markers
+        // Resource detail Timeline tab for empty history shows one short "No changes recorded in … window." line and zero coverage markers
         await openDrawerTab(page, drawer, "timeline", "Timeline");
         const resourceHistory = drawer.getByRole("region", { name: "Resource change history", exact: true });
         await expect(resourceHistory).toBeVisible();
-        await expect(resourceHistory.getByText("No changes or crashes in this range.", { exact: true })).toBeVisible();
-        expect(await resourceHistory.getByRole("button", { name: "Resource coverage", exact: true }).count()).toBeLessThanOrEqual(1);
+        // Complete coverage reads "in this window"; gaps, pruning, partial reads or a sync that is not ok read "in the covered part of this window".
+        await expect(resourceHistory.getByText(/^No changes recorded in (the covered part of )?this window\.$/)).toBeVisible();
+        expect(await resourceHistory.locator("button[data-coverage-marker]").count()).toBeLessThanOrEqual(1);
         await saveCapture(page, "kubernetes-polish-resource-timeline", vp.width, theme, "empty");
 
         await drawer.getByRole("button", { name: "Close panel", exact: true }).click();
@@ -398,7 +401,7 @@ test.describe("Kubernetes UI polish fakekube scale and states", () => {
         await nextBtn.click();
         await expect(changePager.getByText(/^Page 2( \/ \S+)?$/)).toBeVisible();
         await expect(timelineList.getByRole("listitem").first()).toBeVisible();
-        await changePager.getByRole("button", { name: "Previous page", exact: true }).click();
+        await changePager.getByRole("button", { name: "Prev page", exact: true }).click();
         await expect(changePager.getByText(/^Page 1( \/ \S+)?$/)).toBeVisible();
 
         // Timeline detail, deep link and captured crash evidence: select break/crash for app-00000
@@ -455,12 +458,12 @@ test.describe("Kubernetes UI polish fakekube scale and states", () => {
         // being listed as zero under a "Not reported" heading.
         const secTopo = secPage.getByRole("region", { name: "Overview topology", exact: true });
         await secTopo.scrollIntoViewIfNeeded();
-        await expect(secTopo.getByText(/^\+\d+ kinds not reported$/)).toBeVisible({ timeout: 30_000 });
+        await expect(secTopo.getByText(/^\+\d+ kinds? not reported$/)).toBeVisible({ timeout: 30_000 });
         await expect(secTopo.getByText("Not reported", { exact: true })).toHaveCount(0);
         const secReported = await secTopo.locator(`dl[aria-label="Reported resource counts"] dt`).allInnerTexts();
         expect(secReported.map((label) => label.trim())).not.toContain("Node");
         expect(secReported.map((label) => label.trim())).not.toContain("Secret");
-        await secTopo.getByText(/^\+\d+ kinds not reported$/).scrollIntoViewIfNeeded();
+        await secTopo.getByText(/^\+\d+ kinds? not reported$/).scrollIntoViewIfNeeded();
         await saveCapture(secPage, "kubernetes-polish-limited-topology", vp.width, theme, "kinds-not-reported");
         await secPage.evaluate(() => window.scrollTo(0, 0));
         // The app shell scrolls an inner container; reset every scrolled element so the capture starts at the page top.
@@ -473,7 +476,7 @@ test.describe("Kubernetes UI polish fakekube scale and states", () => {
         await saveCapture(secPage, "kubernetes-polish-limited-overview", vp.width, theme, "cluster-health");
 
         // At most ONE CoverageMarker on Overview
-        const overviewMarkers = secPage.getByRole("button", { name: "Resource coverage", exact: true });
+        const overviewMarkers = secPage.locator("button[data-coverage-marker]");
         await expect(overviewMarkers).toHaveCount(1);
 
         // Hover/focus CoverageMarker -> popover below tab bar, max-width 320, plain copy "Some data is incomplete" + affected kinds
@@ -505,7 +508,7 @@ test.describe("Kubernetes UI polish fakekube scale and states", () => {
         await secTabs.nth(2).click();
         const secIssues = secPage.getByRole("region", { name: "Kubernetes issues", exact: true });
         await expect(secIssues).toBeVisible();
-        await expect(secPage.getByRole("button", { name: "Resource coverage", exact: true })).toHaveCount(1);
+        await expect(secPage.locator("button[data-coverage-marker]")).toHaveCount(1);
         await expect(secIssues.getByText("Set public_host to add Timeline and DevOps Agent links on Alerts", { exact: true })).toBeVisible();
         const secSwitch = secIssues.getByRole("switch", { name: "Alert on new issues", exact: true });
         await expect(secSwitch).toBeEnabled();

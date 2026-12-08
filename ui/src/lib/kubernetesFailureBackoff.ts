@@ -1,6 +1,15 @@
 import type { QueryState } from "@tanstack/react-query";
 import { ApiError } from "./api";
-import { kubernetesInventoryNotReady } from "./kubernetesContinuity";
+import { kubernetesFailureCode, kubernetesInventoryNotReady } from "./kubernetesContinuity";
+
+/**
+ * The server is still checking whether stored data may be shown: the
+ * inventory is not ready yet, or an answer's authority is not established
+ * yet. Both are progress, not failures, so they keep the caller's cadence.
+ */
+function accessBeingChecked(error: unknown): boolean {
+  return kubernetesInventoryNotReady(error) || kubernetesFailureCode(error) === "authority_unknown";
+}
 
 /** First wait after a read fails with a retryable answer. */
 export const failureBackoffBaseMs = 2_000;
@@ -86,7 +95,7 @@ export function kubernetesFailureRefetchInterval(query: FailingQuery, normal: nu
   const streak = currentStreak(query);
   if (status === "success") return normal;
   if (status === "error") {
-    if (kubernetesInventoryNotReady(error)) return normal;
+    if (accessBeingChecked(error)) return normal;
     let next = streak;
     if (!next || next.errorAt !== errorUpdatedAt) {
       const failures = (streak?.failures ?? 0) + 1;
@@ -94,6 +103,10 @@ export function kubernetesFailureRefetchInterval(query: FailingQuery, normal: nu
       streaks.set(query, next);
     }
     if (!normal || !kubernetesFailureRetryable(error)) return false;
+    // The cluster did not answer a short check and the server says when to
+    // ask again: follow it, for a while. A long outage falls back to the
+    // backoff below so open tabs do not keep asking every second.
+    if (kubernetesConnectorRetrySoon(error) && next.failures <= connectorFastRetries) return connectorRetryMs(error);
     // A backoff slows a read down; it never asks faster than its cadence.
     return Math.max(normal, next.delay);
   }
@@ -110,11 +123,76 @@ export function kubernetesFailureRefetchInterval(query: FailingQuery, normal: nu
  */
 export function kubernetesFailureBackingOff(query: FailingQuery, now = Date.now()): boolean {
   const { status, error } = query.state;
-  if (status !== "error" || kubernetesInventoryNotReady(error)) return false;
+  if (status !== "error" || accessBeingChecked(error)) return false;
   // Only the server's explicit "do not retry" holds a read for the reader. A
   // refusal (lost access, a missing object) is still asked again on a commit
   // notice, which is how access that came back is noticed.
   if (!kubernetesFailureRetryable(error)) return serverSaysNoRetry(error);
   const streak = currentStreak(query);
   return Boolean(streak && now < streak.errorAt + streak.delay);
+}
+
+/**
+ * How soon a warming read is asked again when the server gives no
+ * Retry-After, and the longest it waits when the server gives one.
+ */
+export const inventoryWarmingRetryMs = 2_000;
+
+/**
+ * When to ask again a read the server answered with "inventory not ready":
+ * the server's Retry-After, never longer than a short step. The server's own
+ * check of stored data finishes within that step, so a longer hint (a stale
+ * one, or one a proxy added) would only keep "Checking access to stored
+ * data…" on screen after the data is ready. Any other answer is not a warming
+ * answer and gets no interval from here.
+ */
+export function kubernetesWarmingRetryInterval(error: unknown): number | undefined {
+  if (!kubernetesInventoryNotReady(error)) return undefined;
+  const hint = error instanceof ApiError ? error.retryAfterMs : undefined;
+  if (hint === undefined || !Number.isFinite(hint) || hint <= 0) return inventoryWarmingRetryMs;
+  return Math.min(Math.max(hint, 250), inventoryWarmingRetryMs);
+}
+
+/**
+ * Whether the server asked this failed read to wait and the wait has not
+ * passed yet. A background recovery pass leaves such a read alone, so the
+ * server's Retry-After is the only clock it follows.
+ */
+export function kubernetesRetryAfterPending(query: FailingQuery, now = Date.now()): boolean {
+  const { status, error, errorUpdatedAt } = query.state;
+  if (status !== "error" || !(error instanceof ApiError) || error.retryAfterMs === undefined) return false;
+  // A warming answer waits no longer than its own retry does.
+  const wait = kubernetesInventoryNotReady(error) ? Math.min(error.retryAfterMs, inventoryWarmingRetryMs) : error.retryAfterMs;
+  return now < errorUpdatedAt + wait;
+}
+
+/** How many times in a row an unreachable cluster is asked again on its short hint. */
+export const connectorFastRetries = 10;
+
+/**
+ * The cluster did not respond to a short check, and the server named when to
+ * ask again (503 `connector_unreachable` with Retry-After). Without the hint
+ * the answer is an ordinary failure and keeps the ordinary backoff.
+ */
+export function kubernetesConnectorRetrySoon(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 503 && kubernetesFailureCode(error) === "connector_unreachable"
+    && error.retryAfterMs !== undefined && Number.isFinite(error.retryAfterMs) && error.retryAfterMs > 0;
+}
+
+function connectorRetryMs(error: unknown): number {
+  const hint = error instanceof ApiError && error.retryAfterMs !== undefined ? error.retryAfterMs : inventoryWarmingRetryMs;
+  return Math.min(Math.max(hint, 250), inventoryWarmingRetryMs);
+}
+
+/**
+ * Whether this read is between short retries of an unreachable cluster: its
+ * last answer asked to be retried soon, and it has not yet used up its run of
+ * short retries. Counts the answer on screen even before the interval has
+ * recorded it.
+ */
+export function kubernetesConnectorRetrying(query: FailingQuery | undefined): boolean {
+  if (!query || query.state.status !== "error" || !kubernetesConnectorRetrySoon(query.state.error)) return false;
+  const streak = currentStreak(query);
+  const failures = (streak?.failures ?? 0) + (streak?.errorAt === query.state.errorUpdatedAt ? 0 : 1);
+  return failures <= connectorFastRetries;
 }

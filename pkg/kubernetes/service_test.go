@@ -1648,6 +1648,13 @@ func newTestService(t *testing.T, endpoint string, scope Scope) *Service {
 	// Fixture reads need no production pacing. Keep a finite limiter so tests
 	// that deliberately exhaust its burst still exercise the budget guard.
 	client.indexLimiter = rate.NewLimiter(1e6, 4)
+	// Unpaced fixture reads run several at a time against one loopback
+	// server. With the default idle pool of two connections per host, every
+	// extra connection is closed after one response and holds its ephemeral
+	// port in TIME_WAIT; across the package that exhausts the port range, and
+	// a dial then fails at once ("can't assign requested address"). Keep
+	// them pooled so no test fails on a port the previous ones still hold.
+	client.http.Transport.(*http.Transport).MaxIdleConnsPerHost = 64
 	return NewService(client, scope, time.Minute)
 }
 func writeJSON(writer http.ResponseWriter, value any) {

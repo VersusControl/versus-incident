@@ -45,7 +45,7 @@ describe("Kubernetes presentation", () => {
   it("hides size and paging reasons and keeps one neutral keyboard disclosure", () => {
     const warnings = failureWarnings([{ class: "item_limit" }, { class: "page_limit" }, { resource_id: "core~v1~secrets", class: "forbidden" }]);
     mount(<><nav aria-label="Kubernetes views" /><CoverageMarker reasons={warnings.map((warning) => warning.content)} /></>);
-    const trigger = screen.getByRole("button", { name: "Resource coverage" });
+    const trigger = screen.getByRole("button", { name: "Incomplete data" });
     fireEvent.focus(trigger);
     const details = screen.getByRole("region", { name: "Resource coverage details" });
     expect(details.textContent).toContain("Some data is incomplete");
@@ -56,7 +56,7 @@ describe("Kubernetes presentation", () => {
   });
   it("does not call a history cap a read failure", () => {
     mount(<><nav aria-label="Kubernetes views" /><CoverageMarker reasons={["Some changes before this break were not loaded"]} /></>);
-    fireEvent.focus(screen.getByRole("button", { name: "Resource coverage" }));
+    fireEvent.focus(screen.getByRole("button", { name: "Incomplete data" }));
     const details = screen.getByRole("region", { name: "Resource coverage details" });
     expect(details.textContent).toContain("Some data is incomplete");
     expect(details.textContent).not.toContain("could not be read");
@@ -111,17 +111,18 @@ describe("Kubernetes presentation", () => {
   it("keeps the empty resource Timeline to one short line with coverage by the range", async () => {
     vi.mocked(api.kubernetesTimeline).mockResolvedValue(emptyTimeline);
     mount(<ResourceTimeline resource={deployment} onCrash={vi.fn()} />);
-    await screen.findByText("No changes or crashes in this range.");
+    await screen.findByText("No changes recorded in this window.");
     expect(document.body.textContent).not.toMatch(/Partial history|Some resource history|Crash history starts|No recorded/);
-    expect(screen.queryByRole("button", { name: "Resource coverage" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Incomplete data" })).toBeNull();
   });
   it("shows a capture-gap marker without another resource Timeline caveat", async () => {
     vi.mocked(api.kubernetesTimeline).mockResolvedValue({ ...emptyTimeline, gaps: [{ from: "2026-10-23T07:00:00Z", to: now }] });
     mount(<ResourceTimeline resource={deployment} onCrash={vi.fn()} />);
-    const marker = await screen.findByRole("button", { name: "Resource coverage" });
-    expect(screen.queryByText("No changes or crashes in this range.")).toBeNull();
+    const marker = await screen.findByRole("button", { name: "Incomplete data" });
+    expect(await screen.findByText("No changes recorded in the covered part of this window.")).toBeTruthy();
+    expect(screen.queryByText("No changes recorded in this window.")).toBeNull();
     expect(marker.parentElement?.querySelector('[aria-label="History range"]')).toBeTruthy();
-    expect(screen.getAllByRole("button", { name: "Resource coverage" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Incomplete data" })).toHaveLength(1);
   });
   it("omits workload-name uptime badges and separates chart ranges from the legend", async () => {
     mount(<ResourceMetrics resource={deployment} liveSamples={[]} onCrash={vi.fn()} />);
@@ -145,7 +146,8 @@ describe("Kubernetes presentation", () => {
     fireEvent.click(within(pager).getByRole("button", { name: "Next page" }));
     await waitFor(() => expect(api.kubernetesTimeline).toHaveBeenLastCalledWith(expect.objectContaining({ cursor: "page-two" }), expect.any(AbortSignal)));
     expect(within(list).getByText("checkout-0")).toBeTruthy();
-    expect(within(pager).getByRole("button", { name: "Next page" }).hasAttribute("disabled")).toBe(true);
+    // Busy while the page loads: enabled so it keeps focus, but it ignores presses.
+    expect(within(pager).getByRole("button", { name: "Next page" }).getAttribute("aria-disabled")).toBe("true");
     await act(async () => resolvePage({ ...emptyTimeline, total: 121, counts: { change: 121, crash: 0, break: 0 }, items: [{ type: "change", id: "next", at: items[0].at, change: { ...items[0], name: "next-page" } }] }));
     await within(list).findByText("next-page");
   });
@@ -153,8 +155,8 @@ describe("Kubernetes presentation", () => {
     vi.spyOn(api, "kubernetesGitOpsApps").mockResolvedValue({ items: [], available: true, truncated: false, partial_failures: [{ resource_id: "argoproj.io~v1alpha1~applications", class: "forbidden" }] });
     vi.spyOn(api, "kubernetesRollouts").mockResolvedValue({ items: [], available: true, truncated: false, partial_failures: [{ resource_id: "argoproj.io~v1alpha1~rollouts", class: "timeout" }] });
     mount(<KubernetesExplorerTabContent tab="gitops" onSelectResource={vi.fn()} />);
-    await waitFor(() => expect(screen.getAllByRole("button", { name: "Resource coverage" })).toHaveLength(1));
-    fireEvent.click(screen.getByRole("button", { name: "Resource coverage" }));
+    await waitFor(() => expect(screen.getAllByRole("button", { name: "Incomplete data" })).toHaveLength(1));
+    fireEvent.click(screen.getByRole("button", { name: "Incomplete data" }));
     expect(screen.getByText("Application is not readable with this connector's permissions.")).toBeTruthy();
     expect(screen.getByText("Rollout took too long to read; the next sync tries again.")).toBeTruthy();
   });

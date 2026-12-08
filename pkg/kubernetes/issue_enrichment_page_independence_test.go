@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -185,8 +186,10 @@ func TestIssuesEnrichmentIsPageIndependent(t *testing.T) {
 	}
 }
 
-// a failed history read still makes the page partial, unlike a cap.
-func TestIssuesHistoryReadErrorMarksOnlyThePagePartial(t *testing.T) {
+// A failed history read marks only the issue that uses the window: its
+// changes are partial, the answer itself is not, and nothing is reported
+// against the answer, so the issue counts stay known.
+func TestIssuesHistoryReadErrorMarksOnlyItsIssue(t *testing.T) {
 	brokeAt := time.Now().UTC().Add(-time.Hour)
 	memory := storage.NewMemory()
 	fault := &historyReadFaultStore{Provider: memory, EvidenceStore: memory.(storage.EvidenceStore), KubernetesInventoryStore: inventoryStoreOf(memory), BlobCAS: memory.(storage.BlobCAS)}
@@ -199,21 +202,60 @@ func TestIssuesHistoryReadErrorMarksOnlyThePagePartial(t *testing.T) {
 	if err != nil || len(page.Items) != 1 {
 		t.Fatalf("issues with failed history read = %+v err=%v", page, err)
 	}
-	if !page.Sync.Partial {
-		t.Fatal("a failed history read did not mark the page partial")
+	if page.Sync.Partial || len(page.Partial) != 0 {
+		t.Fatalf("a failed history read made the answer partial: sync.partial=%t partial_failures=%+v", page.Sync.Partial, page.Partial)
 	}
-	found := false
-	for _, partial := range page.Partial {
-		found = found || partial.ResourceID == "kubernetes.history"
-	}
-	if !found {
-		t.Fatalf("failed history read was not reported as a page-level partial: %+v", page.Partial)
-	}
-	// A read error is not a cap: the issue is partial because the page is, but
-	// it must not claim that some changes were left unloaded.
+	// A read error is not a cap: the issue's changes are partial, but it must
+	// not claim that some changes were left unloaded.
 	target := issueNamed(t, page, "target")
-	if !target.Partial || target.HistoryTruncated {
-		t.Fatalf("read error flags on the issue: partial=%t truncated=%t", target.Partial, target.HistoryTruncated)
+	if !target.ChangesPartial || !target.Partial || target.HistoryTruncated {
+		t.Fatalf("read error flags on the issue: changes_partial=%t partial=%t truncated=%t", target.ChangesPartial, target.Partial, target.HistoryTruncated)
+	}
+}
+
+// A history store that keeps failing the reads that attach changes to issues
+// writes one warning naming the cluster and what to check, not one per page
+// load; it repeats once per throttle window with a count, and the store
+// answering again writes nothing at info or above.
+func TestIssueChangesReadFailureWarnsOncePerWindow(t *testing.T) {
+	logs := captureLogLines(t, "info")
+	clock := newFakeClock()
+	isolateProblems(t, 10*time.Minute, clock.Now)
+	brokeAt := time.Now().UTC().Add(-time.Hour)
+	memory := storage.NewMemory()
+	fault := &historyReadFaultStore{Provider: memory, EvidenceStore: memory.(storage.EvidenceStore), KubernetesInventoryStore: inventoryStoreOf(memory), BlobCAS: memory.(storage.BlobCAS)}
+	service := issueHistoryService(t, fault)
+	commitCappedChangeWindow(t, service, brokeAt)
+	seedInventory(t, service, []kubeindex.Record{brokenDeploymentRecord("target", "target", brokeAt)})
+	load := func() {
+		t.Helper()
+		if _, err := service.Issues(t.Context(), IssueOptions{Namespace: "shop", Broken: true, IncludeChanges: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fault.failReads.Store(true)
+	load()
+	want := `WARN kubernetes: cluster "cluster" issues are shown without their recent changes: the history store failed the read (storage unavailable); check that the database, or the data directory, Versus stores history in is reachable`
+	if lines := logs.all(); len(lines) != 1 || lines[0] != want {
+		t.Fatalf("first failed read lines = %q\nwant %q", lines, want)
+	}
+	for range 5 {
+		clock.advance(30 * time.Second)
+		load()
+	}
+	if lines := logs.all(); len(lines) != 1 {
+		t.Fatalf("failed reads inside the throttle window wrote more: %q", lines[1:])
+	}
+	clock.advance(10 * time.Minute)
+	load()
+	if lines := logs.all(); len(lines) != 2 || !strings.HasPrefix(lines[1], `WARN kubernetes: cluster "cluster" issues are shown without their recent changes`) || !strings.Contains(lines[1], "still failing, 7 times since") {
+		t.Fatalf("a lasting failure after one window lines = %q", lines)
+	}
+	fault.failReads.Store(false)
+	load()
+	load()
+	if lines := logs.all(); len(lines) != 2 {
+		t.Fatalf("the store answering again, and healthy loads after it, wrote at info or above: %q", lines[2:])
 	}
 }
 
@@ -354,5 +396,193 @@ func TestIssueChangesFromTheLocalChangeStoreIncludeClusterScopedRoots(t *testing
 		if issue.Root.Kind == "Node" && linked(issue)["node-change"] != 1 {
 			t.Fatalf("the Node issue lost its change when listed beside a namespaced issue: %v", linked(issue))
 		}
+	}
+}
+
+// Before the first collection is saved, history is simply not established
+// yet. The issue read still lists the live issue, unpinned and with its
+// changes marked missing, and writes nothing at info or above: the database
+// is not at fault, so nothing sends the operator to check it.
+func TestIssuesBeforeHistoryIsEstablishedListLiveIssuesWithoutBlamingTheStore(t *testing.T) {
+	logs := captureLogLines(t, "info")
+	isolateProblems(t, 10*time.Minute, newFakeClock().Now)
+	service := issueHistoryService(t, storage.NewMemory())
+	service.changes.evidenceEnabled = true
+	seedInventory(t, service, []kubeindex.Record{brokenDeploymentRecord("target", "target", time.Now().UTC().Add(-time.Hour))})
+
+	for range 2 {
+		page, err := service.Issues(t.Context(), IssueOptions{Broken: true, IncludeChanges: true, Limit: 5})
+		if err != nil {
+			t.Fatalf("issue read before history is established failed: %v", err)
+		}
+		target := issueNamed(t, page, "target")
+		if target.OccurrenceID != "" || target.BrokeAt != nil {
+			t.Fatalf("a live condition time was offered as a saved occurrence: occurrence=%q broke_at=%v", target.OccurrenceID, target.BrokeAt)
+		}
+		if !target.ChangesPartial {
+			t.Fatal("the issue claims complete recent changes before any history was saved")
+		}
+		if page.Sync.Partial || len(page.Partial) != 0 {
+			t.Fatalf("an unestablished history was reported against the whole answer: sync.partial=%t partial=%+v", page.Sync.Partial, page.Partial)
+		}
+	}
+	if lines := logs.all(); len(lines) != 0 {
+		t.Fatalf("issue reads before history is established wrote at info or above: %q", lines)
+	}
+}
+
+// A recorded denial, a mismatch or a refused credential outranks "not yet
+// established", so none is ever read as the first-start state.
+func TestHistoryNotYetEstablishedExcludesDenials(t *testing.T) {
+	if !historyNotYetEstablished(evidenceReadFailure(evidenceStoreQuery, errHistoryNotEstablished)) {
+		t.Fatal("a wrapped unestablished history was not recognised")
+	}
+	for _, err := range []error{errHistoryAuthority, errors.Join(errHistoryNotEstablished, errHistoryAuthority), errors.Join(errHistoryNotEstablished, errHistoryMismatch), errors.Join(errHistoryNotEstablished, ErrForbidden), errors.Join(errHistoryNotEstablished, ErrUnauthorized), errHistoryUnavailable} {
+		if historyNotYetEstablished(err) {
+			t.Fatalf("%v was read as an unestablished history", err)
+		}
+	}
+}
+
+// namespacedHistoryStore narrows the saved authority, once asked, to one
+// namespace: history exists for "shop" while no collection has been saved for
+// any other namespace yet. With deny set, the saved authority instead records
+// that "elsewhere" was denied.
+type namespacedHistoryStore struct {
+	*historyReadFaultStore
+	narrow atomic.Bool
+	deny   atomic.Bool
+}
+
+func (store *namespacedHistoryStore) EvidenceCheckpoint(ctx context.Context, scope storage.EvidenceScope) (storage.EvidenceCheckpoint, error) {
+	checkpoint, err := store.historyReadFaultStore.EvidenceCheckpoint(ctx, scope)
+	if err != nil || !store.narrow.Load() {
+		return checkpoint, err
+	}
+	narrowed := map[string]storage.EvidenceAuthority{}
+	for key, proof := range checkpoint.Authority {
+		if strings.Contains(key, "@") {
+			continue
+		}
+		proof.Namespace = "shop"
+		narrowed[key+"@shop"] = proof
+	}
+	if store.deny.Load() {
+		narrowed["Deployment@elsewhere"] = storage.EvidenceAuthority{Namespace: "elsewhere", State: "denied", ProvedAt: time.Now().UTC()}
+	}
+	checkpoint.Authority = narrowed
+	return checkpoint, nil
+}
+
+// namespacedHistoryService has history saved for "shop" only, and one broken
+// issue in "shop" and one in "elsewhere".
+func namespacedHistoryService(t *testing.T) (*Service, *namespacedHistoryStore) {
+	t.Helper()
+	brokeAt := time.Now().UTC().Add(-time.Hour)
+	memory := storage.NewMemory()
+	store := &namespacedHistoryStore{historyReadFaultStore: &historyReadFaultStore{Provider: memory, EvidenceStore: memory.(storage.EvidenceStore), KubernetesInventoryStore: inventoryStoreOf(memory), BlobCAS: memory.(storage.BlobCAS)}}
+	service := issueHistoryService(t, store)
+	commitCappedChangeWindow(t, service, brokeAt)
+	other := brokenDeploymentRecord("other", "other", brokeAt.Add(time.Minute))
+	other.Namespace = "elsewhere"
+	seedInventory(t, service, []kubeindex.Record{brokenDeploymentRecord("target", "target", brokeAt), other})
+	store.narrow.Store(true)
+	return service, store
+}
+
+// Where history is saved for some namespaces but not yet for the issue's own,
+// the issue stands unpinned and the answer says saved history is missing, so
+// it does not read as complete.
+func TestIssuesWithoutHistoryForOneNamespaceMarkTheAnswerPartial(t *testing.T) {
+	service, _ := namespacedHistoryService(t)
+	page, err := service.Issues(t.Context(), IssueOptions{Broken: true, Limit: 5})
+	if err != nil {
+		t.Fatalf("issue read with history for one namespace only failed: %v", err)
+	}
+	other := issueNamed(t, page, "other")
+	if other.OccurrenceID != "" || other.BrokeAt != nil || !other.Partial {
+		t.Fatalf("issue without saved history: occurrence=%q broke_at=%v partial=%t, want unpinned and partial", other.OccurrenceID, other.BrokeAt, other.Partial)
+	}
+	marked := false
+	for _, failure := range page.Partial {
+		marked = marked || failure.Class == "historical_evidence_unavailable"
+	}
+	if !page.Sync.Partial || !marked {
+		t.Fatalf("answer missing saved history reads as complete: sync.partial=%t partial=%+v", page.Sync.Partial, page.Partial)
+	}
+}
+
+// A change read that fails in the store is warned about even when an earlier
+// window on the page only has no saved history yet.
+func TestIssueChangesStoreFailureWarnsBehindAnUnsavedNamespace(t *testing.T) {
+	logs := captureLogLines(t, "info")
+	isolateProblems(t, 10*time.Minute, newFakeClock().Now)
+	service, store := namespacedHistoryService(t)
+	store.failReads.Store(true)
+	page, err := service.Issues(t.Context(), IssueOptions{Broken: true, IncludeChanges: true, Limit: 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 2 || page.Items[0].Root.Name != "other" {
+		t.Fatalf("fixture did not put the unsaved namespace's window first: %+v", page.Items)
+	}
+	want := `WARN kubernetes: cluster "cluster" issues are shown without their recent changes: the history store failed the read (storage unavailable); check that the database, or the data directory, Versus stores history in is reachable`
+	warned := []string{}
+	for _, line := range logs.all() {
+		if strings.Contains(line, "recent changes") {
+			warned = append(warned, line)
+		}
+	}
+	if len(warned) != 1 || warned[0] != want {
+		t.Fatalf("change read warnings = %q\nwant %q", warned, want)
+	}
+}
+
+// A change read refused because the connector is not authorized for that
+// history is named as such, once per throttle window, and points at the
+// connector's access, never at the database.
+func TestIssueChangesHistoryDenialWarnsAboutAccessNotTheStore(t *testing.T) {
+	logs := captureLogLines(t, "info")
+	clock := newFakeClock()
+	isolateProblems(t, 10*time.Minute, clock.Now)
+	service, store := namespacedHistoryService(t)
+	store.deny.Store(true)
+	for range 2 {
+		// The saved-occurrence lookup refuses the denied namespace too, so the
+		// answer itself may fail; only the change read's warning is checked.
+		_, _ = service.Issues(t.Context(), IssueOptions{Broken: true, IncludeChanges: true, Limit: 5})
+		clock.advance(30 * time.Second)
+	}
+	want := `WARN kubernetes: cluster "cluster": the recent changes of these issues could not be read: the saved history of these resources is not authorized for the connector (history not authorized); check that the connector identity can still list the kinds and namespaces these issues are about`
+	warned := []string{}
+	for _, line := range logs.all() {
+		if strings.Contains(line, "recent changes") {
+			warned = append(warned, line)
+		}
+	}
+	if len(warned) != 1 || warned[0] != want {
+		t.Fatalf("change read warnings = %q\nwant %q", warned, want)
+	}
+}
+
+// An error that carries both a denial and an unestablished history is
+// answered as the denial: not retryable, never "wait and retry".
+func TestDiagnoseErrorPrefersADenialOverAnUnestablishedHistory(t *testing.T) {
+	for _, err := range []error{
+		errors.Join(errHistoryNotEstablished, errHistoryAuthority),
+		evidenceReadFailure(evidenceStoreQuery, errors.Join(errHistoryNotEstablished, errHistoryAuthority)),
+		errors.Join(errHistoryNotEstablished, errHistoryMismatch),
+		errors.Join(errHistoryNotEstablished, ErrForbidden),
+		errors.Join(errHistoryNotEstablished, ErrUnauthorized),
+	} {
+		if detail := DiagnoseError(err); detail.Code == "history_not_established" || detail.Retryable {
+			t.Fatalf("%v answered %+v, want the denial", err, detail)
+		}
+	}
+	if detail := DiagnoseError(errors.Join(errHistoryNotEstablished, errHistoryAuthority)); detail.Code != "history_authority_denied" {
+		t.Fatalf("joined denial answered %q, want history_authority_denied", detail.Code)
+	}
+	if detail := DiagnoseError(evidenceReadFailure(evidenceStoreQuery, errHistoryNotEstablished)); detail.Code != "history_not_established" || !detail.Retryable {
+		t.Fatalf("unestablished history answered %+v, want retryable history_not_established", detail)
 	}
 }

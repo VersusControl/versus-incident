@@ -161,6 +161,16 @@ func warmToolInventory(t *testing.T, service *kubernetes.Service) {
 	defer ticker.Stop()
 	for {
 		overview, err := service.Overview(ctx)
+		if errors.Is(err, kubernetes.ErrInventoryNotReady) {
+			// The warming answer while stored data waits for its check is
+			// progress, not a failure: wait for the next poll.
+			select {
+			case <-ctx.Done():
+				t.Fatalf("background inventory did not become ready: %v", err)
+			case <-ticker.C:
+			}
+			continue
+		}
 		if err != nil {
 			t.Fatal(err)
 		}

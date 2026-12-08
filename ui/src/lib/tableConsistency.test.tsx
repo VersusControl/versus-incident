@@ -22,25 +22,33 @@ const here = path.dirname(fileURLToPath(import.meta.url)); // src/lib
 const read = (rel: string) => readFileSync(path.resolve(here, rel), "utf8");
 
 describe("EmptyValue — the one shared empty-cell treatment", () => {
-  it("renders a muted em dash with an accessible 'none' label", () => {
-    render(<EmptyValue />);
-    const el = screen.getByLabelText("none");
-    expect(el.textContent).toBe("—");
+  it("renders a muted em dash that screen readers read as 'Not set', without a prohibited aria-label", () => {
+    const { container } = render(<EmptyValue />);
+    const el = container.querySelector<HTMLElement>("[data-empty-value]")!;
+    expect(el.querySelector("[aria-hidden]")?.textContent).toBe("—");
+    expect(el.querySelector(".sr-only")?.textContent).toBe("Not set");
     expect(el.className).toContain("text-ink-400");
+    // A span with no role may not carry aria-label (axe aria-prohibited-attr).
+    expect(container.querySelector("[aria-label]")).toBeNull();
+  });
+
+  it("reads a caller's label in place of the default", () => {
+    const { container } = render(<EmptyValue label="Unknown" />);
+    expect(container.querySelector("[data-empty-value] .sr-only")?.textContent).toBe("Unknown");
   });
 });
 
 describe("SeverityBadge — null/empty severity unifies to the muted dash (was a bare dot)", () => {
   it("renders EmptyValue (a muted —), NOT a bare dot, when severity is null", () => {
     const { container } = render(<SeverityBadge severity={null} />);
-    expect(screen.getByLabelText("none").textContent).toBe("—");
+    expect(container.querySelector("[data-empty-value] [aria-hidden]")?.textContent).toBe("—");
     // The old bare-dot treatment (a rounded-full filled span) must be gone.
     expect(container.querySelector(".rounded-full")).toBeNull();
   });
 
   it("renders EmptyValue for an unrecognised severity string", () => {
-    render(<SeverityBadge severity="   " />);
-    expect(screen.getByLabelText("none").textContent).toBe("—");
+    const { container } = render(<SeverityBadge severity="   " />);
+    expect(container.querySelector("[data-empty-value] [aria-hidden]")?.textContent).toBe("—");
   });
 
   it("still renders a real severity as a labelled badge", () => {

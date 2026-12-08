@@ -1715,8 +1715,12 @@ export interface KubernetesClusterSummary {
    * "syncing" marks a cluster whose first sync is still running: its node,
    * pod and issue numbers are placeholders until the first generation
    * publishes, so surfaces must present them as pending rather than as facts.
+   * "credential_rejected" marks a cluster whose API server refused the
+   * connector's credential; it clears after the next successful sync.
+   * Surfaces must treat any value they do not know as not healthy: older and
+   * newer servers mix during an upgrade.
    */
-  health: "healthy" | "attention" | "partial" | "unreachable" | "unknown" | "syncing";
+  health: "healthy" | "attention" | "partial" | "unreachable" | "credential_rejected" | "unknown" | "syncing";
   nodes: number;
   ready_nodes: number;
   pods: number;
@@ -2401,6 +2405,8 @@ export interface KubernetesIssue {
   partial?: boolean;
   /** The changes around this break exceeded the bounded history read. */
   history_truncated?: boolean;
+  /** The server ran out of time reading this row's changes; the ones listed are only part of them. */
+  changes_partial?: boolean;
   /** Evidence resource ids still loading; history and changes may be incomplete for that reason only. */
   pending?: string[];
 }
@@ -2452,6 +2458,11 @@ export interface KubernetesIssuePage extends KubernetesHistoryCounts {
   items: KubernetesIssue[];
   /** Absent on pages after the first, which carry no counts. */
   totals?: Record<string, number>;
+  /**
+   * Every current issue by severity, whatever the request filtered on. Sent
+   * only when the request includes `current_totals`.
+   */
+  current_totals?: Record<string, number>;
   broken?: { total: number; by_severity: Record<string, number> };
   truncated: boolean;
   next?: string;
@@ -2561,6 +2572,17 @@ export interface KubernetesCrashPage extends KubernetesHistoryCounts {
 
 export interface KubernetesChangesPage extends KubernetesHistoryCounts {
   authority?: "current" | "stale" | "denied" | "unknown";
+  /**
+   * Changes per interval across the window, oldest first. A number is a full
+   * count (0 is a real zero); null is an interval that was not counted in full.
+   */
+  buckets?: Array<number | null>;
+  /** Start of the first interval in `buckets`. */
+  buckets_since?: string;
+  /** Length of each interval in `buckets`, in seconds. */
+  bucket_seconds?: number;
+  /** True when any interval in `buckets` was not counted in full. */
+  buckets_capped?: boolean;
   /** "off_namespace_access": no history is kept for a namespace-only identity, so the page is empty by design. */
   history?: "off_namespace_access" | (string & {});
   items: KubernetesChange[];
@@ -3238,7 +3260,7 @@ export function createKubernetesApi(cluster?: string) {
   kubernetesSaveAgentSettings: (settings: KubernetesAgentSettingsInput) => request<KubernetesAgentSettings>("/api/admin/kubernetes/agent-settings", { method: "PUT", body: JSON.stringify({ learning: settings.learning, break_logs: settings.break_logs }) }),
   kubernetesTestLink: (source: string, fields: KubernetesLogFields) => request<KubernetesTestLinkResult>("/api/admin/kubernetes/agent-settings/test-link", { method: "POST", body: JSON.stringify({ source, fields }) }),
   kubernetesOverviewGraph: () => request<KubernetesGraph>("/api/admin/kubernetes/graph/overview"),
-  kubernetesIssues: (options: { since?: string; until?: string; namespace?: string; severity?: string; kind?: string; limit?: number; cursor?: string; broken?: boolean; include?: "changes"; root_uid?: string; context?: "persisted"; occurrence_id?: string; center?: string } = {}, signal?: AbortSignal) => {
+  kubernetesIssues: (options: { since?: string; until?: string; namespace?: string; severity?: string; kind?: string; limit?: number; cursor?: string; broken?: boolean; include?: "changes" | "changes,current_totals"; root_uid?: string; context?: "persisted"; occurrence_id?: string; center?: string } = {}, signal?: AbortSignal) => {
     const query = new URLSearchParams();
     for (const [key, value] of Object.entries(options)) {
       if (value !== undefined && value !== "") query.set(key, String(value));

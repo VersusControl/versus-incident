@@ -608,3 +608,27 @@ func TestKubernetesOverviewDuringATokenHostOutageAnswersRetryable(t *testing.T) 
 		t.Fatalf("overview during a token host outage status=%d body=%s", status, body)
 	}
 }
+
+// A cluster whose API server answered 401 is a credential to restore or
+// rotate. Whether the read is held while the connector rebuilds (the
+// credential is unavailable) or meets the rejection itself, the answer is the
+// retryable 503 naming the credential, never the token endpoint remedy.
+func TestKubernetesClusterThatRejectsTheCredentialAnswersUnresolved(t *testing.T) {
+	for _, rejection := range []error{
+		fmt.Errorf("held while the connector rebuilds: %w", kubernetes.ErrCredentialUnavailable),
+		fmt.Errorf("the API server answered 401: %w", kubernetes.ErrUnauthorized),
+	} {
+		cluster := newSyncHealthCluster(t, storedClusterLayout{}, func(service *kubernetes.Service) *KubernetesAdminController {
+			controller := NewKubernetesAdminControllerWithRegistry(kubernetes.NewServiceRegistry(service))
+			controller.resolve = func(string, string) (*kubernetes.Service, error) { return nil, rejection }
+			return controller
+		})
+		for _, path := range []string{"/api/admin/kubernetes/overview?cluster=cluster", "/api/admin/kubernetes/issues?cluster=cluster", "/api/admin/kubernetes/topology?cluster=cluster&level=namespaces"} {
+			status, body := kubernetesAnswer(t, cluster.app, http.MethodGet, path, "")
+			lower := strings.ToLower(string(body))
+			if status != fiber.StatusServiceUnavailable || kubernetesAnswerCode(t, body) != "connector_credential_unresolved" || !strings.Contains(lower, "rotate") || strings.Contains(lower, "token endpoint") {
+				t.Errorf("%s after %v: status=%d body=%s", path, rejection, status, body)
+			}
+		}
+	}
+}

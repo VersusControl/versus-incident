@@ -1,13 +1,13 @@
 import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useNavigate } from "react-router-dom";
-import { Activity, ArrowRight, ChevronDown, ChevronLeft, ChevronRight, Clock, History, TriangleAlert, X } from "lucide-react";
+import { Activity, ArrowRight, ChevronDown, ChevronRight, Clock, History, TriangleAlert, X } from "lucide-react";
 import { CoverageMarker } from "@/components/CoverageMarker";
 import { ApiError, type KubernetesChange, type KubernetesChangesPage, type KubernetesCrashEvent, type KubernetesIssue, type KubernetesResource } from "@/lib/api";
-import { counted, crashDetail, evidencePills, historyCount, terminationKey, warningSummary } from "@/lib/kubernetesEvidence";
-import { useBrokenIssues, useKubernetesCluster, useKubernetesCrashes, useKubernetesQuery } from "@/lib/useKubernetesCluster";
+import { changePageCount, counted, crashDetail, criticalPillText, primaryRowButton, evidencePills, overviewCount, pillToneText, terminationKey, warningPillText, warningSummary } from "@/lib/kubernetesEvidence";
+import { kubernetesCheckingAccess, useBrokenIssues, useKubernetesCluster, useKubernetesCrashes, useKubernetesQuery } from "@/lib/useKubernetesCluster";
 import { KubernetesWarnings } from "./KubernetesWarnings";
-import { breakHistoryUnavailable, issueWarnings, timelineWarnings } from "./kubernetesWarningItems";
+import { breakHistoryUnavailable, changesNotLoaded, issueWarnings, timelineWarnings } from "./kubernetesWarningItems";
 import "./KubernetesResourceTimeline.css";
 import { BreakLogRateStrip, LogWindowBracket } from "./KubernetesBreakLogs";
 import { useBreakLogs } from "@/lib/useKubernetesBreakLogs";
@@ -39,6 +39,18 @@ const savedHistoryUnavailable = "Saved break history is temporarily unavailable;
  * (truncated history, kinds this identity cannot read), which say nothing
  * about saved history.
  */
+/**
+ * "2 of 3 pods affected". A total below the count (a rollout's surge Pod
+ * counted against the desired replicas) is left out, so the line never reads
+ * as more affected than there are.
+ */
+function affectedText(issue: Pick<KubernetesIssue, "count" | "of" | "broken" | "root">): string {
+  const of = issue.of && issue.of >= issue.count ? issue.of : undefined;
+  if (!issue.broken) return `${issue.count}${of ? ` of ${of}` : ""} affected`;
+  const noun = issue.root.kind === "Node" ? "node" : "pod";
+  return `${issue.count}${of ? ` of ${of}` : ""} ${noun}${(of ?? issue.count) === 1 ? "" : "s"} affected`;
+}
+
 function IssueRowTime({ issue, historyUnavailable }: { issue: KubernetesIssue; historyUnavailable: boolean }) {
   const value = issue.broken ? issue.broke_at : issue.first_seen;
   const known = Boolean(value && Number.isFinite(Date.parse(value)));
@@ -235,7 +247,7 @@ function crashObservationDetail(event: KubernetesCrashEvent) {
   const status = event.type === "termination"
     ? `${event.reason || "Terminated"}, exit ${event.exit_code}${event.signal ? `, signal ${event.signal}` : ""}${event.exit_code === 137 ? ", exit hint: 137 conventionally means 128 + 9; not proof of SIGKILL" : ""}, ${event.termination_slot || "unknown"} termination`
     : event.waiting_reason || "Container status observed";
-  return `${event.cluster} / ${event.namespace} / ${event.root_kind} ${event.root_name} / Pod ${event.pod} / ${event.init ? "Init " : ""}container ${event.container}: ${status}; ${event.restart_count} lifetime restarts`;
+  return `${event.cluster} / ${event.namespace} / ${event.root_kind} ${event.root_name} / Pod ${event.pod} / ${event.init ? "Init " : ""}container ${event.container}: ${status}; ${counted(event.restart_count, "lifetime restart")}`;
 }
 
 const journalTime = (value: string) => Number.isFinite(Date.parse(value)) && !value.startsWith("0001-") ? new Date(value).toLocaleString() : "unavailable";
@@ -253,8 +265,8 @@ export function CrashJournal({ journal, reasons = [] }: { journal: ReturnType<ty
   const incomplete = page && (!podCoverage || !Number.isFinite(Date.parse(podCoverage.from)) || !Number.isFinite(Date.parse(podCoverage.to)) || Date.parse(podCoverage.from) > Date.parse(page.since) || Date.parse(podCoverage.to) < Date.parse(page.until) || page.sync.state !== "ready" || page.sync.partial || page.capture.mode !== "continuous" || page.capture.behind || page.gaps?.length || page.capture_gaps?.length || windowLimited || ambiguousEvidence);
   return <section aria-label="Captured crash evidence" className="min-w-0 border-t border-ink-700 text-xs">
     <header className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3"><h3 className="font-semibold text-ink-100">Captured crash evidence</h3>{page && <span className="text-ink-300">{page.count_unknown ? "Count unknown" : counted(page.crash_count ?? page.items.filter((event) => event.type === "termination").length, "crash", page.count_capped)}</span>}<CoverageMarker reasons={[...reasons, ...(incomplete ? ["Crash capture does not cover the whole range"] : [])]} /></header>
-    {page?.count_capped && <p className="px-4 pb-2 text-ink-400">Counts are lower bounds from a bounded sample.</p>}
-    {journal.focused && page && ("incomplete_range" in page && page.incomplete_range || page.next) && <p role="status" className="px-4 pb-3 text-sev-warning">Crash evidence is incomplete for this range. Narrow the timeline window to inspect more evidence.</p>}
+    {page?.count_capped && <p className="px-4 pb-2 text-ink-300">Counts are lower bounds from a bounded sample.</p>}
+    {page && ("incomplete_range" in page && page.incomplete_range || page.next) && <p role="status" className="px-4 pb-3 text-sev-warning">Crash evidence is incomplete for this range. Narrow the timeline window to inspect more evidence.</p>}
     {journal.isPending && <p role="status" className="px-4 pb-3">Loading captured crash evidence...</p>}
     {journal.isError && <p role="alert" className="px-4 pb-3 text-sev-warning">Crash journal unavailable.<button type="button" className="ml-2 text-link underline" onClick={() => void journal.refetch()}>Retry crash journal</button></p>}
     {page && <>
@@ -263,14 +275,13 @@ export function CrashJournal({ journal, reasons = [] }: { journal: ReturnType<ty
         <p>Window: {journalTime(page.since)} – {journalTime(page.until)}</p>
         <p>Capture started: {journalTime(page.started_at)}</p>
       </div></details>
-      {!page.items.length && <p role="status" className="px-4 pb-3 text-ink-300">{journal.focused ? "No captured observations in the loaded range." : "No captured observations on this page."}</p>}
-      <ul className={`${journal.focused ? "max-h-96 overflow-y-auto " : ""}divide-y divide-ink-700`} aria-label="Crash observations">{page.items.map((event) => <li key={event.id} className="min-w-0 px-4 py-2 [overflow-wrap:anywhere]">
+      {!page.items.length && <p role="status" className="px-4 pb-3 text-ink-300">No captured observations in the loaded range.</p>}
+      <ul className="max-h-96 divide-y divide-ink-700 overflow-y-auto" aria-label="Crash observations">{page.items.map((event) => <li key={event.id} className="min-w-0 px-4 py-2 [overflow-wrap:anywhere]">
         <details><summary className="cursor-pointer py-1 text-ink-200"><span className="font-medium">{event.type === "termination" ? event.reason || "Terminated" : event.waiting_reason || "Status observation"}</span>{" - "}{event.namespace}/{event.pod}{" / "}{event.init ? "Init " : ""}{event.container}{" / "}Observed: <time dateTime={event.observed_at}>{journalTime(event.observed_at)}</time>{event.time_source === "finished_at" && (Date.parse(event.at) < Date.parse(page.since) || Date.parse(event.at) > Date.parse(page.until)) && <span className="ml-2 text-sev-warning">Reported finish outside observed window</span>}</summary>
           <div className="space-y-1 py-2 text-ink-300"><p>{crashObservationDetail(event)}</p><p>Root UID: {event.root_uid}; Pod UID: {event.pod_uid}</p><p>Event time: <time dateTime={event.at}>{journalTime(event.at)}</time> ({event.time_source === "finished_at" ? "reported finish time" : "observation time; finish time unknown"})</p><p>Observed: <time dateTime={event.observed_at}>{journalTime(event.observed_at)}</time></p>{event.ancestry_partial && <p className="text-sev-warning">Capture-time ancestry is incomplete.</p>}<p className="text-ink-400">Observation ID: {event.id}</p></div>
         </details>
       </li>)}</ul>
     </>}
-    {!journal.focused && <nav aria-label="Crash journal pages" className="flex items-center justify-between gap-2 border-t border-ink-700 px-4 py-2 text-ink-300"><span>Page {journal.paging.page}</span><div className="flex gap-2"><button type="button" className="btn" aria-label="Previous crash page" disabled={!journal.paging.canPrevious || journal.isFetching} onClick={journal.paging.previousPage}><ChevronLeft size={14} aria-hidden="true" />Previous</button><button type="button" className="btn" aria-label="Next crash page" disabled={journal.isFetching || !page?.next || page.next === journal.paging.cursor} onClick={() => journal.paging.nextPage(page?.next)}>Next<ChevronRight size={14} aria-hidden="true" /></button></div></nav>}
   </section>;
 }
 
@@ -338,6 +349,9 @@ export function BreakRow({ issue, resource, onSelectResource, collapsed = false,
   const loadingEvidence = !denied && evidenceLoading(detail?.pending, collapsed ? enrichment.data?.sync.pending : undefined);
   const complete = settledSource?.state === "ready" && !settledSource.partial && sync?.state === "ready" && !sync.partial && !enrichment.isError && !enrichment.data?.truncated && !enrichment.data?.partial_failures?.length;
   const more = Math.max(0, changes.length - 1) + (detail?.more_changes ?? 0);
+  // The body follows the answer it shows: the list row on the Overview, the
+  // root read once an Issues row is opened.
+  const changesPartial = Boolean(detail?.changes_partial);
   const rowButton = "btn h-8 w-8 shrink-0 justify-center px-0 py-0 sm:w-auto sm:px-2.5";
   return <article aria-label={`${issue.root.kind} ${issue.root.name}`} className={`relative min-w-0 border-l-2 px-3 py-1 sm:px-4 sm:py-3 ${issue.severity === "critical" ? "border-l-sev-critical-solid" : "border-l-sev-warn-solid"}`}>
     <div data-issue-row className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs lg:flex-nowrap">
@@ -348,49 +362,95 @@ export function BreakRow({ issue, resource, onSelectResource, collapsed = false,
           name was cut to a few letters. The name still truncates when it is
           longer than the line, with the full name in its title. */}
       <div data-issue-head className="flex min-w-0 basis-full flex-wrap items-center gap-x-1 gap-y-1 sm:gap-x-2 lg:flex-1 lg:basis-0">
-        <span className={`pill shrink-0 ${issue.severity === "critical" ? "pill-bad" : issue.severity === "warning" ? "pill-warn" : "pill-accent"}`}>{issue.severity}</span>
-        <span className="pill shrink-0 text-2xs text-ink-300">{issue.root.kind}</span>
-        <button type="button" data-issue-subject disabled={!resource} onClick={() => resource && onSelectResource(resource)} className="min-w-0 max-w-full truncate text-left text-xs font-semibold text-link" title={`${issue.root.namespace ? `${issue.root.namespace}/` : ""}${issue.root.name}`} aria-label={`Open resource ${issue.root.name}`}>{issue.root.namespace ? `${issue.root.namespace}/` : ""}{issue.root.name}</button>
+        <span className={`pill shrink-0 ${issue.severity === "critical" ? `pill-bad ${criticalPillText}` : issue.severity === "warning" ? `pill-warn ${warningPillText}` : "pill-accent"}`}>{issue.severity}</span>
+        <span className="pill shrink-0 text-2xs text-ink-200">{issue.root.kind}</span>
+        <button type="button" data-issue-subject disabled={!resource} onClick={() => resource && onSelectResource(resource)} className="min-w-0 max-w-full truncate text-left text-xs font-semibold text-link" title={`${issue.root.namespace ? `${issue.root.namespace}/` : ""}${issue.root.name}`} aria-label={`Open resource ${issue.root.namespace ? `${issue.root.namespace}/` : ""}${issue.root.name}`}>{issue.root.namespace ? `${issue.root.namespace}/` : ""}{issue.root.name}</button>
       </div>
-      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-ink-300"><span title={breakRule(issue)} aria-label={breakRule(issue)}>{issue.rule === "workload.rollout_stalled" ? <><span className="sm:hidden">Rollout stalled</span><span className="hidden sm:inline">{breakRule(issue)}</span></> : breakRule(issue)}</span><span>{issue.count}{issue.of ? ` of ${issue.of}` : ""} {issue.broken ? `${issue.root.kind === "Node" ? "node" : "pod"}${(issue.of || issue.count) === 1 ? "" : "s"} affected` : "affected"}</span><IssueRowTime issue={issue} historyUnavailable={breakHistoryUnavailable(sourceFailures)} /></div>
+      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-ink-300"><span title={breakRule(issue)} aria-label={breakRule(issue)}>{issue.rule === "workload.rollout_stalled" ? <><span className="sm:hidden">Rollout stalled</span><span className="hidden sm:inline">{breakRule(issue)}</span></> : breakRule(issue)}</span><span>{affectedText(issue)}</span><IssueRowTime issue={issue} historyUnavailable={breakHistoryUnavailable(sourceFailures)} />{!warningsOwned && <KubernetesWarnings warnings={rowWarnings} scope={JSON.stringify([cluster ?? clusterId, issue.root.uid, issue.root.kind, issue.root.namespace, issue.root.name, issue.rule, warningScope, denied])} />}</div>
       <div className="ml-auto flex shrink-0 items-center gap-1">
         {resource && <ResourceLogsButton resource={resource} onSelect={onSelectResource} label={issue.root.name} />}
         <button type="button" data-row-action className={rowButton} aria-label={`Timeline for ${issue.root.name}`} title="Timeline" onClick={timeline}><History size={14} aria-hidden="true" /><span className="hidden sm:inline">Timeline</span></button>
-        <button type="button" data-row-action className={`${rowButton} btn-primary`} aria-label={`Investigate ${issue.root.name}`} title="Investigate" disabled={!resource} onClick={investigate}><Activity size={14} aria-hidden="true" /><span className="hidden sm:inline">Investigate</span></button>
+        <button type="button" data-row-action className={`${rowButton} ${primaryRowButton}`} aria-label={`Investigate ${issue.root.name}`} title="Investigate" disabled={!resource} onClick={investigate}><Activity size={14} aria-hidden="true" /><span className="hidden sm:inline">Investigate</span></button>
       </div>
     </div>
     <div id={id} hidden={!expanded} className="mt-1 space-y-1 text-xs sm:mt-2 sm:pl-[4.5rem]">
       {expanded && <>
       {collapsed && issue.root.uid && enrichment.isPending && <p role="status" className="text-ink-300">Loading root history…</p>}
       {collapsed && enrichment.isError && <p role="status" className="text-sev-warning">Root history unavailable.<button type="button" className="ml-2 text-link underline" onClick={() => void enrichment.refetch()}>Retry</button></p>}
-      {collapsed && !issue.root.uid && <p className="text-ink-400">Root history unavailable.</p>}
-      {changes.map((item, index) => <div key={item.change.id} className={`grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 sm:grid-cols-[minmax(0,1fr)_6rem_5rem] ${index > 0 ? "hidden sm:grid" : ""}`}><span className="min-w-0 break-words text-ink-200"><span className="text-ink-400">{item.change.kind} </span>{item.change.name} <span className="font-mono">{changeDescription(item.change)}</span></span><span className="col-span-2 col-start-1 row-start-2 flex flex-wrap items-center gap-x-3 text-ink-400 sm:col-span-1 sm:col-start-2 sm:row-start-1">{lead(item.lead_seconds)}{index === 0 && more > 0 && <button type="button" className="min-h-6 text-link sm:hidden" onClick={timeline}>+{more} more changes</button>}</span><time className="col-start-2 row-start-1 whitespace-nowrap text-right font-mono text-ink-400 sm:col-start-3" dateTime={item.change.at}>{clock(item.change.at)}</time></div>)}
+      {collapsed && !issue.root.uid && <p className="text-ink-300">Root history unavailable.</p>}
+      {changes.map((item, index) => <div key={item.change.id} className={`grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 sm:grid-cols-[minmax(0,1fr)_6rem_5rem] ${index > 0 ? "hidden sm:grid" : ""}`}><span className="min-w-0 break-words text-ink-200"><span className="text-ink-300">{item.change.kind} </span>{item.change.name} <span className="font-mono">{changeDescription(item.change)}</span></span><span className="col-span-2 col-start-1 row-start-2 flex flex-wrap items-center gap-x-3 text-ink-300 sm:col-span-1 sm:col-start-2 sm:row-start-1">{lead(item.lead_seconds)}{index === 0 && more > 0 && <button type="button" className="min-h-6 text-link sm:hidden" onClick={timeline}>+{more} more changes</button>}</span><time className="col-start-2 row-start-1 whitespace-nowrap text-right font-mono text-ink-300 sm:col-start-3" dateTime={item.change.at}>{clock(item.change.at)}</time></div>)}
       {(detail?.more_changes ?? 0) > 0 && <button type="button" onClick={timeline} className={`${changes.length ? "hidden sm:block" : ""} text-link`}>+{detail?.more_changes} more changes</button>}
       {loadingEvidence && <KubernetesPendingNote label="Evidence loading" />}
-      {detail && changes.length === 0 && !loadingEvidence && <p className="text-ink-400">{detail.history_truncated ? "Some changes before this break were not loaded" : complete && detail.history === "complete" && !detail.gaps?.length && !detail.partial ? detail.untracked?.length ? "No recorded change in tracked resources." : "No change on it, its config or its nodes" : "No recorded change in available evidence"}</p>}
-      {collapsed && issue.examples?.length ? <p className="text-ink-400">Examples: {issue.examples.map((item) => item.name).join(", ")}</p> : null}
+      {/* Rows the server listed with only part of their changes keep every
+          change it did read, and say the rest is missing. */}
+      {changesPartial && changes.length > 0 && <p data-changes-partial className="text-ink-300">{changesNotLoaded}</p>}
+      {detail && changes.length === 0 && !loadingEvidence && <p data-changes-partial={changesPartial || undefined} className="text-ink-300">{detail.history_truncated || changesPartial ? changesNotLoaded : complete && detail.history === "complete" && !detail.gaps?.length && !detail.partial ? detail.untracked?.length ? "No recorded change in tracked resources." : "No change on it, its config or its nodes" : "No recorded change in available evidence"}</p>}
+      {collapsed && issue.examples?.length ? <p className="text-ink-300">Examples: {issue.examples.map((item) => item.name).join(", ")}</p> : null}
       </>}
     </div>
     {evidence && <div className={`mt-1 flex min-w-0 flex-wrap items-center gap-1.5 text-xs ${collapsed ? "pl-7" : "sm:pl-[4.5rem]"} ${expanded ? "" : "sm:hidden"}`} aria-label="Crash evidence">
-      {pills.slice(0, 3).map((pill) => <span className={`pill pill-${pill.tone} min-w-0 max-w-full whitespace-normal [overflow-wrap:anywhere]`} key={pill.key}>{pill.text}</span>)}
-      <div id={evidenceID} className={allEvidence ? "contents" : "hidden sm:contents"}>{pills.slice(3).map((pill) => <span className={`pill pill-${pill.tone} min-w-0 max-w-full whitespace-normal [overflow-wrap:anywhere]`} key={pill.key}>{pill.text}</span>)}</div>
+      {pills.slice(0, 3).map((pill) => <span className={`pill pill-${pill.tone} ${pillToneText(pill.tone)} min-w-0 max-w-full whitespace-normal [overflow-wrap:anywhere]`} key={pill.key}>{pill.text}</span>)}
+      <div id={evidenceID} className={allEvidence ? "contents" : "hidden sm:contents"}>{pills.slice(3).map((pill) => <span className={`pill pill-${pill.tone} ${pillToneText(pill.tone)} min-w-0 max-w-full whitespace-normal [overflow-wrap:anywhere]`} key={pill.key}>{pill.text}</span>)}</div>
       {pills.length > 3 && <button type="button" className="inline-flex min-h-8 items-center gap-1 text-link sm:hidden" aria-expanded={allEvidence} aria-controls={evidenceID} aria-label={allEvidence ? `Show less evidence for ${issue.root.name}` : `+${pills.length - 3} more evidence for ${issue.root.name}`} onClick={() => { setExpanded(true); setEvidenceScope(allEvidence ? null : scope); }}><ChevronDown size={14} aria-hidden="true" className={allEvidence ? "rotate-180" : ""} />{allEvidence ? "Show less" : `+${pills.length - 3} more`}</button>}
-      {evidence.restarts !== undefined && <span className="text-ink-400">{counted(evidence.restarts, "lifetime restart")}</span>}
-      <span className="min-w-0 [overflow-wrap:anywhere] text-ink-400">{warningSummary(evidence)}</span>
-      {expanded && <span className="ml-auto hidden whitespace-nowrap text-right font-mono text-ink-400 sm:inline">{range(evidence.from, evidence.to)}</span>}
+      {evidence.restarts !== undefined && <span className="text-ink-300">{counted(evidence.restarts, "lifetime restart")}</span>}
+      <span className="min-w-0 [overflow-wrap:anywhere] text-ink-300">{warningSummary(evidence)}</span>
+      {expanded && <span className="ml-auto hidden whitespace-nowrap text-right font-mono text-ink-300 sm:inline">{range(evidence.from, evidence.to)}</span>}
     </div>}
-    <div className={`flex flex-wrap items-center justify-between gap-x-2 text-xs ${rowWarnings.length || expanded && detail?.evidence ? "mt-1" : ""} ${rowWarnings.length ? "" : "sm:hidden"} ${collapsed ? "pl-7" : "sm:pl-[4.5rem]"}`}>{!warningsOwned && <KubernetesWarnings warnings={rowWarnings} scope={JSON.stringify([cluster ?? clusterId, issue.root.uid, issue.root.kind, issue.root.namespace, issue.root.name, issue.rule, warningScope, denied])} />}{expanded && detail?.evidence && <span className="ml-auto whitespace-nowrap text-right font-mono text-ink-400 sm:hidden">{range(detail.evidence.from, detail.evidence.to)}</span>}</div>
+    {expanded && detail?.evidence && <div className={`mt-1 flex justify-end text-xs sm:hidden ${collapsed ? "pl-7" : ""}`}><span className="whitespace-nowrap text-right font-mono text-ink-300">{range(detail.evidence.from, detail.evidence.to)}</span></div>}
   </article>;
 }
 
 /** How often the Overview card refreshes by itself. */
 const overviewRefreshMs = 30_000;
 
-export function TimelineCard({ changes, changesAsOf, changesError, onRetryChanges, windowEnd, clusterId, onSelectView, onSelectResource, resourceFor, warningsOwned = false, historyOff = false }: { changes?: KubernetesChangesPage; changesAsOf?: number; /** Why the last changes refresh failed, when it did. */ changesError?: unknown; onRetryChanges?: () => void; windowEnd: number; clusterId: string; onSelectView: (view: "issues" | "timeline") => void; onSelectResource: (resource: KubernetesResource) => void; resourceFor: (issue: KubernetesIssue) => KubernetesResource | null; warningsOwned?: boolean; /** No history is kept for this connector identity. */ historyOff?: boolean }) {
+/**
+ * A count still being read. The shimmer is a run of invisible digits in the
+ * number's own font, so it takes the line the number will take and nothing
+ * moves when the answer lands. Screen readers hear "Loading".
+ */
+export function CountSkeleton() {
+  return <span data-count-state="loading" className="sk inline-block align-bottom"><span aria-hidden="true" className="invisible">000</span><span className="sr-only">Loading</span></span>;
+}
+
+/** Room for the capped-intervals caption: two lines on a phone, one above. */
+const bucketCaptionSpace = "min-h-[1.75rem] sm:min-h-[0.875rem]";
+
+/** The most issue rows the Overview shows; the read asks for this many. */
+const overviewIssueRows = 5;
+
+/**
+ * The rows area's height while the issue answer is on its way, for each row
+ * count it expects: one typical Overview row (its pills, a change and its
+ * evidence line) is about 12 rem on a phone and 7 rem from the small
+ * breakpoint up. Once the rows land the area takes their own height.
+ */
+const issueRowsReserve: Record<number, string> = {
+  1: "h-[12rem] sm:h-[7rem]",
+  2: "h-[24rem] sm:h-[14rem]",
+  3: "h-[36rem] sm:h-[21rem]",
+  4: "h-[48rem] sm:h-[28rem]",
+  5: "h-[60rem] sm:h-[35rem]",
+};
+
+/** Landed rows grow to their content up to this; taller rows scroll inside. */
+const issueRowsMax = "max-h-[75rem] sm:max-h-[55rem]";
+
+/** Undefined while the count is being read; otherwise the words to show. */
+type CountText = string | undefined;
+
+export function TimelineCard({ onOpenChanges, changes, changesLoading = false, changesAsOf, changesError, onRetryChanges, windowEnd, clusterId, onSelectView, onSelectResource, resourceFor, warningsOwned = false, historyOff = false }: { changes?: KubernetesChangesPage; /** The change read has not answered yet (or the server is still checking access). */ changesLoading?: boolean; changesAsOf?: number; /** Why the last changes refresh failed, when it did. */ changesError?: unknown; onRetryChanges?: () => void; windowEnd: number; clusterId: string; onSelectView: (view: "issues" | "timeline") => void; onSelectResource: (resource: KubernetesResource) => void; resourceFor: (issue: KubernetesIssue) => KubernetesResource | null; warningsOwned?: boolean; /** No history is kept for this connector identity. */ historyOff?: boolean; /** Opens the Timeline on the window the change count covers; without it, the plain Timeline. */ onOpenChanges?: () => void }) {
   const { cluster: scope } = useKubernetesCluster();
   const issues = useBrokenIssues();
-  const blocked = issues.error instanceof ApiError && [401, 403].includes(issues.error.status);
+  // The server is still checking access to stored data (warming, or an
+  // authority it could not establish yet): a wait, not a failure or a denial.
+  const issuesWarming = kubernetesCheckingAccess(issues.error);
+  const blocked = !issuesWarming && issues.error instanceof ApiError && [401, 403].includes(issues.error.status);
   const data = blocked || !issues.data ? undefined : { ...issues.data, sync: settledSync(issues.data.sync, issues.data.partial_failures) ?? issues.data.sync };
+  // An answer still on its first sync has nothing to show yet: still loading.
+  // A retry in flight after a failed answer is loading too, here and in
+  // Cluster health alike, so the two never disagree about the same read.
+  const issuesLoading = !data && !blocked && (issues.isPending || issues.isFetching || issues.retrying || issuesWarming || issues.unpublished);
+  const issuesFailed = issues.isError && !issuesWarming && !((issues.isFetching || issues.retrying) && !issues.data);
   const lastGoodTotal = useRef<{ scope?: string; value: number }>();
   // A partial answer caused only by this identity's by-design namespace gap
   // still counts what it read; "Unknown" is kept for data that is unavailable.
@@ -400,29 +460,77 @@ export function TimelineCard({ changes, changesAsOf, changesError, onRetryChange
   else if (countPublished && data.broken?.total !== undefined) lastGoodTotal.current = { scope, value: data.broken.total };
   const brokenTotal = countPublished ? data.broken?.total
     : data?.broken?.total ? data.broken.total : lastGoodTotal.current?.scope === scope ? lastGoodTotal.current?.value : undefined;
-  const asOf = changesAsOf || (issues.isError && data ? issues.dataUpdatedAt : undefined);
+  // Three states for each count: loading until an answer, then the number,
+  // and "Unknown" only when an answer or a failure says so.
+  const brokenText: CountText = data ? brokenTotal === undefined ? "Unknown" : overviewCount(brokenTotal, data.count_capped)
+    : issuesLoading ? undefined : "Unknown";
+  const changeText: CountText = historyOff ? "Off"
+    : changes ? changePageCount(changes)?.text ?? "Unknown"
+    : changesLoading ? undefined : "Unknown";
+  const asOf = changesAsOf || (issuesFailed && data ? issues.dataUpdatedAt : undefined);
   const warnings = timelineWarnings(data, changes);
-  if (data && (issues.isError || data.sync.state === "stale")) warnings.push({ id: "break-stale", content: "Break evidence is stale." });
-  const buckets = Array.from({ length: 12 }, () => 0);
-  for (const change of changes?.items ?? []) {
+  if (data && (issuesFailed || data.sync.state === "stale")) warnings.push({ id: "break-stale", content: "Break evidence is stale." });
+  // The server counts each five-minute interval itself; null marks one it did
+  // not count in full. An older server sends no counts, and the bars are then
+  // drawn from the page's own rows.
+  const serverBuckets = Array.isArray(changes?.buckets) && changes.buckets.length === 12
+    && changes.buckets.every((value) => value === null || Number.isSafeInteger(value) && value >= 0);
+  const buckets: Array<number | null> = serverBuckets ? changes!.buckets! : Array.from({ length: 12 }, () => 0);
+  if (!serverBuckets) for (const change of changes?.items ?? []) {
     const offset = windowEnd - Date.parse(change.at);
     const index = 11 - Math.floor(offset / 300_000);
-    if (offset >= 0 && index >= 0 && index < 12) buckets[index]++;
+    if (offset >= 0 && index >= 0 && index < 12) buckets[index] = (buckets[index] ?? 0) + 1;
   }
-  const peak = Math.max(1, ...buckets);
+  const peak = Math.max(1, ...buckets.map((value) => value ?? 0));
+  const uncounted = buckets.filter((value) => value === null).length;
+  // The caption saying some intervals were not counted in full has its own
+  // line in the tile from the first paint (two short lines on a phone, one
+  // from the small breakpoint up), so the tile keeps its height whether or
+  // not the answer turns out to be capped.
+  const bucketsCapped = !historyOff && Boolean(changes?.buckets_capped || uncounted);
+  const showBucketCaption = !historyOff;
+  const activityLabel = `Change activity in twelve five-minute intervals${uncounted ? `; ${uncounted} ${uncounted === 1 ? "interval" : "intervals"} not counted in full` : ""}`;
+  const warmingNow = issuesWarming && !data;
+  // How many rows the rows area holds: the rows of the answer, or while it is
+  // on its way the rows an earlier answer in this tab counted, else the most
+  // the Overview asks for.
+  const earlier = lastGoodTotal.current;
+  const earlierTotal = earlier && earlier.scope === scope ? earlier.value : undefined;
+  const rowSlots = data ? Math.min(overviewIssueRows, data.items.length) : issuesLoading ? Math.min(overviewIssueRows, earlierTotal ?? overviewIssueRows) : 0;
+  const reserveMore = earlierTotal === undefined || earlierTotal > overviewIssueRows;
+  // One polite sentence for the counts, so a screen reader hears each state
+  // change once (loading, then the numbers) and never a ticking age.
+  const spoken = warmingNow ? "Checking access to stored data…"
+    : `Broken: ${brokenText ?? "Loading"}. Changes in 60 min: ${changeText ?? "Loading"}.`;
+  const count = (text: CountText) => text === undefined ? <CountSkeleton /> : text;
   return <section aria-label="Break timeline" className="card min-w-0 overflow-hidden">
     {asOf && <p role="status" data-refresh-failure className="px-4 py-2 text-xs text-sev-warning-text">{refreshFailureLabel(changesAsOf ? changesError : issues.error, asOf, overviewRefreshMs)} <button type="button" className="text-link" onClick={() => { if (changesAsOf) onRetryChanges?.(); if (issues.isError) void issues.refetch(); }}>Try again</button></p>}
     <KubernetesHistorySaveNotice pages={[changes]} className="px-4 py-2" />
     <header className="card-header !py-2 sm:!py-3"><h2 className="card-title flex items-center gap-2"><History size={15} aria-hidden="true" />Timeline</h2><button type="button" className="flex items-center gap-2 text-xs text-link" onClick={() => onSelectView("timeline")}>Full timeline<ArrowRight size={13} aria-hidden="true" /></button></header>
     {historyOff && <KubernetesHistoryOffNotice className="border-b border-ink-700 px-4 py-2 !text-xs" />}
-    {issues.isPending && <div role="status" aria-label="Loading break timeline" className="space-y-2 p-4"><div className="sk h-14" /><div className="sk h-20" /></div>}
-    {!data && !issues.isPending && !issues.isError && <p role="status" className="p-4 text-xs text-ink-300">Break timeline unavailable.</p>}
-    {issues.isError && <p role="status" className="p-4 text-xs text-ink-300">Break timeline unavailable.{data && " Showing earlier evidence."}{/* A by-design limit of this access is not retried. */}{!historyOff && <button type="button" className="ml-2 text-link underline" onClick={() => void issues.refetch()}>Retry</button>}</p>}
-    {data && <><div className="grid grid-cols-2 gap-2 border-b border-ink-700 px-2 py-1 sm:p-3 [&>button]:py-1.5 sm:[&>button]:py-2 [&_strong]:leading-none sm:[&_strong]:leading-7 [&_button>span:nth-child(2)]:mt-0 sm:[&_button>span:nth-child(2)]:mt-1">
-      <button type="button" className="min-w-0 rounded-control border border-ink-500/50 bg-surface-raised/60 px-3 py-2 text-left" onClick={() => onSelectView("issues")}><span className="flex items-center justify-between text-2xs text-ink-400 sm:block">Broken<strong className="text-xl tabular-nums text-ink-50 sm:hidden">{brokenTotal === undefined ? "Unknown" : historyCount(brokenTotal, data.count_capped)}</strong></span><span className="mt-1 flex flex-wrap items-center gap-1 sm:gap-2"><strong className="hidden text-xl tabular-nums text-ink-50 sm:inline">{brokenTotal === undefined ? "Unknown" : historyCount(brokenTotal, data.count_capped)}</strong>{Object.entries(data.broken?.by_severity ?? {}).filter(([, count]) => count > 0).map(([severity, count]) => <span key={severity} className={`pill ${severity === "critical" ? "pill-bad" : "pill-warn"}`}>{historyCount(count, data.count_capped)} {severity}</span>)}</span>{brokenTotal === 0 && !data.count_capped && <span className="text-xs text-ink-400">{data.sync.state === "stale" || data.sync.partial || data.truncated || data.partial_failures?.length || issues.isError ? "No broken workloads in available evidence" : "No broken workloads"}</span>}</button>
-      <button type="button" className="min-w-0 rounded-control border border-ink-500/50 bg-surface-raised/60 px-3 py-2 text-left" onClick={() => onSelectView("timeline")}><span className="block text-2xs text-ink-400">Changes in 60 min</span><span className="mt-1 flex items-end justify-between gap-2"><strong className="text-xl tabular-nums text-ink-50">{historyOff ? "Off" : changes ? historyCount(changes.total ?? changes.items.length, changes.count_capped || Boolean(changes.next || changes.truncated)) : "Unknown"}</strong><span role="img" aria-label="Change activity in twelve five-minute intervals" className="flex h-7 w-1/2 items-end gap-1">{buckets.map((count, index) => <span key={index} className={`min-w-0 flex-1 rounded-t-sm ${count ? "bg-accent" : "bg-ink-600"}`} style={{ height: `${count ? Math.max(12, count / peak * 100) : 8}%` }} />)}</span></span></button>
-    </div><div className="divide-y divide-ink-700">{data.items.slice(0, 5).map((issue) => <BreakRow key={issue.root.uid ?? issue.root.name} issue={issue} resource={resourceFor(issue)} onSelectResource={onSelectResource} clusterId={clusterId} sourceSync={issues.isError ? undefined : data.sync} sourceFailures={data.partial_failures} warningsOwned />)}</div>{(data.broken?.total ?? 0) > data.items.length && <button type="button" className="flex w-full items-center gap-2 border-t border-ink-700 px-4 py-2 text-xs text-link" onClick={() => onSelectView("issues")}>{data.broken!.total - data.items.length} more<ArrowRight size={12} aria-hidden="true" />Issues</button>}
-    </>}
+    {(data || issuesLoading) && <div className="grid grid-cols-2 gap-2 border-b border-ink-700 px-2 py-1 sm:p-3 [&>button]:py-1.5 sm:[&>button]:py-2 [&_strong]:leading-none sm:[&_strong]:leading-7 [&_button>span:nth-child(2)]:mt-0 sm:[&_button>span:nth-child(2)]:mt-1">
+      <p role="status" aria-atomic="true" data-overview-counts className="sr-only">{spoken}</p>
+      <button type="button" data-broken-count={brokenText === undefined ? "loading" : brokenText === "Unknown" ? "unknown" : "known"} className="min-w-0 rounded-control border border-ink-500/50 bg-surface-raised/60 px-3 py-2 text-left" onClick={() => onSelectView("issues")}><span className="flex items-center justify-between text-2xs text-ink-200 sm:block">Broken<strong className="text-xl tabular-nums text-ink-50 sm:hidden">{count(brokenText)}</strong></span><span className="mt-1 flex flex-wrap items-center gap-1 sm:gap-2"><strong className="hidden text-xl tabular-nums text-ink-50 sm:inline">{count(brokenText)}</strong>{Object.entries(data?.broken?.by_severity ?? {}).filter(([, value]) => value > 0).map(([severity, value]) => <span key={severity} className={`pill ${severity === "critical" ? `pill-bad ${criticalPillText}` : `pill-warn ${warningPillText}`}`}>{overviewCount(value, data?.count_capped)} {severity}</span>)}</span>{data && brokenTotal === 0 && !data.count_capped && <span className="text-xs text-ink-400">{data.sync.state === "stale" || data.sync.partial || data.truncated || data.partial_failures?.length || issuesFailed ? "No broken workloads in available evidence" : "No broken workloads"}</span>}</button>
+      <button type="button" data-change-count={changeText === undefined ? "loading" : changeText === "Unknown" ? "unknown" : "known"} className="min-w-0 rounded-control border border-ink-500/50 bg-surface-raised/60 px-3 py-2 text-left" onClick={() => onOpenChanges ? onOpenChanges() : onSelectView("timeline")}><span className="block text-2xs text-ink-200">Changes in 60 min</span><span className="mt-1 flex items-end justify-between gap-2"><strong className="text-xl tabular-nums text-ink-50">{count(changeText)}</strong>{changeText === undefined
+        ? <span aria-hidden="true" className="flex h-7 w-1/2 items-end gap-1">{buckets.map((_, index) => <span key={index} className="sk h-full min-w-0 flex-1 rounded-t-sm" />)}</span>
+        : <span role="img" aria-label={activityLabel} className="flex h-7 w-1/2 items-end gap-1">{buckets.map((value, index) => value === null
+          ? <span key={index} data-bucket="not-counted" title="Not counted in full" className="h-full min-w-0 flex-1 rounded-t-sm border border-dashed border-ink-300 bg-ink-600/40" />
+          : <span key={index} data-bucket={value} className={`min-w-0 flex-1 rounded-t-sm ${value ? "bg-accent" : "bg-ink-600"}`} style={{ height: `${value ? Math.max(12, value / peak * 100) : 8}%` }} />)}</span>}</span>{showBucketCaption && <span data-bucket-caption className={`mt-1 block text-2xs leading-[0.875rem] text-ink-200 ${bucketCaptionSpace}`}>{bucketsCapped ? "Older intervals not counted in full" : null}</span>}</button>
+    </div>}
+    {/* While the issue answer is on its way the rows area reserves the rows
+        it expects (five, the most the Overview asks for, or fewer when an
+        earlier answer in this tab counted fewer), each at a typical row's
+        height, so the cards below barely move when the rows arrive. Once the
+        rows are known the area is as tall as they are: no empty space under
+        short rows. */}
+    {rowSlots > 0 && <div data-issue-rows={rowSlots} className={`dark-scroll overflow-y-auto overscroll-contain ${data ? issueRowsMax : issueRowsReserve[rowSlots]}`} {...(data ? {} : { role: "status", "aria-label": warmingNow ? "Checking access to stored data" : "Loading break timeline" })}>
+      {data ? <div className="divide-y divide-ink-700">{data.items.slice(0, 5).map((issue) => <BreakRow key={issue.root.uid ?? issue.root.name} issue={issue} resource={resourceFor(issue)} onSelectResource={onSelectResource} clusterId={clusterId} sourceSync={issuesFailed ? undefined : data.sync} sourceFailures={data.partial_failures} warningsOwned />)}</div>
+        : <div className="space-y-2 p-4">{warmingNow && <p data-checking-access className="text-xs text-ink-300">Checking access to stored data…</p>}{Array.from({ length: rowSlots }, (_, index) => <div key={index} aria-hidden="true" className={`sk ${index === 0 && warmingNow ? "h-14" : "h-20"}`} />)}</div>}
+    </div>}
+    {data && (data.broken?.total ?? 0) > data.items.length ? <button type="button" className="flex w-full items-center gap-2 border-t border-ink-700 px-4 py-2 text-xs text-link" onClick={() => onSelectView("issues")}>{data.broken!.total - data.items.length} more<ArrowRight size={12} aria-hidden="true" />Issues</button>
+      : !data && issuesLoading && reserveMore && <div aria-hidden="true" data-more-reserved className="h-[33px] border-t border-ink-700" />}
+    {!data && !issuesLoading && !issues.isError && <p role="status" className="p-4 text-xs text-ink-300">Break timeline unavailable.</p>}
+    {issuesFailed && <p role="status" className="p-4 text-xs text-ink-300">Break timeline unavailable.{data && " Showing earlier evidence."}{/* A by-design limit of this access is not retried. */}{!historyOff && <button type="button" className="ml-2 text-link underline" onClick={() => void issues.refetch()}>Retry</button>}</p>}
     {data && !warningsOwned && <div className="px-2"><KubernetesWarnings warnings={warnings} scope={JSON.stringify([clusterId, blocked])} /></div>}
   </section>;
 }

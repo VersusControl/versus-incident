@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CursorPagination } from "./Pagination";
-import type { CursorPaginationState } from "@/lib/pagination";
+import { CursorPagination, Pagination } from "./Pagination";
+import type { CursorPaginationState, PaginationState } from "@/lib/pagination";
 
 afterEach(cleanup);
 
@@ -16,6 +16,15 @@ function state(canPrevious = false): CursorPaginationState {
 }
 
 describe("Cursor pagination", () => {
+  it("names each pager button with the word it shows", () => {
+    render(<CursorPagination state={state(true)} next="cursor-3" />);
+    for (const [name, shown] of [["Prev page", "Prev"], ["Next page", "Next"]]) {
+      const button = screen.getByRole("button", { name });
+      expect(button.textContent?.trim()).toBe(shown);
+      expect(name.startsWith(shown)).toBe(true);
+    }
+  });
+
   it("renders nothing while the list has only one page", () => {
     const { container } = render(<CursorPagination state={state()} />);
     // "Page 1" beside two disabled buttons is a control that cannot act.
@@ -36,14 +45,53 @@ describe("Cursor pagination", () => {
     expect(screen.getByText("Page 2")).toBeTruthy();
     const next = screen.getByRole("button", { name: "Next page" }) as HTMLButtonElement;
     expect(next.disabled).toBe(true);
-    fireEvent.click(screen.getByRole("button", { name: "Previous page" }));
+    fireEvent.click(screen.getByRole("button", { name: "Prev page" }));
     expect(paging.previousPage).toHaveBeenCalled();
   });
 
-  it("stays out of the way while a page read is busy but a page remains", () => {
-    render(<CursorPagination state={state()} next="cursor-2" busy />);
+  it("ignores presses while a page read is busy but keeps the button focusable", () => {
+    const paging = state();
+    render(<CursorPagination state={paging} next="cursor-2" busy />);
     const next = screen.getByRole("button", { name: "Next page" }) as HTMLButtonElement;
+    expect(next.disabled).toBe(false);
+    expect(next.getAttribute("aria-disabled")).toBe("true");
+    next.focus();
+    fireEvent.click(next);
+    expect(paging.nextPage).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(next);
+  });
+
+  it("keeps focus on Next while the page it asked for loads, though the shown page still points at it", () => {
+    // Pressing Next moves the cursor at once; until the answer lands the shown
+    // page's next link equals the new cursor, which reads like the last page.
+    const paging = { ...state(true), cursor: "cursor-2" };
+    render(<CursorPagination state={paging} next="cursor-2" busy />);
+    const next = screen.getByRole("button", { name: "Next page" }) as HTMLButtonElement;
+    expect(next.disabled).toBe(false);
+    expect(next.getAttribute("aria-disabled")).toBe("true");
+  });
+
+  it("hands focus to Prev when Next reaches the last page, and to Next at the first page", () => {
+    const { rerender } = render(<CursorPagination state={state(true)} next="cursor-3" />);
+    const next = screen.getByRole("button", { name: "Next page" }) as HTMLButtonElement;
+    const prev = screen.getByRole("button", { name: "Prev page" }) as HTMLButtonElement;
+    next.focus();
+    rerender(<CursorPagination state={state(true)} />);
     expect(next.disabled).toBe(true);
+    expect(document.activeElement).toBe(prev);
+    rerender(<CursorPagination state={state()} next="cursor-2" />);
+    expect(prev.disabled).toBe(true);
+    expect(document.activeElement).toBe(next);
+  });
+
+  it("leaves focus where the user put it when they left the pager before it reached an end", () => {
+    const { rerender } = render(<CursorPagination state={state(true)} next="cursor-3" />);
+    const next = screen.getByRole("button", { name: "Next page" }) as HTMLButtonElement;
+    next.focus();
+    next.blur();
+    rerender(<CursorPagination state={state(true)} />);
+    expect(next.disabled).toBe(true);
+    expect(document.activeElement).toBe(document.body);
   });
 
   it("renders an exact range and page count from the server total", () => {
@@ -131,5 +179,22 @@ describe("Cursor pagination", () => {
     expect(screen.getByText("36–42 of 42")).toBeTruthy();
     rerender(<CursorPagination state={at(2)} next="35" total={42} limit={20} count={20} />);
     expect(screen.getByText("16–35 of 42")).toBeTruthy();
+  });
+});
+
+describe("Client pagination focus", () => {
+  const pageState = (page: number): PaginationState => ({ page, pageCount: 3, pageSize: 100, total: 250, start: (page - 1) * 100, end: Math.min(page * 100, 250), setPage: vi.fn() });
+
+  it("hands focus to Prev when Next reaches the last page, and to Next at the first page", () => {
+    const { rerender } = render(<Pagination state={pageState(2)} />);
+    const next = screen.getByRole("button", { name: "Next page" }) as HTMLButtonElement;
+    const prev = screen.getByRole("button", { name: "Prev page" }) as HTMLButtonElement;
+    next.focus();
+    rerender(<Pagination state={pageState(3)} />);
+    expect(next.disabled).toBe(true);
+    expect(document.activeElement).toBe(prev);
+    rerender(<Pagination state={pageState(1)} />);
+    expect(prev.disabled).toBe(true);
+    expect(document.activeElement).toBe(next);
   });
 });

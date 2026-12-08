@@ -1293,7 +1293,7 @@ for (const width of [1440, 390]) {
             strips: document.querySelectorAll("[data-sync-strip]").length,
             topbar: document.querySelectorAll("[data-sync-state]").length,
             overflow: document.documentElement.scrollWidth > innerWidth,
-            false_empty: /No broken workloads|No issues match these filters|No changes or crashes in this range/.test(panel?.textContent ?? "") };
+            false_empty: /No broken workloads|No issues match these filters|No changes or crashes in this range|No changes recorded in (the covered part of )?this window/.test(panel?.textContent ?? "") };
         };
         const check = () => {
           if (!state.active) return;
@@ -2333,7 +2333,7 @@ for (const width of [1440, 390] as const) {
     await next.click();
     await expect(pager.getByText("Page 2", { exact: true })).toBeVisible({ timeout: 20_000 });
     soft("pager", width, theme, "second page renders", (await rows.count()) > 0, await rows.count());
-    await pager.getByRole("button", { name: "Previous page", exact: true }).click();
+    await pager.getByRole("button", { name: "Prev page", exact: true }).click();
     await expect(pager.getByText("Page 1", { exact: true })).toBeVisible({ timeout: 20_000 });
 
     const search = page.getByRole("textbox", { name: "Resource name", exact: true });
