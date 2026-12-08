@@ -72,6 +72,9 @@ type fakeCluster struct {
 	cyclic   bool
 	requests map[string]int
 	callers  map[string]int
+	// answer, when set, may answer a request with a status of its own
+	// before the cluster serves it; 0 lets the cluster serve it.
+	answer func(*http.Request) int
 
 	server  *httptest.Server
 	accepts atomic.Int32
@@ -208,7 +211,7 @@ func (cluster *fakeCluster) ServeHTTP(writer http.ResponseWriter, request *http.
 	resource := fixtureResourceFor(path)
 	cluster.mu.Lock()
 	cluster.callers[authorization]++
-	expected, forbid, cyclic, stall := cluster.token, cluster.forbid, cluster.cyclic, cluster.stall
+	expected, forbid, cyclic, stall, answer := cluster.token, cluster.forbid, cluster.cyclic, cluster.stall, cluster.answer
 	extra := map[string]bool{}
 	for header := range cluster.extra {
 		extra[header] = true
@@ -218,6 +221,12 @@ func (cluster *fakeCluster) ServeHTTP(writer http.ResponseWriter, request *http.
 	pods := append([]string(nil), cluster.pods...)
 	cluster.mu.Unlock()
 	writer.Header().Set("Content-Type", "application/json")
+	if answer != nil {
+		if status := answer(request); status != 0 {
+			writer.WriteHeader(status)
+			return
+		}
+	}
 	if authorization != "Bearer "+expected && !extra[authorization] {
 		writer.WriteHeader(http.StatusUnauthorized)
 		_, _ = writer.Write([]byte(`{"kind":"Status","status":"Failure","reason":"Unauthorized","code":401}`))

@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -368,59 +369,87 @@ func TestGKEExternalAccountUsesOneDeadlineAcrossBothHops(t *testing.T) {
 		SubjectTokenType: "urn:ietf:params:oauth:token-type:jwt",
 	}
 	account.CredentialSource.File = subjectPath
-
-	for _, test := range []struct {
-		name          string
-		callerTimeout time.Duration
-		clientTimeout time.Duration
-		firstHopDelay time.Duration
-		maxElapsed    time.Duration
-	}{
-		{name: "caller deadline", callerTimeout: 120 * time.Millisecond, clientTimeout: time.Second, firstHopDelay: 60 * time.Millisecond, maxElapsed: 250 * time.Millisecond},
-		{name: "client deadline", callerTimeout: time.Second, clientTimeout: 80 * time.Millisecond, firstHopDelay: 20 * time.Millisecond, maxElapsed: 200 * time.Millisecond},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			secondHopStarted := make(chan struct{})
-			var secondHopStartedOnce sync.Once
-			releaseSecondHop := make(chan struct{})
-			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-				switch request.URL.Path {
-				case "/sts":
-					select {
-					case <-time.After(test.firstHopDelay):
-						_, _ = writer.Write([]byte(`{"access_token":"sts-token","token_type":"Bearer","expires_in":3600}`))
-					case <-request.Context().Done():
-					}
-				case "/impersonate":
-					secondHopStartedOnce.Do(func() { close(secondHopStarted) })
-					<-releaseSecondHop
-				default:
-					http.NotFound(writer, request)
-				}
-			}))
-			defer server.Close()
-			defer close(releaseSecondHop)
-			client := server.Client()
-			client.Timeout = test.clientTimeout
-			account.ServiceAccountImpersonationURL = server.URL + "/impersonate"
-			ctx, cancel := context.WithTimeout(context.Background(), test.callerTimeout)
-			defer cancel()
-			started := time.Now()
-			_, err := externalAccountToken(ctx, client, googleCredentialEndpoints{sts: server.URL + "/sts"}, account)
-			elapsed := time.Since(started)
-			if err == nil {
-				t.Fatal("two-hop request unexpectedly succeeded")
-			}
-			select {
-			case <-secondHopStarted:
+	// serve answers the token exchange at once and, on the impersonation
+	// hop, runs atSecondHop and then waits for that request to end. Every
+	// request's context deadline is recorded per path as it is sent.
+	serve := func(t *testing.T, atSecondHop func()) (*http.Client, string, map[string]time.Time, *sync.Mutex, chan struct{}) {
+		t.Helper()
+		reached := make(chan struct{})
+		var once sync.Once
+		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			switch request.URL.Path {
+			case "/sts":
+				_, _ = writer.Write([]byte(`{"access_token":"sts-token","token_type":"Bearer","expires_in":3600}`))
+			case "/impersonate":
+				// The body is read first, so the server notices the caller
+				// going away and ends this request's context.
+				_, _ = io.Copy(io.Discard, request.Body)
+				once.Do(func() { close(reached) })
+				atSecondHop()
+				<-request.Context().Done()
 			default:
-				t.Fatal("impersonation hop was not reached")
+				http.NotFound(writer, request)
 			}
-			if elapsed > test.maxElapsed {
-				t.Fatalf("two-hop request took %v, want at most %v", elapsed, test.maxElapsed)
+		}))
+		t.Cleanup(server.Close)
+		deadlines, mu := map[string]time.Time{}, &sync.Mutex{}
+		client := server.Client()
+		inner := client.Transport
+		client.Transport = roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			if deadline, ok := request.Context().Deadline(); ok {
+				mu.Lock()
+				deadlines[request.URL.Path] = deadline
+				mu.Unlock()
 			}
+			return inner.RoundTrip(request)
 		})
+		return client, server.URL, deadlines, mu, reached
 	}
+
+	t.Run("caller deadline", func(t *testing.T) {
+		fixed := time.Now().Add(time.Hour)
+		ctx, cancel := context.WithDeadline(context.Background(), fixed)
+		defer cancel()
+		client, base, deadlines, mu, reached := serve(t, cancel)
+		account.ServiceAccountImpersonationURL = base + "/impersonate"
+		_, err := externalAccountToken(ctx, client, googleCredentialEndpoints{sts: base + "/sts"}, account)
+		if err == nil {
+			t.Fatal("two-hop request unexpectedly succeeded")
+		}
+		select {
+		case <-reached:
+		default:
+			t.Fatal("impersonation hop was not reached")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if !deadlines["/sts"].Equal(fixed) || !deadlines["/impersonate"].Equal(fixed) {
+			t.Fatalf("hops carried deadlines %v, want the caller's %v on both", deadlines, fixed)
+		}
+	})
+
+	t.Run("client deadline", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		client, base, deadlines, mu, reached := serve(t, cancel)
+		client.Timeout = time.Hour
+		account.ServiceAccountImpersonationURL = base + "/impersonate"
+		_, err := externalAccountToken(ctx, client, googleCredentialEndpoints{sts: base + "/sts"}, account)
+		if err == nil {
+			t.Fatal("two-hop request unexpectedly succeeded")
+		}
+		select {
+		case <-reached:
+		default:
+			t.Fatal("impersonation hop was not reached")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		first, second := deadlines["/sts"], deadlines["/impersonate"]
+		if first.IsZero() || second.IsZero() || second.After(first) {
+			t.Fatalf("hops carried deadlines %v; the impersonation hop must share the exchange's one deadline, not start a new one", deadlines)
+		}
+	})
 }
 
 func testGoogleServiceAccount(t *testing.T) googleServiceAccount {
@@ -459,3 +488,8 @@ func TestNativeKubernetesAuthenticationDoesNotImportOSExec(t *testing.T) {
 		}
 	}
 }
+
+// roundTripFunc adapts a function to an http.RoundTripper.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) { return fn(request) }

@@ -56,10 +56,15 @@ func TestPopulatedScenarioMetadataAndDiscovery(t *testing.T) {
 	if err := SeedScenario(store, "populated", 1); err != nil {
 		t.Fatal(err)
 	}
-	for resource, count := range map[string]int{"namespaces": 5, "applications": 1, "kustomizations": 1, "rollouts": 1, "pods": 2, "ingresses": 1} {
+	for resource, count := range map[string]int{"namespaces": 6, "applications": 1, "kustomizations": 1, "rollouts": 1, "pods": 2, "ingresses": 1} {
 		if actual := store.Count(resource); actual != count {
 			t.Fatalf("%s count=%d want=%d", resource, actual, count)
 		}
+	}
+	// Saved history binds to the kube-system namespace UID; without it the
+	// populated cluster never establishes history.
+	if _, found := store.Get("namespaces", "", "kube-system"); !found {
+		t.Fatal("populated scenario has no kube-system namespace")
 	}
 	for _, name := range []string{"sh.helm.release.v1.checkout.v1", "sh.helm.release.v1.checkout.v2"} {
 		body, found := store.Get("secrets", "shop", name)

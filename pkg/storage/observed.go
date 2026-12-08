@@ -285,6 +285,24 @@ func (part observedEvidence) QueryEvidenceSubjects(ctx context.Context, scope Ev
 	return pages, part.base.classify(err)
 }
 
+// QueryEvidenceWindows keeps the store's reading of several windows
+// together, or reads them one by one where the store cannot.
+func (part observedEvidence) QueryEvidenceWindows(ctx context.Context, scope EvidenceScope, queries []EvidenceQuery) ([]EvidencePage, []error) {
+	pages, failures := make([]EvidencePage, len(queries)), make([]error, len(queries))
+	if err := ctx.Err(); err != nil {
+		// The caller stopped waiting before the call: not a store answer.
+		for i := range failures {
+			failures[i] = err
+		}
+		return pages, failures
+	}
+	pages, failures = QueryEvidenceWindows(ctx, part.evidence, scope, queries)
+	for i := range failures {
+		failures[i] = part.base.classify(failures[i])
+	}
+	return pages, failures
+}
+
 func (part observedEvidence) EvidenceCheckpoint(ctx context.Context, scope EvidenceScope) (EvidenceCheckpoint, error) {
 	if err := ctx.Err(); err != nil {
 		// The caller stopped waiting before the call: not a store answer.

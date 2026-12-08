@@ -1015,7 +1015,7 @@ function IncidentRow({
           {i.service && i.service !== "_unknown" ? (
             <span className="text-ink-200">{i.service}</span>
           ) : (
-            <EmptyValue />
+            <EmptyValue label="Unknown" />
           )}
         </td>
         <td>
@@ -1055,7 +1055,7 @@ function IncidentRow({
             {(i.channels_notified ?? []).map((c) => (
               <Pill key={c}>{c}</Pill>
             ))}
-            {!i.channels_notified?.length && <EmptyValue />}
+            {!i.channels_notified?.length && <EmptyValue label="None" />}
           </div>
         </td>
         <td>

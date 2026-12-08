@@ -199,7 +199,7 @@ func (index *localEvidence) query(parent context.Context, policy EvidencePolicy,
 		countWhere = "1"
 	}
 	permission := "(e.type='coverage_gap' OR " + allowed + ")"
-	if query.Cursor == "" {
+	if query.Cursor == "" && !query.ItemsOnly {
 		countSQL := cte + `SELECT type,COUNT(*) FROM(SELECT CASE WHEN ` + permission + ` THEN e.type ELSE 'coverage_gap' END AS type` + from + " WHERE " + countWhere + ` LIMIT 1001) bounded GROUP BY type`
 		rows, err := tx.QueryContext(ctx, countSQL, []any(args)...)
 		if err != nil {
@@ -222,6 +222,35 @@ func (index *localEvidence) query(parent context.Context, policy EvidencePolicy,
 		}
 		rows.Close()
 		page.CountCapped = page.Total > 1000
+		if tally := newEvidenceBucketTally(query); tally != nil && query.Type != "timeline" {
+			// The intervals count the same rows, newest first, so a capped
+			// count names the intervals it counted in full as the database
+			// store does.
+			rows, err := tx.QueryContext(ctx, cte+"SELECT "+column+from+" WHERE "+countWhere+" ORDER BY "+column+" DESC,e.id DESC LIMIT 1001", []any(args)...)
+			if err != nil {
+				return page, err
+			}
+			for rows.Next() {
+				var raw string
+				if err = rows.Scan(&raw); err != nil {
+					rows.Close()
+					return page, err
+				}
+				at, parseErr := time.Parse(time.RFC3339Nano, raw)
+				if parseErr != nil {
+					rows.Close()
+					return page, errInvalidLocalEvidence
+				}
+				tally.add(at, 1)
+				index.countReads.Add(1)
+			}
+			if err = rows.Err(); err != nil {
+				rows.Close()
+				return page, err
+			}
+			rows.Close()
+			page.Buckets, page.BucketsCounted = tally.finish(page.CountCapped)
+		}
 	}
 	if !cursor.At.IsZero() {
 		where += " AND(" + column + ",e.id)<(" + args.add(localEvidenceTime(cursor.At)) + "," + args.add(cursor.ID) + ")"

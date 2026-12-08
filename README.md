@@ -23,7 +23,7 @@
 <p align="center">
   <i>Auto-detecting issues in Kubernetes</i>
   </br></br>
-  <img alt="The Kubernetes Overview: the tab bar, cluster health with 2 broken and 14 warnings, a timeline with payments/settlement-worker in CrashLoopBackOff and shop/catalog in ImagePullBackOff, and CPU and memory capacity" src="src/docs/images/kubernetes-harness-overview.png">
+  <img alt="The Kubernetes Overview: the tab bar, cluster health with 3 broken and 2 warnings, a timeline of shop/checkout, payments/ledger-api and kube-system/node-agent, CPU and memory capacity, top pod usage, Helm releases, a Topology card with resource counts, and Service traffic" src="src/docs/images/kubernetes-harness-overview.png">
 </p>
 
 ## How Versus Works

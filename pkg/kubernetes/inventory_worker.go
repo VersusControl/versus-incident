@@ -248,6 +248,12 @@ func (service *Service) inventoryWorker(ctx context.Context, cache *inventoryCac
 		}
 		var payloadFault inventoryPayloadError
 		if errors.As(err, &payloadFault) || errors.Is(err, kubeindex.ErrInvalidRecord) {
+			// The decoded copy of the stored generation that failed is not
+			// kept: the next pass reads the store again, so one damaged read
+			// does not fail every later pass with the same copy.
+			cache.mu.Lock()
+			cache.stored = nil
+			cache.mu.Unlock()
 			lease, owned, claimErr := service.claimInventory(ctx, provider, owner)
 			if claimErr != nil {
 				err = claimErr

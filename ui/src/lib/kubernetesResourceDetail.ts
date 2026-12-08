@@ -182,6 +182,22 @@ export function metricAllocation(
   const pods = resource.kind === "Pod" ? 1 : (workload?.pods?.length ?? 0);
   return pods > 0 ? perPod * pods : null;
 }
+/**
+ * True when the resource is a Pod, every container is read, and at least one
+ * sets no `field` limit: the Pod then has no limit, as Kubernetes reads it.
+ * A workload's containers are its Pod template, which a LimitRange can still
+ * give a limit at admission, so for a workload a missing limit stays unknown,
+ * as does a limit that is set but unreadable.
+ */
+export function metricLimitUnset(
+  workload: KubernetesWorkload | undefined,
+  field: "cpu" | "memory",
+  resource: Pick<KubernetesResource, "kind">,
+): boolean {
+  if (resource.kind !== "Pod") return false;
+  const containers = workload?.containers ?? [];
+  return containers.length > 0 && containers.some((container) => !container.limits?.[field]);
+}
 export function mergeUsageHistory(
   histories: ResourceMetricSample[][],
 ): ResourceMetricSample[] {

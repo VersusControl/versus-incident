@@ -6,6 +6,7 @@ import { firstSyncProgress, firstSyncProgressText } from "@/lib/kubernetesFirstS
 import { isZeroTime, reportSyncHealth, type KubernetesSyncHealthState } from "@/lib/kubernetesSyncHealth";
 import { TopBar } from "@/components/TopBar";
 import { clockLabel } from "@/lib/kubernetesClock";
+import { busyButtonProps } from "@/lib/busyButton";
 
 // One classification drives the row pill, the row order and the header counts.
 // It is the cluster's complete sync report, the same source the explorer gates
@@ -30,8 +31,8 @@ const fleetStates: ReadonlyArray<{ state: FleetState; label: string; count: stri
 // need patience stay neutral, matching their row pill.
 const headerChipTone: Record<HeaderTone, string> = {
   neutral: "border-ink-700 text-ink-300",
-  warn: "border-sev-warn/30 text-sev-warn",
-  ok: "border-sev-ok/30 text-sev-ok",
+  warn: "border-sev-warn/30 text-sev-warning-text",
+  ok: "border-sev-ok/30 text-sev-ok-text",
 };
 const headerChip = "inline-flex items-center rounded border px-2 py-0.5 text-2xs tabular-nums";
 // A cluster whose complete sync report has not arrived cannot be called ready.
@@ -44,8 +45,18 @@ const rowSync = (cluster: KubernetesClusterSummary, reports: Record<string, Kube
 };
 const fleetSyncState = (sync: ReturnType<typeof rowSync>): FleetState =>
   sync?.state === "preparing" && sync.firstReadyAt ? "syncing" : sync?.state ?? "not-ready";
+// A rejected credential means the last sync failed, so the row reads failed
+// even while an older report from before the rejection still reads ready.
+const rowFleetState = (cluster: KubernetesClusterSummary, sync: ReturnType<typeof rowSync>): FleetState =>
+  cluster.health === "credential_rejected" ? "failed" : fleetSyncState(sync);
 const fleetState = (cluster: KubernetesClusterSummary, reports: Record<string, KubernetesSyncHealthReport | undefined>): FleetState =>
-  fleetSyncState(rowSync(cluster, reports));
+  rowFleetState(cluster, rowSync(cluster, reports));
+// Both can be fixed outside Versus and rechecked, so their row offers Retry.
+const namedFault = (cluster: KubernetesClusterSummary) => cluster.health === "unreachable" || cluster.health === "credential_rejected";
+// A failed sync can be rechecked too, including the moments before the server names its cause.
+const retryable = (cluster: KubernetesClusterSummary, state: FleetState) => namedFault(cluster) || state === "failed";
+const credentialRejectedMessage = "Credential rejected: check the cluster's access settings";
+const failedMessage = "Can't read this cluster right now";
 const fleetStateInfo = (state: FleetState) => fleetStates.find((entry) => entry.state === state)!;
 const stateRank = (state: FleetState) => fleetStates.findIndex((entry) => entry.state === state);
 const compareClusters = (reports: Record<string, KubernetesSyncHealthReport | undefined>) => (left: KubernetesClusterSummary, right: KubernetesClusterSummary) => {
@@ -56,7 +67,8 @@ const compareClusters = (reports: Record<string, KubernetesSyncHealthReport | un
     || (left.display_name || left.id).localeCompare(right.display_name || right.id)
     || left.id.localeCompare(right.id);
 };
-const rowColumns = "grid grid-cols-[minmax(180px,1.5fr)_minmax(155px,1.2fr)_110px_120px_115px_140px_160px] items-center gap-5";
+// A phone stacks each row in two columns so its words wrap; a wide screen lines the rows up as a table.
+const rowColumns = "grid-cols-2 items-start gap-x-4 gap-y-3 lg:grid-cols-[minmax(180px,1.5fr)_minmax(155px,1.2fr)_110px_120px_115px_140px_160px] lg:items-center lg:gap-5";
 
 export function KubernetesFleet({ clusters, reports = {}, notice, retry, retrying }: { clusters: KubernetesClusterSummary[]; reports?: Record<string, KubernetesSyncHealthReport | undefined>; notice?: string; retry: () => void; retrying: boolean }) {
   const healthLabelID = useId();
@@ -66,7 +78,7 @@ export function KubernetesFleet({ clusters, reports = {}, notice, retry, retryin
   const buckets = fleetStates.map((state) => ({ ...state, total: clusters.filter((cluster) => fleetState(cluster, reports) === state.state).length }));
   const healthLabel = [`${clusters.length} clusters`, ...buckets.map((bucket) => `${bucket.total} ${bucket.count}`)].join(", ");
   return <main className="min-w-0 flex-1 overflow-auto">
-    <TopBar title="Kubernetes" actions={<button type="button" className="btn-icon" aria-label="Refresh clusters" title="Refresh clusters" disabled={retrying} onClick={retry}><RefreshCw size={14} className={retrying ? "animate-spin" : undefined} /></button>} />
+    <TopBar title="Kubernetes" actions={<button type="button" className="btn-icon" aria-label="Refresh clusters" title="Refresh clusters" {...busyButtonProps(retrying, retry)}><RefreshCw size={14} className={retrying ? "animate-spin" : undefined} /></button>} />
     <div className="mx-auto max-w-7xl space-y-4 p-4 sm:p-6">
       {notice && <p role="status" className="text-sm text-sev-warning">{notice}</p>}
       <h1 className="text-base font-semibold text-ink-50">Clusters</h1>
@@ -79,14 +91,14 @@ export function KubernetesFleet({ clusters, reports = {}, notice, retry, retryin
       </div>
       {clusters.length > 6 && <label className="block text-xs text-ink-300">Filter clusters<input className="input mt-1 max-w-sm" type="search" value={filter} onChange={(event) => setFilter(event.target.value)} /></label>}
       <div role="region" aria-label="Cluster rows" tabIndex={0} className="overflow-x-auto rounded-card focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
-        <div className="min-w-[1160px] space-y-2 pb-2">
-          <div aria-hidden="true" className={`${rowColumns} px-4 py-2 text-2xs font-medium uppercase text-ink-300`}>
+        <div className="space-y-2 pb-2 lg:min-w-[1160px]">
+          <div aria-hidden="true" className={`hidden lg:grid ${rowColumns} px-4 py-2 text-2xs font-medium uppercase text-ink-300`}>
             <span>Cluster</span><span>Health</span><span>Ready nodes</span><span>Running pods</span><span>Signals</span><span>Snapshot</span><span className="text-right">Actions</span>
           </div>
           {visible.map((cluster) => {
             const report = reports[cluster.id];
             const sync = rowSync(cluster, reports);
-            const state = fleetSyncState(sync);
+            const state = rowFleetState(cluster, sync);
             const stateInfo = fleetStateInfo(state);
             const ready = state === "ready" || state === "syncing";
             const preparing = state === "preparing";
@@ -99,28 +111,30 @@ export function KubernetesFleet({ clusters, reports = {}, notice, retry, retryin
                   action controls, so empty space anywhere in the card opens
                   the cluster. */}
               <Link to={`?cluster=${encodeURIComponent(cluster.id)}`} aria-label={preparing ? `${open}: Preparing first data, ${firstSyncProgressText(cluster.sync?.progress)}` : open} className="absolute inset-0 rounded-card focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent" />
-              <div data-row-grid className={`pointer-events-none relative ${rowColumns}`}>
-                <div className="pointer-events-none relative min-w-0 space-y-1">
+              <div data-row-grid className={`pointer-events-none relative grid ${rowColumns}`}>
+                <div className="pointer-events-none relative col-span-2 min-w-0 space-y-1 lg:col-span-1">
                   <h2 className="break-words text-sm font-semibold text-ink-50">{cluster.display_name || cluster.id}</h2>
                   <p className="break-all font-mono text-2xs text-ink-300">{cluster.id}</p>
                   <p className="break-words text-2xs text-ink-300">{cluster.provider} · {cluster.version || "Version unavailable"}</p>
                 </div>
-                <div data-health-cell className="pointer-events-none relative min-w-0 space-y-2">
+                <div data-health-cell className="pointer-events-none relative col-span-2 min-w-0 space-y-2 lg:col-span-1">
                   <span data-sync-state-label className={stateInfo.pill}>{stateInfo.label}</span>
                   {cluster.health === "unreachable" && (connectorExplained(cluster.error)
                     ? <div data-connector-detail={cluster.error.code} className="space-y-0.5 text-2xs"><p className="text-sev-warning">{cluster.error.message}</p>{cluster.error.action && <p className="text-ink-300">{cluster.error.action}</p>}</div>
                     : <p className="text-2xs text-sev-warning">The cluster did not respond.</p>)}
+                  {cluster.health === "credential_rejected" && <p data-credential-rejected className="break-words text-2xs text-sev-warning">{credentialRejectedMessage}</p>}
+                  {state === "failed" && !namedFault(cluster) && <p data-failed-detail className="break-words text-2xs text-sev-warning">{failedMessage}</p>}
                 </div>
                 <div className="pointer-events-none relative"><FleetRatio label="Ready nodes" part={cluster.ready_nodes} total={cluster.nodes} state={ratioState} /></div>
                 <div className="pointer-events-none relative"><FleetRatio label="Running pods" part={cluster.running_pods} total={cluster.pods} state={ratioState} /></div>
                 <div className="pointer-events-none relative space-y-1 text-xs text-ink-300">
-                  {cluster.health === "unreachable" && !report ? <span>Unavailable</span> : preparing ? <span>Waiting for first data</span> : ready ? <><p className={cluster.warnings > 0 ? "text-sev-warning" : undefined}>{cluster.warnings} warnings</p>{typeof cluster.broken === "number" && cluster.broken > 0 && <p className="text-sev-critical">{cluster.broken} broken</p>}{cluster.last_change_at && Number.isFinite(Date.parse(cluster.last_change_at)) && <p>Last change {Math.max(0, Math.floor((Date.now() - Date.parse(cluster.last_change_at)) / 60_000))} min ago</p>}</> : <span>{notReadyLabel}</span>}
+                  {cluster.health === "unreachable" && !report ? <span>Unavailable</span> : preparing ? <span>Waiting for first data</span> : ready ? <><p className={cluster.warnings > 0 ? "text-sev-warning" : undefined}>{cluster.warnings} warnings</p>{typeof cluster.broken === "number" && cluster.broken > 0 && <p className="text-sev-critical">{cluster.broken} broken</p>}{cluster.last_change_at && Number.isFinite(Date.parse(cluster.last_change_at)) && <p>Last change {Math.max(0, Math.floor((Date.now() - Date.parse(cluster.last_change_at)) / 60_000))} min ago</p>}</> : cluster.health === "credential_rejected" ? null : <span>{notReadyLabel}</span>}
                 </div>
                 <div className="pointer-events-none relative min-w-0 space-y-1 text-2xs text-ink-300">
                   {preparing ? <p>Preparing first data</p> : <p>{isZeroTime(cluster.observed_at) ? "Snapshot unavailable" : clockLabel(cluster.observed_at, {})}</p>}
                 </div>
-                <div data-actions-cell className="pointer-events-none relative flex items-center justify-end gap-2">
-                  {cluster.health === "unreachable" ? <button type="button" className="btn pointer-events-auto" disabled={retrying} onClick={retry}><RefreshCw size={12} aria-hidden="true" />Retry</button> : <Link className="btn pointer-events-auto whitespace-nowrap" to={`?cluster=${encodeURIComponent(cluster.id)}&view=issues`}><AlertTriangle size={12} aria-hidden="true" />Review issues</Link>}
+                <div data-actions-cell className="pointer-events-none relative col-span-2 flex items-center justify-end gap-2 lg:col-span-1">
+                  {retryable(cluster, state) ? <button type="button" className="btn pointer-events-auto" {...busyButtonProps(retrying, retry)}><RefreshCw size={12} aria-hidden="true" />Retry</button> : <Link className="btn pointer-events-auto whitespace-nowrap" to={`?cluster=${encodeURIComponent(cluster.id)}&view=issues`}><AlertTriangle size={12} aria-hidden="true" />Review issues</Link>}
                   <ChevronRight size={16} aria-hidden="true" className="pointer-events-none shrink-0 text-ink-300" />
                 </div>
               </div>
@@ -162,5 +176,5 @@ function connectorExplained(error: KubernetesClusterSummary["error"]): error is 
 type FleetRatioState = "measured" | "loading" | "unavailable" | "not-ready";
 
 function FleetRatio({ label, part, total, state }: { label: string; part: number; total: number; state: FleetRatioState }) {
-  return <div className="space-y-2 text-xs"><span className="sr-only">{label}</span>{state === "measured" ? <><p className="font-medium tabular-nums text-ink-50">{part} <span className="font-normal text-ink-300">/ {total}</span></p><meter aria-label={label} min={0} max={Math.max(total, 1)} value={part} className="block h-1 w-full" /></> : <><p className="text-ink-300">{state === "loading" ? "Loading" : state === "not-ready" ? "Hidden" : "Unavailable"}</p><div aria-hidden="true" className="h-1 rounded-full bg-ink-600" /></>}</div>;
+  return <div className="space-y-2 text-xs"><span className="block text-2xs text-ink-300 lg:sr-only">{label}</span>{state === "measured" ? <><p className="font-medium tabular-nums text-ink-50">{part} <span className="font-normal text-ink-300">/ {total}</span></p><meter aria-label={label} min={0} max={Math.max(total, 1)} value={part} className="block h-1 w-full" /></> : <><p className="text-ink-300">{state === "loading" ? "Loading" : state === "not-ready" ? "Hidden" : "Unavailable"}</p><div aria-hidden="true" className="h-1 rounded-full bg-ink-600" /></>}</div>;
 }

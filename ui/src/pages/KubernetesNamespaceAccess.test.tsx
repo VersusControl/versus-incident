@@ -9,9 +9,21 @@ import { KubernetesPage } from "./KubernetesPage";
 import { ToastProvider } from "@/components/Toast";
 import { ResourceTimeline } from "./kubernetes-resource-detail/Timeline";
 import { KubernetesNamespaceAccessContext } from "@/lib/kubernetesNamespaceAccess";
+import "@/components/topology/flowTestEnv";
 
 vi.mock("@/components/TopBar", () => ({ TopBar: ({ title, actions }: { title: string; actions?: React.ReactNode }) => <header><span>{title}</span>{actions}</header> }));
 vi.mock("@/lib/api", async (importActual) => { const actual = await importActual<typeof import("@/lib/api")>(); return { ...actual, api: { ...actual.api, listAgentToolsets: vi.fn(), kubernetesOverview: vi.fn(), kubernetesSyncHealth: vi.fn(), kubernetesClusterSyncHealth: vi.fn(), kubernetesOverviewGraph: vi.fn(), kubernetesIssues: vi.fn(), kubernetesChanges: vi.fn(), kubernetesGraph: vi.fn(), kubernetesNamespaces: vi.fn(), kubernetesNeighborhood: vi.fn(), kubernetesCommitStream: vi.fn(), kubernetesTop: vi.fn(), kubernetesReleases: vi.fn(), kubernetesGitOpsApps: vi.fn(), kubernetesRollout: vi.fn(), kubernetesRollouts: vi.fn(), kubernetesTraffic: vi.fn(), kubernetesDiagnose: vi.fn(), kubernetesWorkloadLogs: vi.fn(), kubernetesPodLogs: vi.fn(), kubernetesUsage: vi.fn(), kubernetesWorkloads: vi.fn(), kubernetesWorkload: vi.fn(), kubernetesNodes: vi.fn(), kubernetesNodePods: vi.fn(), kubernetesSearch: vi.fn(), kubernetesEvents: vi.fn(), kubernetesDescribe: vi.fn() } }; });
+
+/** Answers the Topology map's reads (its own client calls fetch) and records the addresses asked. */
+function topologyAnswers(answer: (url: URL) => unknown): URL[] {
+	const asked: URL[] = [];
+	vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+		const url = new URL(input, "http://versus.test");
+		asked.push(url);
+		return new Response(JSON.stringify(answer(url)), { status: 200, headers: { "Content-Type": "application/json" } });
+	}));
+	return asked;
+}
 
 function renderPage(view?: string) {
 	const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -65,7 +77,7 @@ beforeEach(() => {
 	vi.mocked(api.kubernetesEvents).mockResolvedValue({ items: [], truncated: false });
 	vi.mocked(api.kubernetesDescribe).mockResolvedValue({ resource: { resource_id: "core~v1~pods", kind: "Pod", namespace: "default", name: "api" } });
 });
-afterEach(() => { cleanup(); vi.clearAllMocks(); vi.useRealTimers(); window.history.replaceState(null, "", "/"); });
+afterEach(() => { cleanup(); vi.clearAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); window.history.replaceState(null, "", "/"); });
 afterEach(() => { cleanup(); vi.clearAllMocks(); vi.useRealTimers(); window.history.replaceState(null, "", "/"); });
 
 const published = "2026-11-14T09:00:00Z";
@@ -166,11 +178,13 @@ describe("namespace-only access", () => {
 
 	it("lists the readable namespaces in topology without reading Namespaces", async () => {
 		namespaceOnly();
+		const topology = topologyAnswers(() => ({ level: "namespaces", cards: [{ id: "ns:payments", type: "namespace", name: "payments", namespace: "payments", health: "ok", broken: 0 }, { id: "ns:shop", type: "namespace", name: "shop", namespace: "shop", health: "ok", broken: 0 }], edges: [], not_read: [], cluster_wide: false, readable_namespaces: ["payments", "shop"], sync: { state: "ready", age_s: 0, partial: false } }));
 		renderPage("topology");
-		expect(await screen.findByRole("button", { name: "Open namespace shop topology" })).toBeTruthy();
-		expect(screen.getByRole("button", { name: "Open namespace payments topology" })).toBeTruthy();
+		expect(await screen.findByRole("button", { name: /^shop.*, open namespace/ })).toBeTruthy();
+		expect(screen.getByRole("button", { name: /^payments\b.*, open namespace$/ })).toBeTruthy();
 		expect(screen.queryByText(/Namespace list unavailable/)).toBeNull();
 		expect(api.kubernetesNamespaces).not.toHaveBeenCalled();
+		expect(topology.map((url) => url.searchParams.get("level"))).toEqual(["namespaces"]);
 	});
 
 	it("keeps the cluster-wide picker and its Namespace list when cluster_wide is missing", async () => {
@@ -281,6 +295,22 @@ describe("Helm releases without Secret access", () => {
 		expect(screen.queryByText("Release metadata is unavailable.")).toBeNull();
 	});
 
+	it("sizes the release status and health pills to their text, not the grid column", async () => {
+		const revision = { revision: 3, status: "deployed", created: "2026-12-01T10:00:00Z" };
+		vi.mocked(api.kubernetesReleases).mockResolvedValue({ items: [{ namespace: "payments", name: "checkout", current: revision, history: [revision], health: "healthy" }], truncated: false });
+		renderPage("releases");
+		const section = await screen.findByRole("region", { name: "Helm releases" });
+		const row = (await within(section).findByText("checkout")).closest("button");
+		expect(row).not.toBeNull();
+		for (const word of ["deployed", "healthy"]) {
+			const pill = within(row as HTMLElement).getByText(word);
+			expect(pill.classList.contains("pill")).toBe(true);
+			// A grid cell stretches to its column unless it opts out.
+			expect(pill.classList.contains("justify-self-start")).toBe(true);
+			expect(pill.classList.contains("w-fit")).toBe(true);
+		}
+	});
+
 	it("still says there are no releases when Secrets can be listed", async () => {
 		renderPage("releases");
 		expect(await screen.findByText("No Helm release labels were found.")).toBeTruthy();
@@ -326,7 +356,7 @@ describe("coverage popover", () => {
 	it("shows the server's sentences in the server's order", async () => {
 		namespaceOnly();
 		renderPage();
-		fireEvent.click(await screen.findByRole("button", { name: "Resource coverage" }));
+		fireEvent.click(await screen.findByRole("button", { name: "Incomplete data" }));
 		const reasons = within(screen.getByRole("region", { name: "Resource coverage details" })).getAllByRole("listitem").map((item) => item.textContent);
 		expect(reasons.slice(0, 2)).toEqual([
 			"Pod is read only in the namespaces this connector can access.",
@@ -346,7 +376,7 @@ describe("resource history for namespace-only access", () => {
 		await screen.findByText(/History is off for namespace-only access\./);
 		expect(screen.queryByRole("button", { name: "Retry history" })).toBeNull();
 		expect(screen.queryByText("History unavailable.")).toBeNull();
-		expect(screen.queryByRole("button", { name: "Resource coverage" })).toBeNull();
+		expect(screen.queryByRole("button", { name: "Incomplete data" })).toBeNull();
 	});
 });
 
@@ -435,15 +465,28 @@ describe("unreadable and not-collected kinds in the top-bar sync details", () =>
 
 describe("default install polish", () => {
 	it("counts warnings the way Issues does, and uses amber only above zero", async () => {
-		vi.mocked(api.kubernetesIssues).mockImplementation(async (options) => ({ items: [], totals: options?.broken ? {} : { warning: 3 }, broken: { total: 0, by_severity: {} }, truncated: false, sync: { state: "ready", age_s: 0, partial: false } }));
+		// The broken-issue answer carries every current issue by severity in
+		// `current_totals` (its own `totals` count only broken issues); the chip
+		// reads that one answer instead of a second count request.
+		vi.mocked(api.kubernetesIssues).mockImplementation(async () => ({ items: [], totals: { warning: 1 }, current_totals: { critical: 2, warning: 3 }, broken: { total: 0, by_severity: {} }, truncated: false, sync: { state: "ready", age_s: 0, partial: false } }));
 		renderPage();
 		const chip = await screen.findByRole("button", { name: "3 warnings" });
 		expect(chip.className).toContain("pill-warn");
 		expect(screen.queryByText("2 warnings")).toBeNull();
+		expect(vi.mocked(api.kubernetesIssues).mock.calls.map(([options]) => [options?.limit, options?.include])).toEqual([[5, "changes,current_totals"]]);
+		expect(screen.queryByText("1 warning")).toBeNull();
+	});
+
+	it("says the warning count is unknown when the answer carries no current totals", async () => {
+		vi.mocked(api.kubernetesIssues).mockResolvedValue({ items: [], totals: { warning: 4 }, broken: { total: 0, by_severity: {} }, truncated: false, sync: { state: "ready", age_s: 0, partial: false } });
+		renderPage();
+		const chip = await screen.findByRole("button", { name: "Warnings unknown" });
+		expect(chip.className).not.toContain("pill-warn");
+		expect(screen.queryByText("4 warnings")).toBeNull();
 	});
 
 	it("keeps a zero warning count neutral", async () => {
-		vi.mocked(api.kubernetesIssues).mockResolvedValue({ items: [], totals: {}, broken: { total: 0, by_severity: {} }, truncated: false, sync: { state: "ready", age_s: 0, partial: false } });
+		vi.mocked(api.kubernetesIssues).mockResolvedValue({ items: [], totals: {}, current_totals: {}, broken: { total: 0, by_severity: {} }, truncated: false, sync: { state: "ready", age_s: 0, partial: false } });
 		renderPage();
 		const chip = await screen.findByRole("button", { name: "0 warnings" });
 		expect(chip.className).not.toContain("pill-warn");
@@ -490,16 +533,16 @@ describe("metrics API states", () => {
 
 describe("Gateway API kinds in Topology", () => {
 	it("shows Gateway and HTTPRoute by default, like Ingress", async () => {
-		const node = (kind: string, name: string) => ({ id: `${kind}:${name}`, kind, namespace: "shop", name, resource_id: `gateway.networking.k8s.io~v1~${kind.toLowerCase()}s` });
-		vi.mocked(api.kubernetesGraph).mockResolvedValue({
-			nodes: [node("Gateway", "qa-gateway"), node("HTTPRoute", "qa-route"), { id: "Service:web", kind: "Service", namespace: "shop", name: "web" }],
-			edges: [{ from: "Gateway:qa-gateway", to: "HTTPRoute:qa-route", type: "routes-to" }, { from: "HTTPRoute:qa-route", to: "Service:web", type: "routes-to" }],
-			omitted: {}, sync: { state: "ready", age_s: 0, partial: false },
-		} as Awaited<ReturnType<typeof api.kubernetesGraph>>);
+		const card = (kind: string, name: string) => ({ id: `res:${kind}/shop/${name}`, type: "resource", kind, namespace: "shop", name, ref: `${kind}/shop/${name}`, health: "ok", broken: 0 });
+		const edge = (from: string, to: string) => ({ id: `${from}>${to}:routes-to`, from, to, type: "routes-to", count: 1 });
+		const sync = { state: "ready", age_s: 0, partial: false };
+		topologyAnswers((url) => url.searchParams.get("level") === "groups"
+			? { level: "groups", namespace: "shop", cards: [card("Gateway", "qa-gateway"), card("HTTPRoute", "qa-route"), card("Service", "web")], edges: [edge("res:Gateway/shop/qa-gateway", "res:HTTPRoute/shop/qa-route"), edge("res:HTTPRoute/shop/qa-route", "res:Service/shop/web")], not_read: [], cluster_wide: true, sync }
+			: { level: "namespaces", cards: [{ id: "ns:shop", type: "namespace", name: "shop", namespace: "shop", health: "ok", broken: 0 }], edges: [], not_read: [], cluster_wide: true, sync });
 		renderPage("topology");
-		fireEvent.click(await screen.findByRole("button", { name: "Open namespace shop topology" }));
-		expect(await screen.findByRole("button", { name: "Open Gateway shop/qa-gateway details" })).toBeTruthy();
-		expect(screen.getByRole("button", { name: "Open HTTPRoute shop/qa-route details" })).toBeTruthy();
+		fireEvent.click(await screen.findByRole("button", { name: /^shop.*, open namespace/ }));
+		expect(await screen.findByRole("button", { name: "qa-gateway Gateway, focus" })).toBeTruthy();
+		expect(screen.getByRole("button", { name: "qa-route HTTPRoute, focus" })).toBeTruthy();
 	});
 });
 
@@ -538,6 +581,10 @@ describe("namespace-only steady view", () => {
 		expect(screen.getByRole("button", { name: "Namespace access — showing payments, shop" })).toBeTruthy();
 		expect(screen.queryByText(/Updates disconnected/)).toBeNull();
 		expect(screen.getByText("shop/web-1")).toBeTruthy();
+		// Every small second line of a top-pods row uses the tone that clears AA.
+		const topRow = screen.getByText("shop/web-1").parentElement!.parentElement!;
+		expect(topRow.querySelectorAll(".text-2xs").length).toBeGreaterThan(0);
+		for (const line of topRow.querySelectorAll(".text-2xs")) expect(line.className).toContain("text-ink-300");
 		expect(screen.queryByText("Usage ranking unavailable.")).toBeNull();
 		expect(screen.queryByText(/Break timeline unavailable/)).toBeNull();
 		// The refusal is final for this identity, so the feed is not retried.

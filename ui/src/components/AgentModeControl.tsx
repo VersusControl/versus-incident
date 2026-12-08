@@ -25,6 +25,7 @@ import { useEffectiveRole } from "@/lib/useEffectiveRole";
 import { adminGateState } from "@/lib/role";
 import { detectAiDisabledRemedy } from "@/lib/agentAI";
 import { useToast } from "@/components/toastContext";
+import { agentModeTone } from "@/lib/statusChipTone";
 
 // AgentModeControl — the operator surface for the Enterprise runtime
 // mode-override. It reads /enterprise/api/agent/mode on mount, shows the
@@ -313,13 +314,8 @@ function ModeShell({ children }: { children: React.ReactNode }) {
 }
 
 // ModeBadge — icon + text chip (state never conveyed by color alone).
-const MODE_TONE: Record<AgentMode, string> = {
-  detect: "border-sev-ok/40 bg-sev-ok/15 text-sev-ok",
-  shadow: "border-sev-warn/40 bg-sev-warn/15 text-sev-warn",
-  training: "border-sev-info/40 bg-sev-info/15 text-sev-info",
-};
 
-function ModeBadge({ mode, large }: { mode: AgentMode; large?: boolean }) {
+export function ModeBadge({ mode, large }: { mode: AgentMode; large?: boolean }) {
   const icon = MODES.find((m) => m.value === mode)?.icon ?? Radar;
   const Icon = icon;
   return (
@@ -327,7 +323,7 @@ function ModeBadge({ mode, large }: { mode: AgentMode; large?: boolean }) {
       className={clsx(
         "inline-flex items-center gap-1 rounded-full border font-medium",
         large ? "px-2.5 py-1 text-xs" : "px-2 py-0.5 text-2xs",
-        MODE_TONE[mode],
+        agentModeTone[mode],
       )}
     >
       <Icon size={large ? 13 : 11} aria-hidden />

@@ -285,17 +285,20 @@ export function ResourceRelations({
               {group}
             </h3>
             {!items.length && (
-              <p className="py-2 text-xs text-ink-500">
-                No projected relationships.
+              <p className="py-2 text-xs text-ink-300">
+                No related resources.
               </p>
             )}
             {items.map((item) => (
               <div
                 key={`${item.kind}:${item.namespace}:${item.name}`}
-                className="flex min-w-0 items-center gap-2 border-b border-ink-700 bg-surface-sunken px-3 py-1.5 text-xs"
+                // On a narrow screen the status and Open move to a line of their own before the name
+                // gets narrower than a short name, so a name breaks only at its hyphens.
+                className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-ink-700 bg-surface-sunken px-3 py-1.5 text-xs"
+                data-related-row
               >
                 <span className="pill shrink-0" title={item.kind}>{item.kind === "HorizontalPodAutoscaler" ? "HPA" : item.kind === "PersistentVolumeClaim" ? "PVC" : item.kind}</span>
-                <span className="min-w-0 flex-1 break-all">
+                <span className="min-w-[7rem] flex-1 basis-28 break-words" data-related-name>
                   {item.name}
                 </span>
                 <span className="relationship-status"><HealthDot graph={graph.isError ? undefined : graph.data} item={item} dotOnly /><span>{statusFor(item)}</span></span>

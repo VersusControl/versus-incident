@@ -139,6 +139,10 @@ func (service *Service) Timeline(ctx context.Context, query TimelineQuery) (Time
 	if len(query.Cursor) > 4096 {
 		return TimelinePage{}, ErrInvalidArguments
 	}
+	// Stored history follows the same authority as every stored read.
+	if err := service.authorizeStoredRead(ctx); err != nil {
+		return TimelinePage{}, err
+	}
 
 	if service.evidenceStore() != nil {
 		now := time.Now().UTC()
