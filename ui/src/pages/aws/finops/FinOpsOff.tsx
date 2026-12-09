@@ -165,7 +165,7 @@ export function FinOpsOff({ reason, canAdmin, sync }: { reason?: string; canAdmi
         </pre>
         <div className="mt-4">
           {canAdmin ? (
-            <Link to="/aws/settings" className="btn btn-primary-strong">
+            <Link to="/aws/settings" className="btn btn-primary">
               Turn on
             </Link>
           ) : (

@@ -64,6 +64,14 @@ type SourceStatus struct {
 	// accounts (top team, team budgets, spend by team) are then facts.
 	TeamExactPerAccount bool
 	ResourceData        bool
+	// ResourceDataPending reports that resource-level data is not read yet:
+	// no account was asked for it, so it is neither available nor off. It
+	// is read with the daily refresh for services with an open increase.
+	ResourceDataPending bool
+	// ResourceDataNotRead reports that resource-level data is never read
+	// for this cost source (Organization billing); there is nothing to turn
+	// on and nothing to wait for.
+	ResourceDataNotRead bool
 	// CostSource is the account cost is read through.
 	CostSource *CostSourceView
 	// NextRefreshAt is the next scheduled refresh; zero when none.

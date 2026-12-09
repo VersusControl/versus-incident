@@ -39,7 +39,7 @@ export function InfoHint({
         aria-expanded={open}
         className={clsx(
           "ml-1 inline-flex align-middle focus:outline-none focus-visible:text-ink-100",
-          open ? "text-accent" : "text-ink-400 hover:text-ink-100",
+          open ? "text-link" : "text-ink-400 hover:text-ink-100",
         )}
         onClick={(e) => {
           // Don't let the header's own click (sort/select) fire.

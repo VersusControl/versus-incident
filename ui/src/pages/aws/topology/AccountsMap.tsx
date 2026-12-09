@@ -5,6 +5,7 @@ import { Tag as TagIcon } from "lucide-react";
 import { useToast } from "@/components/toastContext";
 import { api, ApiError } from "@/lib/api";
 import { accountCount, accountDisplay, countText, countWords, notReadBadge, ROLE_LABEL, type TopologyLink, type TopologyNode } from "@/lib/awsEstate";
+import { severityWord, tierSeverity } from "@/lib/severity";
 import { Canvas, Legend } from "./Canvas";
 import { ACCOUNTS_READABLE_ZOOM, ACCOUNTS_WHOLE_ZOOM } from "./layout";
 import type { CardInfo } from "./exportMap";
@@ -43,7 +44,7 @@ function resourcesLine(a: TopologyNode) {
   const actNow = accountCount(a, "act_now");
   // A lower bound reads "900+ resources".
   const n = r.state === "not_read" ? "resources not read" : `${countText(r.n, r.state)} resources`;
-  // Red only when an Act-now issue is open; other open issues stay neutral.
+  // Red with an Act-now issue open; other open issues read as a warning.
   const urgent = (actNow.n ?? 0) > 0;
   return (
     <>
@@ -53,8 +54,7 @@ function resourcesLine(a: TopologyNode) {
       {issues.n !== null && issues.n > 0 && (
         <>
           {", "}
-          {/* The red is the darker critical text token: AA on the light card. */}
-          <span className={urgent ? "text-sev-critical-text" : undefined} data-tier={urgent ? "act_now" : "worth_a_look"}>
+          <span className={severityWord[tierSeverity[urgent ? "act_now" : "worth_a_look"]]} data-tier={urgent ? "act_now" : "worth_a_look"}>
             {countText(issues.n, issues.state)} open {issues.n === 1 && issues.state === "read" ? "issue" : "issues"}
           </span>
         </>
@@ -146,7 +146,7 @@ function LabelForm({ id, onDone }: { id: string; onDone: () => void }) {
         onChange={(e) => setName(e.target.value)}
         autoFocus
       />
-      <button type="submit" className="btn btn-primary-strong px-2 py-1" disabled={!name.trim() || save.isPending}>
+      <button type="submit" className="btn btn-primary px-2 py-1" disabled={!name.trim() || save.isPending}>
         Save
       </button>
       <button type="button" className="btn px-2 py-1" onClick={onDone}>

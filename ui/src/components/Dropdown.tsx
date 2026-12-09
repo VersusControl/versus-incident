@@ -204,7 +204,7 @@ export function Dropdown({
               >
                 <span className={wrapOptions ? "min-w-0 break-words" : "truncate"}>{opt.label}</span>
                 {isSelected && (
-                  <Check size={13} className="shrink-0 text-accent" aria-hidden />
+                  <Check size={13} className="shrink-0 text-link" aria-hidden />
                 )}
               </li>
             );

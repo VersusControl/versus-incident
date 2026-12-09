@@ -218,6 +218,11 @@ func (s *Scheduler) runDue(ctx context.Context) bool {
 	if s.after != nil {
 		s.after(ctx, res)
 	}
+	// The refresh planned its resource-level read before it found today's
+	// increases; read the ones it opened now instead of tomorrow.
+	if err := s.adapter.readOpenIncreaseResources(ctx); err != nil {
+		s.logf("aws cost: resources of new increases not read (%s); the next daily refresh reads them", refreshErrorText(err))
+	}
 	return true
 }
 

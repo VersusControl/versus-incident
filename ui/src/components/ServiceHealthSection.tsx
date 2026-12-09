@@ -20,7 +20,7 @@ import {
   type ServiceHealthSnapshot,
   type ServiceHealthState,
 } from "@/lib/api";
-import { fmtAbs, fmtRel } from "@/lib/format";
+import { fmtAbs, fmtRel, fmtUntil } from "@/lib/format";
 import { RetryableError } from "@/components/RetryableError";
 import { useEffectiveRole } from "@/lib/useEffectiveRole";
 import { useServiceHealthQuery } from "@/lib/useServiceHealth";
@@ -196,7 +196,7 @@ function GapAction({ snapshot }: { snapshot: ServiceHealthSnapshot }) {
     href = "/agent/traces";
   } else if (gap.state === "collecting") {
     title = meaningfulTimestamp(snapshot.next_collection_at)
-      ? `Next update ${fmtRel(snapshot.next_collection_at)}`
+      ? `Next update ${fmtUntil(snapshot.next_collection_at)}`
       : "Waiting for logs";
     label = "View timing settings";
     href = "/settings?section=service-health";

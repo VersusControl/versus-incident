@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Modal } from "@/components/Modal";
 import { useToast } from "@/components/toastContext";
@@ -91,15 +91,7 @@ export function SavingsList({ savings, canDismiss = false }: { savings: FinOpsSa
             ))}
           </ul>
         )}
-        {gaps.length > 0 && (
-          <ul aria-label="Savings checks not run" className="mt-3 space-y-1 border-t border-ink-500/40 pt-2">
-            {gaps.map((g) => (
-              <li key={`${g.check}-${g.reason}`} className="text-2xs text-ink-300">
-                {savingsGapText(g)}
-              </li>
-            ))}
-          </ul>
-        )}
+        {gaps.length > 0 && <SavingsGaps gaps={gaps} />}
       </div>
       {dismissing && (
         <DismissSavingDialog
@@ -112,6 +104,42 @@ export function SavingsList({ savings, canDismiss = false }: { savings: FinOpsSa
         />
       )}
     </Card>
+  );
+}
+
+type SavingsGap = { check: string; reason: string };
+
+// Checks Versus does not run fold under one quiet line; a gap the user can fix
+// (turn on usage detail or AWS recommendations) stays in view.
+function SavingsGaps({ gaps }: { gaps: SavingsGap[] }) {
+  const [open, setOpen] = useState(false);
+  const listId = useId();
+  const shown = gaps.filter((g) => g.reason !== "not_collected");
+  const folded = gaps.filter((g) => g.reason === "not_collected");
+  const lines = open ? [...shown, ...folded] : shown;
+  return (
+    <div className="mt-3 space-y-1 border-t border-ink-500/40 pt-2">
+      {lines.length > 0 && (
+        <ul id={listId} aria-label="Savings checks not run" className="space-y-1">
+          {lines.map((g) => (
+            <li key={`${g.check}-${g.reason}`} className="text-2xs text-ink-300">
+              {savingsGapText(g)}
+            </li>
+          ))}
+        </ul>
+      )}
+      {folded.length > 0 && (
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls={open ? listId : undefined}
+          onClick={() => setOpen((v) => !v)}
+          className="rounded-control text-2xs text-ink-300 hover:text-ink-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+        >
+          {folded.length === 1 ? "1 check not run" : `${folded.length} checks not run`} ›
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -152,7 +180,7 @@ function DismissSavingDialog({
           <button type="button" className="btn" onClick={onClose} disabled={dismiss.isPending}>
             Cancel
           </button>
-          <button type="submit" form={formId} className="btn btn-primary-strong" disabled={!valid || dismiss.isPending}>
+          <button type="submit" form={formId} className="btn btn-primary" disabled={!valid || dismiss.isPending}>
             Dismiss
           </button>
         </>

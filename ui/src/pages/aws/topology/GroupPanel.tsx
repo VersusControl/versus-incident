@@ -178,7 +178,7 @@ export function GroupPanel({
               }}
             >
               <input className="input h-8 min-w-0 flex-1 text-xs" aria-label="Group name" maxLength={128} value={name} onChange={(e) => setName(e.target.value)} autoFocus />
-              <button type="submit" className="btn btn-primary-strong" disabled={busy || !name.trim()}>
+              <button type="submit" className="btn btn-primary" disabled={busy || !name.trim()}>
                 Save
               </button>
               <button type="button" className="btn" onClick={() => setEdit(null)}>
@@ -213,7 +213,7 @@ export function GroupPanel({
               {mergeInto && edit?.kind === "merge" && (
                 <button
                   type="button"
-                  className="btn btn-primary-strong"
+                  className="btn btn-primary"
                   disabled={busy}
                   onClick={() => save.mutate({ kind: "merge", key: edit.key, target_group_id: mergeInto, before: edit.before })}
                 >
@@ -248,7 +248,7 @@ export function GroupPanel({
               />
               <button
                 type="button"
-                className="btn btn-primary-strong"
+                className="btn btn-primary"
                 disabled={!canWrite || busy || !member || !moveTarget || edit?.kind !== "move"}
                 title={denied}
                 onClick={() => edit && save.mutate({ kind: "move", key: edit.key, target_group_id: moveTarget, before: edit.before })}
@@ -277,7 +277,7 @@ export function GroupPanel({
                 />
                 <button
                   type="button"
-                  className="btn btn-primary-strong"
+                  className="btn btn-primary"
                   disabled={!canWrite || busy || !member || edit?.kind !== "move"}
                   title={denied}
                   onClick={() => edit && save.mutate({ kind: "move", key: edit.key, target_group_id: groupId, before: edit.before })}

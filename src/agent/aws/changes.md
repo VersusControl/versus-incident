@@ -134,9 +134,9 @@ options.
 | --- | --- |
 | CloudTrail not readable | Add the missing permission to the reader role. **Copy fix** gives the statement. See [IAM permissions](#iam-permissions). |
 | CloudTrail throttled the collector | Usually nothing: later reads fill the gap. If it keeps happening, find the other caller of `LookupEvents` in that account. |
-| too many events to fetch in time | Raise `changes.page_budget` (up to 1000). The popover shows the event rate. |
+| too many events to fetch in time | Raise `collect.changes.page_budget` (up to 1000). The popover shows the event rate. |
 | the collector was not running | Check that Versus was running and `collect.enable` is on. |
-| not checked yet | Wait. The first read of an account takes about 5 minutes. |
+| not checked yet | Wait. The first read of an account takes a few minutes. |
 | before the account was connected | Nothing to fix. Versus has no history before the connect. |
 | older than the kept change history | Pick a later time, or keep history longer (`history.change_retention`). |
 | Region not enabled in AWS | Opt in to the Region in the AWS console, or remove it from `regions`. |
@@ -255,38 +255,21 @@ line names the read it needs when one is missing.
 
 ## Settings
 
-Keys live under `connectors.aws.collect`. Each has an environment variable
-`VERSUS_CONNECTORS_AWS_COLLECT_CHANGES_<KEY>`, for example
-`VERSUS_CONNECTORS_AWS_COLLECT_CHANGES_OVERLAP`. The read interval is
-`VERSUS_CONNECTORS_AWS_COLLECT_CHANGES_INTERVAL`.
-
-| Key | Default | Range | What it does |
-| --- | --- | --- | --- |
-| `intervals.changes` | `5m` | 30s–24h | How often CloudTrail is read |
-| `changes.lookback` | `24h` | 1h–336h | How far back the first read goes |
-| `changes.overlap` | `15m` | 5m–2h | Re-read on every poll, for late events |
-| `changes.page_budget` | `0` (automatic) | 0–1000 | CloudTrail pages per poll |
-| `changes.routine_events` | 5 events | up to 32 | `service:Action` names counted, not listed |
-| `changes.burst_window` | `10m` | 1m–1h | Time span that groups failed attempts |
-| `changes.burst_min` | `5` | 2–1000 | Failed attempts that make a burst |
-| `changes.failure_keep` | `20` | 5–1000 | Failed attempts kept as rows per principal, code, call and hour |
-| `changes.read_cap` | `20000` | 1000–200000 | Rows one change list answer reads |
-
-The default routine events are `ssm:UpdateInstanceInformation`,
-`ecs:SubmitTaskStateChange`, `ecs:SubmitContainerStateChange`,
-`logs:CreateLogStream` and `config:PutEvaluations`.
+The defaults suit most accounts. Every key, such as how far back the first
+read goes or which routine events are counted but not listed, is in
+[Connector options](/agent/aws/configuration#connector-options).
 
 ## Troubleshooting
 
 | What you see | Fix |
 | --- | --- |
-| **Reading the last 24 h…** for a long time | The first read takes about 5 minutes on a busy account. If an account fails, the line names it instead. |
+| **Reading the last 24 h…** for a long time | The first read takes a few minutes on a busy account. If an account fails, the line names it instead. |
 | **Data not complete** | Open the line and fix each reason. See [Gaps and their reasons](#gaps-and-their-reasons). |
 | Only RDS and IAM changes | That is the default filter. Open **Services** and check more, or **Clear** for all. |
 | The likely cause is in a service you unchecked | It still shows, marked **Not in your service filter**. Click **Show ›**. |
-| `N late events caught; raise connectors.aws.collect.changes.overlap if this keeps growing` | Raise `changes.overlap`. |
+| `N late events caught; raise connectors.aws.collect.changes.overlap if this keeps growing` | Raise `collect.changes.overlap`. |
 | `This server's clock is N s off AWS time` | Sync the server clock (NTP). |
-| `The collector hit its cap, so more changes exist` | Narrow the window or filter, or raise `changes.read_cap`. |
+| `The collector hit its cap, so more changes exist` | Narrow the window or filter, or raise `collect.changes.read_cap`. |
 | **7d** is locked | The 7-day window is part of Enterprise. |
 | **Compare beyond the last 24 h is part of Enterprise** | Pick a time inside the last 24 h. |
 | **You don't have access to AWS Changes** | Ask an owner or admin for a role with `infrastructure:view`. |
@@ -295,6 +278,5 @@ The default routine events are `ssm:UpdateInstanceInformation`,
 
 Click **Ask AI** at the top of the page to ask the agent about changes in
 plain words, for example "What changed in Production before the checkout
-alarm?" The agent's `get_aws_changes` tool reads the same stored history,
-gaps and likely cause. It never calls AWS and does not use your saved service
-filter, so it sees every service.
+alarm?" The agent sees the same history, gaps and likely cause as the page,
+for every service, whatever your service filter.

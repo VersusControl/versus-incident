@@ -445,7 +445,7 @@ function MemberRoleCell({
       className={clsx(
         "inline-flex items-center rounded-full px-1.5 py-0.5 text-2xs font-medium uppercase tracking-wide",
         isAdminRole(role)
-          ? "bg-accent-subtle text-accent"
+          ? "bg-accent-subtle text-link"
           : "bg-ink-100/10 text-ink-300",
       )}
     >

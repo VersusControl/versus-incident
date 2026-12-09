@@ -1048,6 +1048,7 @@ func (s *Server) worldLookupEvents(writer http.ResponseWriter, request awsReques
 	if w.scenario == ScenarioSizingLarge && hasStart && hasEnd {
 		trail = sizingTrail(w, start, end)
 	}
+	trail = append(trail, costLinkedChange(w)...)
 	s.serveLookupEvents(writer, request, w, trail)
 }
 

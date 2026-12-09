@@ -8,6 +8,8 @@ import { useDeploymentOrg } from "@/lib/useDeploymentOrg";
 import { api, type AwsIssueReport, type AwsIssueReportRow, type AwsIssueStep } from "@/lib/api";
 import { coverageTitle, coverageWarningText, fmtNumber, notReadLine } from "@/lib/awsEstate";
 import { useAwsAccounts } from "../shared/useAwsAccounts";
+import { AwsOff, NoAccounts } from "../shared/AwsPage";
+import { useAwsConnector } from "../shared/useAwsConnector";
 import { actorWords, KIND_OPTIONS, SEVERITY_WORD, STATE_LABEL, TIER_LABEL, dayOf, placeOf, scopeFromParams, scopeQuery } from "./issueWords";
 import "./issues-print.css";
 
@@ -207,9 +209,13 @@ export function IssuesReportPage() {
   const wantPrint = params.get("print") === "1";
   const org = useDeploymentOrg();
   const known = useAwsAccounts();
+  // With the connector off or no account connected there is nothing to
+  // report: one card says so, never a report of zeros.
+  const connector = useAwsConnector();
   const report = useQuery({
     queryKey: ["aws-issues-report", q],
     queryFn: () => api.awsIssuesReport(q),
+    enabled: connector === "on",
     staleTime: Infinity,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
@@ -244,7 +250,9 @@ export function IssuesReportPage() {
           Print
         </button>
       </div>
-      {report.isPending ? (
+      {connector === "off" || connector === "no-accounts" ? (
+        <div className="issues-page">{connector === "off" ? <AwsOff /> : <NoAccounts />}</div>
+      ) : report.isPending ? (
         <div className="issues-page">
           <SkCard lines={8} />
         </div>
@@ -254,7 +262,7 @@ export function IssuesReportPage() {
         </div>
       ) : !on ? (
         <div className="issues-page">
-          <p className="text-sm text-ink-300">The AWS connector is off</p>
+          <AwsOff />
         </div>
       ) : (
         <Report

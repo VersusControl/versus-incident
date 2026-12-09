@@ -738,7 +738,7 @@ export function SideLink({
             <span
               className={clsx(
                 "h-4 w-0.5 shrink-0 rounded-full",
-                isActive ? "bg-accent" : "bg-transparent",
+                isActive ? "bg-accent-bright" : "bg-transparent",
               )}
             />
           )}

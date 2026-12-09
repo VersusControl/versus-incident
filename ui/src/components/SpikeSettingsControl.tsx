@@ -1,10 +1,16 @@
-import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Loader2 } from "lucide-react";
+import { TrendingUp } from "lucide-react";
 import { api, type SpikeSettings } from "@/lib/api";
-import { ErrorBox } from "@/components/feedback";
 import { InfoHint } from "@/components/InfoHint";
-import { SaveBar } from "@/components/settings/SettingsCard";
+import {
+  SaveButton,
+  SettingsCard,
+  SettingsError,
+  SettingsFooter,
+  SettingsSkeleton,
+} from "@/components/settings/SettingsCard";
+import { FormRow, SETTINGS_INPUT } from "@/components/settings/FormControls";
+import { useSettingsForm } from "@/lib/useSettingsForm";
 import { useToast } from "@/components/toastContext";
 
 // SPIKE_DOCS is the docsify docs page the info icon points to (hash routing).
@@ -22,20 +28,25 @@ const SPIKE_BASELINE_MODES: {
   {
     value: "default",
     label: "Default (global baseline)",
-    description: "Global EWMA rate baseline — the smoothed normal rate.",
+    description: "Global EWMA rate baseline: the smoothed normal rate",
   },
   {
     value: "average",
     label: "Average (cumulative mean)",
-    description: "Cumulative mean of the rate as the center; never decays.",
+    description: "Cumulative mean of the rate as the center; never decays",
   },
   {
     value: "time_of_day",
     label: "Time of day (hour-of-day)",
-    description:
-      "Per-hour baseline.",
+    description: "Per-hour baseline",
   },
 ];
+
+const CARD = {
+  icon: <TrendingUp size={15} />,
+  title: "Baseline",
+  description: "Global default, a pattern's own override wins over it",
+};
 
 // SpikeSettingsControl — the runtime settings panel for the spike detector's
 // GLOBAL default baseline mode. It reads/writes the non-secret setting via
@@ -52,15 +63,12 @@ export function SpikeSettingsControl() {
     staleTime: 30_000,
   });
 
-  const [form, setForm] = useState<SpikeSettings | null>(null);
-  useEffect(() => {
-    if (settings.data) setForm(settings.data);
-  }, [settings.data]);
+  const { form, setForm, dirty, reset } = useSettingsForm<SpikeSettings>(settings.data);
 
   const save = useMutation({
     mutationFn: (s: SpikeSettings) => api.updateSpikeSettings(s),
     onSuccess: (saved) => {
-      setForm(saved);
+      reset(saved);
       qc.setQueryData(["spike-settings"], saved);
       toast.push({ tone: "ok", title: "Spike settings saved" });
     },
@@ -77,43 +85,49 @@ export function SpikeSettingsControl() {
   // ahead of this one would spin on "Loading…" forever.
   if (settings.isError) {
     return (
-      <div className="card p-4">
-        <ErrorBox error={settings.error} />
-      </div>
+      <SettingsCard {...CARD}>
+        <SettingsError
+          error={settings.error}
+          onRetry={() => settings.refetch()}
+          retrying={settings.isRefetching}
+          context="Couldn't load spike settings"
+        />
+      </SettingsCard>
     );
   }
   if (settings.isLoading || !form) {
-    return (
-      <div className="card p-4 text-sm text-ink-300">
-        <Loader2 size={14} className="mr-2 inline animate-spin" />
-        Loading spike settings…
-      </div>
-    );
+    return <SettingsSkeleton label="Loading spike baseline" rows={1} />;
   }
 
   const active = SPIKE_BASELINE_MODES.find((m) => m.value === form.baseline_mode);
 
   return (
-    <div className="card space-y-4 p-4">
-      <div>
-        <div className="flex items-center gap-1">
-          <label className="field-label" htmlFor="spike-baseline-mode">
-            Default baseline mode
-          </label>
+    <SettingsCard
+      {...CARD}
+      footer={
+        <SettingsFooter dirty={dirty}>
+          <SaveButton saving={save.isPending} onClick={() => save.mutate(form)} />
+        </SettingsFooter>
+      }
+    >
+      <FormRow
+        label="Default baseline mode"
+        htmlFor="spike-baseline-mode"
+        help="Default for every learned pattern"
+        info={
           <InfoHint
             label="About the spike baseline mode"
             text="Which learned baseline a volume spike is scored against. This is the global default; a pattern's own override wins over it."
             href={SPIKE_DOCS}
             linkLabel="Read the spike detection docs"
           />
-        </div>
+        }
+      >
         <select
           id="spike-baseline-mode"
-          className="input"
+          className={`${SETTINGS_INPUT} max-w-xs`}
           value={form.baseline_mode}
-          onChange={(e) =>
-            setForm((f) => (f ? { ...f, baseline_mode: e.target.value } : f))
-          }
+          onChange={(e) => setForm((f) => (f ? { ...f, baseline_mode: e.target.value } : f))}
         >
           {SPIKE_BASELINE_MODES.map((m) => (
             <option key={m.value} value={m.value}>
@@ -121,26 +135,8 @@ export function SpikeSettingsControl() {
             </option>
           ))}
         </select>
-        {active && (
-          <p className="mt-1 text-2xs text-ink-400">{active.description}</p>
-        )}
-      </div>
-
-      <SaveBar>
-        <button
-          className="btn btn-primary"
-          onClick={() => form && save.mutate(form)}
-          disabled={save.isPending}
-        >
-          {save.isPending ? (
-            <>
-              <Loader2 size={12} className="animate-spin" /> Saving…
-            </>
-          ) : (
-            "Save"
-          )}
-        </button>
-      </SaveBar>
-    </div>
+        {active && <p className="mt-1.5 text-2xs text-ink-400">{active.description}</p>}
+      </FormRow>
+    </SettingsCard>
   );
 }

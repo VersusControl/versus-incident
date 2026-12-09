@@ -234,6 +234,18 @@ describe("AWS Overview", () => {
     expect(row.textContent).not.toContain(PROD);
     expect(document.querySelector(`[data-account="${NETWORK}"]`)?.textContent).toContain("Hub");
   });
+
+  it("draws an unknown issue severity in the info style with its raw word", async () => {
+    const base = overviewView();
+    const unknown = { ...base.needs_attention[0], severity: "urgent" } as unknown as (typeof base.needs_attention)[number];
+    vi.mocked(api.awsOverview).mockResolvedValue(overviewView({ needs_attention: [unknown] }));
+    page();
+    await screen.findByText("Needs attention");
+    const pill = document.querySelector('[data-severity="urgent"]') as HTMLElement;
+    expect(pill.textContent).toBe("urgent");
+    expect(pill.className).toContain("text-sev-info");
+    expect(pill.className).toContain("bg-sev-info/15");
+  });
 });
 
 describe("AWS Overview scope and places", () => {

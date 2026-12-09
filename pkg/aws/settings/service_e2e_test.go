@@ -3,6 +3,9 @@ package settings
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -207,5 +210,50 @@ func TestThrottledProbesAreNotCheckedNeverDenied(t *testing.T) {
 				t.Fatalf("throttled row = %+v", row)
 			}
 		}
+	}
+}
+
+// The wizard's Terraform snippet must point at the module that ships in this
+// repository, through a source Terraform can fetch, and pass exactly the
+// inputs that module declares.
+func TestTerraformSnippetUsesShippedReaderModule(t *testing.T) {
+	const modulePath = "scripts/aws/terraform/versus-reader"
+	snippet := terraformSnippet("arn:aws:iam::123456789012:role/versus-app", "draft-1")
+
+	wantSource := `source               = "git::https://github.com/VersusControl/versus-incident.git//` + modulePath + `?ref=dev"`
+	if !strings.Contains(snippet, wantSource) {
+		t.Fatalf("snippet module source is not the shipped module:\n%s", snippet)
+	}
+
+	variables, err := os.ReadFile(filepath.Join("..", "..", "..", modulePath, "variables.tf"))
+	if err != nil {
+		t.Fatalf("read shipped module variables: %v", err)
+	}
+	declared := map[string]bool{}
+	for _, match := range regexp.MustCompile(`(?m)^variable "([a-z_]+)"`).FindAllStringSubmatch(string(variables), -1) {
+		declared[match[1]] = true
+	}
+
+	moduleBlock := snippet[strings.Index(snippet, `module "versus_reader" {`):]
+	moduleBlock = moduleBlock[:strings.Index(moduleBlock, "\n}")]
+	passed := regexp.MustCompile(`(?m)^  ([a-z_]+) += var\.([a-z_]+)$`).FindAllStringSubmatch(moduleBlock, -1)
+	if len(passed) == 0 {
+		t.Fatalf("snippet passes no module inputs:\n%s", snippet)
+	}
+	for _, input := range passed {
+		if !declared[input[1]] {
+			t.Errorf("snippet passes %q, which the shipped module does not declare", input[1])
+		}
+		if !strings.Contains(snippet, `variable "`+input[2]+`"`) {
+			t.Errorf("snippet references var.%s without declaring it", input[2])
+		}
+	}
+	for _, required := range []string{"versus_principal_arn", "external_id"} {
+		if !strings.Contains(moduleBlock, "  "+required+" ") {
+			t.Errorf("snippet does not pass required module input %q", required)
+		}
+	}
+	if _, err := os.Stat(filepath.Join("..", "..", "..", modulePath, "main.tf")); err != nil {
+		t.Errorf("shipped module directory is missing main.tf: %v", err)
 	}
 }

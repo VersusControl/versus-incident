@@ -3576,8 +3576,8 @@ export function createKubernetesApi(cluster?: string) {
 export type AwsConnectMethod =
   | "cloudformation"
   | "terraform"
-  | "existing_role"
-  | "local_profile"
+  | "role_arn"
+  | "profile"
   | "organizations";
 
 export type AwsAccountStatus = "connected" | "disconnected";
@@ -4506,6 +4506,10 @@ export interface FinOpsCauseNode {
   label: string;
   amount_micros: number;
   resources?: Array<{ id: string; amount_micros: number }>;
+  /** by_change: each resource's own increase; by_cost: a share of the increase by what it billed */
+  split?: "by_change" | "by_cost";
+  /** resource detail covers the baseline and no single resource accounts for the increase */
+  no_resource_change?: boolean;
 }
 
 export interface FinOpsUsageSignal {
@@ -4566,7 +4570,7 @@ export interface FinOpsIncreaseDetailView extends FinOpsHeader {
   increase: FinOpsIncrease;
   series: FinOpsDayAmount[] | null;
   cause_tree: FinOpsCauseNode[] | null;
-  /** available | off | too_large (resources not named; amounts complete) */
+  /** available | off (turned off in the provider) | pending (not read yet) | not_read (not read for this increase) | too_large (resources not named; amounts complete) */
   resource_data: string;
   resource_note?: string;
   usage_signal: FinOpsUsageSignal | null;
@@ -5133,22 +5137,27 @@ export const api = {
       (r) => r.patterns ?? [],
     ),
   // listPatternsIndex is the Patterns-page variant: it returns one bounded page
-  // of learned patterns (ordered by fleet count) PLUS the whole-set total in a
-  // single request, so the first render is fast on a large catalog. Pass
-  // `offset` to load the next chunk; the response's `next_offset` is where to
-  // resume (null at the end). `pageSize` overrides the server default; `q`
-  // filters by template/id/service.
+  // of learned patterns PLUS the whole-set total in a single request, so the
+  // first render is fast on a large catalog. Pass `offset` to load the next
+  // chunk; the response's `next_offset` is where to resume (null at the end).
+  // `pageSize` overrides the server default; `q` filters by template/id/service.
+  // `sort` and `dir` order the whole set on the server (default count, desc;
+  // ties break on id), so every page continues the same order.
   listPatternsIndex: (opts?: {
     offset?: number;
     pageSize?: number;
     page?: number;
     q?: string;
+    sort?: "count" | "last_seen";
+    dir?: "asc" | "desc";
   }) => {
     const p = new URLSearchParams();
     if (opts?.offset) p.set("offset", String(opts.offset));
     if (opts?.pageSize) p.set("page_size", String(opts.pageSize));
     if (opts?.page) p.set("page", String(opts.page));
     if (opts?.q) p.set("q", opts.q);
+    if (opts?.sort) p.set("sort", opts.sort);
+    if (opts?.dir) p.set("dir", opts.dir);
     const qs = p.toString();
     return request<PatternIndex>(
       `/api/agent/patterns${qs ? `?${qs}` : ""}`,

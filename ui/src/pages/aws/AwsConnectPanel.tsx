@@ -42,6 +42,7 @@ import {
 } from "@/lib/awsSettings";
 import { AwsDeniedFix } from "./AwsDeniedFix";
 import { AwsServiceAccessGrid } from "./AwsServiceAccessGrid";
+import { invalidateAwsAccountViews } from "./shared/useAwsConnector";
 
 const ROLE_ARN_PATTERN = /^arn:aws[a-z-]*:iam::\d{12}:role\/.+$/;
 
@@ -86,7 +87,7 @@ export function AwsConnectPanel({
   const toast = useToast();
   const [step, setStep] = useState(mode === "reconnect" ? 1 : 0);
   const [method, setMethod] = useState<AwsConnectMethod>(
-    mode === "reconnect" ? "existing_role" : "cloudformation",
+    mode === "reconnect" ? "role_arn" : "cloudformation",
   );
   const [draft, setDraft] = useState<AwsConnectDraft | null>(null);
   const [draftId, setDraftId] = useState<string | null>(null);
@@ -101,7 +102,7 @@ export function AwsConnectPanel({
   );
   const started = useRef(false);
 
-  // One draft per panel open. Reconnect starts it in existing-role mode and
+  // One draft per panel open. Reconnect starts it with the role-ARN method and
   // verifies the stored ARN at once, which lands the operator on check access.
   useEffect(() => {
     if (!canWrite || started.current) return;
@@ -109,7 +110,7 @@ export function AwsConnectPanel({
     let cancelled = false;
     void (async () => {
       const initialMethod: AwsConnectMethod =
-        mode === "reconnect" ? "existing_role" : "cloudformation";
+        mode === "reconnect" ? "role_arn" : "cloudformation";
       try {
         const created = await api.createAwsDraft({ method: initialMethod });
         if (cancelled) return;
@@ -199,7 +200,8 @@ export function AwsConnectPanel({
       }),
     onSuccess: async () => {
       toast.push({ tone: "ok", title: "Account connected" });
-      await queryClient.invalidateQueries({ queryKey: ["aws", "settings"] });
+      // Every AWS page decides "no account" from coverage: read it again too.
+      await Promise.all([queryClient.invalidateQueries({ queryKey: ["aws", "settings"] }), invalidateAwsAccountViews(queryClient)]);
       onCommitted();
     },
     onError: (e) => setError(awsErrorFrom(e)),
@@ -437,14 +439,14 @@ export function AwsConnectPanel({
               </div>
             )}
 
-            {method === "existing_role" && (
+            {method === "role_arn" && (
               <p className="text-2xs text-ink-300">
                 You will paste the role ARN next. Its trust policy must allow the
                 Versus principal above with the ExternalId this draft generates.
               </p>
             )}
 
-            {method === "local_profile" && (
+            {method === "profile" && (
               <p className="text-2xs text-ink-300">
                 For development only. Versus reads the profile named in the
                 server configuration; production should use a role.
@@ -715,7 +717,7 @@ export function AwsConnectPanel({
             </button>
             <button
               type="button"
-              className="btn btn-primary-strong"
+              className="btn btn-primary"
               disabled={!canLeaveMethod}
               title={
                 !settings.principal_arn
@@ -739,7 +741,7 @@ export function AwsConnectPanel({
             )}
             <button
               type="button"
-              className="btn btn-primary-strong"
+              className="btn btn-primary"
               disabled={!checkedAll}
               title={!checkedAll ? "Finish checking access first" : undefined}
               onClick={goToRegions}
@@ -751,7 +753,7 @@ export function AwsConnectPanel({
         {step === 2 && (
           <button
             type="button"
-            className="btn btn-primary-strong"
+            className="btn btn-primary"
             disabled={
               commit.isPending ||
               regions === null ||

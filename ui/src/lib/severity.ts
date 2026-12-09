@@ -178,3 +178,27 @@ export const severityRail: Record<Severity, string> = {
   info: "sev-rail-info",
   ok: "sev-rail-ok",
 };
+
+// Severity words drawn as plain text on a card: the same AA text tokens the
+// chips use, so a coloured word reads the same on every page.
+export const severityWord: Record<Severity, string> = {
+  critical: "text-sev-critical-text",
+  high: "text-sev-high",
+  warn: "text-sev-warning-text",
+  info: "text-sev-info",
+  ok: "text-sev-ok-text",
+};
+
+// Four-step severities (critical, high, medium, low) on the shared scale.
+export const fourStepSeverity: Record<"critical" | "high" | "medium" | "low", Severity> = {
+  critical: "critical",
+  high: "high",
+  medium: "warn",
+  low: "info",
+};
+
+// Issue tiers on the shared scale: "Act now" is critical, "Worth a look" a warning.
+export const tierSeverity: Record<"act_now" | "worth_a_look", Severity> = {
+  act_now: "critical",
+  worth_a_look: "warn",
+};

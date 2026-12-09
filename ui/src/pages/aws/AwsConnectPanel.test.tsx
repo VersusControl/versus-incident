@@ -66,7 +66,7 @@ function renderPanel(
       </ToastProvider>
     </QueryClientProvider>,
   );
-  return { ...view, onClose, onCommitted };
+  return { ...view, client, onClose, onCommitted };
 }
 
 async function reachCheckAccess(roleArn = STAGING_ROLE_ARN) {
@@ -108,6 +108,28 @@ describe("connect wizard — method step", () => {
     expect(
       (screen.getByRole("button", { name: "Continue" }) as HTMLButtonElement).disabled,
     ).toBe(true);
+  });
+
+  // The server accepts only these method ids when a draft is created; any
+  // other id is refused, so each option must send its wire value.
+  it.each([
+    [/CloudFormation quick-create/, "cloudformation"],
+    [/Terraform/, "terraform"],
+    [/Existing role ARN/, "role_arn"],
+    [/Local profile/, "profile"],
+    [/AWS Organizations/, "organizations"],
+  ])("creates the draft for %s with method %s", async (label, wire) => {
+    renderPanel({
+      settings: awsSettings({ capabilities: { organizations: true, can_write: true } }),
+    });
+    await waitFor(() => expect(api.createAwsDraft).toHaveBeenCalledTimes(1));
+    fireEvent.click(await screen.findByRole("radio", { name: label }));
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    if (wire !== "cloudformation") {
+      await waitFor(() => expect(api.createAwsDraft).toHaveBeenCalledTimes(2));
+    }
+    const calls = vi.mocked(api.createAwsDraft).mock.calls;
+    expect(calls[calls.length - 1][0]).toEqual({ method: wire });
   });
 
   it("reaches check access from the keyboard alone", async () => {
@@ -240,7 +262,7 @@ describe("connect wizard — reconnect", () => {
   it("opens at check access with the stored ARN already verified", async () => {
     vi.mocked(api.awsDraft).mockResolvedValue(
       draft({
-        method: "existing_role",
+        method: "role_arn",
         role_arn: STAGING_ROLE_ARN,
         assume: { ok: true, latency_ms: 212 },
         services: fullServices(),
@@ -249,6 +271,7 @@ describe("connect wizard — reconnect", () => {
     renderPanel({ mode: "reconnect", reconnectRoleArn: STAGING_ROLE_ARN });
 
     expect(await screen.findByText("Role assumed in 212 ms")).toBeTruthy();
+    expect(api.createAwsDraft).toHaveBeenCalledWith({ method: "role_arn" });
     await waitFor(() =>
       expect(api.verifyAwsDraft).toHaveBeenCalledWith("draft-1", {
         role_arn: STAGING_ROLE_ARN,
@@ -305,6 +328,32 @@ describe("connect wizard — regions", () => {
         regions: ["us-east-1", "eu-west-1"],
       }),
     );
+  });
+});
+
+describe("connect wizard — after connecting", () => {
+  it("reads coverage and the scope-bar account list again, so no AWS page keeps a cached \"no account\"", async () => {
+    vi.mocked(api.awsDraft).mockResolvedValue(
+      draft({ assume: { ok: true, latency_ms: 212 }, services: fullServices() }),
+    );
+    const { client, onCommitted } = await reachCheckAccess();
+    const key = ["aws-coverage", "", ""];
+    client.setQueryData(key, { enabled: true, summary: { accounts_read: 0, accounts_total: 0 } });
+    client.setQueryData(["aws-settings"], { enabled: true, accounts: [] });
+    fireEvent.click(screen.getByRole("button", { name: "Check access" }));
+    await waitFor(
+      () =>
+        expect(
+          (screen.getByRole("button", { name: "Continue to regions" }) as HTMLButtonElement)
+            .disabled,
+        ).toBe(false),
+      { timeout: 4000 },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Continue to regions" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Connect account" }));
+    await waitFor(() => expect(onCommitted).toHaveBeenCalled());
+    expect(client.getQueryState(key)?.isInvalidated).toBe(true);
+    expect(client.getQueryState(["aws-settings"])?.isInvalidated).toBe(true);
   });
 });
 

@@ -11,6 +11,7 @@ import {
   type TopologyLink,
   type TopologyNode,
 } from "@/lib/awsEstate";
+import { severityWord, tierSeverity } from "@/lib/severity";
 import { Canvas, Legend } from "./Canvas";
 import { READABLE_ZOOM } from "./layout";
 import type { CardInfo } from "./exportMap";
@@ -47,7 +48,7 @@ function TierLine({ n }: { n: TopologyNode }) {
   const t = tierText(n);
   if (!t) return null;
   return (
-    <span className={t.tier === "act_now" ? "text-sev-critical-text" : "text-ink-300"} data-tier={t.tier === "open" ? undefined : t.tier}>
+    <span className={t.tier === "act_now" || t.tier === "worth_a_look" ? severityWord[tierSeverity[t.tier]] : "text-ink-300"} data-tier={t.tier === "open" ? undefined : t.tier}>
       {t.text}
     </span>
   );

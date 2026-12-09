@@ -9,7 +9,8 @@ import { copyText } from "@/lib/clipboard";
 import { loadLazyModule } from "@/lib/lazyModule";
 import { useRetryUnlessForbidden } from "@/lib/access";
 import { api, ApiError, type AwsIssue, type AwsIssueDetail, type AwsIssueEvidence, type AwsIssueStep } from "@/lib/api";
-import { AwsOff, AwsPage, PageError } from "../shared/AwsPage";
+import { AwsOff, AwsPage, NoAccounts, PageError } from "../shared/AwsPage";
+import { useAwsConnector } from "../shared/useAwsConnector";
 import { useAwsAccounts } from "../shared/useAwsAccounts";
 import { RejectDialog } from "./RejectDialog";
 import { TargetHealthStrip } from "./TargetHealthStrip";
@@ -359,9 +360,11 @@ export function AwsIssuePage() {
   const toast = useToast();
   const qc = useQueryClient();
   const [rejecting, setRejecting] = useState(false);
+  const connector = useAwsConnector();
   const detail = useQuery({
     queryKey: ["aws-issue", id],
     queryFn: () => api.awsIssue(id),
+    enabled: connector === "on",
     retry: (n, e) => !notFound(e) && retry(n, e),
   });
 
@@ -399,8 +402,20 @@ export function AwsIssuePage() {
   const issue = d?.issue;
   const crumbs = [{ label: "Issues", to: "/aws/issues" }, ...(issue ? [{ label: issue.title }] : [])];
 
+  const gone = (
+    <section className="card p-4 text-sm text-ink-200" data-issue-not-found>
+      This issue is no longer kept.{" "}
+      <Link to="/aws/issues" className="text-link hover:underline">
+        All issues ›
+      </Link>
+    </section>
+  );
   let body: React.ReactNode;
-  if (detail.isPending) {
+  if (connector === "off") {
+    body = <AwsOff />;
+  } else if (connector === "no-accounts") {
+    body = <NoAccounts />;
+  } else if (detail.isPending) {
     body = (
       <div className="space-y-4" data-loading>
         <SkCard lines={2} />
@@ -409,17 +424,14 @@ export function AwsIssuePage() {
     );
   } else if (detail.isError) {
     body = notFound(detail.error) ? (
-      <section className="card p-4 text-sm text-ink-200" data-issue-not-found>
-        This issue is no longer kept.{" "}
-        <Link to="/aws/issues" className="text-link hover:underline">
-          All issues ›
-        </Link>
-      </section>
+      gone
     ) : (
       <PageError error={detail.error} onRetry={() => void detail.refetch()} retrying={detail.isFetching} what="Issues" />
     );
-  } else if (!d || d.enabled === false || !issue) {
+  } else if (!d || d.enabled === false) {
     body = <AwsOff />;
+  } else if (!issue) {
+    body = gone;
   } else {
     const active = issue.state === "open" || issue.state === "acknowledged" || issue.state === "regressed";
     const busy = acknowledge.isPending || reopen.isPending || reject.isPending;

@@ -10,6 +10,7 @@ import { axisLabels } from "@/lib/finops";
 import { AwsFinOpsPage } from "./AwsFinOpsPage";
 import { finopsReportFixture, finopsStates, type FinOpsStateFixture } from "../../../../../tests/ui/finops/fixtures";
 import { IncreaseDetailPage } from "./IncreaseDetail";
+import { coverageView } from "../shared/estateFixtures";
 
 // Every FinOps state renders from its fixture: one per design page, built in
 // code by versus-incident/tests/ui/finops/fixtures.ts (named after the 09e slugs).
@@ -22,6 +23,7 @@ vi.mock("@/lib/api", async (importActual) => {
     ...actual,
     api: {
       ...actual.api,
+      awsCoverage: vi.fn(),
       finopsSummary: vi.fn(),
       finopsBridge: vi.fn(),
       finopsBreakdown: vi.fn(),
@@ -117,6 +119,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   setViewport(false);
   role.value = OPERATOR;
+  vi.mocked(api.awsCoverage).mockResolvedValue(coverageView());
 });
 
 describe("every state renders from its fixture", () => {
@@ -130,7 +133,7 @@ describe("every state renders from its fixture", () => {
     "09e-04-request-cap": { has: ["Request cap reached: forecast and coverage skipped", "Raise cap in Settings ›", "Skipped today", "November to date"] },
     "09e-05-no-team-tags": { has: ["Owner: no team tag", "Set up tags ›", "no tag"] },
     "09e-06-cost-down": { has: ["Down", "−$2,310", "−5.8%", "Smaller functions"], not: ["Over budget"] },
-    "09e-07-new-account": { has: ["Not checked: old snapshots — not collected", "Not checked: discount coverage — AWS recommendations off", "No previous month", "7 days", "Estimate", "Needs a full previous month", "Production", "none yet", "Learning until Nov 8", "Daily cost"] },
+    "09e-07-new-account": { has: ["Not checked: discount coverage — AWS recommendations off", "1 check not run ›", "No previous month", "7 days", "Estimate", "Needs a full previous month", "Production", "none yet", "Learning until Nov 8", "Daily cost"], not: ["not collected"] },
     "09e-08-no-change-found": { has: ["No change found", "No collector", "Collectors ›", "Change history incomplete"] },
     "09e-10-credits-fees": { has: ["Includes $2,400 one-time", "One-time charge", "Credits applied", "−$500"] },
     "09e-11-bill-not-closed": { has: ["Not final", "$43,520"] },
@@ -258,12 +261,14 @@ describe("header", () => {
     renderState("09-finops");
     const depth = await screen.findByRole("group", { name: "Depth" });
     expect(within(depth).getAllByRole("button").map((b) => b.textContent)).toEqual(["Summary", "Details"]);
+    await settle();
     const before = text().match(/\$[\d,]+/g);
     fireEvent.click(within(depth).getByRole("button", { name: "Details" }));
     await waitFor(() =>
       expect(vi.mocked(api.finopsSummary).mock.calls.some(([q]) => q?.depth === "details")).toBe(true),
     );
     await screen.findByText("USE1-NatGateway-Bytes");
+    await settle();
     expect(text().match(/\$[\d,]+/g)).toEqual(before);
   });
 
@@ -551,9 +556,60 @@ describe("suspect changes, savings and dismissals", () => {
     fixtures.set("09-no-savings", { ...f, state: "09-no-savings" });
     renderState("09-no-savings");
     const card = await screen.findByRole("region", { name: "Savings found" });
-    expect(card.textContent).toContain("Not checked: unattached volumes — not collected");
+    expect(card.textContent).toContain("1 check not run ›");
     expect(card.textContent).not.toMatch(/\$0/);
     expect(card.textContent).not.toContain("None found");
+    fireEvent.click(within(card).getByRole("button", { name: "1 check not run ›" }));
+    expect(card.textContent).toContain("Not checked: unattached volumes — not collected");
+  });
+
+  function withGaps(state: string, gaps: Array<{ check: string; reason: string }>) {
+    const f = structuredClone(fixtures.get("09-finops")!);
+    f.savings = { ...f.savings, gaps };
+    fixtures.set(state, { ...f, state });
+    renderState(state);
+  }
+
+  const uncollected = [
+    { check: "old_snapshot", reason: "not_collected" },
+    { check: "stopped_instance_volumes", reason: "not_collected" },
+    { check: "storage_class", reason: "not_collected" },
+  ];
+
+  it("folds checks Versus does not run under one collapsed line", async () => {
+    withGaps("09-folded-gaps", uncollected);
+    const card = await screen.findByRole("region", { name: "Savings found" });
+    const toggle = within(card).getByRole("button", { name: "3 checks not run ›" });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(card.textContent).not.toContain("Not checked:");
+    expect(within(card).queryByRole("list", { name: "Savings checks not run" })).toBeNull();
+  });
+
+  it("keeps a gap the user can fix in view while the rest fold", async () => {
+    withGaps("09-usage-detail-gap", [...uncollected, { check: "network_path", reason: "needs_usage_detail" }]);
+    const card = await screen.findByRole("region", { name: "Savings found" });
+    const list = within(card).getByRole("list", { name: "Savings checks not run" });
+    expect(list.textContent).toBe("Not checked: private endpoints — needs usage detail (Organization)");
+    expect(within(card).getByRole("button", { name: "3 checks not run ›" })).toBeTruthy();
+  });
+
+  it("shows every check not run once the line is expanded", async () => {
+    const user = userEvent.setup();
+    withGaps("09-expanded-gaps", [...uncollected, { check: "network_path", reason: "needs_usage_detail" }]);
+    const card = await screen.findByRole("region", { name: "Savings found" });
+    const toggle = within(card).getByRole("button", { name: "3 checks not run ›" });
+    toggle.focus();
+    await user.keyboard("{Enter}");
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    const lines = within(within(card).getByRole("list", { name: "Savings checks not run" })).getAllByRole("listitem").map((li) => li.textContent);
+    expect(lines).toEqual([
+      "Not checked: private endpoints — needs usage detail (Organization)",
+      "Not checked: old snapshots — not collected",
+      "Not checked: disks of stopped machines — not collected",
+      "Not checked: storage classes — not collected",
+    ]);
+    await user.keyboard("{Enter}");
+    expect(card.textContent).not.toContain("not collected");
   });
 });
 
@@ -565,6 +621,64 @@ describe("tied suspects", () => {
     expect(pills).toHaveLength(2);
     for (const p of pills) expect(p.className).not.toContain("pill-accent");
     expect(screen.getByRole("link", { name: /turn on resource-level data/ }).getAttribute("href")).toContain("cost-management");
+  });
+
+  // The turn-on link follows the resource state: only "off" offers it;
+  // the other states show the server's note for the tie.
+  const NOTES: Record<string, string> = {
+    pending: "Several changes fit this cost line equally well; the next daily cost refresh reads resource-level data, which can narrow it to the resource that billed",
+    not_read: "Several changes fit this cost line equally well",
+    available: "Several changes fit this cost line equally well",
+  };
+  for (const state of ["pending", "not_read", "available"]) {
+    it(`offers no turn-on link for a tie when resource data is ${state}`, async () => {
+      const f = structuredClone(fixtures.get("09b-finops-why-tied")!);
+      const d = f.increases!["inc-nat"];
+      d.resource_data = state;
+      for (const sv of d.increase.suspects ?? []) if (sv.tied) sv.note = NOTES[state];
+      renderFixture(f);
+      await screen.findAllByText("Possible");
+      expect(screen.queryByRole("link", { name: /turn on resource-level data/ })).toBeNull();
+      expect(screen.getByText(NOTES[state])).toBeTruthy();
+    });
+  }
+});
+
+describe("no single resource accounts for the increase", () => {
+  it("says so once, with no resource rows", async () => {
+    const f = structuredClone(fixtures.get("09b-finops-why")!);
+    const d = f.increases!["inc-nat"];
+    d.resource_data = "available";
+    d.cause_tree = [{ usage_type: "USE1-NatGateway-Bytes", label: "NAT data processing", amount_micros: 1_495_000_000, no_resource_change: true }];
+    renderFixture(f);
+    const card = await screen.findByRole("region", { name: "Where the increase came from" });
+    expect(within(card).getAllByText("No single resource accounts for the increase.")).toHaveLength(1);
+    expect(card.textContent).not.toContain("All of it");
+  });
+});
+
+describe("resources split by cost", () => {
+  it("labels a split by cost as shares, unsigned, never as each resource's increase", async () => {
+    const f = structuredClone(fixtures.get("09b-finops-why")!);
+    const d = f.increases!["inc-nat"];
+    d.cause_tree = [
+      {
+        usage_type: "USE1-NatGateway-Bytes",
+        label: "NAT data processing",
+        amount_micros: 1_495_000_000,
+        split: "by_cost",
+        resources: [
+          { id: "nat-1a", amount_micros: 1_176_000_000 },
+          { id: "nat-1b", amount_micros: 14_000_000 },
+        ],
+      },
+    ];
+    renderFixture(f);
+    const card = await screen.findByRole("region", { name: "Where the increase came from" });
+    expect(within(card).getByText("Share by cost")).toBeTruthy();
+    expect(card.textContent).toContain("nat-1b$14");
+    expect(card.textContent).not.toContain("nat-1b+$14");
+    expect(card.textContent).not.toContain("All of it");
   });
 });
 
@@ -742,6 +856,82 @@ describe("resource detail too large", () => {
     expectNoEmptyOrZero(card);
     await userEvent.click(within(card).getAllByRole("button", { name: "About resource data" })[0]);
     expect(within(card).getByRole("note").textContent).toBe(NOTE);
+  });
+});
+
+describe("AWS connector off or no account", () => {
+  const none = { accounts_read: 0, accounts_total: 0, not_read: 0, capped: 0, off_in_aws: 0 };
+
+  it("shows the shared connector-off card, not cost, and reads no cost", async () => {
+    vi.mocked(api.awsCoverage).mockResolvedValue(coverageView({ enabled: false, summary: none }));
+    renderState("09e-01-cost-off");
+    await waitFor(() => expect(document.querySelector("[data-aws-off]")).toBeTruthy());
+    expect(screen.getByRole("link", { name: "Settings ›" }).getAttribute("href")).toBe("/aws/settings");
+    expect(screen.queryByText("What FinOps answers")).toBeNull();
+    expect(screen.queryByRole("link", { name: "Turn on" })).toBeNull();
+    expect(api.finopsSummary).not.toHaveBeenCalled();
+  });
+
+  it("shows the no-accounts card when the connector is on with no account", async () => {
+    vi.mocked(api.awsCoverage).mockResolvedValue(coverageView({ summary: none }));
+    renderState("09e-03-refresh-failed");
+    await waitFor(() => expect(document.querySelector("[data-empty]")?.textContent).toContain("No AWS account is connected."));
+    expect(document.querySelector("[data-aws-off]")).toBeNull();
+    expect(api.finopsSummary).not.toHaveBeenCalled();
+  });
+
+  it("shows the connector-off card on an increase, not \"Cost data is off\", and reads no increase", async () => {
+    vi.mocked(api.awsCoverage).mockResolvedValue(coverageView({ enabled: false, summary: none }));
+    renderState("09b-finops-why");
+    await waitFor(() => expect(document.querySelector("[data-aws-off]")).toBeTruthy());
+    expect(text()).not.toContain("Cost data is off");
+    expect(api.finopsIncrease).not.toHaveBeenCalled();
+  });
+
+  it("shows the no-accounts card on an increase when no account is connected", async () => {
+    vi.mocked(api.awsCoverage).mockResolvedValue(coverageView({ summary: none }));
+    renderState("09b-finops-why");
+    await waitFor(() => expect(document.querySelector("[data-empty]")?.textContent).toContain("No AWS account is connected."));
+    expect(api.finopsIncrease).not.toHaveBeenCalled();
+  });
+
+  it("keeps the Cost Explorer explainer when the connector is on and cost reads are off", async () => {
+    renderState("09e-01-cost-off");
+    await screen.findByText("What FinOps answers");
+    expect(document.querySelector("[data-aws-off]")).toBeNull();
+  });
+});
+
+describe("the connector check and who may read coverage", () => {
+  const COST_ONLY = { ...OPERATOR, org: "acme", enterprise: true, role: "finance", hasSession: true, session: { data: { roles: ["finance"], permissions: ["finops:view"] } } };
+
+  it("never asks coverage for a cost-only role, and the page loads from its own read", async () => {
+    role.value = COST_ONLY;
+    renderState("09-finops");
+    await screen.findByRole("group", { name: "Depth" });
+    await settle();
+    expect(text()).toContain("$43,520");
+    expect(api.awsCoverage).not.toHaveBeenCalled();
+  });
+
+  it("never asks coverage for a cost-only role on an increase", async () => {
+    role.value = COST_ONLY;
+    renderState("09b-finops-why");
+    await waitFor(() => expect(api.finopsIncrease).toHaveBeenCalled());
+    expect(api.awsCoverage).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["refused", 403],
+    ["failed", 500],
+  ])("shows cost when the coverage read is %s", async (_why, status) => {
+    vi.mocked(api.awsCoverage).mockRejectedValue(new ApiError(status, "coverage"));
+    renderState("09-finops");
+    await screen.findByRole("group", { name: "Depth" });
+    await settle();
+    expect(text()).toContain("$43,520");
+    expect(document.querySelector("[data-aws-off]")).toBeNull();
+    expect(document.querySelector("[data-empty]")).toBeNull();
   });
 });
 
@@ -1088,6 +1278,33 @@ describe("real account shapes", () => {
       expect(card.textContent).not.toContain("$0.00");
       expect(card.textContent).not.toContain("Disks");
       expect(within(card).getByText(long)).toBeTruthy();
+    });
+
+    it("says resource data is not read yet, never off, before the first resource read", async () => {
+      renderFixture(detail((d) => {
+        d.resource_data = "pending";
+        d.resource_note = "Resources are not read yet; the next daily cost refresh reads them for services with an open increase";
+      }));
+      await screen.findByText(/Network traffic in Production went up/);
+      await settle();
+      const card = screen.getByRole("region", { name: "Where the increase came from" });
+      expect(within(card).getAllByText("Resources not read yet")).toHaveLength(1);
+      expect(card.textContent).not.toContain("Resource data off");
+      expect(card.textContent).not.toContain("Turn on");
+    });
+
+    it("says resources are not read for Organization billing, with nothing to turn on", async () => {
+      renderFixture(detail((d) => {
+        d.resource_data = "not_read";
+        d.resource_note = "Resources are not read for Organization billing; the cause tree stops at usage types";
+      }));
+      await screen.findByText(/Network traffic in Production went up/);
+      await settle();
+      const card = screen.getByRole("region", { name: "Where the increase came from" });
+      expect(within(card).getAllByText("Resources not read")).toHaveLength(1);
+      expect(card.textContent).not.toContain("Resource data off");
+      expect(card.textContent).not.toContain("not read yet");
+      expect(card.textContent).not.toContain("Turn on");
     });
 
     it("shows a cut usage type in full on tap or Enter", async () => {

@@ -4,6 +4,7 @@ import { cleanup, screen } from "@testing-library/react";
 import { api, ApiError, type AwsIssueReport, type AwsIssueReportRow } from "@/lib/api";
 import { IssuesReportPage } from "./IssuesReportPage";
 import { renderAwsPage } from "../shared/renderAwsPage";
+import { coverageView } from "../shared/estateFixtures";
 import { DATA, PROD, issuesReport } from "./issuesFixtures";
 
 // The printed report at its limits: a capped estate of 1,000 rows, every
@@ -13,10 +14,11 @@ import { DATA, PROD, issuesReport } from "./issuesFixtures";
 
 vi.mock("@/lib/api", async (importActual) => {
   const actual = await importActual<typeof import("@/lib/api")>();
-  return { ...actual, api: { ...actual.api, awsIssuesReport: vi.fn(), awsSettings: vi.fn(), getSSODeployment: vi.fn() } };
+  return { ...actual, api: { ...actual.api, awsIssuesReport: vi.fn(), awsCoverage: vi.fn(), awsSettings: vi.fn(), getSSODeployment: vi.fn() } };
 });
 
 beforeEach(() => {
+  vi.mocked(api.awsCoverage).mockResolvedValue(coverageView());
   vi.mocked(api.awsSettings).mockRejectedValue(new ApiError(404, "not found"));
   vi.mocked(api.getSSODeployment).mockRejectedValue(new ApiError(404, "not found"));
   window.print = vi.fn();

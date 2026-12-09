@@ -137,6 +137,19 @@ describe("ServiceHealthSection", () => {
     },
   );
 
+  it("counts down to the next collection instead of reading it as past", async () => {
+    vi.mocked(api.getServiceHealth).mockResolvedValue(snapshot({
+      next_collection_at: new Date(Date.now() + 5 * 60_000).toISOString(),
+      capabilities: [
+        { family: "logs", measures: { activity: availability("collecting") } },
+        { family: "internal", measures: { incidents: availability("ready") } },
+      ],
+    }));
+    renderSection();
+    expect(await screen.findByText("Next update in 5 minutes")).toBeTruthy();
+    expect(screen.queryByText(/Next update just now|Next update .* ago/)).toBeNull();
+  });
+
   it("renders internal-only evidence and never contaminates it with preview data or premium KPI placeholders", async () => {
     vi.mocked(api.getServiceHealth).mockResolvedValue(snapshot({
       services: [service({

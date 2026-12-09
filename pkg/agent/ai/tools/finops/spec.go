@@ -35,7 +35,7 @@ var specs = []toolSpec{
 		Properties: scopeProperties(nil)},
 	{Name: "cost_increases", Display: "Cost increases", Description: "List detected cost increases (a line that stepped up and stayed up) with start day, monthly impact, owner and status.",
 		Properties: scopeProperties(map[string]any{"status": map[string]any{"type": "string", "enum": []string{"open", "expected", "resolved", "all"}}})},
-	{Name: "cost_increase_detail", Display: "Cost increase detail", Description: "Explain one cost increase: cause tree, the change that likely started it, owner rule and related savings.",
+	{Name: "cost_increase_detail", Display: "Cost increase detail", Description: "Explain one cost increase: cause tree, the change that likely started it, owner rule and related savings. resource_split by_change: each amount is that resource's own increase; by_cost: the increase shared by cost, not its own increase.",
 		Properties: scopeProperties(map[string]any{"id": stringProperty()}), Required: []string{"id"}},
 	{Name: "savings_opportunities", Display: "Savings opportunities", Description: "List cloud savings found (idle, rightsize, network path, commitment, storage class) with monthly saving, effort, risk and owner. Read-only guides.",
 		Properties: scopeProperties(nil)},

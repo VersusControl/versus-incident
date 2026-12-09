@@ -194,7 +194,12 @@ func increaseDetailView(v core_finops.IncreaseDetailView) map[string]any {
 		}
 		node := map[string]any{"label": c.Label, "amount_micros": c.Amount}
 		if len(c.Resources) > 0 {
-			node["top_resource"] = c.Resources[0]
+			// by_change: the resource's own increase; by_cost: its share
+			// of the increase by what it billed.
+			node["top_resource"], node["resource_split"] = c.Resources[0], c.Split
+		}
+		if c.NoResourceChange {
+			node["no_resource_change"] = true
 		}
 		causes = append(causes, node)
 	}

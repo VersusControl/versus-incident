@@ -24,6 +24,8 @@ import {
 } from "@/lib/finops";
 import { FinOpsTiles } from "./FinOpsTiles";
 import { ResourceFootnote, ResourcesNotNamed } from "./parts";
+import { AwsOff, NoAccounts } from "../shared/AwsPage";
+import { useAwsConnectorForCost } from "../shared/useAwsConnector";
 import "./finops-print.css";
 
 // The monthly report as a print layout (/aws/finops/report?period=YYYY-MM):
@@ -326,9 +328,13 @@ export function FinOpsReportPage() {
   const compare = params.get("compare") ?? undefined;
   const wantPrint = params.get("print") === "1";
   const org = useDeploymentOrg();
+  // "Cost data is off" is for Cost Explorer reads only; with the connector
+  // off or no account connected the shared AWS cards say so instead.
+  const connector = useAwsConnectorForCost();
   const report = useQuery({
     queryKey: ["finops", "report", period, compare],
     queryFn: () => api.finopsReport({ period, compare }),
+    enabled: connector === "on",
     staleTime: Infinity,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
@@ -355,7 +361,9 @@ export function FinOpsReportPage() {
           Print
         </button>
       </div>
-      {report.isPending ? (
+      {connector === "off" || connector === "no-accounts" ? (
+        <div className="finops-page">{connector === "off" ? <AwsOff /> : <NoAccounts />}</div>
+      ) : report.isPending ? (
         <div className="finops-page">
           <SkCard lines={8} />
         </div>

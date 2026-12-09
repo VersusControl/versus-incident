@@ -239,6 +239,50 @@ func TestStoryIncreasesAndStatus(t *testing.T) {
 		len(det.History) != 1 || det.Series[0].Day != MustDate("2026-09-25") {
 		t.Fatalf("detail %+v", det)
 	}
+	// A resource under a usage type carries its part of that usage type's
+	// increase, in the same window: never its whole cost, and never more
+	// than the usage type added.
+	for _, node := range det.CauseTree {
+		var sum Micros
+		for _, r := range node.Resources {
+			if r.Amount > node.Amount {
+				t.Fatalf("resource %s adds %d under %s, which added %d", r.ID, r.Amount, node.UsageType, node.Amount)
+			}
+			sum += r.Amount
+		}
+		if sum > node.Amount {
+			t.Fatalf("resources under %s add %d, the usage type added %d", node.UsageType, sum, node.Amount)
+		}
+	}
+	// Resource detail starts after the baseline, so the increase is split
+	// by cost, says so, and no part is more than the gateway billed.
+	if n := det.CauseTree[0]; n.Split != SplitByCost || len(n.Resources) != 2 ||
+		n.Resources[0].Amount > 84_000_000*14 || n.Resources[1].Amount > 1_000_000*14 {
+		t.Fatalf("split by cost without a covered baseline: %+v", n)
+	}
+
+	// Resource lines that bill more than the usage line itself (a provider
+	// restatement between reads) still split the increase, never add to it.
+	src, cfg := natStory()
+	for i := range src.resources {
+		src.resources[i].NetAmortizedMicros *= 10
+	}
+	svc = NewService(src, newMemStore(), cfg).WithSuspectFinder(storySuspects())
+	if _, err := svc.SyncIncreases(ctx); err != nil {
+		t.Fatal(err)
+	}
+	det, err = svc.Increase(ctx, october, nat.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := det.CauseTree[0]
+	var sum Micros
+	for _, r := range n.Resources {
+		sum += r.Amount
+	}
+	if len(n.Resources) == 0 || sum > n.Amount {
+		t.Fatalf("over-billed resources add %d under a usage type that added %d", sum, n.Amount)
+	}
 }
 
 func TestSyncAlertsOnce(t *testing.T) {
@@ -509,6 +553,44 @@ func TestDisabledAndWorstCases(t *testing.T) {
 	}
 	if det.Increase.Suspect.State != "collectors_pending" {
 		t.Fatal("no finder: change history arrives with collectors")
+	}
+
+	// Resource-level data not read yet (a fresh install whose first refresh
+	// had no open increase to ask about): the tree says when it is read,
+	// never that it is off.
+	src, cfg = natStory()
+	src.status.ResourceData, src.status.ResourceDataPending = false, true
+	svc = NewService(src, newMemStore(), cfg)
+	if _, err := svc.SyncIncreases(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	list, _ = svc.Increases(t.Context(), october)
+	det, _ = svc.Increase(t.Context(), october, list.Items[0].ID)
+	if det.ResourceData != "pending" || det.ResourceNote == "" || strings.Contains(det.ResourceNote, "Turn on") || len(det.CauseTree[0].Resources) != 0 {
+		t.Fatalf("resource data not read yet: %q %q", det.ResourceData, det.ResourceNote)
+	}
+	// Only an open increase is read at resource level: once it is expected,
+	// the note promises no refresh.
+	if _, err := svc.SetIncreaseStatus(t.Context(), det.Increase.ID, StatusChange{Status: StatusExpected, Reason: "launch traffic", Until: MustDate("2026-11-20")}, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	det, _ = svc.Increase(t.Context(), october, det.Increase.ID)
+	if det.ResourceData != "not_read" || det.ResourceNote == "" || strings.Contains(det.ResourceNote, "refresh") || strings.Contains(det.ResourceNote, "Turn on") {
+		t.Fatalf("resource data of an increase that is not open: %q %q", det.ResourceData, det.ResourceNote)
+	}
+
+	// Organization billing is never read at resource level: neither pending
+	// nor off, and nothing to turn on.
+	src, cfg = natStory()
+	src.status.ResourceData, src.status.ResourceDataNotRead = false, true
+	svc = NewService(src, newMemStore(), cfg)
+	if _, err := svc.SyncIncreases(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	list, _ = svc.Increases(t.Context(), october)
+	det, _ = svc.Increase(t.Context(), october, list.Items[0].ID)
+	if det.ResourceData != "not_read" || !strings.Contains(det.ResourceNote, "Organization") || strings.Contains(det.ResourceNote, "Turn on") || strings.Contains(det.ResourceNote, "refresh") {
+		t.Fatalf("resource data for Organization billing: %q %q", det.ResourceData, det.ResourceNote)
 	}
 
 	if _, err := svc.Summary(t.Context(), Query{GroupBy: "org"}); !errors.Is(err, ErrBadQuery) {

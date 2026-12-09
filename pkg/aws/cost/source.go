@@ -102,6 +102,7 @@ func (s *Source) Status(ctx context.Context) (finops.SourceStatus, error) {
 	var forecasts []*finops.ProviderForecast
 	var currencies []string
 	withData, failedCodes := 0, []string{}
+	pending, off, organization := false, false, false
 	seen := map[string]bool{}
 	payers := s.payers()
 	for _, p := range payers {
@@ -124,6 +125,17 @@ func (s *Source) Status(ctx context.Context) (finops.SourceStatus, error) {
 			forecasts = append(forecasts, ps.Forecast)
 			currencies = append(currencies, ps.Currency)
 			out.ResourceData = out.ResourceData || ps.ResourceData
+			// A single-account payer that never answered that resource-level
+			// data is off has simply not been asked yet. An Organization
+			// payer is not read at resource level.
+			switch {
+			case p.Organization || ps.Organization:
+				organization = true
+			case !ps.ResourceData && ps.ResourceFailedOn.IsZero():
+				pending = true
+			case !ps.ResourceData:
+				off = true
+			}
 		}
 		if ps.Stale && !out.Stale {
 			out.Stale, out.StaleReason = true, ps.ErrorCode
@@ -176,6 +188,8 @@ func (s *Source) Status(ctx context.Context) (finops.SourceStatus, error) {
 		}
 	}
 	out.TeamTag.Active = tagKnown && tagActive
+	out.ResourceDataPending = pending && !out.ResourceData
+	out.ResourceDataNotRead = organization && !out.ResourceData && !pending && !off
 	s.markUnreachable(st, &out)
 	s.describeSource(st, &out)
 	if len(currencies) > 0 {

@@ -742,12 +742,12 @@ export const CONNECT_METHODS: AwsConnectMethodOption[] = [
     detail: "Copy the module and apply it in your own pipeline.",
   },
   {
-    id: "existing_role",
+    id: "role_arn",
     label: "Existing role ARN",
     detail: "Use a role you already created and trust Versus in.",
   },
   {
-    id: "local_profile",
+    id: "profile",
     label: "Local profile",
     detail: "Development on this machine only.",
   },

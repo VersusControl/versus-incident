@@ -37,6 +37,8 @@ import { ComparePanel } from "./ComparePanel";
 import { ChangesSummaryCard } from "./SummaryCard";
 import { ServiceFilterChips, ServiceFilterPanel } from "./ServiceFilter";
 import { useServiceFilter } from "./useServiceFilter";
+import { AwsOff, NoAccounts, ScopeBar as SharedScopeBar } from "../shared/AwsPage";
+import { useAwsConnector } from "../shared/useAwsConnector";
 
 // AWS / Changes: who changed what in the window, which change is the likely
 // cause of an alarm, and how one time differs from another. Read-only: no
@@ -241,9 +243,13 @@ export function AwsChangesPage() {
   const [limits, setLimits] = useState<ChangesLimits | null | undefined>(() => qc.getQueryData<ChangesLimits | null>(LIMITS_KEY));
   const { q, window, custom, locked, allow7d, params, set } = useChangesParams(services.selected, limits);
   const retry = useRetryUnlessForbidden();
+  // With the connector off or no account connected nothing is read: no
+  // changes, no Compare, no zeros that would read as "no changes".
+  const connector = useAwsConnector();
+  const reading = connector === "on";
   const list = useInfiniteQuery({
     // Wait for the saved service filter, so the page never flashes every service first.
-    enabled: services.ready,
+    enabled: services.ready && reading,
     queryKey: ["aws-changes", q],
     queryFn: ({ pageParam }) => api.awsChanges({ ...q, cursor: pageParam || undefined }),
     initialPageParam: "",
@@ -275,7 +281,7 @@ export function AwsChangesPage() {
   const scopeQuery = useQuery({
     queryKey: ["aws-changes-scope", { window: q.window, since: q.since, until: q.until }],
     queryFn: () => api.awsChanges({ window: q.window, since: q.since, until: q.until, limit: 1 }),
-    enabled: filtered && services.ready,
+    enabled: filtered && services.ready && reading,
     placeholderData: keepPreviousData,
     refetchInterval: (query) => pollInterval(query.state.data),
     refetchIntervalInBackground: false,
@@ -361,7 +367,24 @@ export function AwsChangesPage() {
   );
 
   let body: React.ReactNode;
-  if (denied) {
+  if (connector === "off" || connector === "no-accounts") {
+    // The same frame as Overview: the shared scope bar, then one card.
+    body = (
+      <div className="space-y-4">
+        <SharedScopeBar
+          accounts={[]}
+          regions={[]}
+          account={q.account ?? ""}
+          region={q.region ?? ""}
+          onAccount={(v) => set("account", v)}
+          onRegion={(v) => set("region", v)}
+        />
+        {connector === "off" ? <AwsOff /> : <NoAccounts />}
+      </div>
+    );
+  } else if (connector === "loading") {
+    body = <SkCard lines={6} />;
+  } else if (denied) {
     body = (
       <AccessNotice title="You don't have access to AWS Changes">
         Your role can't view AWS changes. Ask an owner or admin for access.

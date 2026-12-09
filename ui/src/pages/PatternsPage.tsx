@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import {
+  keepPreviousData,
   useInfiniteQuery,
   useMutation,
   useQuery,
@@ -47,7 +48,7 @@ import { useBulkSelection } from "@/lib/useBulkSelection";
 import { Pagination } from "@/components/Pagination";
 import { usePagination } from "@/lib/pagination";
 import { SortHeader } from "@/components/SortHeader";
-import { useSortableRows } from "@/lib/sortRows";
+import { nextSort, sortSignature, type SortState } from "@/lib/sortRows";
 import { useToast } from "@/components/toastContext";
 import { ActiveFilterChips, FilterPanel } from "@/components/FilterPanel";
 import { ServiceGroupedRows } from "@/components/ServiceGroupRows";
@@ -61,6 +62,7 @@ import {
 import { useFacetFilters } from "@/lib/useFacetFilters";
 import { GROUP_BY_SERVICE, GROUP_PARAM } from "@/lib/serviceGroups";
 import { useServiceGrouping } from "@/lib/useServiceGrouping";
+import { scrollRailMask, useScrollEdges } from "@/lib/useScrollRail";
 
 const LOG_FACETS: readonly FacetDef<Pattern>[] = [
   { id: "service", label: "Service", values: (p) => p.service ?? "", format: displayService },
@@ -70,6 +72,31 @@ const LOG_FACETS: readonly FacetDef<Pattern>[] = [
 ];
 
 const logService = (p: Pattern) => p.service ?? "";
+
+// The list is paged on the server, so both sortable columns sort the whole set
+// there; the browser keeps the order it receives.
+type LogSortKey = "count" | "last_seen";
+const DEFAULT_LOG_SORT: SortState<LogSortKey> = { key: "count", dir: "desc" };
+
+// Data columns after the optional checkbox: Action, Service, Template, Count,
+// Last seen, Normal, Verdict. The empty, skeleton and group rows span them.
+const LOG_DATA_COLUMNS = 7;
+
+// uniqueById joins the loaded pages and drops a row already seen on an earlier
+// page. A refetch re-reads every page while counts and last-seen stamps move,
+// so one pattern can land on two pages; the first (earlier) copy wins.
+function uniqueById(pages: readonly PatternIndex[]): Pattern[] {
+  const seen = new Set<string>();
+  const out: Pattern[] = [];
+  for (const page of pages) {
+    for (const p of page.patterns) {
+      if (seen.has(p.id)) continue;
+      seen.add(p.id);
+      out.push(p);
+    }
+  }
+  return out;
+}
 
 // Verdict filter is URL-synced via SegmentedControl. "uncurated" is a real
 // sentinel value mapping to verdict === "" — never an <option value="">
@@ -102,6 +129,9 @@ function noPatternsHint(pattern: string): string {
 }
 
 export function PatternsPage() {
+  // The table's own sideways scroller: its hidden edge fades on a phone.
+  const tableScroll = useScrollEdges<HTMLDivElement>();
+  const tableMask = scrollRailMask(tableScroll.edges);
   const qc = useQueryClient();
   const toast = useToast();
   const [params, setParams] = useSearchParams();
@@ -111,9 +141,9 @@ export function PatternsPage() {
   const refresh = useAutoRefresh();
   // The pattern list is served as bounded pages (a cheap total + one page of
   // learned patterns) instead of the whole catalog, mirroring the analyses
-  // list. useInfiniteQuery accumulates loaded pages; the client-side
-  // filter/sort/search below operates over what is loaded, and "Load more"
-  // pulls the next page on demand.
+  // list. The sort is part of the query key, so changing it refetches from
+  // offset 0 in the new server order; the filter/search below operates over
+  // what is loaded, and "Load more" pulls the next page on demand.
   // The configured learning pattern explains an empty catalog: only matching
   // lines are learned. Shares the ["agent-config"] cache with the shell.
   const agentConfigQ = useQuery({
@@ -124,13 +154,19 @@ export function PatternsPage() {
   });
   const learningPattern = agentConfigQ.data?.regex?.default_pattern?.trim() || "";
 
+  const [sort, setSort] = useState<SortState<LogSortKey>>(DEFAULT_LOG_SORT);
+  const patternsKey = ["patterns-all", sort.key, sort.dir] as const;
   const patternsQ = useInfiniteQuery({
-    queryKey: ["patterns-all"],
-    queryFn: ({ pageParam }) => api.listPatternsIndex({ offset: pageParam }),
+    queryKey: patternsKey,
+    queryFn: ({ pageParam }) =>
+      api.listPatternsIndex({ offset: pageParam, sort: sort.key, dir: sort.dir }),
     initialPageParam: 0,
     // next_offset is the resume cursor; null/undefined means no more rows.
     getNextPageParam: (last) => last.next_offset ?? undefined,
     refetchInterval: refresh.refetchInterval,
+    // A sort change keeps the previous order on screen (marked busy) until
+    // page 1 of the new order lands, so the total and actions do not blink.
+    placeholderData: keepPreviousData,
   });
   const {
     isLoading,
@@ -141,6 +177,7 @@ export function PatternsPage() {
     fetchNextPage,
     hasNextPage,
     isFetchingNextPage,
+    isPlaceholderData,
   } = patternsQ;
 
   // Accumulate the loaded pages into a single list; total comes from the first
@@ -149,7 +186,7 @@ export function PatternsPage() {
   const data = useMemo<Pattern[] | undefined>(() => {
     const pages = patternsQ.data?.pages;
     if (!pages || pages.length === 0) return undefined;
-    return pages.flatMap((p) => p.patterns);
+    return uniqueById(pages);
   }, [patternsQ.data]);
   const total = patternsQ.data?.pages[0]?.total;
 
@@ -178,15 +215,15 @@ export function PatternsPage() {
     Pattern,
     Error,
     VerdictVars,
-    { prev?: InfiniteData<PatternIndex> }
+    { key: readonly unknown[]; prev?: InfiniteData<PatternIndex> }
   >({
     mutationFn: ({ id, verdict }) => api.updatePattern(id, { verdict }),
     onMutate: async ({ id, verdict }) => {
+      // Patch the list the operator is looking at (the active sort's cache).
+      const key = patternsKey;
       await qc.cancelQueries({ queryKey: ["patterns-all"] });
-      const prev = qc.getQueryData<InfiniteData<PatternIndex>>([
-        "patterns-all",
-      ]);
-      qc.setQueryData<InfiniteData<PatternIndex>>(["patterns-all"], (old) =>
+      const prev = qc.getQueryData<InfiniteData<PatternIndex>>(key);
+      qc.setQueryData<InfiniteData<PatternIndex>>(key, (old) =>
         old
           ? {
               ...old,
@@ -199,10 +236,10 @@ export function PatternsPage() {
             }
           : old,
       );
-      return { prev };
+      return { key, prev };
     },
     onError: (err, vars, ctx) => {
-      if (ctx?.prev) qc.setQueryData(["patterns-all"], ctx.prev);
+      if (ctx?.prev) qc.setQueryData(ctx.key, ctx.prev);
       toast.push({
         tone: "error",
         title: "Verdict update failed",
@@ -311,20 +348,20 @@ export function PatternsPage() {
     [filtered, scope, excl],
   );
 
-  // Click-to-sort. The list view carries no time column (first/last seen live
-  // in the peek), so Count is the sortable column here — highest first on the
-  // first click. No default sort, so the incoming order is preserved until the
-  // operator clicks.
-  const sorted = useSortableRows(scoped, {
-    count: (p: Pattern) => p.count,
+  // Click-to-sort on the server: a fresh column starts descending, a second
+  // click flips it. The rows stay in the order the server sent.
+  const sortHeaderProps = (key: LogSortKey) => ({
+    active: sort.key === key,
+    dir: sort.key === key ? sort.dir : ("desc" as const),
+    onSort: () => setSort((cur) => nextSort(cur, key)),
   });
 
   // ----- pagination (100/page) — resets to page 1 when the verdict filter,
   // scope tab, search, or sort changes so a filter never strands the operator
   // on an empty page.
-  const listKey = `${verdictFilter}|${scope}|${q}|${facets.signature}|${sorted.signature}`;
-  const pg = usePagination(sorted.rows, { resetKey: listKey });
-  const grouping = useServiceGrouping(sorted.rows, logService, listKey);
+  const listKey = `${verdictFilter}|${scope}|${q}|${facets.signature}|${sortSignature(sort)}`;
+  const pg = usePagination(scoped, { resetKey: listKey });
+  const grouping = useServiceGrouping(scoped, logService, listKey);
   // The rows actually on screen, in display order, for selection and j/k.
   const visibleRows = grouping.grouped ? grouping.visibleRows : pg.pageItems;
 
@@ -367,8 +404,7 @@ export function PatternsPage() {
     bulk.clear();
   };
 
-  // Columns: Service, Template, Count, Normal, Verdict, Action (+ checkbox).
-  const cols = 6 + (bulkEnabled ? 1 : 0);
+  const cols = LOG_DATA_COLUMNS + (bulkEnabled ? 1 : 0);
 
   // ----- keyboard: j/k rows · Enter view · K known -------------------------
   const keys = useTableKeys({
@@ -519,12 +555,23 @@ export function PatternsPage() {
                 busy={excl.busy || verdictMutation.isPending}
               />
             )}
+            {/* On a phone the table scrolls sideways inside this box; the
+                hidden side fades so the Count, Last seen and later columns
+                read as reachable. On a desktop the table fits and nothing
+                fades. */}
             <div
+              ref={tableScroll.setRef}
               tabIndex={0}
               onKeyDown={onTableKeyDown}
+              data-overflow-start={tableScroll.edges.start || undefined}
+              data-overflow-end={tableScroll.edges.end || undefined}
+              style={tableMask ? { maskImage: tableMask, WebkitMaskImage: tableMask } : undefined}
               className="max-h-[calc(100vh-180px)] overflow-auto"
             >
-              <table className="ddt">
+              <table
+                className={`ddt transition-opacity motion-reduce:transition-none ${isPlaceholderData ? "opacity-60" : ""}`}
+                aria-busy={isPlaceholderData}
+              >
                 <thead>
                   <tr>
                     {bulkEnabled && (
@@ -558,7 +605,18 @@ export function PatternsPage() {
                           example="12,480 means this template has matched 12,480 log lines so far."
                         />
                       }
-                      {...sorted.headerProps("count")}
+                      {...sortHeaderProps("count")}
+                    />
+                    <SortHeader
+                      className="w-28 whitespace-nowrap"
+                      label="Last seen"
+                      hint={
+                        <InfoHint
+                          label="About the Last seen"
+                          text="When the agent last matched a log line to this pattern."
+                        />
+                      }
+                      {...sortHeaderProps("last_seen")}
                     />
                     <th className="w-24 whitespace-nowrap text-right">
                       Normal
@@ -658,6 +716,12 @@ export function PatternsPage() {
                       <td className="text-right tabular-nums text-ink-100">
                         {p.count}
                       </td>
+                      <td
+                        className="whitespace-nowrap text-ink-300"
+                        title={fmtAbs(p.last_seen)}
+                      >
+                        {fmtRel(p.last_seen)}
+                      </td>
                       <td className="text-right tabular-nums text-ink-300">
                         ≈ {p.baseline_frequency.toFixed(1)}/s
                       </td>
@@ -706,7 +770,7 @@ export function PatternsPage() {
             ) : (
               <Pagination state={pg} />
             )}
-            {(isFetchingNextPage || hasNextPage) && (
+            {!isPlaceholderData && (isFetchingNextPage || hasNextPage) && (
               <div
                 className="flex items-center justify-center gap-1.5 border-t border-ink-600 px-3 py-2 text-2xs text-ink-400"
                 data-testid="pattern-load-more"

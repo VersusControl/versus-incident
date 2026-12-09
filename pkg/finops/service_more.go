@@ -3,6 +3,7 @@ package finops
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sort"
 	"strings"
@@ -163,13 +164,45 @@ func (s *Service) suspectAndSignal(sc *scope, rec IncreaseRecord) (SuspectView, 
 		}
 		return top, []SuspectView{}, sig
 	}
+	hint := s.tieResourceHint(sc, rec)
+	if top.Tied && hint != "" {
+		top.Note = joinNote(top.Note, hint)
+	}
 	found := []SuspectView{}
 	for _, sv := range list {
 		if sv.State == "found" && len(found) < MaxSuspects {
+			if sv.Tied && hint != "" {
+				sv.Note = joinNote(sv.Note, hint)
+			}
 			found = append(found, sv)
 		}
 	}
 	return top, found, sig
+}
+
+// tieResourceHint says what resource-level data could do for tied
+// suspects, from the source's real resource state: turn it on only when
+// the provider answered that it is off; the next daily refresh when it is
+// not read yet for an open increase; nothing when it is available, never
+// read for this billing, or the increase is no longer open.
+func (s *Service) tieResourceHint(sc *scope, rec IncreaseRecord) string {
+	switch {
+	case sc.st.ResourceData, sc.st.ResourceDataNotRead:
+		return ""
+	case sc.st.ResourceDataPending:
+		if rec.Status == StatusOpen {
+			return narrative.TieResourcePendingHint()
+		}
+		return ""
+	}
+	return narrative.TieResourceOffHint(s.cfg.ProviderName)
+}
+
+func joinNote(note, hint string) string {
+	if note == "" {
+		return strings.ToUpper(hint[:1]) + hint[1:]
+	}
+	return note + "; " + hint
 }
 
 // billedUsageSignal compares the line's billed quantity per day before and
@@ -340,6 +373,47 @@ func (s *Service) increaseView(sc *scope, rec IncreaseRecord, savings []SavingVi
 	return v
 }
 
+// rowAgainst names a report row's comparison: the previous month by name,
+// the same month last year with its year, "the same days of" either when
+// the period is a month still open, and the 30-day comparisons as they are.
+func rowAgainst(p Period, c Comparison) string {
+	if !p.month {
+		return c.Short
+	}
+	name := c.Short
+	if c.Key == CompareLastYear {
+		name = c.Range.Start.Month.String() + " " + fmt.Sprint(c.Range.Start.Year)
+	}
+	if c.Range.End.Before(c.Range.Start.MonthEnd()) {
+		return "the same days of " + name
+	}
+	return name
+}
+
+// rowNote is the note a report row's sentence ends with when the row's
+// figure is not the increase's own: a row that went down always, else a
+// row whose amount prints differently from the increase's stated change.
+func rowNote(row BridgeRow, stated Micros, against, currency string) string {
+	// Both sides at the row's precision: equal amounts never get a note.
+	if row.Amount < 0 || narrative.RowMoney(row.Amount, currency) != narrative.RowMoney(stated, currency) {
+		return narrative.RowPartNote(row.Amount, row.Cause, against, currency)
+	}
+	return ""
+}
+
+// joinSentences adds a sentence after text that may or may not end in a
+// full stop.
+func joinSentences(text, next string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return next
+	}
+	if !strings.HasSuffix(text, ".") {
+		text += "."
+	}
+	return text + " " + next
+}
+
 // lowerFirstWord turns a title ("Add VPC endpoints") into a phrase that
 // reads inside a sentence ("adding VPC endpoints").
 func lowerFirstWord(title string) string {
@@ -503,25 +577,50 @@ func (s *Service) Increase(ctx context.Context, q Query, id string) (IncreaseDet
 			u.name = l.UsageGroup
 		}
 	}
-	var resources map[string]map[string]Micros
+	// byResource holds each resource's daily cost per usage type, from the
+	// increase's baseline on; covered holds the days resource-level data
+	// covers, which can be fewer than the baseline and increase days: the
+	// provider keeps resource detail for about two weeks.
+	var byResource map[string]map[string]map[Date]Micros
+	covered := map[Date]bool{}
 	if sc.st.ResourceData {
 		v.ResourceData = "available"
+		// The increase window is read first, as one read: it names the
+		// resources. The baseline is a second read; when it cannot be read
+		// (over the line budget or failing) the split falls back to cost,
+		// still naming the resources and labelled as a share by cost.
 		rl, tooLarge, err := s.resourceLinesOf(ctx, DateRange{rec.StartedOn, end}, rec.Key.Account, rec.Key.Service)
 		if err != nil {
 			return v, err
 		}
 		if tooLarge {
 			v.ResourceData, v.ResourceNote = "too_large", narrative.ResourceDetailTooLargeNote()
-		}
-		resources = map[string]map[string]Micros{}
-		for _, l := range rl {
-			if !l.Day.After(end) {
-				if resources[l.UsageType] == nil {
-					resources[l.UsageType] = map[string]Micros{}
-				}
-				resources[l.UsageType][l.ResourceID] += l.NetAmortizedMicros
+		} else {
+			base, baseTooLarge, baseErr := s.resourceLinesOf(ctx, DateRange{rec.StartedOn.AddDays(-DefaultBaselineDays), rec.StartedOn.AddDays(-1)}, rec.Key.Account, rec.Key.Service)
+			if baseErr == nil && !baseTooLarge {
+				rl = append(rl, base...)
 			}
 		}
+		byResource = map[string]map[string]map[Date]Micros{}
+		for _, l := range rl {
+			if l.Day.After(end) {
+				continue
+			}
+			covered[l.Day] = true
+			if byResource[l.UsageType] == nil {
+				byResource[l.UsageType] = map[string]map[Date]Micros{}
+			}
+			if byResource[l.UsageType][l.ResourceID] == nil {
+				byResource[l.UsageType][l.ResourceID] = map[Date]Micros{}
+			}
+			byResource[l.UsageType][l.ResourceID][l.Day] += l.NetAmortizedMicros
+		}
+	} else if sc.st.ResourceDataNotRead {
+		v.ResourceData, v.ResourceNote = "not_read", narrative.ResourceDataOrganizationNote()
+	} else if sc.st.ResourceDataPending && rec.Status == StatusOpen {
+		v.ResourceData, v.ResourceNote = "pending", narrative.ResourceDataPendingNote()
+	} else if sc.st.ResourceDataPending {
+		v.ResourceData, v.ResourceNote = "not_read", narrative.ResourceDataClosedNote()
 	} else {
 		v.ResourceData = "off"
 		v.ResourceNote = narrative.ResourceDataOffNote(s.cfg.ProviderName)
@@ -545,9 +644,9 @@ func (s *Service) Increase(ctx context.Context, q Query, id string) (IncreaseDet
 			label = name
 		}
 		node := CauseNode{UsageType: name, Label: label, Amount: added}
-		for _, rid := range sortedKeys(resources[name]) {
-			node.Resources = append(node.Resources, ResourceCost{ID: rid, Amount: resources[name][rid]})
-		}
+		node.Resources, node.Split, node.NoResourceChange = resourceShares(resourceInput{
+			added: added, start: rec.StartedOn, end: end, covered: covered, line: u.daily, resources: byResource[name],
+		})
 		sort.SliceStable(node.Resources, func(i, j int) bool { return node.Resources[i].Amount > node.Resources[j].Amount })
 		v.CauseTree = append(v.CauseTree, node)
 	}
@@ -894,8 +993,17 @@ func (s *Service) buildReport(ctx context.Context, sc *scope) (ReportView, error
 		row := &r.Bridge.Rows[i]
 		if i < 3 {
 			labels = append(labels, row.Label)
-			if rec, ok := byID[row.IncreaseID]; ok {
-				row.Sentence = s.increaseView(sc, rec, sav).Sentence
+		}
+		// Every row linked to an increase carries its sentence, wherever
+		// the row falls in the order.
+		if rec, ok := byID[row.IncreaseID]; ok {
+			iv := s.increaseView(sc, rec, sav)
+			row.Sentence = iv.Sentence
+			// The row is the period against the comparison, the sentence
+			// the increase's own change: when they print differently the
+			// sentence says what the row's figure is.
+			if note := rowNote(*row, iv.StatedChange, rowAgainst(sc.period, sc.comp), sc.st.Currency); note != "" {
+				row.Sentence = joinSentences(row.Sentence, note)
 			}
 		}
 	}

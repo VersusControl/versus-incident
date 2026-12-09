@@ -131,10 +131,9 @@ func (f *SuspectFinder) Suspects(ctx context.Context, d finops.Detected) ([]fino
 	default:
 		return []finops.SuspectView{{State: "history_incomplete"}}, nil, nil
 	}
+	// The FinOps service adds what resource-level data could do for the
+	// tie, from the payer's resource state.
 	tieNote := "Several changes fit this cost line equally well"
-	if len(ids) == 0 {
-		tieNote += "; turn on resource-level data in Cost Explorer to narrow it to the resource that billed"
-	}
 	out := make([]finops.SuspectView, 0, len(result.Candidates))
 	for _, c := range result.Candidates {
 		sv := finops.SuspectView{State: "found", Summary: c.Change.Summary, Actor: actorName(c.Change.Actor),

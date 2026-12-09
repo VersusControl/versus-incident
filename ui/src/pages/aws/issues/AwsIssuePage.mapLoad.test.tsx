@@ -4,6 +4,7 @@ import { cleanup, screen } from "@testing-library/react";
 import { api, ApiError } from "@/lib/api";
 import { AwsIssuePage } from "./AwsIssuePage";
 import { renderAwsPage } from "../shared/renderAwsPage";
+import { coverageView } from "../shared/estateFixtures";
 import { issueDetail } from "./issuesFixtures";
 
 // The map's code fails to load: the issue page still shows, and only its
@@ -13,7 +14,7 @@ vi.mock("@/lib/useEffectiveRole", () => ({ useEffectiveRole: () => ({ loading: f
 
 vi.mock("@/lib/api", async (importActual) => {
   const actual = await importActual<typeof import("@/lib/api")>();
-  return { ...actual, api: { ...actual.api, awsIssue: vi.fn(), awsSettings: vi.fn(), awsTopology: vi.fn() } };
+  return { ...actual, api: { ...actual.api, awsIssue: vi.fn(), awsCoverage: vi.fn(), awsSettings: vi.fn(), awsTopology: vi.fn() } };
 });
 
 vi.mock("@/components/TopBar", () => ({ TopBar: ({ title }: { title: string }) => <h1>{title}</h1> }));
@@ -25,6 +26,7 @@ vi.mock("../topology/FocusMap", () => {
 const OWNER = "arn:aws:eks:eu-west-1:111122223333:cluster/prod-eks";
 
 beforeEach(() => {
+  vi.mocked(api.awsCoverage).mockResolvedValue(coverageView());
   vi.mocked(api.awsSettings).mockRejectedValue(new ApiError(404, "not found"));
   vi.mocked(api.awsTopology).mockResolvedValue({ enabled: true, level: "focus", ref: OWNER, nodes: [{ id: OWNER, kind: "resource", name: "prod-eks" }], links: [] });
 });

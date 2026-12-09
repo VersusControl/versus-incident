@@ -2,10 +2,16 @@
   "image": "ghcr.io/versuscontrol/versus-incident",
   "pages": [
     { "path": "in-development/**", "sidebar": { "group": "In Development" } },
-    { "path": "agent/aws/quickstart.md", "sidebar": { "group": "AWS", "title": "Quickstart" } },
+    { "path": "agent/aws/quickstart.md", "sidebar": { "group": "AWS", "title": "AIOps AWS Quickstart" } },
+    { "path": "agent/connectors/aws.md", "sidebar": { "group": "AWS", "title": "Overview" } },
     { "path": "agent/aws/configuration.md", "sidebar": { "group": "AWS", "title": "Configuration" } },
+    { "path": "agent/aws/overview.md", "sidebar": { "group": "AWS", "title": "Estate Overview" } },
+    { "path": "agent/aws/topology.md", "sidebar": { "group": "AWS", "title": "Topology" } },
+    { "path": "agent/aws/coverage.md", "sidebar": { "group": "AWS", "title": "Coverage" } },
+    { "path": "agent/aws/issues.md", "sidebar": { "group": "AWS", "title": "Issues" } },
     { "path": "agent/aws/changes.md", "sidebar": { "group": "AWS", "title": "Changes" } },
     { "path": "agent/aws/finops.md", "sidebar": { "group": "AWS", "title": "FinOps" } },
-    { "path": "examples/aws-eks-irsa-pod-identity.md", "sidebar": { "group": "Examples", "title": "AWS on EKS" } }
+    { "path": "examples/aws-eks-irsa-pod-identity.md", "sidebar": { "group": "Examples", "title": "AWS on EKS" } },
+    { "path": "examples/aws-connect-role.md", "sidebar": { "group": "Examples", "title": "AWS with an IAM role" } }
   ]
 }

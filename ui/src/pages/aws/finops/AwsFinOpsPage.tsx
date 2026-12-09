@@ -55,6 +55,8 @@ import { SavingsList } from "./SavingsList";
 import { AccountsTab } from "./AccountsTab";
 import { ExportMenu } from "./ExportMenu";
 import { CostExplorerUnavailable, FinOpsOff } from "./FinOpsOff";
+import { AwsOff, NoAccounts } from "../shared/AwsPage";
+import { useAwsConnectorForCost } from "../shared/useAwsConnector";
 import { InfoTip, ResourcesNotNamed } from "./parts";
 import { NOTE_GUTTER, placeNote } from "./notePlacement";
 import { useNarrow } from "./useNarrow";
@@ -221,7 +223,10 @@ export function AwsFinOpsPage({ handlers: handlersOverride }: { handlers?: FinOp
 
   // A refusal is the role's final answer: not retried, shown as a denial.
   const retry = useRetryUnlessForbidden();
-  const summary = useQuery({ queryKey: ["finops", "summary", q], queryFn: () => api.finopsSummary(q), retry });
+  // With the AWS connector off or no account connected there is no cost to
+  // read: the page says so as every AWS page does, and reads nothing.
+  const connector = useAwsConnectorForCost();
+  const summary = useQuery({ queryKey: ["finops", "summary", q], queryFn: () => api.finopsSummary(q), retry, enabled: connector === "on" });
   const s = summary.data;
   const on = Boolean(s?.enabled) && !hasNoCostData(s);
   const bridge = useQuery({ queryKey: ["finops", "bridge", q], queryFn: () => api.finopsBridge(q), enabled: on });
@@ -436,7 +441,11 @@ export function AwsFinOpsPage({ handlers: handlersOverride }: { handlers?: FinOp
 
   // Body --------------------------------------------------------------------
   let body: React.ReactNode;
-  if (summary.isPending) {
+  if (connector === "off") {
+    body = <AwsOff />;
+  } else if (connector === "no-accounts") {
+    body = <NoAccounts />;
+  } else if (summary.isPending) {
     body = <SkCard lines={6} />;
   } else if (isForbidden(summary.error)) {
     body = <AccessNotice title="You don't have access to AWS FinOps">Your role doesn't include cost data. Ask an owner or admin for access.</AccessNotice>;

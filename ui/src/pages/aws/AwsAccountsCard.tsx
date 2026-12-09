@@ -32,6 +32,7 @@ import {
   type AwsAccountRow,
 } from "@/lib/awsSettings";
 import { AwsFirstSync } from "./AwsFirstSync";
+import { invalidateAwsAccountViews } from "./shared/useAwsConnector";
 
 // AwsAccountsCard — every connected account as one row: who it is, whether the
 // last check worked, what it can read, which regions it covers and how much of
@@ -55,8 +56,9 @@ export function AwsAccountsCard({
   const [removing, setRemoving] = useState<AwsAccount | null>(null);
   const now = new Date();
 
+  // Every AWS page decides "off" and "no account" from coverage: read it again too.
   const invalidate = () =>
-    queryClient.invalidateQueries({ queryKey: ["aws", "settings"] });
+    Promise.all([queryClient.invalidateQueries({ queryKey: ["aws", "settings"] }), invalidateAwsAccountViews(queryClient)]);
 
   const recheck = useMutation({
     mutationFn: (accountId: string) => api.recheckAwsAccount(accountId),
@@ -117,7 +119,7 @@ export function AwsAccountsCard({
             Coverage ›
           </Link>
           {canWrite && (
-            <button type="button" className="btn btn-primary-strong" onClick={onConnect}>
+            <button type="button" className="btn btn-primary" onClick={onConnect}>
               <Plus size={13} aria-hidden="true" />
               Add account
             </button>

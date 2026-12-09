@@ -4660,8 +4660,10 @@ describe("Overview first load", () => {
 			for (const pill of region.querySelectorAll(".pill-bad")) expect(pill.className.split(/\s+/)).toEqual(expect.arrayContaining(["text-ink-100", "[[data-theme=light]_&]:text-sev-critical-text"]));
 			for (const pill of region.querySelectorAll(".pill-warn")) expect(pill.className.split(/\s+/)).toContain("text-sev-warning-text");
 			for (const pill of region.querySelectorAll(".pill-good")) expect(pill.className.split(/\s+/)).toContain("text-sev-ok-text");
-			for (const button of region.querySelectorAll(".btn-primary")) expect(button.className.split(/\s+/)).toEqual(expect.arrayContaining(["text-ink-950", "[[data-theme=light]_&]:text-white"]));
+			for (const button of region.querySelectorAll(".btn-primary")) expect(button.className.split(/\s+/).filter((c) => /(^|:)text-(ink|white)/.test(c))).toEqual([]);
 		}
+		// The row action uses the shared primary button, with no text override of its own.
+		expect(card.querySelectorAll("[data-row-action].btn-primary").length).toBeGreaterThan(0);
 		expect(card.querySelectorAll(".pill-bad").length).toBeGreaterThan(0);
 		expect(card.querySelectorAll(".pill-warn").length).toBeGreaterThan(0);
 		expect(within(card).getByText("Changes in 60 min").className).toContain("text-ink-200");

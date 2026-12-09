@@ -44,6 +44,9 @@ const FINOPS_DOCS = (process.env.AWS_FINOPS_DOCS ?? "").split(",").map((v) => v.
 // AWS_FINOPS_CAPTURE_SCALE=2 takes every capture at 2x (docs images, founder
 // 2026-11-19); unset keeps 1x.
 const SCALE = Number(process.env.AWS_FINOPS_CAPTURE_SCALE || "1");
+// AWS_FINOPS_DOCS_PERIOD ("2026-11") shows that month in the feature guide
+// captures instead of the open month.
+const DOCS_PERIOD = (process.env.AWS_FINOPS_DOCS_PERIOD ?? "").trim();
 test.skip(!LIVE && !QUICKSTART_DOCS && FINOPS_DOCS.length === 0, "needs the oss-aws harness stack reading a real AWS account (E2E_AWS_LIVE=1)");
 
 const VIEWPORTS = [
@@ -302,11 +305,13 @@ function toastBox(page: Page): Locator {
 }
 
 /** The page's live state, read from the same API the page reads. */
-async function liveState(page: Page) {
-  const summary = await getJson<FinOpsSummaryView>(page, "/api/admin/aws/finops/summary");
+async function liveState(page: Page, period = "") {
+  // period ("2026-11") reads that month instead of the default open month.
+  const p = period ? `period=${encodeURIComponent(period)}` : "";
+  const summary = await getJson<FinOpsSummaryView>(page, `/api/admin/aws/finops/summary${p ? `?${p}` : ""}`);
   const on = Boolean(summary.enabled) && summary.reason !== "no_cost_data";
-  const bridge = on ? await getJson<FinOpsBridgeView>(page, "/api/admin/aws/finops/bridge") : null;
-  const byService = on ? await getJson<FinOpsBreakdownView>(page, "/api/admin/aws/finops/breakdown?group_by=service") : null;
+  const bridge = on ? await getJson<FinOpsBridgeView>(page, `/api/admin/aws/finops/bridge${p ? `?${p}` : ""}`) : null;
+  const byService = on ? await getJson<FinOpsBreakdownView>(page, `/api/admin/aws/finops/breakdown?group_by=service${p ? `&${p}` : ""}`) : null;
   const savings = on ? await getJson<FinOpsSavingsView>(page, "/api/admin/aws/finops/savings") : null;
   // Every status: resolved increases are what a bridge row links to.
   const increases = on ? await getJson<FinOpsIncreasesView>(page, "/api/admin/aws/finops/increases?status=all") : null;
@@ -1480,7 +1485,38 @@ test("feature guide docs (desktop, dark)", async ({ browser }) => {
       return Boolean(s.enabled) && s.reason !== "no_cost_data" && Boolean(s.sync?.updated_at);
     }, { timeout: 480_000, intervals: [5_000] })
     .toBe(true);
-  const live = await liveState(page);
+  // AWS_FINOPS_DOCS_WANT_RESOURCES=1: wait for the scheduled refresh that reads resource-level cost,
+  // so an increase shows where it came from down to the resource.
+  if (process.env.AWS_FINOPS_DOCS_WANT_RESOURCES === "1") {
+    await expect
+      .poll(
+        async () => {
+          const list = await getJson<FinOpsIncreasesView>(page, "/api/admin/aws/finops/increases?status=all");
+          const states: string[] = [];
+          for (const item of list.items ?? []) {
+            const detail = await getJson<FinOpsIncreaseDetailView>(page, `/api/admin/aws/finops/increases/${encodeURIComponent(item.id)}`);
+            states.push((detail as unknown as { resource_data?: string }).resource_data ?? "");
+          }
+          return states.includes("available") ? "available" : states.join(",") || "none";
+        },
+        { message: "resource-level cost read", timeout: 420_000, intervals: [10_000] },
+      )
+      .toBe("available");
+  }
+  // AWS_FINOPS_DOCS_WANT_CAUSE=1: wait until an increase links the change that likely started it
+  // (the change history is read after the first cost refresh).
+  if (process.env.AWS_FINOPS_DOCS_WANT_CAUSE === "1") {
+    await expect
+      .poll(
+        async () => {
+          const list = await getJson<FinOpsIncreasesView>(page, "/api/admin/aws/finops/increases?status=all");
+          return (list.items ?? []).some((i) => (i as unknown as { suspect_change?: { state?: string } }).suspect_change?.state === "found");
+        },
+        { message: "an increase with a likely change", timeout: 300_000, intervals: [10_000] },
+      )
+      .toBe(true);
+  }
+  const live = await liveState(page, DOCS_PERIOD);
   expect(live.on, "cost data on").toBe(true);
   const main = page.locator("main");
   // Grow the viewport to the scroll height of <main>, so element boxes are page coordinates.
@@ -1528,7 +1564,7 @@ test("feature guide docs (desktop, dark)", async ({ browser }) => {
   };
   const loadPage = async () => {
     await page.setViewportSize({ width: viewport.width, height: viewport.height });
-    await page.goto("/aws/finops");
+    await page.goto(`/aws/finops${DOCS_PERIOD ? `?period=${encodeURIComponent(DOCS_PERIOD)}` : ""}`);
     const s = live.summary;
     const costLabel = s.period!.open ? `${s.period!.short} to date` : `${s.period!.short} cost`;
     await expect(main.locator(`section[aria-label="${costLabel}"]`)).toBeVisible();
@@ -1556,7 +1592,11 @@ test("feature guide docs (desktop, dark)", async ({ browser }) => {
     const card = main.locator("section").filter({ has: page.getByRole("heading", { name: "Savings found" }) }).last();
     expect((live.savings?.items ?? []).filter((i) => i.status !== "dismissed").length, "open savings").toBeGreaterThan(0);
     await expect(card.getByText(/\/mo$/).first()).toBeVisible();
-    await save("savings", height, await clipOf([card], height));
+    // AWS_FINOPS_DOCS_SAVINGS_ITEMS_ONLY=1: the savings found down to the last item, without the lines under them.
+    const box = await clipOf([card], height);
+    const rowsBox = process.env.AWS_FINOPS_DOCS_SAVINGS_ITEMS_ONLY === "1" ? await card.locator("ul").first().boundingBox() : null;
+    if (rowsBox) box.height = Math.ceil(rowsBox.y + rowsBox.height + 6) - box.y;
+    await save("savings", height, box);
   }
 
   if (FINOPS_DOCS.includes("budgets")) {
@@ -1591,7 +1631,13 @@ test("feature guide docs (desktop, dark)", async ({ browser }) => {
     notes.increase = { id, status: detail.increase?.status, cause: detail.increase?.cause, suspect: detail.increase?.suspect_change?.state ?? null };
     const height = await unroll();
     // The increase itself, below the app header: breadcrumb, sentence, cards.
-    await save("increase", height, await clipOf([main.getByRole("navigation", { name: "Breadcrumb" }), main.locator("section.card")], height));
+    // AWS_FINOPS_DOCS_INCREASE_TOP=1 keeps the top row (chart, Why, Who) and leaves out "Where the
+    // increase came from" (on a fresh install it says resource data is off until a scheduled refresh
+    // reads it) and the Fix card below Who, which would reach into it.
+    const cards = process.env.AWS_FINOPS_DOCS_INCREASE_TOP === "1"
+      ? main.locator("section.card").filter({ hasNot: page.getByRole("heading", { name: /^(Where the increase came from|Fix)$/ }) })
+      : main.locator("section.card");
+    await save("increase", height, await clipOf([main.getByRole("navigation", { name: "Breadcrumb" }), cards], height, process.env.AWS_FINOPS_DOCS_INCREASE_TOP === "1" ? 4 : 12));
   }
 
   if (FINOPS_DOCS.includes("report")) {

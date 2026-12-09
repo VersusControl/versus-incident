@@ -1059,3 +1059,118 @@ test("cleanup: reopen every rejected issue", async ({ browser }) => {
   for (const i of rejected) results.push((await apiCall(page, "POST", `${ISSUES_API}/${encodeURIComponent(i.id)}/reopen`)).status);
   record("cleanup", { reopened: rejected.length, results });
 });
+
+// ---------------------------------------------------------------------------
+// Docs captures: desktop 1440, dark, deviceScaleFactor AWS_ISSUES_SCALE (2 for
+// the docs). AWS_ISSUES_DOCS lists the shots: list, detail, report;
+// AWS_ISSUES_DOCS_FAMILY picks the issue the detail opens (default exposure).
+// Each PNG's pixel size is checked against its CSS size x scale.
+
+const ISSUES_DOCS = want("AWS_ISSUES_DOCS");
+
+function pngSize(file: string) {
+  const b = fs.readFileSync(file);
+  return { width: b.readUInt32BE(16), height: b.readUInt32BE(20) };
+}
+
+test("docs captures (desktop, dark)", async ({ browser }) => {
+  test.skip(ISSUES_DOCS.length === 0, "needs AWS_ISSUES_DOCS");
+  test.setTimeout(300_000);
+  const viewport = DESKTOP;
+  const theme: Theme = "dark";
+  const { page, watch } = await open(browser, viewport, theme, "/aws/issues");
+  const problems: string[] = [];
+  const files: Record<string, unknown> = {};
+
+  if (ISSUES_DOCS.includes("list")) {
+    // AWS_ISSUES_DOCS_QUERY narrows the list through the page's own URL filters (for example ?kind=reliability).
+    const query = process.env.AWS_ISSUES_DOCS_QUERY ?? "";
+    if (query) await page.goto(`/aws/issues${query}`);
+    await settle(page);
+    await expect(page.locator("[data-queue] li[data-issue]").first()).toBeVisible({ timeout: 30_000 });
+    // Down to the end of the list card (pager included); the rows shown match the summary's Open count.
+    const rows = await page.locator("[data-queue] li[data-issue]").count();
+    const open = Number(((await page.locator("[data-numbers]").innerText()).match(/Open\s+(\d+)/) ?? [])[1] ?? NaN);
+    if (open !== rows) problems.push(`list: summary Open ${open}, rows ${rows}`);
+    await expect(page.getByText(/^Loading/)).toHaveCount(0, { timeout: 30_000 });
+    await page.mouse.move(1, 1);
+    const extra = await page.evaluate(() => {
+      const m = document.querySelector("main");
+      return m ? Math.max(0, m.scrollHeight - m.clientHeight) : 0;
+    });
+    const height = viewport.height + extra;
+    if (extra > 0) await page.setViewportSize({ width: viewport.width, height });
+    await page.waitForTimeout(400);
+    const bottom = await page.locator("[data-queue]").evaluate((el) => {
+      const card = el.closest(".card") ?? el.parentElement ?? el;
+      return Math.ceil(card.getBoundingClientRect().bottom);
+    });
+    // The page area only: a page cut below the list would cut the sidebar mid-item.
+    const left = Math.ceil((await page.locator("aside").first().boundingBox())?.width ?? 0);
+    const clip = { x: left, y: 0, width: viewport.width - left, height: Math.min(height, bottom + 10) };
+    const out = capturePath("aws-docs", viewport.width, theme, "issues");
+    await page.screenshot({ path: out, animations: "disabled", clip });
+    const size = pngSize(out);
+    if (size.width !== clip.width * SCALE || size.height !== clip.height * SCALE) problems.push(`issues: ${size.width}x${size.height} px`);
+    files.issues = { out, size, rows, open, query };
+    await page.setViewportSize({ width: viewport.width, height: viewport.height });
+  }
+
+  if (ISSUES_DOCS.includes("detail")) {
+    const { items, pick } = await picks(page);
+    const family = process.env.AWS_ISSUES_DOCS_FAMILY || "exposure";
+    // AWS_ISSUES_DOCS_MATCH (a title pattern) picks the issue instead of the family.
+    const match = process.env.AWS_ISSUES_DOCS_MATCH ? new RegExp(process.env.AWS_ISSUES_DOCS_MATCH) : null;
+    const issue = match ? items.find((i) => match.test(i.title)) : (pick as Record<string, Issue | undefined>)[family];
+    expect(issue, `an ${family} issue to open`).toBeTruthy();
+    await page.goto(`/aws/issues/${encodeURIComponent(issue!.id)}`);
+    await settle(page);
+    await expect(page.locator("[data-issue-head]")).toBeVisible();
+    await expect(page.locator('[data-section="impact"] [data-loading], [data-section="impact"] .animate-pulse')).toHaveCount(0, { timeout: 20_000 });
+    files.detailIssue = { id: issue!.id, rule: issue!.rule, title: issue!.title };
+    // The page area only (topbar and content, no sidebar): the grown page would cut the sidebar mid-item.
+    await expect(page.getByText(/^Loading/)).toHaveCount(0, { timeout: 30_000 });
+    await page.mouse.move(1, 1);
+    const extra = await page.evaluate(() => {
+      const m = document.querySelector("main");
+      return m ? Math.max(0, m.scrollHeight - m.clientHeight) : 0;
+    });
+    const height = viewport.height + extra;
+    if (extra > 0) await page.setViewportSize({ width: viewport.width, height });
+    await page.waitForTimeout(400);
+    const left = Math.ceil((await page.locator("aside").first().boundingBox())?.width ?? 0);
+    const clip = { x: left, y: 0, width: viewport.width - left, height };
+    const out = capturePath("aws-docs", viewport.width, theme, "issue-detail");
+    await page.screenshot({ path: out, animations: "disabled", clip });
+    const size = pngSize(out);
+    if (size.width !== clip.width * SCALE || size.height !== height * SCALE) problems.push(`issue-detail: ${size.width}x${size.height} px`);
+    files["issue-detail"] = { out, size, clip };
+    await page.setViewportSize({ width: viewport.width, height: viewport.height });
+  }
+
+  if (ISSUES_DOCS.includes("report")) {
+    await page.addInitScript(() => {
+      window.print = () => {};
+    });
+    await page.goto("/aws/issues/report");
+    await expect(page.locator("[data-summary]")).toBeVisible({ timeout: 30_000 });
+    await steady(page, "[data-summary]");
+    // The report is one long sheet: show its head and the first rows, cut between two rows.
+    const rows = page.locator("[data-row]");
+    const n = Math.min(await rows.count(), Number(process.env.AWS_ISSUES_DOCS_REPORT_ROWS || "5"));
+    const last = n > 0 ? await rows.nth(n - 1).boundingBox() : null;
+    const height = last ? Math.ceil(last.y + last.height + 4) : viewport.height;
+    await page.setViewportSize({ width: viewport.width, height });
+    await page.mouse.move(1, 1);
+    await page.waitForTimeout(400);
+    const out = capturePath("aws-docs", viewport.width, theme, "issues-report");
+    await page.screenshot({ path: out, animations: "disabled" });
+    const size = pngSize(out);
+    if (size.width !== viewport.width * SCALE || size.height !== height * SCALE) problems.push(`issues-report: ${size.width}x${size.height} px, want CSS ${viewport.width}x${height} x ${SCALE}`);
+    files["issues-report"] = { out, size, rows: n };
+    await page.setViewportSize({ width: viewport.width, height: viewport.height });
+  }
+
+  record("docs captures", { files, problems, console: watch.console, http: watch.http });
+  expect(problems).toEqual([]);
+});

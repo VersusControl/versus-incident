@@ -1,8 +1,9 @@
 # AWS Configuration
 
 Connect Versus to your AWS accounts, choose the regions it reads, and turn on
-FinOps. To try Versus against one account in a few minutes, start with the
-[Quickstart](/agent/aws/quickstart). This page is the full setup reference.
+FinOps. To try Versus against one account in a few minutes with an access
+key, start with the [Quickstart](/agent/aws/quickstart). This page is the full
+setup reference.
 
 ## Configuration
 
@@ -27,31 +28,40 @@ connectors:
 
 Quote the account ID so a leading zero is kept.
 
-You can also connect accounts from **AWS > Settings > Connect account**. That
-wizard walks you through creating a read-only role; see
-[Connect your AWS account](/in-development/aws-harness-connect). Accounts
-written in the config file show **From config** in Settings, and you change
-them only in the file.
+You can also connect accounts from **AWS > Settings > Add account**, with no
+config file. [AWS with an IAM role](/examples/aws-connect-role) walks through
+it, and [Connect your AWS account](/in-development/aws-harness-connect)
+explains the role. Accounts written in the config file show **From config** in
+Settings, and you change them only in the file.
 
-## How it works
+## The Settings page
+
+![AWS Settings: the answer line, the Accounts list with status, services, regions and API use, the Collection cost card, the Privacy card and Advanced](../../docs/images/aws-settings-dark.png)
+
+| Part | What it shows | What you can do |
+| --- | --- | --- |
+| Answer line | The worst problem in one sentence, or **All good** | Read it first |
+| **Accounts** | Each account's status, `22 of 24 readable` services, regions and request rate | **Add account**, **Recheck**, **Reconnect**, rename or remove (accounts added in Settings only) |
+| **Collection cost** | Calls in the last 24 hours, what they may cost a month, and each budget | See [Daily call budget](/agent/aws/coverage#daily-call-budget) |
+| **Privacy** | What is sent to the AI model, and the leak check | Nothing to set |
+| **Advanced** | Request rate, optional data, tag value allowlist | Change them when the config file leaves them unset |
+
+Only admins see the buttons. Others see the same facts, read-only.
+
+## What Versus reads
 
 Versus only reads. It never creates, changes or deletes anything in your
 accounts.
 
-| What Versus reads | How | Refreshed every |
-| --- | --- | --- |
-| Inventory: VPCs, Lambda, EKS, DynamoDB, ElastiCache, SQS, SNS, EventBridge, Step Functions, Kinesis, API Gateway, Auto Scaling, S3, CloudFront, Route 53, IAM roles, tags | `Describe*`, `List*` and `Get*` metadata calls | 15 minutes (`collect.intervals.inventory`) |
-| Health: CloudWatch alarms, EC2, ECS, load balancers, RDS, CloudFormation stacks, AWS Health events | Status calls | 2 minutes (`collect.intervals.health`) |
-| Changes | CloudTrail `LookupEvents`, in each selected region | 5 minutes (`collect.intervals.changes`) |
-| Cost, forecast, savings and budgets | Cost Explorer and the cost APIs, only when you turn FinOps on | Once a day (`finops.refresh_time`) |
-| Account access | Who Versus signs in as, plus one probe per service | Identity every 5 minutes (`health_check_interval`); services every 6 hours |
+| Data | Used by |
+| --- | --- |
+| Resources: VPCs, EC2, ECS, EKS, Lambda, RDS, DynamoDB, ElastiCache, SQS, SNS, EventBridge, Step Functions, Kinesis, API Gateway, Auto Scaling, load balancers, S3, CloudFront, Route 53, IAM roles and tags | Overview, Topology, Issues |
+| Health: CloudWatch alarms, resource status, CloudFormation stacks, AWS Health events | Issues, Changes |
+| CloudTrail change history | Changes, Issues |
+| Cost, forecast, savings and budgets, only when you turn cost on | FinOps |
 
-Before it reads anything from an account, Versus checks which AWS account its
-credentials belong to. If that check fails, nothing is read from that account.
-
-The first time, Versus reads the whole account. **AWS > Settings** shows
-**First sync**, and each service moves from **Waiting** to **Loading** to
-**Ready**.
+Before it reads anything from an account, Versus checks that its credentials
+belong to that account. If they don't, nothing is read from it.
 
 ## Credentials
 
@@ -82,11 +92,14 @@ above.
 > Identity, an ECS task role or an instance profile), and use `assume_role` with
 > an external ID for each account it reads. There is no long-lived key to
 > rotate, and each account controls its own access.
+> [AWS with an IAM role](/examples/aws-connect-role) sets it up from
+> **AWS > Settings**.
 
 ### Access key
 
 Use an access key only to try Versus or where no role is available. The key
 reaches Versus only as environment variables. There is no config key for it.
+The [Quickstart](/agent/aws/quickstart) sets one up step by step.
 
 **Docker Compose:**
 
@@ -229,10 +242,6 @@ modes with IRSA or Pod Identity.
    **Connected**, with a count such as `22 of 24 readable`. Use **Recheck** to
    run the check again now.
 
-Settings shows times in your browser's local time, with no `UTC` suffix, for
-example `last run 14:21`. Times from an earlier day carry the date, for
-example `Nov 18 14:21`.
-
 One identity belongs to one account, so `default_chain` can read only one
 account. Use `assume_role` for the others.
 
@@ -334,8 +343,8 @@ identity, and only when the caller presents the external ID.
    **Connected**. If a role cannot be assumed, the account shows the reason;
    see [Troubleshooting](#troubleshooting).
 
-Versus asks for 15-minute sessions. Its session names start with `versus`, so
-you can find its calls in CloudTrail.
+Versus session names start with `versus`, so you can find its calls in
+CloudTrail.
 
 ### The account ID check
 
@@ -360,7 +369,7 @@ then restart Versus.
 | `auto`, or the key left out | Every region enabled in the account, found at the first identity check |
 
 - **Choose regions:** list the regions where you run workloads. Each region
-  adds API calls, and the request rate applies per account and region.
+  adds calls to AWS.
 - **Opt-in regions:** a region your account has not opted in to is not read.
   With `auto`, it is skipped. If you list it, Settings shows
   `1 not enabled` on the account, and the summary line says
@@ -374,8 +383,8 @@ then restart Versus.
   Explorer is global too.
 - **Changes to global services:** CloudTrail records them in `us-east-1`.
   Versus reads them from there whatever regions you list.
-- **Sign-in region:** Versus checks the identity and assumes roles in the
-  first listed region, or `us-east-1` with `auto`. Put an enabled region first.
+- **Put an enabled region first.** Versus signs in through the first listed
+  region, or `us-east-1` with `auto`.
 
 Region names from the commercial, AWS GovCloud (US) and China partitions are
 accepted. The role ARN's partition must match the regions.
@@ -397,10 +406,7 @@ and only reads.
 ### Minimal config
 
 The smallest config that reads changes for one account and one Region.
-Changes needs no key of its own: the CloudTrail reader runs whenever the
-connector is on and `collect.enable` keeps its default `true`. Every
-`collect.changes` key has a default; see
-[Connector options](#connector-options).
+Changes needs no key of its own: it is on whenever the connector is on.
 
 ```yaml
 connectors:
@@ -432,25 +438,13 @@ While Versus reads an account for the first time, the summary card says
 
 ### 4. Wait for the first read
 
-The first read covers the last 24 h. On a busy account it takes about
-5 minutes. After that, Versus reads CloudTrail every 5 minutes.
+The first read covers the last 24 h. On a busy account it takes a few
+minutes.
 
 ### Check that it works
 
 - **AWS > Settings** shows **CloudTrail** as **Readable** for the account.
 - The Changes summary card shows no **Data not complete** warning line.
-
-### Settings worth knowing
-
-The defaults suit most accounts. The keys live under
-`connectors.aws.collect`:
-
-| Key | Default | What it does |
-| --- | --- | --- |
-| `intervals.changes` | `5m` | How often CloudTrail is read |
-| `changes.lookback` | `24h` | How far back the first read goes |
-| `changes.page_budget` | `0` (sized automatically) | CloudTrail pages read per poll |
-| `changes.routine_events` | 5 agent events | Events counted but not listed |
 
 ### How far back you can see
 
@@ -498,7 +492,9 @@ connectors:
 
 Or set `VERSUS_CONNECTORS_AWS_OPTIONAL_DATA_COST_EXPLORER=true`. The
 environment variable wins over the file. With Helm, set
-`connectors.aws.optionalData.costExplorer=true`.
+`connectors.aws.optionalData.costExplorer=true`. When the config leaves it
+unset, an admin can also turn on **Cost** in
+**AWS > Settings > Advanced > Optional data**.
 
 ### 4. Minimal config
 
@@ -619,9 +615,7 @@ cost. A member account sees only its own cost.
 
 AWS charges $0.01 for each Cost Explorer request. Versus spends at most
 `max_paid_requests_per_day` paid requests a day for the whole deployment: 20
-by default, so at most $0.20 a day. The daily refresh comes first. A manual
-refresh can run once a day, and a drill-down cannot use the requests the
-daily refresh still needs.
+by default, so at most $0.20 a day.
 
 ### When data appears
 
@@ -696,6 +690,8 @@ All keys sit under `connectors.aws`.
 | `accounts[].owner` | | Who owns the account's cost when no team tag applies. Up to 128 characters. |
 | `tags.value_allowlist` | see [Security](#security) | Tag keys whose values Versus keeps. Up to 32 keys. |
 | `budgets.max_requests_per_second` | `2` | Request rate per account and region, 1 to 1000. Also editable in **Settings > Advanced** when the config leaves the default. |
+| `budgets.calls_per_day` | `20000` | Daily call budget per account, 1 to 10000000. Over it, reads slow down. See [Daily call budget](/agent/aws/coverage#daily-call-budget). |
+| `budgets.per_cycle.<read>` | `health: 200`, `inventory: 700`, `changes: 60`, `identity: 120`, `policies: 250`, `credential_report: 3`, `findings: 50` | Most calls one run of a read makes, per account and region, 1 to 100000. Over it, the rest shows as **Capped** on Coverage, with **Budget in Settings ›**. |
 | `health_check_interval` | `5m` | How often the identity check runs, 30s to 24h. |
 | `optional_data.cost_explorer` | `false` | Turns on cost reads for FinOps. |
 | `collect.enable` | `true` | Runs the background readers. |
@@ -706,8 +702,8 @@ All keys sit under `connectors.aws`.
 | `collect.history.max_age` | `168h` | How long older snapshots are kept, 1h to 8784h. |
 | `collect.history.change_retention` | `336h` | How long CloudTrail changes are kept, 1h to 8784h. |
 | `collect.changes.lookback` | `24h` | How far back the first read of a region goes, 1h to 336h. Env: `VERSUS_CONNECTORS_AWS_COLLECT_CHANGES_LOOKBACK`. |
-| `collect.changes.overlap` | `15m` | Newest stretch re-read on every poll, because CloudTrail delivers events late, 5m to 2h. Raise it when Settings shows late arrivals. Env: `VERSUS_CONNECTORS_AWS_COLLECT_CHANGES_OVERLAP`. |
-| `collect.changes.page_budget` | `0` | CloudTrail pages read per poll, 0 to 1000. `0` sizes it from the CloudTrail limit of 2 requests a second and `collect.intervals.changes`: 300 pages at `5m`, never fewer than 20 or more than 480. Env: `VERSUS_CONNECTORS_AWS_COLLECT_CHANGES_PAGE_BUDGET`. |
+| `collect.changes.overlap` | `15m` | Newest stretch read again each time, for events CloudTrail delivers late, 5m to 2h. Raise it when Changes reports late events. Env: `VERSUS_CONNECTORS_AWS_COLLECT_CHANGES_OVERLAP`. |
+| `collect.changes.page_budget` | `0` | CloudTrail pages read per poll, 0 to 1000. `0` sizes it for you. Raise it when Changes says **too many events to fetch in time**. Env: `VERSUS_CONNECTORS_AWS_COLLECT_CHANGES_PAGE_BUDGET`. |
 | `collect.changes.routine_events` | `[ssm:UpdateInstanceInformation, ecs:SubmitTaskStateChange, ecs:SubmitContainerStateChange, logs:CreateLogStream, config:PutEvaluations]` | Agent and scheduler events counted per minute, not listed one row each. Entries are `service:Action`, up to 32. An empty list counts nothing. Env: `VERSUS_CONNECTORS_AWS_COLLECT_CHANGES_ROUTINE_EVENTS`, comma-separated. |
 | `collect.changes.burst_window` | `10m` | Failed attempts with the same principal, error code and service within this gap of each other join one burst row, 1m to 1h. Env: `VERSUS_CONNECTORS_AWS_COLLECT_CHANGES_BURST_WINDOW`. |
 | `collect.changes.burst_min` | `5` | Fewest failed attempts that form a burst row, 2 to 1000. Env: `VERSUS_CONNECTORS_AWS_COLLECT_CHANGES_BURST_MIN`. |
@@ -817,7 +813,7 @@ With `--set`, quote arguments that contain square brackets:
   proxy settings for AWS calls, and it refuses `AWS_ENDPOINT_URL*` and
   `AWS_EC2_METADATA_SERVICE_ENDPOINT` overrides.
 
-## `Troubleshooting`
+## Troubleshooting
 
 Messages appear on **AWS > Settings** or on the FinOps page. Configuration
 errors stop Versus at startup and appear in its log.

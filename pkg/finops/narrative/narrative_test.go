@@ -311,3 +311,27 @@ func TestIncreaseChangeClause(t *testing.T) {
 		})
 	}
 }
+
+// RowPartNote names the row's own amount, its comparison and its cause.
+func TestRowPartNote(t *testing.T) {
+	for _, c := range []struct {
+		amount int64
+		cause  string
+		want   string
+	}{
+		{90 * usd, "price_change", "This row: $90 against November, from a higher unit price."},
+		{-30 * usd, "price_change", "This row: $30 against November, from a lower unit price."},
+		{82 * usd, "usage_up", "This row: $82 against November, from more use."},
+		{50 * usd, "discount_change", "This row: $50 against November."},
+		{-300 * usd, "usage_down", "This row: $300 against November, from less use."},
+		{-300 * usd, "removed_resource", "This row: down $300 against November."},
+		{-300 * usd, "discount_change", "This row: down $300 against November."},
+		// The row prints as the report does: whole dollars from $10 up.
+		{81_600_000, "usage_up", "This row: $82 against November, from more use."},
+		{8_160_000, "usage_up", "This row: $8.16 against November, from more use."},
+	} {
+		if got := RowPartNote(c.amount, c.cause, "November", "USD"); got != c.want {
+			t.Errorf("RowPartNote(%d, %s) = %q, want %q", c.amount, c.cause, got, c.want)
+		}
+	}
+}

@@ -318,7 +318,7 @@ function TopBarIdentity() {
         data-testid="topbar-role"
         className={clsx(
           "inline-flex items-center rounded-full px-1.5 py-0.5 text-2xs font-medium uppercase tracking-wide",
-          admin ? "bg-accent-subtle text-accent" : "bg-ink-700 text-ink-200",
+          admin ? "bg-accent-subtle text-link" : "bg-ink-700 text-ink-200",
         )}
       >
         {roleLabel(role)}

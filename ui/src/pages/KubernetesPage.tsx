@@ -1207,7 +1207,7 @@ function KubernetesDashboard() {
               aria-label="Cluster health"
               className="rise-in relative overflow-hidden rounded-card border border-ink-500/60 bg-surface shadow-card"
             >
-              <span aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 h-0.5 bg-gradient-to-r from-accent via-accent/40 to-transparent" />
+              <span aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 h-0.5 bg-gradient-to-r from-accent-bright via-accent-bright/40 to-transparent" />
               <ClusterHealthHeader
                 overview={overview.data}
                 broken={countsKnown(readerView, brokenIssues.data) ? brokenIssues.data?.broken?.total : brokenIssues.data?.items.length ? brokenIssues.data.broken?.total : undefined}
@@ -1927,7 +1927,7 @@ function ClusterHealthHeader({
         {issueWarnings !== undefined ? <button type="button" data-warnings-chip className={`pill col-start-1 row-start-2 ${issueWarnings > 0 ? `pill-warn ${warningPillText}` : ""}`} onClick={onOpenIssues}>{issueWarnings.toLocaleString("en-US")} {issueWarnings === 1 ? "warning" : "warnings"}</button>
           : !namespaceOnly && <button type="button" data-warnings-chip className="pill col-start-1 row-start-2" onClick={onOpenIssues}>Warnings unknown</button>}
       </>}
-      <button type="button" className="col-start-2 row-span-2 row-start-1 inline-flex size-8 items-center justify-center rounded-control hover:bg-ink-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent sm:btn sm:w-auto" aria-label="Review issues" title="Review issues" onClick={onOpenIssues}>
+      <button type="button" className="col-start-2 row-span-2 row-start-1 inline-flex size-8 items-center justify-center rounded-control hover:bg-ink-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-link sm:btn sm:w-auto" aria-label="Review issues" title="Review issues" onClick={onOpenIssues}>
         <AlertTriangle size={13} aria-hidden="true" className={issueWarnings || broken ? "text-sev-warning" : "text-ink-400"} />
         <span className="hidden sm:inline">Review issues</span>
         <ChevronRight size={13} aria-hidden="true" className="hidden sm:block" />
@@ -1954,7 +1954,7 @@ function CapacityPanel({
 }) {
   return (
     <section className="rise-in card relative overflow-hidden transition-colors duration-200 hover:border-ink-400/60">
-      <span aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 h-0.5 bg-gradient-to-r from-accent/80 to-transparent" />
+      <span aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 h-0.5 bg-gradient-to-r from-accent-bright/80 to-transparent" />
       <header className="card-header">
         <h2 className="card-title flex items-center gap-2">
           <span className="inline-flex size-7 items-center justify-center rounded-control bg-accent/10 text-link">

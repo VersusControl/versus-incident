@@ -75,7 +75,7 @@ export function ServiceCell({
       {resolved.pending && (
         <span
           className="inline-flex shrink-0 items-center gap-0.5 whitespace-nowrap rounded-full
-                     border border-accent/40 bg-accent/10 px-1.5 py-0.5 text-2xs font-medium text-accent"
+                     border border-accent/40 bg-accent/10 px-1.5 py-0.5 text-2xs font-medium text-link"
           title={`Reassignment to ${resolved.service} is saved and takes effect the next time this ${pendingNoun} is seen.`}
         >
           pending
