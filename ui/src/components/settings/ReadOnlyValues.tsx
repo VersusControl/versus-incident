@@ -1,87 +1,107 @@
+import type { ReactNode } from "react";
 import { ExternalLink, Lock } from "lucide-react";
+import clsx from "clsx";
 
 // Shared building blocks for read-only configuration sections. Secret-bearing
 // fields only ever render as configured / not set; values never reach the UI.
 
-export function ReadOnlyNotice({ docsUrl }: { docsUrl?: string }) {
+// YamlHint is the footnote under a read-only section's last card: where the
+// values come from, and the reference docs.
+export function YamlHint({ docsUrl }: { docsUrl?: string }) {
   return (
-    <p className="mb-4 flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs text-ink-400">
-      <Lock size={11} aria-hidden className="shrink-0" />
-      Edit{" "}
-      <code className="rounded bg-ink-700 px-1 py-0.5 font-mono text-ink-200">config/config.yaml</code>
-      or the matching environment variable to change these values.
+    <p className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs text-ink-400">
+      <span className="inline-flex items-center gap-1.5">
+        <Lock size={11} aria-hidden className="shrink-0" />
+        Values on this page are set in
+      </span>
+      <code className="rounded-control bg-ink-700 px-1.5 py-0.5 font-mono text-ink-200">config/config.yaml</code>
       {docsUrl && (
-        <a
-          href={docsUrl}
-          target="_blank"
-          rel="noreferrer"
-          className="inline-flex items-center gap-1 text-link hover:underline"
-        >
-          Configuration reference <ExternalLink size={11} aria-hidden />
-        </a>
+        <>
+          <span aria-hidden="true" className="text-ink-500">|</span>
+          <a
+            href={docsUrl}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1 text-link hover:underline"
+          >
+            Configuration reference <ExternalLink size={11} aria-hidden />
+          </a>
+        </>
       )}
     </p>
   );
 }
 
-export function ReadOnlyCard({
-  title,
-  aside,
+// ValueList holds read-only rows. It lines up with FormRow, so read-only and
+// editable sections share one grid.
+export function ValueList({ children }: { children: ReactNode }) {
+  return <dl className="m-0 divide-y divide-ink-500/30">{children}</dl>;
+}
+
+// ValueRow is one read-only setting. `mono` is for paths, hosts, regexes,
+// names and ids; words and numbers stay in the body font.
+export function ValueRow({
+  k,
   children,
+  mono = false,
 }: {
-  title?: React.ReactNode;
-  aside?: React.ReactNode;
-  children: React.ReactNode;
+  k: ReactNode;
+  children: ReactNode;
+  mono?: boolean;
 }) {
   return (
-    <div className="card">
-      {(title || aside) && (
-        <div className="card-header">
-          {title ? <h3 className="card-title">{title}</h3> : <span />}
-          {aside}
-        </div>
+    <div className="grid gap-x-6 gap-y-0.5 px-4 py-2.5 lg:grid-cols-[minmax(0,15rem)_minmax(0,1fr)]">
+      <dt className="text-xs text-ink-300">{k}</dt>
+      <dd className={clsx("m-0 min-w-0 break-words text-xs text-ink-100", mono ? "font-mono" : "tabular-nums")}>
+        {children}
+      </dd>
+    </div>
+  );
+}
+
+// EmptyValue is an unset value.
+export function EmptyValue() {
+  return (
+    <span className="text-ink-400" aria-label="Not set">
+      —
+    </span>
+  );
+}
+
+// SecretValue shows only whether a secret is set, never its value.
+export function SecretValue({ configured }: { configured: boolean }) {
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <Lock size={12} className="shrink-0 text-ink-400" aria-hidden />
+      {configured ? (
+        <>
+          <span aria-hidden="true" className="font-mono tracking-widest text-ink-300">
+            ••••••
+          </span>
+          <span className="pill pill-good">Configured</span>
+        </>
+      ) : (
+        <span className="pill">Not set</span>
       )}
-      <div className="card-body space-y-3">{children}</div>
-    </div>
+    </span>
   );
 }
 
-export function KV({ k, v }: { k: string; v: string }) {
+// ChipList shows a list of keys or names as mono chips.
+export function ChipList({ values }: { values: string[] }) {
+  if (values.length === 0) return <EmptyValue />;
   return (
-    <div>
-      <div className="text-2xs uppercase tracking-wider text-ink-400">{k}</div>
-      <div className="mt-0.5 break-words font-mono text-xs text-ink-100">{v}</div>
-    </div>
-  );
-}
-
-export function SecretField({ k, configured }: { k: string; configured: boolean }) {
-  return (
-    <div>
-      <div className="text-2xs uppercase tracking-wider text-ink-400">{k}</div>
-      <div className="mt-0.5 flex items-center gap-1.5 text-xs">
-        <Lock size={11} className="text-ink-400" aria-hidden />
-        {configured ? <span className="pill pill-good">Configured</span> : <span className="pill">Not set</span>}
-      </div>
-    </div>
-  );
-}
-
-export function KVGrid({ children }: { children: React.ReactNode }) {
-  return (
-    <div className="grid grid-cols-1 gap-x-6 gap-y-3 sm:grid-cols-2 lg:grid-cols-3">{children}</div>
-  );
-}
-
-export function SubCard({ title, children }: { title: React.ReactNode; children: React.ReactNode }) {
-  return (
-    <div className="rounded-md border border-ink-600 bg-surface-sunken px-3 py-2">
-      <div className="mb-2 text-xs font-medium text-ink-200">{title}</div>
-      {children}
-    </div>
+    <span className="flex flex-wrap gap-1.5">
+      {values.map((v) => (
+        <span key={v} className="pill font-mono">
+          {v}
+        </span>
+      ))}
+    </span>
   );
 }
 
 export function EnablePill({ enabled }: { enabled: boolean }) {
   return <span className={`pill ${enabled ? "pill-good" : ""}`}>{enabled ? "Enabled" : "Disabled"}</span>;
 }
+

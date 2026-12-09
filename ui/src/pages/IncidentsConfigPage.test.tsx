@@ -42,6 +42,8 @@ function config(): IncidentsConfig {
           fields: [
             { label: "Channel ID", value: "C123" },
             { label: "Template", value: "config/slack_message.tmpl" },
+            { label: "Button Disabled", value: "false" },
+            { label: "Use Proxy", value: "true" },
           ],
         },
       ],
@@ -105,5 +107,17 @@ describe("IncidentsConfigSection channel card", () => {
     renderPanel();
     expect(await screen.findByText("Channel ID")).toBeTruthy();
     expect(screen.getByText("C123")).toBeTruthy();
+  });
+
+  // The channel endpoint sends yes/no fields as the strings "true"/"false".
+  it("reads yes/no fields as On and Off, never the raw string", async () => {
+    renderPanel();
+    await screen.findByText("Channel ID");
+    const off = screen.getByText("Button disabled").parentElement as HTMLElement;
+    const on = screen.getByText("Use proxy").parentElement as HTMLElement;
+    expect(off.querySelector("dd")?.textContent).toBe("Off");
+    expect(on.querySelector("dd")?.textContent).toBe("On");
+    expect(screen.queryByText("false")).toBeNull();
+    expect(screen.queryByText("true")).toBeNull();
   });
 });

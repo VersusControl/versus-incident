@@ -16,7 +16,7 @@ export function AdminAccessNotice({ reason }: { reason: "sign-in" | "role" }) {
         data-reason="sign-in"
         className="flex items-start gap-3 text-xs text-ink-300"
       >
-        <LogIn size={16} className="mt-0.5 shrink-0 text-accent" aria-hidden />
+        <LogIn size={16} className="mt-0.5 shrink-0 text-link" aria-hidden />
         <div>
           <p className="font-medium text-ink-100">Sign in to manage</p>
           <p className="mt-0.5">

@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   Eye,
   EyeOff,
+  KeyRound,
   Loader2,
   Lock,
   Pencil,
@@ -28,7 +29,8 @@ import { useEffectiveRole } from "@/lib/useEffectiveRole";
 import { adminGateState } from "@/lib/role";
 import { AdminAccessNotice } from "@/components/AdminAccessNotice";
 import { EnterpriseLockedBody } from "@/components/EnterpriseLocked";
-import { SettingsCard } from "@/components/settings/SettingsCard";
+import { CardPad, SettingsCard, SettingsFooter } from "@/components/settings/SettingsCard";
+import { FormRow, SETTINGS_INPUT, Switch } from "@/components/settings/FormControls";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useToast } from "@/components/toastContext";
 
@@ -102,11 +104,13 @@ export function AgentSSOConnectionsControl() {
 
   if (depLocked || gate === "locked" || state === "locked") {
     return (
-      <ConnShell>
-        <EnterpriseLockedBody title="Multi-identity SSO">
-          Register several identity providers — Google, Microsoft Entra, or any
-          OIDC issuer — each a one-click sign-in button on the login screen.
-        </EnterpriseLockedBody>
+      <ConnShell muted>
+        <CardPad>
+          <EnterpriseLockedBody as="h4" title="Multi-identity SSO">
+            Register several identity providers — Google, Microsoft Entra, or any
+            OIDC issuer — each a one-click sign-in button on the login screen.
+          </EnterpriseLockedBody>
+        </CardPad>
       </ConnShell>
     );
   }
@@ -116,9 +120,7 @@ export function AgentSSOConnectionsControl() {
   if (dep.isPending || gate === "loading") {
     return (
       <ConnShell>
-        <div className="mt-4">
-          <LoadingRow />
-        </div>
+        <CardPad><LoadingRow /></CardPad>
       </ConnShell>
     );
   }
@@ -127,9 +129,7 @@ export function AgentSSOConnectionsControl() {
   if (dep.error || !org) {
     return (
       <ConnShell>
-        <div className="mt-4">
-          <ErrorRow error={dep.error} retry={() => dep.refetch()} />
-        </div>
+        <CardPad><ErrorRow error={dep.error} retry={() => dep.refetch()} /></CardPad>
       </ConnShell>
     );
   }
@@ -138,18 +138,14 @@ export function AgentSSOConnectionsControl() {
   if (gate === "sign-in") {
     return (
       <ConnShell>
-        <div className="mt-4">
-          <AdminAccessNotice reason="sign-in" />
-        </div>
+        <CardPad><AdminAccessNotice reason="sign-in" /></CardPad>
       </ConnShell>
     );
   }
   if (gate === "read-only") {
     return (
       <ConnShell>
-        <div className="mt-4">
-          <AdminAccessNotice reason="role" />
-        </div>
+        <CardPad><AdminAccessNotice reason="role" /></CardPad>
       </ConnShell>
     );
   }
@@ -161,95 +157,87 @@ export function AgentSSOConnectionsControl() {
   // subsection only appears once at least one connection is enabled.
   const hasEnabledConnection = list.some((c) => c.enabled);
 
+  const loaded = state !== "forbidden" && !conns.isPending && state !== "error" && !!conns.data;
+  const editingView = editing && editing !== "__new__" ? list.find((c) => c.id === editing) ?? null : null;
+  const closeEditor = () => setEditing(null);
+
   return (
-    <ConnShell>
-      <div className="mt-4">
+    <>
+      <ConnShell
+        meta={
+          loaded && (
+            <button
+              type="button"
+              disabled={editing !== null}
+              onClick={() => setEditing("__new__")}
+              className="btn max-lg:h-10"
+              aria-label="Add identity provider"
+            >
+              <Plus size={14} aria-hidden />
+              Add
+            </button>
+          )
+        }
+      >
         {state === "forbidden" ? (
-          <AdminAccessNotice reason="role" />
+          <CardPad>
+            <AdminAccessNotice reason="role" />
+          </CardPad>
         ) : conns.isPending ? (
-          <LoadingRow />
+          <CardPad>
+            <LoadingRow />
+          </CardPad>
         ) : state === "error" || !conns.data ? (
-          <ErrorRow error={conns.error} retry={() => conns.refetch()} />
+          <CardPad>
+            <ErrorRow error={conns.error} retry={() => conns.refetch()} />
+          </CardPad>
+        ) : list.length === 0 ? (
+          <CardPad className="text-xs text-ink-300">No identity providers yet</CardPad>
         ) : (
-          <div className="flex flex-col gap-3">
-            {list.length === 0 && editing === null && (
-              <p className="text-xs text-ink-300">
-                No identity providers yet. Add Google, Microsoft Entra, or a generic
-                OIDC issuer to offer single sign-on.
-              </p>
-            )}
-
-            {list.map((c) =>
-              editing === c.id ? (
-                <ConnectionEditor
-                  key={c.id}
-                  org={org}
-                  view={c}
-                  toast={toast}
-                  onDone={() => {
-                    setEditing(null);
-                    invalidate();
-                  }}
-                  onCancel={() => setEditing(null)}
-                />
-              ) : (
-                <ConnectionRow
-                  key={c.id}
-                  org={org}
-                  conn={c}
-                  toast={toast}
-                  disabled={editing !== null}
-                  onEdit={() => setEditing(c.id)}
-                  onChanged={invalidate}
-                />
-              ),
-            )}
-
-            {editing === "__new__" ? (
-              <ConnectionEditor
-                org={org}
-                view={null}
-                toast={toast}
-                onDone={() => {
-                  setEditing(null);
-                  invalidate();
-                }}
-                onCancel={() => setEditing(null)}
-              />
-            ) : (
-              <button
-                type="button"
-                disabled={editing !== null}
-                onClick={() => setEditing("__new__")}
-                className="btn w-fit"
-              >
-                <Plus size={14} aria-hidden className="mr-1" />
-                Add identity provider
-              </button>
-            )}
-          </div>
+          list.map((c) => (
+            <ConnectionRow
+              key={c.id}
+              org={org}
+              conn={c}
+              toast={toast}
+              editing={editing === c.id}
+              disabled={editing !== null}
+              onEdit={() => setEditing(c.id)}
+              onChanged={invalidate}
+            />
+          ))
         )}
-      </div>
+      </ConnShell>
 
-      {/* Enforcement: require_sso / require_mfa. Absorbed from the
-          retired single-IdP form so this is the ONE place SSO is configured.
-          Only shown once an IdP is enabled — the server refuses require_sso
-          without an enabled IdP. */}
-      {conns.data && hasEnabledConnection && (
-        <div className="mt-4">
-          <SSOEnforcementControl org={org} toast={toast} disabled={false} />
-        </div>
+      {loaded && (editing === "__new__" || editingView) && (
+        <ConnectionEditor
+          key={editing ?? ""}
+          org={org}
+          view={editingView}
+          toast={toast}
+          onDone={() => {
+            closeEditor();
+            invalidate();
+          }}
+          onCancel={closeEditor}
+        />
       )}
-    </ConnShell>
+
+      {/* Enforcement: require_sso / require_mfa. The ONE place SSO is
+          configured. Only shown once an IdP is enabled — the server refuses
+          require_sso without an enabled IdP. */}
+      {conns.data && hasEnabledConnection && (
+        <SSOEnforcementControl org={org} toast={toast} disabled={false} />
+      )}
+    </>
   );
 }
 
-// ConnectionRow — one configured connection: its label, type, enabled badge and
-// resolved issuer, with edit / delete actions.
 function ConnectionRow({
   org,
   conn,
   toast,
+  editing,
   disabled,
   onEdit,
   onChanged,
@@ -257,6 +245,7 @@ function ConnectionRow({
   org: string;
   conn: SSOConnectionView;
   toast: ReturnType<typeof useToast>;
+  editing: boolean;
   disabled: boolean;
   onEdit: () => void;
   onChanged: () => void;
@@ -279,46 +268,50 @@ function ConnectionRow({
   });
 
   return (
-    <div className="flex items-center justify-between gap-3 rounded-control border border-ink-600/60 bg-surface-sunken/40 p-3">
+    <div
+      className={
+        editing
+          ? "relative flex items-center justify-between gap-3 bg-accent-subtle/40 px-4 py-3 before:absolute before:inset-y-0 before:left-0 before:w-0.5 before:bg-accent-bright"
+          : "flex items-center justify-between gap-3 px-4 py-3"
+      }
+    >
       <div className="min-w-0">
         <div className="flex items-center gap-2">
-          <span className="truncate text-sm font-medium text-ink-100">
+          <span className="truncate text-xs font-medium text-ink-100">
             {conn.display_name}
           </span>
-          <span
-            className={
-              conn.enabled
-                ? "rounded-full bg-sev-ok/15 px-2 py-0.5 text-2xs font-medium text-sev-ok"
-                : "rounded-full bg-ink-600/60 px-2 py-0.5 text-2xs font-medium text-ink-300"
-            }
-          >
+          <span className={`pill ${conn.enabled ? "pill-good" : ""}`}>
             {conn.enabled ? "Enabled" : "Disabled"}
           </span>
         </div>
         <div className="mt-0.5 truncate text-2xs text-ink-400">
-          {TYPE_LABELS[conn.type]} · {conn.issuer}
+          {TYPE_LABELS[conn.type]}, {conn.issuer}
         </div>
       </div>
-      <div className="flex shrink-0 items-center gap-1">
-        <button
-          type="button"
-          disabled={disabled}
-          onClick={onEdit}
-          className="rounded-control p-1.5 text-ink-300 hover:bg-ink-600 hover:text-ink-100 disabled:opacity-50"
-          aria-label={`Edit ${conn.display_name}`}
-        >
-          <Pencil size={14} aria-hidden />
-        </button>
-        <button
-          type="button"
-          disabled={disabled}
-          onClick={() => setConfirmDel(true)}
-          className="rounded-control p-1.5 text-ink-300 hover:bg-sev-critical/15 hover:text-sev-critical disabled:opacity-50"
-          aria-label={`Remove ${conn.display_name}`}
-        >
-          <Trash2 size={14} aria-hidden />
-        </button>
-      </div>
+      {editing ? (
+        <span className="pill pill-accent">Editing</span>
+      ) : (
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={onEdit}
+            className="rounded-control p-1.5 text-ink-300 hover:bg-ink-600 hover:text-ink-100 disabled:opacity-50"
+            aria-label={`Edit ${conn.display_name}`}
+          >
+            <Pencil size={14} aria-hidden />
+          </button>
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => setConfirmDel(true)}
+            className="rounded-control p-1.5 text-ink-300 hover:bg-sev-critical/15 hover:text-sev-critical disabled:opacity-50"
+            aria-label={`Remove ${conn.display_name}`}
+          >
+            <Trash2 size={14} aria-hidden />
+          </button>
+        </div>
+      )}
 
       {confirmDel && (
         <ConfirmDialog
@@ -436,238 +429,202 @@ function ConnectionEditor({
   const rejectAll = parsedDomains.length === 0;
   const idInvalid = isNew && id.trim() !== "" && !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(id.trim().toLowerCase());
 
+  const issuerNote =
+    type === "google"
+      ? "Issuer is derived from accounts.google.com"
+      : type === "azure"
+        ? "Issuer is derived from your tenant"
+        : "Issuer comes from the discovery URL";
+
   return (
-    <div className="rounded-control border border-link/40 bg-surface-sunken/40 p-4">
-      <div className="mb-3 flex items-center justify-between">
-        <h3 className="text-sm font-semibold text-ink-100">
-          {isNew ? "Add identity provider" : `Edit ${view!.display_name}`}
-        </h3>
-      </div>
-
-      <div className="flex flex-col gap-4">
-        {/* Provider type */}
-        <Field label="Provider" htmlFor="conn-type">
-          <select
-            id="conn-type"
-            value={type}
-            disabled={busy || !isNew}
-            onChange={(e) => setType(e.target.value as SSOConnectionType)}
-            className="input h-9 text-sm"
+    <SettingsCard
+      tone="editing"
+      testId="sso-connection-editor"
+      icon={isNew ? <Plus size={15} /> : <Pencil size={15} />}
+      title={isNew ? "Add identity provider" : `Edit ${view!.display_name}`}
+      description={issuerNote}
+      footer={
+        <SettingsFooter hint="The secret is never kept in your browser">
+          <button type="button" disabled={busy} onClick={onCancel} className="btn max-lg:h-10">
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={busy || idInvalid || (isNew && id.trim() === "")}
+            onClick={() => save.mutate()}
+            className="btn btn-primary max-lg:h-10"
           >
-            <option value="google">Google</option>
-            <option value="azure">Microsoft Entra (Azure AD)</option>
-            <option value="oidc">Generic OIDC (issuer URL)</option>
-          </select>
-        </Field>
+            {save.isPending ? "Saving…" : isNew ? "Add provider" : "Save"}
+          </button>
+        </SettingsFooter>
+      }
+    >
+      <FormRow label="Provider" htmlFor="conn-type" help={isNew ? undefined : "Fixed after the provider is created"}>
+        <select
+          id="conn-type"
+          value={type}
+          disabled={busy || !isNew}
+          onChange={(e) => setType(e.target.value as SSOConnectionType)}
+          className={`${SETTINGS_INPUT} max-w-xs`}
+        >
+          <option value="google">Google</option>
+          <option value="azure">Microsoft Entra (Azure AD)</option>
+          <option value="oidc">Generic OIDC (issuer URL)</option>
+        </select>
+      </FormRow>
 
-        {/* Connection id (slug) — fixed after creation */}
-        {isNew ? (
-          <Field
-            label="Connection ID"
-            htmlFor="conn-id"
-            hint="lowercase slug · used in the login URL"
-          >
-            <input
-              id="conn-id"
-              type="text"
-              autoComplete="off"
-              placeholder="google"
-              value={id}
-              disabled={busy}
-              onChange={(e) => setId(e.target.value)}
-              className="input h-9 text-sm"
-            />
-          </Field>
-        ) : null}
-        {idInvalid && (
-          <p className="-mt-2 text-2xs text-sev-warn">
-            ID must be 1–64 chars of lowercase letters, digits, “-” or “_”.
-          </p>
-        )}
-
-        {/* Display name */}
-        <Field
-          label="Display name"
-          htmlFor="conn-name"
-          hint="shown on the “Sign in with …” button"
+      {/* Connection id (slug) — fixed after creation */}
+      {isNew && (
+        <FormRow
+          label="Connection ID"
+          htmlFor="conn-id"
+          help="Lowercase slug used in the login URL"
+          error={idInvalid ? "ID must be 1–64 chars of lowercase letters, digits, “-” or “_”." : undefined}
+          errorId="conn-id-error"
         >
           <input
-            id="conn-name"
+            id="conn-id"
             type="text"
             autoComplete="off"
-            placeholder={TYPE_LABELS[type]}
-            value={displayName}
+            placeholder="google"
+            value={id}
             disabled={busy}
-            onChange={(e) => setDisplayName(e.target.value)}
-            className="input h-9 text-sm"
+            aria-invalid={idInvalid}
+            aria-describedby={idInvalid ? "conn-id-error" : undefined}
+            onChange={(e) => setId(e.target.value)}
+            className={`${SETTINGS_INPUT} max-w-xs`}
           />
-        </Field>
+        </FormRow>
+      )}
 
-        {/* Azure tenant (azure only) */}
-        {type === "azure" && (
-          <Field
-            label="Directory (tenant) ID"
-            htmlFor="conn-tenant"
-            hint="blank ⇒ the multi-tenant “common” authority"
-          >
-            <input
-              id="conn-tenant"
-              type="text"
-              autoComplete="off"
-              placeholder="00000000-0000-0000-0000-000000000000"
-              value={azureTenant}
-              disabled={busy}
-              onChange={(e) => setAzureTenant(e.target.value)}
-              className="input h-9 text-sm"
-            />
-          </Field>
-        )}
+      <FormRow label="Display name" htmlFor="conn-name" help="Shown on the Sign in with button">
+        <input
+          id="conn-name"
+          type="text"
+          autoComplete="off"
+          placeholder={TYPE_LABELS[type]}
+          value={displayName}
+          disabled={busy}
+          onChange={(e) => setDisplayName(e.target.value)}
+          className={`${SETTINGS_INPUT} max-w-md`}
+        />
+      </FormRow>
 
-        {/* Issuer (oidc only) */}
-        {type === "oidc" && (
-          <Field label="Issuer (IdP discovery URL)" htmlFor="conn-issuer">
-            <input
-              id="conn-issuer"
-              type="url"
-              autoComplete="off"
-              inputMode="url"
-              placeholder="https://accounts.example.com"
-              value={issuer}
-              disabled={busy}
-              onChange={(e) => setIssuer(e.target.value)}
-              className="input h-9 text-sm"
-            />
-          </Field>
-        )}
-
-        {/* Derived-issuer hint for google/azure */}
-        {type !== "oidc" && (
-          <p className="-mt-2 text-2xs text-ink-400">
-            Issuer is derived automatically
-            {type === "google"
-              ? " (accounts.google.com)."
-              : " from your tenant."}{" "}
-            Register the client ID & secret with the provider.
-          </p>
-        )}
-
-        {/* Client ID */}
-        <Field label="Client ID" htmlFor="conn-client-id">
+      {type === "azure" && (
+        <FormRow label="Directory (tenant) ID" htmlFor="conn-tenant" help="Blank uses the multi-tenant common authority">
           <input
-            id="conn-client-id"
+            id="conn-tenant"
             type="text"
             autoComplete="off"
-            value={clientId}
+            placeholder="00000000-0000-0000-0000-000000000000"
+            value={azureTenant}
             disabled={busy}
-            onChange={(e) => setClientId(e.target.value)}
-            className="input h-9 text-sm"
+            onChange={(e) => setAzureTenant(e.target.value)}
+            className={`${SETTINGS_INPUT} max-w-md`}
           />
-        </Field>
+        </FormRow>
+      )}
 
-        {/* Client secret (transient) */}
-        <div>
-          <label className="field-label" htmlFor="conn-secret">
-            Client secret{" "}
-            <span className="font-normal text-ink-400">
-              {view?.client_secret_set
-                ? "(leave blank to keep the current secret)"
-                : ""}
-            </span>
-          </label>
-          <div className="relative max-w-sm">
-            <input
-              id="conn-secret"
-              type={showSecret ? "text" : "password"}
-              autoComplete="off"
-              placeholder={
-                view?.client_secret_set ? "•••• stored" : "client secret"
-              }
-              value={secretInput}
-              disabled={busy}
-              onChange={(e) => setSecretInput(e.target.value)}
-              className="input h-9 pr-9 text-sm"
-            />
-            <button
-              type="button"
-              aria-label={showSecret ? "Hide client secret" : "Show client secret"}
-              aria-pressed={showSecret}
-              className="absolute right-1 top-1/2 -translate-y-1/2 rounded-control p-1.5 text-ink-300 hover:bg-ink-600 hover:text-ink-100"
-              onClick={() => setShowSecret((s) => !s)}
-            >
-              {showSecret ? <EyeOff size={13} aria-hidden /> : <Eye size={13} aria-hidden />}
-            </button>
-          </div>
-        </div>
-
-        {/* Redirect URL */}
-        <Field label="Redirect URL (callback)" htmlFor="conn-redirect">
+      {type === "oidc" && (
+        <FormRow label="Issuer (IdP discovery URL)" htmlFor="conn-issuer">
           <input
-            id="conn-redirect"
+            id="conn-issuer"
             type="url"
             autoComplete="off"
             inputMode="url"
-            value={redirectUrl}
+            placeholder="https://accounts.example.com"
+            value={issuer}
             disabled={busy}
-            onChange={(e) => setRedirectUrl(e.target.value)}
-            className="input h-9 text-sm"
+            onChange={(e) => setIssuer(e.target.value)}
+            className={`${SETTINGS_INPUT} max-w-lg`}
           />
-        </Field>
+        </FormRow>
+      )}
 
-        {/* Scopes */}
-        <Field
-          label="Scopes"
-          htmlFor="conn-scopes"
-          hint="comma or space separated · openid is always implied"
-        >
+      <FormRow label="Client ID" htmlFor="conn-client-id" help="From the provider console">
+        <input
+          id="conn-client-id"
+          type="text"
+          autoComplete="off"
+          value={clientId}
+          disabled={busy}
+          onChange={(e) => setClientId(e.target.value)}
+          className={`${SETTINGS_INPUT} max-w-md`}
+        />
+      </FormRow>
+
+      {/* Client secret (transient) */}
+      <FormRow
+        label="Client secret"
+        htmlFor="conn-secret"
+        help={view?.client_secret_set ? "Leave blank to keep the current secret" : undefined}
+      >
+        <div className="relative max-w-md">
           <input
-            id="conn-scopes"
-            type="text"
+            id="conn-secret"
+            type={showSecret ? "text" : "password"}
             autoComplete="off"
-            placeholder="email, profile"
-            value={scopes}
+            placeholder={view?.client_secret_set ? "•••• stored" : "client secret"}
+            value={secretInput}
             disabled={busy}
-            onChange={(e) => setScopes(e.target.value)}
-            className="input h-9 text-sm"
+            onChange={(e) => setSecretInput(e.target.value)}
+            className={`${SETTINGS_INPUT} pr-9`}
           />
-        </Field>
+          <button
+            type="button"
+            aria-label={showSecret ? "Hide client secret" : "Show client secret"}
+            aria-pressed={showSecret}
+            className="absolute right-1 top-1/2 -translate-y-1/2 rounded-control p-1.5 text-ink-300 hover:bg-ink-600 hover:text-ink-100"
+            onClick={() => setShowSecret((s) => !s)}
+          >
+            {showSecret ? <EyeOff size={13} aria-hidden /> : <Eye size={13} aria-hidden />}
+          </button>
+        </div>
+      </FormRow>
 
-        {/* Allowed domains */}
-        <Field
-          label="Allowed email domains"
-          htmlFor="conn-domains"
-          hint="comma or space separated"
-        >
-          <input
-            id="conn-domains"
-            type="text"
-            autoComplete="off"
-            placeholder="acme.com, example.org"
-            value={domains}
-            disabled={busy}
-            onChange={(e) => setDomains(e.target.value)}
-            className="input h-9 text-sm"
-          />
-        </Field>
+      <FormRow label="Redirect URL (callback)" htmlFor="conn-redirect" help="Register this URL with the provider">
+        <input
+          id="conn-redirect"
+          type="url"
+          autoComplete="off"
+          inputMode="url"
+          value={redirectUrl}
+          disabled={busy}
+          onChange={(e) => setRedirectUrl(e.target.value)}
+          className={`${SETTINGS_INPUT} max-w-lg`}
+        />
+      </FormRow>
 
-        {/* Enable toggle */}
-        <label className="flex w-fit cursor-pointer items-center gap-2 text-xs text-ink-200">
-          <input
-            type="checkbox"
-            checked={enabled}
-            disabled={busy}
-            onChange={(e) => setEnabled(e.target.checked)}
-            className="h-4 w-4 accent-link"
-          />
-          Enabled (show this provider on the login screen)
-        </label>
+      <FormRow label="Scopes" htmlFor="conn-scopes" help="Comma or space list, openid implied">
+        <input
+          id="conn-scopes"
+          type="text"
+          autoComplete="off"
+          placeholder="email, profile"
+          value={scopes}
+          disabled={busy}
+          onChange={(e) => setScopes(e.target.value)}
+          className={`${SETTINGS_INPUT} max-w-md`}
+        />
+      </FormRow>
 
-        {/* Reject-all warning */}
+      <FormRow label="Allowed email domains" htmlFor="conn-domains" help="Comma or space separated">
+        <input
+          id="conn-domains"
+          type="text"
+          autoComplete="off"
+          placeholder="acme.com, example.org"
+          value={domains}
+          disabled={busy}
+          onChange={(e) => setDomains(e.target.value)}
+          className={`${SETTINGS_INPUT} max-w-md`}
+        />
         {rejectAll && (
           <div
             role="alert"
-            className="flex items-start gap-2 rounded-control border border-sev-warn/40 bg-sev-warn/10 p-3 text-xs"
+            className="mt-2 flex max-w-md items-start gap-2 rounded-control border border-sev-warn/40 bg-sev-warn/10 p-3 text-xs"
           >
-            <AlertTriangle size={14} className="mt-0.5 shrink-0 text-sev-warn" aria-hidden />
+            <AlertTriangle size={14} className="mt-0.5 shrink-0 text-sev-warning-text" aria-hidden />
             <div>
               <p className="font-medium text-ink-100">
                 No allowed domains — every login will be rejected
@@ -679,42 +636,28 @@ function ConnectionEditor({
             </div>
           </div>
         )}
+      </FormRow>
 
-        {/* no_encryption_key (422) */}
-        {noKeyMsg && (
+      <FormRow label="Enabled" htmlFor="conn-enabled" align="center" help="Shows this provider on the login page">
+        <Switch id="conn-enabled" checked={enabled} disabled={busy} onChange={setEnabled} />
+      </FormRow>
+
+      {/* no_encryption_key (422) */}
+      {noKeyMsg && (
+        <CardPad>
           <div
             role="alert"
             className="flex items-start gap-2 rounded-control border border-sev-warn/40 bg-sev-warn/10 p-3 text-xs"
           >
-            <AlertCircle size={14} className="mt-0.5 shrink-0 text-sev-warn" aria-hidden />
+            <AlertCircle size={14} className="mt-0.5 shrink-0 text-sev-warning-text" aria-hidden />
             <div>
               <p className="font-medium text-ink-100">Server can't store the client secret</p>
               <p className="mt-0.5 text-ink-300">{noKeyMsg}</p>
             </div>
           </div>
-        )}
-
-        {/* Actions */}
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            disabled={busy || idInvalid || (isNew && id.trim() === "")}
-            onClick={() => save.mutate()}
-            className="btn btn-primary"
-          >
-            {save.isPending ? "Saving…" : isNew ? "Add provider" : "Save"}
-          </button>
-          <button type="button" disabled={busy} onClick={onCancel} className="btn">
-            Cancel
-          </button>
-        </div>
-
-        <p className="text-2xs text-ink-400">
-          The client secret is held only for this save and is never stored in your
-          browser. Leave it blank to update the other fields without re-entering it.
-        </p>
-      </div>
-    </div>
+        </CardPad>
+      )}
+    </SettingsCard>
   );
 }
 
@@ -738,29 +681,6 @@ function ErrorRow({ error, retry }: { error: unknown; retry: () => void }) {
       <button className="btn" onClick={retry}>
         Retry
       </button>
-    </div>
-  );
-}
-
-// Field — a labelled input row with an optional hint.
-function Field({
-  label,
-  htmlFor,
-  hint,
-  children,
-}: {
-  label: string;
-  htmlFor: string;
-  hint?: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <div>
-      <label className="field-label" htmlFor={htmlFor}>
-        {label}
-        {hint && <span className="ml-1 font-normal text-ink-400">· {hint}</span>}
-      </label>
-      <div className="max-w-sm">{children}</div>
     </div>
   );
 }
@@ -825,75 +745,88 @@ function SSOEnforcementControl({
   const busy = disabled || pol.isFetching || save.isPending;
 
   return (
-    <div className="rounded-control border border-ink-600/60 bg-surface-sunken/40 p-3">
-      <div className="mb-2 flex items-center gap-1.5 text-2xs uppercase tracking-wider text-ink-400">
-        <Lock size={12} aria-hidden />
-        Login enforcement
-      </div>
-
-      <label className="flex cursor-pointer items-start gap-2 text-xs text-ink-200">
-        <input
-          type="checkbox"
+    <SettingsCard
+      icon={<Lock size={15} />}
+      title="Login enforcement"
+      description="How people sign in to this deployment"
+      meta={
+        save.isPending ? (
+          <span role="status" className="inline-flex items-center gap-1.5 text-2xs text-ink-300">
+            <Loader2 size={11} className="animate-spin" aria-hidden />
+            Saving…
+          </span>
+        ) : (
+          <span className="text-2xs text-ink-300">Saves on change</span>
+        )
+      }
+    >
+      <FormRow
+        label="Enforce single sign-on (SSO)"
+        htmlFor="sso-require"
+        align="center"
+        help={
+          <>
+            People must sign in through an IdP
+            <br />
+            The default admin stays as break glass
+          </>
+        }
+      >
+        <Switch
+          button
+          id="sso-require"
           checked={requireSSO}
           disabled={busy}
-          onChange={(e) =>
+          onChange={(on) =>
             save.mutate({
-              require_sso: e.target.checked,
+              require_sso: on,
               // dropping require_sso clears require_mfa (it has no meaning alone)
-              require_mfa: e.target.checked ? requireMFA : false,
+              require_mfa: on ? requireMFA : false,
             })
           }
-          className="mt-0.5 h-4 w-4 accent-link"
         />
-        <span>
-          <span className="font-medium text-ink-100">
-            Enforce single sign-on (SSO)
-          </span>
-          <span className="mt-0.5 block text-2xs text-ink-400">
-            When on, human users must sign in through a configured IdP. The
-            built-in default admin stays available as a break-glass account.
-          </span>
-        </span>
-      </label>
+      </FormRow>
 
       {requireSSO && (
-        <label className="ml-6 mt-2 flex cursor-pointer items-start gap-2 text-xs text-ink-200">
-          <input
-            type="checkbox"
+        <FormRow
+          label="Also require multi-factor sign-in (MFA)"
+          htmlFor="sso-require-mfa"
+          align="center"
+          help="Sessions without MFA keep their role but lose privileged actions"
+        >
+          <Switch
+            button
+            id="sso-require-mfa"
             checked={requireMFA}
             disabled={busy}
-            onChange={(e) =>
-              save.mutate({ require_sso: true, require_mfa: e.target.checked })
-            }
-            className="mt-0.5 h-4 w-4 accent-link"
+            onChange={(on) => save.mutate({ require_sso: true, require_mfa: on })}
           />
-          <span>
-            <span className="font-medium text-ink-100">
-              Also require multi-factor sign-in (MFA)
-            </span>
-            <span className="mt-0.5 block text-2xs text-ink-400">
-              Everyone can still sign in. Sessions the IdP does not report as
-              multi-factor (via the{" "}
-              <span className="font-mono text-ink-300">amr</span> claim) keep
-              their role but cannot perform privileged actions. The
-              built-in admin is exempt.
-            </span>
-          </span>
-        </label>
+        </FormRow>
       )}
-
-      {save.isPending && (
-        <p className="mt-2 inline-flex items-center gap-1.5 text-2xs text-ink-400">
-          <Loader2 size={11} className="animate-spin" aria-hidden />
-          Saving…
-        </p>
-      )}
-    </div>
+    </SettingsCard>
   );
 }
 
 // ConnShell — the surface every state renders inside; the section heading comes
 // from the Admin settings layout.
-function ConnShell({ children }: { children: React.ReactNode }) {
-  return <SettingsCard>{children}</SettingsCard>;
+function ConnShell({
+  children,
+  meta,
+  muted,
+}: {
+  children: React.ReactNode;
+  meta?: React.ReactNode;
+  muted?: boolean;
+}) {
+  return (
+    <SettingsCard
+      icon={<KeyRound size={15} />}
+      title="Identity providers"
+      description="Each enabled provider adds a sign-in button to the login page"
+      meta={meta}
+      muted={muted}
+    >
+      {children}
+    </SettingsCard>
+  );
 }

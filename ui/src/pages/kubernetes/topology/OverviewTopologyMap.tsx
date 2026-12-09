@@ -35,7 +35,7 @@ function OpenButton({ onOpen }: { onOpen: () => void }) {
       type="button"
       onClick={onOpen}
       aria-label={OPEN}
-      className="absolute inset-0 rounded-control border border-transparent hover:border-accent/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+      className="absolute inset-0 rounded-control border border-transparent hover:border-accent/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-link"
       data-mini-map-open
     />
   );

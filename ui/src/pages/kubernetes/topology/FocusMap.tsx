@@ -17,7 +17,7 @@ function HopsSwitch({ hops, onHops }: { hops: Hops; onHops: (h: Hops) => void })
             aria-pressed={h === hops}
             onClick={() => onHops(h)}
             className={clsx(
-              "min-h-6 min-w-7 rounded px-2 text-xs font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-accent",
+              "min-h-6 min-w-7 rounded px-2 text-xs font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-link",
               h === hops ? "bg-accent-subtle text-ink-50" : "text-ink-200 hover:text-ink-100",
             )}
           >

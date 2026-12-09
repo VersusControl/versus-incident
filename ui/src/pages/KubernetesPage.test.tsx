@@ -4660,7 +4660,8 @@ describe("Overview first load", () => {
 			for (const pill of region.querySelectorAll(".pill-bad")) expect(pill.className.split(/\s+/)).toEqual(expect.arrayContaining(["text-ink-100", "[[data-theme=light]_&]:text-sev-critical-text"]));
 			for (const pill of region.querySelectorAll(".pill-warn")) expect(pill.className.split(/\s+/)).toContain("text-sev-warning-text");
 			for (const pill of region.querySelectorAll(".pill-good")) expect(pill.className.split(/\s+/)).toContain("text-sev-ok-text");
-			for (const button of region.querySelectorAll(".btn-primary")) expect(button.className.split(/\s+/)).toEqual(expect.arrayContaining(["text-ink-950", "[[data-theme=light]_&]:text-white"]));
+			// The primary fill is dark enough for white text in both themes, so no dark-ink override.
+			for (const button of region.querySelectorAll(".btn-primary")) expect(button.className.split(/\s+/)).not.toContain("text-ink-950");
 		}
 		expect(card.querySelectorAll(".pill-bad").length).toBeGreaterThan(0);
 		expect(card.querySelectorAll(".pill-warn").length).toBeGreaterThan(0);

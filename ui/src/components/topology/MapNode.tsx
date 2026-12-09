@@ -63,9 +63,9 @@ export function NodeShell({
   const dashed = variant === "not_connected" || variant === "outside";
   const cls = clsx(
     "group/node relative flex h-full w-full min-w-0 items-center gap-3 rounded-card border px-3 text-left transition-colors",
-    "focus:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-1 focus-visible:ring-offset-surface",
+    "focus:outline-none focus-visible:ring-2 focus-visible:ring-link focus-visible:ring-offset-1 focus-visible:ring-offset-surface",
     dashed ? "border-dashed border-ink-400 bg-surface" : "border-ink-500/70 bg-surface-raised shadow-card",
-    selected && "border-solid border-accent ring-1 ring-accent",
+    selected && "border-solid border-accent-bright ring-1 ring-accent-bright",
     !selected && as === "button" && "hover:border-ink-400",
     marked && "border-l-4 border-l-sev-warn",
     className,
@@ -75,7 +75,7 @@ export function NodeShell({
       <span
         className={clsx(
           "relative grid h-9 w-9 shrink-0 place-items-center rounded-control border",
-          variant === "hub" ? "border-accent/50 bg-accent-subtle text-accent" : "border-ink-500/60 bg-surface text-ink-200",
+          variant === "hub" ? "border-accent/50 bg-accent-subtle text-link" : "border-ink-500/60 bg-surface text-ink-200",
         )}
         aria-hidden={dot ? undefined : true}
       >

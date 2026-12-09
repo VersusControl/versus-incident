@@ -614,7 +614,7 @@ function Surface({ layout: primary, alternative, wholeZoom = 0, label, renderNod
                     key={f}
                     ref={i === 0 ? firstChoice : undefined}
                     type="button"
-                    className="block w-full px-3 py-1.5 text-left text-xs text-ink-100 hover:bg-ink-600/50 focus:bg-ink-600/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+                    className="block w-full px-3 py-1.5 text-left text-xs text-ink-100 hover:bg-ink-600/50 focus:bg-ink-600/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-link"
                     onClick={() => download(f)}
                   >
                     {f === "png" ? "PNG image" : "SVG image"}

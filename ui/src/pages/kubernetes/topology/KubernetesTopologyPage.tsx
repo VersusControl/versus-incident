@@ -130,7 +130,7 @@ function Breadcrumbs({ crumbs }: { crumbs: Crumb[] }) {
             )}
             <li className="min-w-0 max-w-[16rem] truncate">
               {c.go ? (
-                <button type="button" className="text-link hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-accent" onClick={c.go}>
+                <button type="button" className="text-link hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-link" onClick={c.go}>
                   <CrumbText c={c} />
                 </button>
               ) : (

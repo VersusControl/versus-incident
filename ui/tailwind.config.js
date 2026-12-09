@@ -32,6 +32,8 @@ export default {
           DEFAULT: v("accent"),
           hover: v("accent-hover"),
           subtle: v("accent-subtle"),
+          // Switch tracks, nav edge bars and card rails: 3:1 on a dark card.
+          bright: v("accent-bright"),
         },
         // Text links only. Fills keep `accent`; links need a brighter blue
         // in dark (accent on surface measures 4.1:1, link 6.9:1).

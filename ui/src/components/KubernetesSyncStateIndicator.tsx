@@ -156,7 +156,7 @@ function StaleDetails({ line }: { line: string }) {
   const { open, triggerProps, panelProps } = useAnchoredPopover({ bridgeFocus: true });
   return <>
     <button {...triggerProps} type="button" aria-label="Status details" title={line} data-sync-stale-trigger
-      className="inline-flex size-8 shrink-0 items-center justify-center rounded-control hover:bg-ink-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent sm:hidden">
+      className="inline-flex size-8 shrink-0 items-center justify-center rounded-control hover:bg-ink-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-link sm:hidden">
       <Info size={13} aria-hidden="true" />
     </button>
     {open && createPortal(<div {...panelProps} role="region" aria-label="Status details" data-sync-stale-details
@@ -203,7 +203,7 @@ function RefreshNoteDetails({ note: cause, retryAt }: { note: string; retryAt?: 
   const countdown = retryAt === undefined ? undefined : retryCountdown(retryAt, now);
   return <>
     <button {...triggerProps} type="button" aria-label={cause} title={cause} data-sync-refresh-note-trigger
-      className="inline-flex size-8 shrink-0 items-center justify-center rounded-control text-ink-300 hover:bg-ink-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent sm:hidden">
+      className="inline-flex size-8 shrink-0 items-center justify-center rounded-control text-ink-300 hover:bg-ink-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-link sm:hidden">
       <CircleAlert size={13} aria-hidden="true" />
     </button>
     {open && createPortal(<div {...panelProps} role="region" aria-label="Status refresh" data-sync-refresh-details
@@ -221,7 +221,7 @@ function ReadCoverageDetails({ summary, children }: { summary: { text: string; l
   const { open, triggerProps, panelProps } = useAnchoredPopover({ bridgeFocus: true });
   return <>
     <button {...triggerProps} type="button" aria-label={summary.label} data-read-coverage-trigger
-      className="inline-flex min-h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-control px-1.5 text-2xs font-medium text-ink-400 hover:bg-ink-700 hover:text-ink-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
+      className="inline-flex min-h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-control px-1.5 text-2xs font-medium text-ink-400 hover:bg-ink-700 hover:text-ink-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-link">
       <Info size={12} aria-hidden="true" /><span aria-hidden="true" className="hidden sm:inline">{summary.text}</span>
     </button>
     {open && createPortal(<div {...panelProps} role="region" aria-label="Sync status details" data-sync-details="coverage"
@@ -254,7 +254,7 @@ function NamespaceAccessDetails({ namespaces, marker, freshness, coverage }: { n
   const label = namespaceAccessLabel(namespaces);
   return <>
     <button {...triggerProps} type="button" data-namespace-access-trigger
-      className="inline-flex min-h-8 min-w-0 max-w-[14rem] items-center gap-1.5 rounded-control px-1.5 hover:bg-ink-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent sm:max-w-md">
+      className="inline-flex min-h-8 min-w-0 max-w-[14rem] items-center gap-1.5 rounded-control px-1.5 hover:bg-ink-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-link sm:max-w-md">
       {marker}<span className="min-w-0 truncate">{label}</span>
     </button>
     {open && createPortal(<div {...panelProps} role="region" aria-label="Namespace access details" data-namespace-access-details
@@ -288,7 +288,7 @@ function SyncFailureDetails({ state, label, marker, problems, staleSeconds, onRe
       : "Some resource types did not finish syncing.";
   return <>
     <button {...triggerProps} type="button" data-sync-details-trigger
-      className="inline-flex min-h-8 min-w-0 max-w-full items-center gap-1.5 rounded-control px-1.5 hover:bg-ink-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
+      className="inline-flex min-h-8 min-w-0 max-w-full items-center gap-1.5 rounded-control px-1.5 hover:bg-ink-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-link">
       {marker}<span className="min-w-0 truncate">{label}</span>
     </button>
     {open && createPortal(<div {...panelProps} role="region" aria-label="Sync status details" data-sync-details={state}
