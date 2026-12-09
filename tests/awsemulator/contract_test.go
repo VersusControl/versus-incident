@@ -70,8 +70,23 @@ func TestEveryFaithfulUnitCommits(t *testing.T) {
 	w := seeded(t)
 	t.Logf("first sync of %d units took %s", len(w.report.Units), w.syncTime)
 	known := map[string]bool{snapshot.AppRegistryService: true, ramService: true}
+	homeCommitted := false
+	for _, unit := range w.report.Units {
+		if unit.Unit.Service == snapshot.ChangeService && unit.Unit.Region == testRegion {
+			homeCommitted = unit.Outcome == collect.OutcomeCommitted
+		}
+	}
 	for _, unit := range w.report.Units {
 		if known[unit.Unit.Service] {
+			continue
+		}
+		// With us-east-1 read, its change poll reads the global stream from
+		// the same pages, so the global unit itself reads nothing.
+		if unit.Unit.Service == snapshot.ChangeService && unit.Unit.Region == model.GlobalRegion &&
+			unit.Outcome == collect.OutcomeSkipped {
+			if !homeCommitted {
+				t.Errorf("%s/%s skipped, but the us-east-1 change poll that reads it did not commit", unit.Unit.Service, unit.Unit.Region)
+			}
 			continue
 		}
 		if unit.Outcome != collect.OutcomeCommitted {

@@ -318,7 +318,10 @@ func (w *seededWorld) byARN(arn string) (model.Resource, bool) {
 func (w *seededWorld) unit(t *testing.T, service string) collect.UnitReport {
 	t.Helper()
 	for _, unit := range w.report.Units {
-		if unit.Unit.Service == service {
+		// The global change stream is read by the us-east-1 poll, so its own
+		// unit reads nothing; the Region's unit is the one that commits.
+		globalStream := service == snapshot.ChangeService && unit.Unit.Region == model.GlobalRegion
+		if unit.Unit.Service == service && !globalStream {
 			return unit
 		}
 	}
