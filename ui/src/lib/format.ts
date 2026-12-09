@@ -9,13 +9,42 @@ export function fmtAbs(ts?: string) {
   }
 }
 
+// fmtRel renders a past stamp as "5 minutes ago". A stamp in the future (the
+// browser clock runs behind the server's) reads "just now" rather than a
+// misleading "5 minutes ago" or a negative age.
 export function fmtRel(ts?: string) {
   if (!ts) return "—";
   try {
-    return `${formatDistanceToNowStrict(parseISO(ts))} ago`;
+    const t = parseISO(ts);
+    if (t.getTime() > Date.now()) return "just now";
+    return `${formatDistanceToNowStrict(t)} ago`;
   } catch {
     return ts;
   }
+}
+
+// fmtUntil renders a stamp that is meant to be in the future, such as the
+// next scheduled run, as "in 5 minutes". Once that time has passed it reads
+// "now", never an age.
+export function fmtUntil(ts?: string) {
+  if (!ts) return "—";
+  try {
+    const t = parseISO(ts);
+    if (t.getTime() <= Date.now()) return "now";
+    return `in ${formatDistanceToNowStrict(t)}`;
+  } catch {
+    return ts;
+  }
+}
+
+// fmtWindowEnd says when a window closes: "ends in 3 minutes" while it is
+// still open, "2 hours ago" once it has closed. fmtRel alone reads a future
+// end as "just now".
+export function fmtWindowEnd(ts?: string) {
+  if (!ts) return "—";
+  const end = Date.parse(ts);
+  if (Number.isFinite(end) && end > Date.now()) return `ends ${fmtUntil(ts)}`;
+  return fmtRel(ts);
 }
 
 export function truncate(s: string, n = 80) {

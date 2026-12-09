@@ -20,12 +20,8 @@ export const criticalPillText = "text-ink-100 [[data-theme=light]_&]:text-sev-cr
 export const warningPillText = "text-sev-warning-text";
 export const pillToneText = (tone: string) => tone === "bad" ? criticalPillText : tone === "warn" ? warningPillText : "";
 
-/**
- * The primary row action. White on the dark theme's accent fill is 3.7:1, so
- * there the label takes the darkest ink (5:1); the light theme keeps white
- * (5.2:1 on its deeper accent).
- */
-export const primaryRowButton = "btn-primary text-ink-950 [[data-theme=light]_&]:text-white";
+/** The primary row action: white on the primary blue (5.2:1 in both themes). */
+export const primaryRowButton = "btn-primary";
 
 /** A count on the Overview: grouped digits, and a capped count as "1,000+". */
 export const overviewCount = (count: number, capped = false) => capped ? `${Math.min(count, 1000).toLocaleString("en-US")}+` : count.toLocaleString("en-US");

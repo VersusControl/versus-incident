@@ -180,7 +180,7 @@ function ToolActivity({ event }: { event: ChatEvent }) {
         <Wrench size={13} aria-hidden />
         <span className="min-w-0 flex-1">{toolProse(event)}</span>
         {running ? (
-          <LoaderCircle size={13} className="animate-spin text-accent" aria-label="Running" />
+          <LoaderCircle size={13} className="animate-spin text-link" aria-label="Running" />
         ) : failed ? (
           <XCircle size={13} className="text-sev-critical" aria-label="Error" />
         ) : (

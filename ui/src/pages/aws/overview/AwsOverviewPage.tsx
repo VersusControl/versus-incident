@@ -6,6 +6,7 @@ import { ChevronRight, User } from "lucide-react";
 import { SkCard } from "@/components/Skeleton";
 import { useRetryUnlessForbidden } from "@/lib/access";
 import { api } from "@/lib/api";
+import { fourStepSeverity, severityChip } from "@/lib/severity";
 import {
   accountCount,
   countWords,
@@ -31,20 +32,13 @@ import { CountFigure, CoverageWarningLine, SummaryCard, SummaryNumber } from "..
 // attention, the accounts, and the changes by people that touched exposure
 // or identity. A count the server did not read is a dash, never a zero.
 
-const SEVERITY_PILL: Record<IssueSeverity, string> = {
-  critical: "border-sev-critical-solid bg-sev-critical-solid text-white",
-  high: "border-sev-high/60 bg-sev-high/10 text-sev-high",
-  medium: "border-ink-500 bg-ink-600/60 text-ink-200",
-  low: "border-ink-500 bg-transparent text-ink-300",
-};
-
 function SeverityPill({ severity }: { severity: IssueSeverity }) {
   return (
     <span
-      className={clsx("inline-flex w-16 shrink-0 justify-center rounded-full border px-2 py-0.5 text-2xs font-medium", SEVERITY_PILL[severity])}
+      className={clsx("inline-flex w-16 shrink-0 justify-center rounded-full border px-2 py-0.5 text-2xs font-medium", severityChip[fourStepSeverity[severity] ?? "info"])}
       data-severity={severity}
     >
-      {SEVERITY_LABEL[severity]}
+      {SEVERITY_LABEL[severity] ?? severity}
     </span>
   );
 }

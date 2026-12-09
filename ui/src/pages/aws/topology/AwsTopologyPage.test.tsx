@@ -519,7 +519,7 @@ describe("AWS Topology states", () => {
 });
 
 describe("AWS Topology, wired fields", () => {
-  it("colours account cards by tier: red only with an Act-now issue", async () => {
+  it("colours account cards by tier: critical with an Act-now issue, warning otherwise", async () => {
     vi.mocked(api.awsTopology).mockResolvedValue(accountsTopology());
     page();
     await screen.findByText("Organization");
@@ -528,7 +528,7 @@ describe("AWS Topology, wired fields", () => {
     expect(platform.className).toContain("text-sev-critical");
     const network = document.querySelector(`[data-account-card="${NETWORK}"] [data-tier]`) as HTMLElement;
     expect(network.getAttribute("data-tier")).toBe("worth_a_look");
-    expect(network.className).not.toContain("sev-");
+    expect(network.className).toContain("text-sev-warning-text");
     expect(document.querySelector(`[data-account-card="${NETWORK}"]`)?.textContent).toContain("transit gateway");
   });
 
@@ -543,7 +543,7 @@ describe("AWS Topology, wired fields", () => {
     expect(act.className).toContain("text-sev-critical");
     const worth = document.querySelector('[data-group="eks:prod-eks"] [data-tier]') as HTMLElement;
     expect(worth.textContent).toBe("1 worth a look");
-    expect(worth.className).toContain("text-ink-300");
+    expect(worth.className).toContain("text-sev-warning-text");
     expect(document.querySelector('[data-group="tag:service=payments"] [data-tier]')?.textContent).toBe("3+ worth a look");
   });
 

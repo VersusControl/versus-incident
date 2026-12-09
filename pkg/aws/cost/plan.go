@@ -1,6 +1,7 @@
 package cost
 
 import (
+	"slices"
 	"sort"
 
 	"github.com/VersusControl/versus-incident/pkg/finops"
@@ -229,8 +230,7 @@ func planCalls(o Options, st *statusRecord, removed map[string]bool, kind Kind, 
 		// Resource-level cost for services with an open increase (the first
 		// optional call dropped), unless it failed this week: a payer
 		// without resource-level data turned on would pay for nothing.
-		resourceOff := !ps.ResourceFailedOn.IsZero() && ps.ResourceFailedOn.AddDays(resourceRetryDays).After(today)
-		if !org && !resourceOff && o.ResourceServices != nil && len(o.ResourceServices()) > 0 {
+		if !org && resourceServicesToRead(o, ps, today) {
 			add(g, callResources, 8, 1, false, dropResources)
 		}
 		if mode == modeDaily && closeDue(ps, today) {
@@ -262,9 +262,39 @@ func planCalls(o Options, st *statusRecord, removed map[string]bool, kind Kind, 
 	return pl
 }
 
+// resourceOff reports that the payer answered this week that resource-level
+// data is not turned on; it is not asked again until the week is over.
+func resourceOff(ps *payerState, today finops.Date) bool {
+	return !ps.ResourceFailedOn.IsZero() && ps.ResourceFailedOn.AddDays(resourceRetryDays).After(today)
+}
+
+// resourceServicesToRead reports that a payer has open-increase services to
+// read at resource level: it did not answer "off" this week, and today's
+// read did not already ask for every one of them.
+func resourceServicesToRead(o Options, ps *payerState, today finops.Date) bool {
+	if o.ResourceServices == nil || resourceOff(ps, today) {
+		return false
+	}
+	services := o.ResourceServices()
+	if len(services) == 0 {
+		return false
+	}
+	if ps.ResourceReadOn != today {
+		return true
+	}
+	for _, s := range services {
+		if !slices.Contains(ps.ResourceReadServices, s) {
+			return true
+		}
+	}
+	return false
+}
+
 // suggestedCap is what a normal day costs every payer with full detail,
 // priced from the pages each call used: the daily tables, drill-downs,
-// forecast, coverage and resource detail.
+// forecast, coverage and resource detail. A single-account payer's resource
+// detail is the read the refresh plans for open increases plus the one
+// right after it for an increase the refresh opens.
 func suggestedCap(o Options, st *statusRecord) int {
 	n := 0
 	for _, p := range o.Payers {
@@ -275,8 +305,14 @@ func suggestedCap(o Options, st *statusRecord) int {
 		n += requiredEstimate(ps, p.Organization, dailyLookbackDays+1) + 2
 		if p.Organization {
 			n += o.MaxDrillDowns
-		} else if o.ResourceServices != nil && len(o.ResourceServices()) > 0 {
+			continue
+		}
+		if o.ResourceServices != nil {
+			// The read for a newly opened increase.
 			n++
+			if len(o.ResourceServices()) > 0 {
+				n++
+			}
 		}
 	}
 	return n

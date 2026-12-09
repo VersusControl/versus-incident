@@ -299,7 +299,7 @@ func EstateCredentialReport(account string, now time.Time) string {
 	// Root: a password that is enabled, used and changed, and a rotation
 	// column that does not apply.
 	rootKey := noKey
-	if account == EstateShared {
+	if account == EstateShared && !estateFewerCritical() {
 		// The shared-services root user still has an access key, used
 		// three weeks ago.
 		rootKey = []string{"true", ts(days(1400)), ts(days(21)), EstateHomeRegion, "s3"}
@@ -334,7 +334,7 @@ func EstateCredentialReport(account string, now time.Time) string {
 }
 
 func (s *Server) estateCredentialReport(writer http.ResponseWriter, call estateCall) {
-	if call.account == EstateHub {
+	if call.account == EstateHub && !estateAllReadable() {
 		// No report has ever been generated in the hub, and the reader
 		// never generates one.
 		// IAM answers with the code alone: no Message element.
@@ -350,7 +350,7 @@ func (s *Server) estateCredentialReport(writer http.ResponseWriter, call estateC
 // estateGenerateCredentialReport: the hub's reader policy does not grant
 // generating the report; elsewhere the report is recent and IAM says so.
 func (s *Server) estateGenerateCredentialReport(writer http.ResponseWriter, call estateCall) {
-	if call.account == EstateHub {
+	if call.account == EstateHub && !estateAllReadable() {
 		estateError(writer, call, http.StatusForbidden, "AccessDenied", "User: arn:aws:sts::"+call.account+
 			":assumed-role/versus-reader/versus is not authorized to perform: iam:GenerateCredentialReport")
 		return
@@ -539,6 +539,9 @@ func (s *Server) estateDescribeKey(writer http.ResponseWriter, call estateCall) 
 	}
 	if id == EstatePendingKeyID {
 		description, state = "old ingest volumes", "PendingDeletion"
+		if estateFewerCritical() {
+			state = "Enabled"
+		}
 	}
 	writeJSONBody(writer, mustJSON(map[string]any{"KeyMetadata": map[string]any{
 		"AWSAccountId": call.account, "KeyId": id, "Arn": call.arn("kms", "key/"+id), "CreationDate": epochSeconds(call.now.Add(-days(600))),

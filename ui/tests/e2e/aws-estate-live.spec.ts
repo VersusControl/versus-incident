@@ -903,3 +903,165 @@ test("groups line words never cover a card", async ({ browser }) => {
     expect(seen.length).toBeGreaterThan(0);
   }
 });
+
+// ---------------------------------------------------------------------------
+// Docs captures: desktop 1440, dark, deviceScaleFactor AWS_ESTATE_SCALE (2 for
+// the docs). AWS_ESTATE_DOCS lists the shots: settings, add-account, overview,
+// topology, coverage. Each is taken after the state it shows is asserted, and
+// each PNG's pixel size is checked against its CSS size x scale.
+
+const ESTATE_DOCS = (process.env.AWS_ESTATE_DOCS ?? "").split(",").map((v) => v.trim()).filter(Boolean);
+
+function pngSize(file: string) {
+  const b = fs.readFileSync(file);
+  return { width: b.readUInt32BE(16), height: b.readUInt32BE(20) };
+}
+
+test("docs captures (desktop, dark)", async ({ browser }) => {
+  test.skip(ESTATE_DOCS.length === 0, "needs AWS_ESTATE_DOCS");
+  test.setTimeout(420_000);
+  const viewport = DESKTOP;
+  const theme: Theme = "dark";
+  const watch: Watch = { console: [], http: [], aws: [] };
+  const page = await open(browser, viewport, theme, "/aws/overview", watch);
+  const problems: string[] = [];
+  const files: Record<string, unknown> = {};
+  const check = (name: string, out: string, css: { width: number; height: number }) => {
+    const size = pngSize(out);
+    if (size.width !== css.width * SCALE || size.height !== css.height * SCALE) problems.push(`${name}: ${size.width}x${size.height} px, want CSS ${css.width}x${css.height} x ${SCALE}`);
+    files[name] = { out, size };
+  };
+  const noSpinner = async () => {
+    await expect(page.locator("main").getByText(/^Loading/)).toHaveCount(0, { timeout: 30_000 });
+    await expect(page.locator('[aria-busy="true"], [data-loading], .animate-pulse')).toHaveCount(0, { timeout: 30_000 });
+  };
+  const full = async (name: string) => {
+    await noSpinner();
+    await page.mouse.move(1, 1);
+    const extra = await page.evaluate(() => {
+      const m = document.querySelector("main");
+      return m ? Math.max(0, m.scrollHeight - m.clientHeight) : 0;
+    });
+    const height = viewport.height + extra;
+    if (extra > 0) await page.setViewportSize({ width: viewport.width, height });
+    await page.waitForTimeout(400);
+    const out = capturePath("aws-docs", viewport.width, theme, name);
+    await page.screenshot({ path: out, animations: "disabled" });
+    check(name, out, { width: viewport.width, height });
+    await page.setViewportSize({ width: viewport.width, height: viewport.height });
+  };
+  const view = async (name: string) => {
+    await noSpinner();
+    await page.waitForTimeout(400);
+    const out = capturePath("aws-docs", viewport.width, theme, name);
+    await page.screenshot({ path: out, animations: "disabled" });
+    check(name, out, { width: viewport.width, height: viewport.height });
+  };
+  const accounts = page.locator('section[aria-labelledby="aws-accounts-title"]');
+  // Docs show a settled estate: the first sync has finished in every account.
+  await expect
+    .poll(
+      async () => {
+        await page.goto("/aws/settings");
+        await expect(accounts).toBeVisible({ timeout: 30_000 });
+        await page.waitForLoadState("networkidle").catch(() => {});
+        return page.getByText(/First sync/).count();
+      },
+      { message: "first sync finished", timeout: 360_000, intervals: [10_000] },
+    )
+    .toBe(0);
+
+  if (ESTATE_DOCS.includes("settings")) {
+    await page.goto("/aws/settings");
+    await expect(accounts.locator('ul[aria-label="AWS accounts"] > li')).toHaveCount(ACCOUNTS, { timeout: 30_000 });
+    await expect(accounts.locator('ul[aria-label="AWS accounts"] > li').filter({ hasText: "Connected" })).toHaveCount(ACCOUNTS, { timeout: 120_000 });
+    await settle(page);
+    await view("settings");
+    await full("settings-full");
+  }
+
+  if (ESTATE_DOCS.includes("add-account")) {
+    await page.goto("/aws/settings");
+    await expect(accounts).toBeVisible({ timeout: 30_000 });
+    await settle(page);
+    await page.getByRole("button", { name: "Add account" }).click();
+    const panel = page.locator('section[aria-labelledby="aws-connect-title"]');
+    await expect(panel).toBeVisible();
+    await panel.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(panel.locator("#aws-role-arn")).toBeVisible();
+    await panel.locator("#aws-role-arn").fill("arn:aws:iam::123400000005:role/versus-reader");
+    await panel.locator("#aws-role-arn").blur();
+    await panel.scrollIntoViewIfNeeded();
+    await view("add-account-arn");
+    await panel.getByRole("button", { name: "Check access" }).click();
+    const assumed = await panel.getByText(/Role assumed/).first().waitFor({ timeout: 60_000 }).then(() => true, () => false);
+    files.assumed = assumed;
+    if (assumed) {
+      await expect(panel.getByText(/Checking/)).toHaveCount(0, { timeout: 120_000 });
+      await page.waitForTimeout(500);
+      await panel.scrollIntoViewIfNeeded();
+      await view("add-account-checked");
+      // The connect panel alone: the filled form with its access check.
+      const panelOut = capturePath("aws-docs", viewport.width, theme, "add-account-panel");
+      await panel.screenshot({ path: panelOut, animations: "disabled" });
+      const box = await panel.boundingBox();
+      if (box) check("add-account-panel", panelOut, { width: Math.round(box.width), height: Math.round(box.height) });
+      const next = panel.getByRole("button", { name: "Continue to regions" });
+      if (await next.isEnabled()) {
+        await next.click();
+        await expect(panel.getByLabel("Account name")).toBeVisible();
+        await panel.getByLabel("Account name").fill("sandbox");
+        await panel.getByLabel("Account name").blur();
+        await panel.scrollIntoViewIfNeeded();
+        await view("add-account-regions");
+      }
+    }
+    files.panelText = (await panel.innerText()).replace(/\s+/g, " ").slice(0, 600);
+    await page.keyboard.press("Escape");
+  }
+
+  if (ESTATE_DOCS.includes("overview")) {
+    await page.goto("/aws/overview");
+    await expect(page.locator("[data-summary-card] [data-number]").first()).toBeVisible({ timeout: 30_000 });
+    await settle(page);
+    await full("overview");
+  }
+
+  if (ESTATE_DOCS.includes("topology")) {
+    await page.goto("/aws/topology");
+    await expect(page.locator('[data-level], [data-list]').first()).toBeVisible({ timeout: 30_000 });
+    await settle(page);
+    if ((await page.locator("[data-canvas]").count()) > 0) await openRule(page, "aws-topology-accounts");
+    await view("topology");
+  }
+
+  if (ESTATE_DOCS.includes("coverage")) {
+    // AWS_ESTATE_DOCS_WANT_BUDGET=1: wait until the daily call budget holds a read (the Slower reads card).
+    if (process.env.AWS_ESTATE_DOCS_WANT_BUDGET === "1") {
+      await expect
+        .poll(
+          async () => {
+            const res = await page.request.get("/api/admin/aws/coverage");
+            const body = (await res.json()) as { slowed_reads?: unknown[] };
+            return (body.slowed_reads ?? []).length;
+          },
+          { message: "the daily call budget holds a read", timeout: 300_000, intervals: [10_000] },
+        )
+        .toBeGreaterThan(0);
+    }
+    await page.goto("/aws/coverage");
+    await expect(page.locator("[data-summary-card] [data-number]").first()).toBeVisible({ timeout: 30_000 });
+    await settle(page);
+    const slowedToggle = page.locator('[data-section="slowed"] button[aria-expanded="false"]');
+    if (await slowedToggle.count()) await slowedToggle.first().click();
+    files.coverageBudget = {
+      slowed: await page.locator('[data-section="slowed"]').count(),
+      raise: await page.locator("[data-raise-calls]").count(),
+    };
+    await full("coverage");
+  }
+
+  const raw = await rawCodes(page);
+  record("docs captures", { files, problems, raw, console: watch.console, http: watch.http });
+  expect(problems).toEqual([]);
+});

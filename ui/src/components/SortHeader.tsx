@@ -76,8 +76,8 @@ function SortChevron({ active, dir }: { active: boolean; dir: SortDir }) {
     );
   }
   return dir === "asc" ? (
-    <ChevronUp size={12} aria-hidden className="text-accent" />
+    <ChevronUp size={12} aria-hidden className="text-link" />
   ) : (
-    <ChevronDown size={12} aria-hidden className="text-accent" />
+    <ChevronDown size={12} aria-hidden className="text-link" />
   );
 }

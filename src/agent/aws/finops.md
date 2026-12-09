@@ -95,22 +95,23 @@ $1,980 in October*. Chips show **Started** *day*, **Owner** and the status.
 | Card | What it tells you |
 | --- | --- |
 | **Daily cost before and after** | Each day's cost, the start day marked, and `+$X/mo from now` |
-| **Where the increase came from** | The increase by usage type and, when AWS names them, by resource. The chip names the cause: **New**, **Used more**, **Price changed**, **One-time charge** and similar. |
-| **Why** | Up to three changes, each **Likely** or **Possible**, with the time and who made it. **Open in Changes ›** shows the change in [AWS Changes](changes.md); **Show on Map ›** shows the resource. |
+| **Where the increase came from** | The increase by usage type and, when AWS names them, by resource. When AWS's resource detail reaches back to the days before the increase, each resource shows its own increase, so a resource that cost the same before and after shows none. When it doesn't (AWS keeps about 14 days), the resources are marked **Share by cost**: each shows its part of the increase by what it billed, never more than it billed. The chip names the cause: **New**, **Used more**, **Price changed**, **One-time charge** and similar. |
+| **Why** | Up to three changes, each **Likely** or **Possible**, with the time and who made it. **Open in Changes ›** shows the change in [AWS Changes](changes.md). |
 | **Usage signal** | The usage that grew, before → after, per day |
 | **Who** | The owner and the rule that picked them, and whether an alert was sent |
 | **Fix** | The matching saving: monthly amount, effort, risk and **View guide ›** |
 
 When several changes fit equally well, none is singled out: all show as
-**Possible**, with a link to turn on resource-level data in Cost Explorer to
-narrow the list. When nothing fits, the card says
+**Possible**. If resource-level data is off in Cost Explorer, a link to turn it
+on follows, since it can narrow the list. If it is on but not read yet, the
+card says the next daily refresh reads it. When nothing fits, the card says
 **No change found in the 48 h before**, or **Change history incomplete** when
 part of that window is missing.
 
-**What counts as an increase.** A cost line (account, service and usage type)
-that stays above its 14-day baseline for 3 complete days, by at least 20% and
-$100 a month. Fees, credits, refunds and tax never count. An increase that
-falls back inside its normal range becomes **Resolved**.
+**What counts as an increase.** A cost that stays clearly above its normal
+level for a few days and adds at least $100 a month
+(`finops.min_increase_usd_per_month`). Fees, credits, refunds and tax never
+count. An increase that falls back to normal becomes **Resolved**.
 
 **Actions on the page:**
 
@@ -144,7 +145,8 @@ How the total is counted:
   `up to $X a month, before other savings` and is never added to the total.
 - **Checks that could not run are named**, for example
   `Not checked: private endpoints — needs usage detail (Organization)`. They
-  are never shown as $0.
+  are never shown as $0. Checks Versus does not run yet are listed under
+  **N checks not run ›**.
 
 Admins can **Dismiss** a saving with a reason. That hides it in Versus only.
 
@@ -215,7 +217,7 @@ Open **Export** at the top of the page:
 The report fits on two pages and always prints light:
 
 1. **AWS cost report:** *month*, the three cards, and **What moved the cost**
-   with a short reason under the top rows.
+   with a short reason under each row that is a cost increase.
 2. Spend by service and by account (by team when tags split it),
    **Savings found** with effort, risk and owner, **Expected increases** with
    their reasons, and **About this report**: accounts, measure, the last
@@ -243,7 +245,7 @@ but that has no Versus role. Its rows read **Not connected** under Why.
 | --- | --- |
 | Cost Explorer turned on | Once, in the account that pays. Member accounts also need **Member account access** from the management account. |
 | Cost reads | The cost statement on the reader role, or `versus-cost-reader` in the management account. **Copy policy** on the page gives it. |
-| Cost reads on in Versus | `connectors.aws.optional_data.cost_explorer: true`. Off by default. |
+| Cost reads on in Versus | `connectors.aws.optional_data.cost_explorer: true`, or **Cost** in **AWS > Settings > Advanced**. Off by default. |
 | Team tag (optional) | Activated as a cost allocation tag, and on `tags.value_allowlist` |
 | `infrastructure:view` or `finops:view` | Opens the page |
 | `infrastructure:settings:write` | **Mark expected**, **Dismiss**, **Save as monthly report**, **Read exact detail** |
@@ -276,10 +278,9 @@ gap names its reason and its fix on the same line.
 
 ## Exact and estimated
 
-Totals per account, service, team and Region are exact. Cost Explorer splits
-cost only two ways per request, so a figure that crosses more, such as one
-team's share of one service across accounts, is shared out in proportion. Only
-those carry **≈** and an **Estimated split** ⓘ.
+Totals per account, service, team and Region are exact. A figure that crosses
+more than two of them, such as one team's share of one service across
+accounts, is an estimate. Only those carry **≈** and an **Estimated split** ⓘ.
 
 ## Tiers
 
@@ -297,8 +298,5 @@ frozen reports and increase decisions act on the whole bill.
 ## Ask AI
 
 Click **Ask AI** to ask about cost in plain words, for example "Why did AWS
-cost go up in October?" The agent's cost tools (`cost_breakdown`,
-`cost_drivers`, `cost_increases`, `cost_increase_detail`,
-`savings_opportunities`, `budget_status`) read the cost Versus already stores.
-They never call AWS and never change anything. Versus computes every number;
-the agent explains it. See the [Tool Reference](../tools/overview.md).
+cost go up in October?" The agent reads the same cost as the page. It never
+changes anything. Versus computes every number; the agent explains it.

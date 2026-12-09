@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
-import { api, ApiError } from "@/lib/api";
+import { api, ApiError, type AwsIssueDetail } from "@/lib/api";
 import { copyText } from "@/lib/clipboard";
 import { AwsIssuePage } from "./AwsIssuePage";
 import { renderAwsPage } from "../shared/renderAwsPage";
+import { coverageView } from "../shared/estateFixtures";
 import { issue, issueDetail } from "./issuesFixtures";
 
 const access = vi.hoisted(() => ({ permissions: null as string[] | null }));
@@ -24,6 +25,7 @@ vi.mock("@/lib/api", async (importActual) => {
     api: {
       ...actual.api,
       awsIssue: vi.fn(),
+      awsCoverage: vi.fn(),
       awsIssueAcknowledge: vi.fn(),
       awsIssueReject: vi.fn(),
       awsIssueReopen: vi.fn(),
@@ -52,6 +54,7 @@ const OWNER = "arn:aws:eks:eu-west-1:111122223333:cluster/prod-eks";
 beforeEach(() => {
   access.permissions = null;
   map.fail = false;
+  vi.mocked(api.awsCoverage).mockResolvedValue(coverageView());
   vi.mocked(api.awsSettings).mockRejectedValue(new ApiError(404, "not found"));
   vi.mocked(api.awsTopology).mockResolvedValue({
     enabled: true,
@@ -68,6 +71,48 @@ afterEach(() => {
 });
 
 const page = (id = "iss-1") => renderAwsPage(<AwsIssuePage />, `/aws/issues/${id}`, "/aws/issues/:id");
+
+describe("AWS issue page — connector off, no account, issue missing", () => {
+  it("shows the connector-off card and reads no issue", async () => {
+    vi.mocked(api.awsCoverage).mockResolvedValue(coverageView({ enabled: false, summary: { accounts_read: 0, accounts_total: 0, not_read: 0, capped: 0, off_in_aws: 0 } }));
+    page();
+    await waitFor(() => expect(document.querySelector("[data-aws-off]")).toBeTruthy());
+    expect(api.awsIssue).not.toHaveBeenCalled();
+  });
+
+  it("shows the no-accounts card and reads no issue", async () => {
+    vi.mocked(api.awsCoverage).mockResolvedValue(coverageView({ summary: { accounts_read: 0, accounts_total: 0, not_read: 0, capped: 0, off_in_aws: 0 } }));
+    page();
+    await waitFor(() => expect(document.querySelector("[data-empty]")?.textContent).toContain("No AWS account is connected."));
+    expect(api.awsIssue).not.toHaveBeenCalled();
+  });
+
+  it("says the issue is not kept, with a link to all issues, when the answer has no issue", async () => {
+    vi.mocked(api.awsIssue).mockResolvedValue({ enabled: true } as AwsIssueDetail);
+    page();
+    const card = await waitFor(() => {
+      const el = document.querySelector("[data-issue-not-found]");
+      if (!el) throw new Error("not-found card not rendered");
+      return el as HTMLElement;
+    });
+    expect(within(card).getByRole("link", { name: "All issues ›" }).getAttribute("href")).toBe("/aws/issues");
+    expect(document.querySelector("[data-aws-off]")).toBeNull();
+  });
+});
+
+describe("AWS issue page — coverage cannot be read", () => {
+  it.each([
+    ["refused", 403],
+    ["failed", 500],
+  ])("shows the issue when the coverage read is %s", async (_why, status) => {
+    vi.mocked(api.awsCoverage).mockRejectedValue(new ApiError(status, "coverage"));
+    vi.mocked(api.awsIssue).mockResolvedValue(issueDetail());
+    page();
+    await screen.findByRole("heading", { name: "Cluster API for prod-eks is open to the internet" });
+    expect(document.querySelector("[data-aws-off]")).toBeNull();
+    expect(document.querySelector("[data-loading]")).toBeNull();
+  });
+});
 
 describe("AWS issue page", () => {
   it("fails only the Impact card when the map cannot be shown, and tries again", async () => {

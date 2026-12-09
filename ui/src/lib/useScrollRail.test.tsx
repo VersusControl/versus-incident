@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { scrollRailMask, useScrollRail } from "./useScrollRail";
+import { useState } from "react";
+import { scrollRailMask, useScrollEdges, useScrollRail } from "./useScrollRail";
 
 const TAB_WIDTH = 80;
 const RAIL_WIDTH = 390;
@@ -74,5 +75,35 @@ describe("scrolling tab rail", () => {
     expect(scrollRailMask({ start: false, end: true })).not.toContain("transparent 0");
     expect(both).toContain("#000 32px");
     expect(both).toContain("calc(100% - 32px)");
+  });
+});
+
+// A table that is wider than its box on a phone, mounted after a loading state.
+function TableBox({ wide }: { wide: boolean }) {
+  const box = useScrollEdges<HTMLDivElement>();
+  const [shown, setShown] = useState(false);
+  return <>
+    <button type="button" onClick={() => setShown(true)}>Load</button>
+    {shown && <div data-testid="box" data-end={String(box.edges.end)} ref={(node) => {
+      if (node) {
+        Object.defineProperty(node, "clientWidth", { configurable: true, get: () => 356 });
+        Object.defineProperty(node, "scrollWidth", { configurable: true, get: () => (wide ? 691 : 356) });
+      }
+      box.setRef(node);
+    }}><table /></div>}
+  </>;
+}
+
+describe("scroll edges of a late-mounting box", () => {
+  it("fades the hidden end once the box mounts and overflows", () => {
+    render(<TableBox wide />);
+    fireEvent.click(screen.getByRole("button", { name: "Load" }));
+    expect(screen.getByTestId("box").dataset.end).toBe("true");
+  });
+
+  it("does not fade a box whose content fits", () => {
+    render(<TableBox wide={false} />);
+    fireEvent.click(screen.getByRole("button", { name: "Load" }));
+    expect(screen.getByTestId("box").dataset.end).toBe("false");
   });
 });

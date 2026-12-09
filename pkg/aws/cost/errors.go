@@ -128,6 +128,25 @@ func credentialsRejected(err error) bool {
 	return false
 }
 
+// resourceErrorCode classifies a failed resource-level call. Cost Explorer
+// answers a payer that has not opted in to resource-level data with an
+// AccessDeniedException saying it is an opt-in only feature; an answer of
+// any type that says the data is not enabled or opt-in means the same and is
+// "unavailable" (off for a week). Any other unavailable-data answer means
+// the data is not ready yet, and the next daily refresh asks again.
+func resourceErrorCode(err error) string {
+	var apiError smithy.APIError
+	if errors.As(err, &apiError) && resourceDataNotEnabled(apiError.ErrorMessage()) {
+		return CodeUnavailable
+	}
+	return ErrorCode(err)
+}
+
+func resourceDataNotEnabled(message string) bool {
+	m := strings.ToLower(message)
+	return strings.Contains(m, "opt-in") || strings.Contains(m, "opt in") || strings.Contains(m, "not enabled")
+}
+
 // notEnabled recognises the wording AWS uses when Cost Explorer has not been
 // opened or member access is off. The text is matched, never forwarded.
 func notEnabled(message string) bool {

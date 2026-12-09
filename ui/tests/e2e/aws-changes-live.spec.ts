@@ -2139,7 +2139,8 @@ test("docs captures", async ({ browser }) => {
   if (DOCS.includes("overview")) {
     for (const name of ["Accounts", "Regions"]) await expect(page.getByRole("button", { name, exact: true })).toBeVisible();
     await expect(page.locator("[data-services-filter]")).toBeVisible();
-    await expect(page.locator("[data-likely-cause]")).toBeVisible();
+    // AWS_CHANGES_DOCS_ANY_CAUSE=1: a stack with no alarm shows no likely-cause line, and that is fine.
+    if (process.env.AWS_CHANGES_DOCS_ANY_CAUSE !== "1") await expect(page.locator("[data-likely-cause]")).toBeVisible();
     await expect(grid).toBeVisible();
     await expect(page.locator('[data-panel="changes"]')).toBeVisible();
     await expect(compare).toBeVisible();

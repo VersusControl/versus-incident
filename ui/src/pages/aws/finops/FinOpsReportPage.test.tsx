@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { ApiError, api, type FinOpsReportView } from "@/lib/api";
 import { FinOpsReportPage } from "./FinOpsReportPage";
+import { coverageView } from "../shared/estateFixtures";
 import { finopsReportFixture } from "../../../../../tests/ui/finops/fixtures";
 
 // The print route renders the report model built by
@@ -18,7 +19,7 @@ vi.mock("@/lib/api", async (importActual) => {
   const actual = await importActual<typeof import("@/lib/api")>();
   return {
     ...actual,
-    api: { ...actual.api, finopsReport: vi.fn(), getSSODeployment: vi.fn() },
+    api: { ...actual.api, awsCoverage: vi.fn(), finopsReport: vi.fn(), getSSODeployment: vi.fn() },
   };
 });
 
@@ -41,8 +42,26 @@ const text = () => document.body.textContent ?? "";
 afterEach(cleanup);
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(api.awsCoverage).mockResolvedValue(coverageView());
   vi.mocked(api.getSSODeployment).mockRejectedValue(new ApiError(404, "not found"));
   window.print = vi.fn();
+});
+
+describe("FinOps report with the AWS connector off or no account", () => {
+  it("shows the shared connector-off card, not \"Cost data is off\", and reads no report", async () => {
+    vi.mocked(api.awsCoverage).mockResolvedValue(coverageView({ enabled: false, summary: { accounts_read: 0, accounts_total: 0, not_read: 0, capped: 0, off_in_aws: 0 } }));
+    renderReport(fixture.report);
+    await waitFor(() => expect(document.querySelector("[data-aws-off]")).toBeTruthy());
+    expect(text()).not.toContain("Cost data is off");
+    expect(api.finopsReport).not.toHaveBeenCalled();
+  });
+
+  it("shows the no-accounts card when no account is connected", async () => {
+    vi.mocked(api.awsCoverage).mockResolvedValue(coverageView({ summary: { accounts_read: 0, accounts_total: 0, not_read: 0, capped: 0, off_in_aws: 0 } }));
+    renderReport(fixture.report);
+    await waitFor(() => expect(document.querySelector("[data-empty]")?.textContent).toContain("No AWS account is connected."));
+    expect(api.finopsReport).not.toHaveBeenCalled();
+  });
 });
 
 describe("FinOps report print route", () => {

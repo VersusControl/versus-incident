@@ -251,6 +251,9 @@ type payerExtras struct {
 	resources *grouped
 	// resCode is the closed error code of a failed resource-level call.
 	resCode string
+	// services are the services the resource-level call asked for; nil
+	// when it was not sent.
+	services []string
 }
 
 // lockReplicas takes the deployment's replica lock for paid cost work, so
@@ -595,12 +598,13 @@ func (a *Adapter) runCall(ctx context.Context, st *statusRecord, g groupSpec, c 
 		if len(services) == 0 {
 			return "", nil
 		}
+		ex := a.extras(r, p.AccountID)
+		ex.services = services
 		var rs *grouped
 		rs, err = f.resources(ctx, window{today.AddDays(-resourceDays), today}, services)
-		ex := a.extras(r, p.AccountID)
 		ex.resources = rs
 		if err != nil {
-			ex.resCode = ErrorCode(err)
+			ex.resCode = resourceErrorCode(err)
 		}
 	case callDrill:
 		err = a.drillMovers(ctx, f, st, g, c.Requests, r, today)
@@ -1536,6 +1540,9 @@ func (a *Adapter) writeForecast(ctx context.Context, ps *payerState, payer strin
 // writeResources records the resource-level outcome and puts resource
 // detail on the days that have tables.
 func (a *Adapter) writeResources(ctx context.Context, w *payerWork, ps *payerState, ex *payerExtras, today finops.Date) error {
+	if ex.services != nil {
+		ps.ResourceReadOn, ps.ResourceReadServices = today, slices.Clone(ex.services)
+	}
 	// Only an answer that resource-level data is not available turns it
 	// off for a week; throttling, timeouts or the cap are a skip for today.
 	if ex.resCode == CodeDenied || ex.resCode == CodeUnavailable {

@@ -390,6 +390,39 @@ func ResourceDataOffNote(provider string) string {
 	return "Turn on resource-level data in " + provider + " to see resources (" + provider + " charges for it)"
 }
 
+// ResourceDataPendingNote explains that resources under a usage type are
+// not read yet, and when they are.
+func ResourceDataPendingNote() string {
+	return "Resources are not read yet; the next daily cost refresh reads them while this increase is open"
+}
+
+// ResourceDataClosedNote explains why an increase that is no longer open
+// names no resources: they are read only while an increase is open.
+func ResourceDataClosedNote() string {
+	return "Resources were not read for this increase; they are read only while an increase is open"
+}
+
+// ResourceDataOrganizationNote explains why Organization billing names no
+// resources: they are not read for it.
+func ResourceDataOrganizationNote() string {
+	return "Resources are not read for Organization billing; the cause tree stops at usage types"
+}
+
+// TieResourceOffHint follows a tie of suspects when resource-level data is
+// off in the provider.
+func TieResourceOffHint(provider string) string {
+	if provider == "" {
+		provider = "the provider"
+	}
+	return "turn on resource-level data in " + provider + " to narrow it to the resource that billed"
+}
+
+// TieResourcePendingHint follows a tie of suspects when resource-level data
+// is not read yet for an open increase.
+func TieResourcePendingHint() string {
+	return "the next daily cost refresh reads resource-level data, which can narrow it to the resource that billed"
+}
+
 // SkippedNote names paid calls skipped to stay under the daily cap.
 func SkippedNote(capRequests int, calls []string) string {
 	if len(calls) == 0 {
@@ -483,6 +516,41 @@ func IncreaseChange(in Increase) string {
 		s += " and resolved on " + ShortDate(in.ResolvedOn)
 	}
 	return s
+}
+
+// RowPartNote follows an increase's sentence under a driver row whose
+// amount is not the amount the sentence states: the row measures the
+// period against the comparison period, and a line whose unit price moved
+// splits into a "used more" and a "price changed" row. It names the row's
+// own amount, its comparison and, when the cause says, where it came from:
+// "This row: $978 against September, from a higher unit price." A row
+// that went down says so, unless its cause wording already does ("from
+// less use", "from a lower unit price"): "This row: down $300 against
+// September."
+func RowPartNote(amount int64, cause, against, currency string) string {
+	s := "This row: "
+	if amount < 0 && cause != "usage_down" && cause != "price_change" {
+		s += "down "
+	}
+	s += RowMoney(max(amount, -amount), currency)
+	if against != "" {
+		s += " against " + against
+	}
+	switch {
+	case cause == "price_change" && amount > 0:
+		s += ", from a higher unit price"
+	case cause == "price_change" && amount < 0:
+		s += ", from a lower unit price"
+	case cause == "usage_up":
+		s += ", from more use"
+	case cause == "usage_down":
+		s += ", from less use"
+	case cause == "new_resource":
+		s += ", from new usage"
+	case cause == "one_off":
+		s += ", from a one-time charge"
+	}
+	return s + "."
 }
 
 // IncreaseTitle is the trend-pin label ("went up $1,980 a month").

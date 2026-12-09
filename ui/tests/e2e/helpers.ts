@@ -94,14 +94,11 @@ export function primaryNav(page: Page): Locator {
   return page.locator('nav[aria-label="Primary"]');
 }
 
-// reportCard scopes to the "Incidents report" settings card (Settings →
-// Detection & reports). The card has no card-level testid, but its controls do
-// (`report-*`); the "Incidents report" heading scopes the card for visibility
-// checks and its individual controls are resolved by testid (see report spec).
+// reportCard scopes to the "Report" settings card (Settings → Incident
+// report), the region named by its card title. Its individual controls are
+// resolved by testid (`report-*`, see the report spec).
 export function reportCard(page: Page): Locator {
-  return page
-    .locator(".card")
-    .filter({ has: page.getByRole("heading", { name: /Incidents report/i }) });
+  return page.getByRole("region", { name: "Report", exact: true });
 }
 
 // webhookOriginTab is the Incidents-page origin filter tab that scopes the

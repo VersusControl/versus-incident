@@ -39,9 +39,16 @@
   --surface: 30 38 56;
   --surface-raised: 42 52 74;
 
-  --accent: 59 130 246;
-  --accent-hover: 96 165 250;
+  /* Primary fills (buttons, badges) carry white text, so the dark theme uses
+     the same blue-600 pair as light: white on it is 5.2:1, on the hover 6.7:1
+     (blue-500 was 3.7:1). */
+  --accent: 37 99 235;
+  --accent-hover: 29 78 216;
   --accent-subtle: 23 37 84;
+  /* Non-text marks that must clear 3:1 on a dark card: switch tracks, the
+     settings nav edge bar and the card top rail. blue-600 is 2.9:1 there, so
+     dark keeps blue-500; light uses the primary blue. */
+  --accent-bright: 59 130 246;
   /* Text links need more than --accent in the dark theme: blue-500 on
      --surface is 4.1:1, under AA for the 11-12px link sizes. blue-300
      measures 6.9:1. Fills (buttons) keep --accent. */
@@ -102,6 +109,7 @@
   --accent: 37 99 235;
   --accent-hover: 29 78 216;
   --accent-subtle: 219 234 254;
+  --accent-bright: 37 99 235;
   --link: 29 78 216; /* blue-700 — 6.7:1 on white */
 
   --card-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
@@ -178,7 +186,9 @@ body {
 
 /* Global keyboard focus visibility — one rule, whole app. */
 *:focus-visible {
-  outline: 2px solid rgb(var(--accent));
+  /* --link, not --accent: the primary blue is 2.9:1 on a dark card; the link
+     blue clears 3:1 on every surface in both themes. */
+  outline: 2px solid rgb(var(--link));
   outline-offset: 2px;
   border-radius: 6px;
 }
@@ -306,21 +316,6 @@ body {
   .btn-primary {
     @apply border-accent bg-accent text-white hover:border-accent-hover hover:bg-accent-hover;
   }
-  /* Primary fill for surfaces that need AA with an 11-12px white label.
-     Dark: the global accent (59 130 246) is 3.68:1 with white; this fill
-     (37 99 235) is 5.17:1 and its hover (29 78 216) 6.70:1. The focus ring
-     keeps --accent. Light keeps the global pair (37 99 235 on white, 5.17:1). */
-  .btn-primary-strong {
-    @apply border-accent bg-accent text-white hover:border-accent-hover hover:bg-accent-hover;
-  }
-  :root:not([data-theme="light"]) .btn-primary-strong {
-    background-color: rgb(37 99 235);
-    border-color: rgb(37 99 235);
-  }
-  :root:not([data-theme="light"]) .btn-primary-strong:hover {
-    background-color: rgb(29 78 216);
-    border-color: rgb(29 78 216);
-  }
   .btn-danger {
     @apply border-sev-critical/40 bg-surface-raised text-sev-critical hover:bg-sev-critical/10;
   }
@@ -393,7 +388,7 @@ body {
     @apply bg-accent-subtle/60;
   }
   .ddt tr[data-active="true"] td:first-child {
-    box-shadow: inset 2px 0 0 rgb(var(--accent));
+    box-shadow: inset 2px 0 0 rgb(var(--accent-bright));
   }
 
   /* Inline form controls */
@@ -405,8 +400,8 @@ body {
        (WCAG 1.4.11 non-text 3:1). */
     @apply h-8 w-full rounded-control border border-ink-400 bg-surface
            px-2 text-xs text-ink-100 placeholder:text-ink-400
-           focus:border-accent focus:outline-none focus:ring-2
-           focus:ring-accent/20
+           focus:border-link focus:outline-none focus:ring-2
+           focus:ring-link/20
            disabled:cursor-not-allowed disabled:border-ink-500
            disabled:bg-surface-sunken disabled:text-ink-400;
   }
@@ -512,22 +507,6 @@ body {
   to {
     transform: translateX(0);
   }
-}
-
-/* AA-safe primary fill. Unlayered so it outranks the accent utilities on the
-   same element. Dark: the global accent (59 130 246) gives white text 3.68:1;
-   this fill (37 99 235) gives 5.17:1 and its hover (29 78 216) 6.70:1. The
-   focus ring stays --accent. Light keeps the theme's own accent pair. */
-.btn-primary-strong {
-  color: #fff;
-}
-:root:not([data-theme="light"]) .btn-primary-strong {
-  background-color: rgb(37 99 235);
-  border-color: rgb(37 99 235);
-}
-:root:not([data-theme="light"]) .btn-primary-strong:hover {
-  background-color: rgb(29 78 216);
-  border-color: rgb(29 78 216);
 }
 
 /* A scroll area whose bar stays visible: macOS overlay bars hide until the

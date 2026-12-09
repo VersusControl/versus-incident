@@ -37,7 +37,7 @@ export const TILE_ZOOM = 0.4;
  */
 function Tile({ name, label, run, broken, warn, faint, attrs }: { name: string; label?: string; run?: () => void; broken: boolean; warn: boolean; faint: boolean; attrs: Record<string, string> }) {
   const cls = clsx(
-    "group/tile relative block h-full w-full rounded-card border-2 bg-surface-raised focus:outline-none focus-visible:ring-4 focus-visible:ring-accent",
+    "group/tile relative block h-full w-full rounded-card border-2 bg-surface-raised focus:outline-none focus-visible:ring-4 focus-visible:ring-link",
     broken ? "border-sev-critical" : warn ? "border-sev-warn" : "border-ink-500/70 hover:border-ink-300",
     faint && "opacity-60",
   );

@@ -91,32 +91,47 @@ func TestResourceDetailRefinesUsageTypesWhenOn(t *testing.T) {
 	}
 }
 
-// A refused resource read is optional: the day still commits and the
-// source reports resource data as off instead of showing nothing.
+// A refused resource read is optional: the day still commits. An answer
+// that resource-level data is not turned on reports it as off; an answer
+// that its data is not ready yet (AWS takes up to two days after it is
+// turned on) reports it as not read yet, never as off.
 func TestResourceDetailDeniedKeepsTheDayAndTurnsOff(t *testing.T) {
-	sc := loadScenario(t, "single-account")
-	h := newHarness(t, sc, func(o *Options) {
-		o.ResourceServices = func() []string { return []string{"EC2 - Other"} }
-	})
-	h.fake.failures[callResources] = fakeFailure{Type: "DataUnavailableException", Message: "resource-level data is not enabled"}
-	res, err := h.adapter.Refresh(ctx, KindScheduled)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(res.Committed) != 1 {
-		t.Fatalf("an optional call must not hold the day back: %v", res.Committed)
-	}
-	src := h.adapter.Source()
-	st, _ := src.Status(ctx)
-	if st.ResourceData || st.Stale {
-		t.Fatalf("resource data off, data not stale: %+v", st)
-	}
-	rl, err := src.ResourceLines(ctx, sc.Range)
-	if err != nil || len(rl) != 0 {
-		t.Fatalf("no resource lines when off: %d %v", len(rl), err)
-	}
-	if used := h.adapter.Meter().Used(ctx); used != 7 {
-		t.Fatalf("the refused request was still paid and counted: %d", used)
+	for _, tc := range []struct {
+		name    string
+		failure fakeFailure
+		pending bool
+	}{
+		// What Cost Explorer answers when the payer has not opted in.
+		{"opt-in denied", fakeFailure{Type: "AccessDeniedException", Message: "Resource-level data granularity is an opt-in only feature. You can enable this feature from the PAYER account's Cost Explorer Settings page."}, false},
+		{"data unavailable, not enabled", fakeFailure{Type: "DataUnavailableException", Message: "resource-level data is not enabled"}, false},
+		{"data not ready", fakeFailure{Type: "DataUnavailableException", Message: "resource-level data is not available yet"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sc := loadScenario(t, "single-account")
+			h := newHarness(t, sc, func(o *Options) {
+				o.ResourceServices = func() []string { return []string{"EC2 - Other"} }
+			})
+			h.fake.failures[callResources] = tc.failure
+			res, err := h.adapter.Refresh(ctx, KindScheduled)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(res.Committed) != 1 {
+				t.Fatalf("an optional call must not hold the day back: %v", res.Committed)
+			}
+			src := h.adapter.Source()
+			st, _ := src.Status(ctx)
+			if st.ResourceData || st.ResourceDataPending != tc.pending || st.Stale {
+				t.Fatalf("resource data available=%v pending=%v stale=%v, want pending=%v", st.ResourceData, st.ResourceDataPending, st.Stale, tc.pending)
+			}
+			rl, err := src.ResourceLines(ctx, sc.Range)
+			if err != nil || len(rl) != 0 {
+				t.Fatalf("no resource lines when off: %d %v", len(rl), err)
+			}
+			if used := h.adapter.Meter().Used(ctx); used != 7 {
+				t.Fatalf("the refused request was still paid and counted: %d", used)
+			}
+		})
 	}
 }
 
@@ -140,6 +155,15 @@ func TestResourceDetailNotPlannedWithoutOpenIncreases(t *testing.T) {
 	}
 	if h.fake.count(callResources) != 0 {
 		t.Fatal("resource detail sent with no open increase")
+	}
+	// Nothing asked AWS about resource-level data yet: the source says it
+	// is not read yet, never that it is off.
+	st, err := h.adapter.Source().Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.ResourceData || !st.ResourceDataPending {
+		t.Fatalf("resource data before any resource read: available=%v pending=%v, want not read yet", st.ResourceData, st.ResourceDataPending)
 	}
 }
 

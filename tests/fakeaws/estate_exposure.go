@@ -120,12 +120,21 @@ func (s *Server) estateNetworkInterfaces(writer http.ResponseWriter, call estate
 	writeEC2(writer, "DescribeNetworkInterfaces", "<networkInterfaceSet>"+items+"</networkInterfaceSet>", "")
 }
 
+// estateSSHIngress is the admin-ssh group's rule: port 22 from anywhere,
+// only in the home Region under EnvEstateFewerCritical.
+func estateSSHIngress(call estateCall) string {
+	if estateFewerCritical() && !call.home() {
+		return ""
+	}
+	return ingress(22)
+}
+
 // estateSecurityGroups answers the world's two groups and, in the data
 // account, the database group the survey found open to the world on 5432
 // with no public path.
 func (s *Server) estateSecurityGroups(writer http.ResponseWriter, call estateCall) {
 	groups := `<item>` + xmlText("groupId", WorldSecurityGroup) + xmlText("groupName", "web") + xmlText("vpcId", WorldVPC) + `<ipPermissions>` + ingress(443) + `</ipPermissions></item>` +
-		`<item>` + xmlText("groupId", WorldAdminGroup) + xmlText("groupName", "admin-ssh") + xmlText("vpcId", WorldVPC) + `<ipPermissions>` + ingress(22) + `</ipPermissions></item>`
+		`<item>` + xmlText("groupId", WorldAdminGroup) + xmlText("groupName", "admin-ssh") + xmlText("vpcId", WorldVPC) + `<ipPermissions>` + estateSSHIngress(call) + `</ipPermissions></item>`
 	if call.account == EstateWorkloads {
 		cluster := `<groups><item>` + xmlText("groupId", "sg-0c1a5e0c1a5e0c1a5") + xmlText("userId", call.account) + `</item></groups>`
 		groups += `<item>` + xmlText("groupId", EstateNodeGroup) + xmlText("groupName", "eks-node") + xmlText("vpcId", WorldVPC) +

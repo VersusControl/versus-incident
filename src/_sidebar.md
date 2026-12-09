@@ -1,18 +1,23 @@
 - [Introduction](/introduction)
 - [AIOps Kubernetes Quickstart](/agent/kubernetes/quickstart)
+- [AIOps AWS Quickstart](/agent/aws/quickstart)
 - [AIOps SRE Quickstart](/agent/quickstart)
 - [Webhook Quickstart](/webhook/quickstart)
 
 - Kubernetes Connectors
-  - [Kubernetes](/agent/connectors/kubernetes)
+  - [Overview](/agent/connectors/kubernetes)
   - [Configuration](/agent/kubernetes/configuration)
   - [Multi-Cluster](/agent/kubernetes/multi-cluster)
   - [Auto Detect Issue](/agent/kubernetes/auto-detect-issue)
   - [Topology](/agent/kubernetes/topology)
 
 - AWS
-  - [Quickstart](/agent/aws/quickstart)
+  - [Overview](/agent/connectors/aws)
   - [Configuration](/agent/aws/configuration)
+  - [Estate Overview](/agent/aws/overview)
+  - [Topology](/agent/aws/topology)
+  - [Coverage](/agent/aws/coverage)
+  - [Issues](/agent/aws/issues)
   - [Changes](/agent/aws/changes)
   - [FinOps](/agent/aws/finops)
 
@@ -106,6 +111,7 @@
 - Examples
   - [EKS with IRSA](/examples/eks-irsa-kubernetes-reader)
   - [AWS on EKS](/examples/aws-eks-irsa-pod-identity)
+  - [AWS with an IAM role](/examples/aws-connect-role)
   - [SigNoz Logs](/examples/signoz-logs)
   - [Alertmanager](/examples/alertmanager)
   - [FluentBit](/examples/fluent-bit)

@@ -3,22 +3,16 @@ import clsx from "clsx";
 import { ChevronDown } from "lucide-react";
 import type { AwsIssueState } from "@/lib/api";
 import type { IssueSeverity } from "@/lib/awsEstate";
+import { fourStepSeverity, severityChip } from "@/lib/severity";
 import { STATE_LABEL, SEVERITY_WORD } from "./issueWords";
 
 // Small pieces the queue, the issue page and the report share.
-
-const SEVERITY_PILL: Record<IssueSeverity, string> = {
-  critical: "border-sev-critical-solid bg-sev-critical-solid text-white",
-  high: "border-sev-high/60 bg-sev-high/10 text-sev-high",
-  medium: "border-ink-500 bg-ink-600/60 text-ink-200",
-  low: "border-ink-500 bg-transparent text-ink-300",
-};
 
 /** Severity as a coloured pill that also says the word. */
 export function SeverityPill({ severity }: { severity: IssueSeverity }) {
   return (
     <span
-      className={clsx("inline-flex w-16 shrink-0 justify-center rounded-full border px-2 py-0.5 text-2xs font-medium", SEVERITY_PILL[severity] ?? SEVERITY_PILL.low)}
+      className={clsx("inline-flex w-16 shrink-0 justify-center rounded-full border px-2 py-0.5 text-2xs font-medium", severityChip[fourStepSeverity[severity] ?? "info"])}
       data-severity={severity}
     >
       {SEVERITY_WORD[severity] ?? severity}

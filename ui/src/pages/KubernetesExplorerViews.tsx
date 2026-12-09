@@ -1,4 +1,5 @@
 import { incompleteKubernetesSnapshot, kubernetesAccessLost, kubernetesFailureCode, kubernetesInventoryNotReady } from "@/lib/kubernetesContinuity";
+import { CardHeader } from "@/components/CardHeader";
 import { useKubernetesCluster, useKubernetesCrashes, useKubernetesCursorReset, useKubernetesFirstReady, useKubernetesQuery as useQuery, useOverviewChanges, type OverviewChangesPage } from "@/lib/useKubernetesCluster";
 import { KubernetesIssueAlerts } from "@/pages/KubernetesIssueAlerts";
 import { NamespaceSelect } from "@/components/NamespaceSelect";
@@ -113,7 +114,7 @@ function Quantity({ value, kind }: { value?: string; kind: "cpu" | "memory" }) {
 }
 
 const overviewTones = {
-  accent: { rail: "from-accent/80", chip: "bg-accent/10 text-link" },
+  accent: { rail: "from-accent-bright/80", chip: "bg-accent/10 text-link" },
   critical: { rail: "from-sev-critical-solid/80", chip: "bg-sev-critical/10 text-sev-critical" },
   warn: { rail: "from-sev-warn-solid/80", chip: "bg-sev-warn/10 text-sev-warning" },
   ok: { rail: "from-sev-ok-solid/80", chip: "bg-sev-ok/10 text-sev-ok" },
@@ -195,15 +196,7 @@ function CardNote({ children, tone = "muted" }: { children: ReactNode; tone?: "m
   return <p role="status" className={`p-4 text-xs ${tone === "warn" ? "text-sev-warning" : "text-ink-300"}`}>{children}</p>;
 }
 
-function ExplorerHeader({ icon, title, description, trailing, controlRow = false }: { icon: ReactNode; title: string; description?: string; trailing?: ReactNode; controlRow?: boolean }) {
-  return <header className={`card-header gap-3 ${controlRow ? "flex-col items-stretch sm:flex-row sm:items-center sm:flex-nowrap" : "flex-wrap"}`}>
-    <div className="flex min-w-0 items-center gap-3">
-      <span aria-hidden="true" className="inline-flex size-8 shrink-0 items-center justify-center rounded-control bg-accent/10 text-link">{icon}</span>
-      <div className="min-w-0"><h2 className="card-title">{title}</h2>{description && <p className="mt-1 text-2xs text-ink-300">{description}</p>}</div>
-    </div>
-    {trailing}
-  </header>;
-}
+const ExplorerHeader = (props: { icon: ReactNode; title: string; description?: string; trailing?: ReactNode; controlRow?: boolean }) => <CardHeader {...props} />;
 
 function statusTone(value: string): string {
   const normalized = value.toLowerCase().replaceAll("_", " ");
@@ -220,7 +213,7 @@ function severityTone(value: string): string {
 function resourceKindTone(kind: string): string {
   if (["Ingress", "HTTPRoute", "Gateway"].includes(kind)) return "text-link";
   if (kind === "Service") return "text-sev-info";
-  if (["Deployment", "ReplicaSet", "StatefulSet", "DaemonSet", "Job", "CronJob", "HorizontalPodAutoscaler"].includes(kind)) return "text-accent-300";
+  if (["Deployment", "ReplicaSet", "StatefulSet", "DaemonSet", "Job", "CronJob", "HorizontalPodAutoscaler"].includes(kind)) return "text-link";
   if (["ConfigMap", "Secret", "PersistentVolumeClaim"].includes(kind)) return "text-sev-warning";
   return "text-sev-ok";
 }
@@ -268,7 +261,7 @@ function OverviewTopology({ overview, indexStatus, unavailable, onFullTopology }
   const shownCounts = reportedCounts.slice(0, overviewTopologyKinds);
   const moreKinds = reportedCounts.length - shownCounts.length;
   const unreportedKinds = counts.length - reportedCounts.length;
-  const resourceColor = (kind: string) => kind === "Ingress" || kind === "Gateway" || kind === "HTTPRoute" ? "text-accent" : kind === "Service" || kind === "Node" ? "text-sev-info" : kind === "ConfigMap" || kind === "Secret" || kind === "PersistentVolumeClaim" ? "text-sev-warning" : "text-sev-ok";
+  const resourceColor = (kind: string) => kind === "Ingress" || kind === "Gateway" || kind === "HTTPRoute" ? "text-link" : kind === "Service" || kind === "Node" ? "text-sev-info" : kind === "ConfigMap" || kind === "Secret" || kind === "PersistentVolumeClaim" ? "text-sev-warning" : "text-sev-ok";
   return <section aria-label="Overview topology" className="min-w-0">
     <OverviewCard title="Topology" icon={<Network size={15} aria-hidden="true" />} tone="ok" meta={<button type="button" className="btn shrink-0" onClick={onFullTopology}><Network size={14} aria-hidden="true" />Full topology</button>}>
       <div className="min-w-0 space-y-4 p-4 sm:p-5">
@@ -282,7 +275,7 @@ function OverviewTopology({ overview, indexStatus, unavailable, onFullTopology }
                 <dd className="shrink-0 text-sm font-semibold tabular-nums text-ink-100">{display}</dd>
               </div>)}
             </dl>
-            {moreKinds > 0 && <button type="button" data-more-kinds className="-ml-1.5 mt-1 inline-flex min-h-11 items-center rounded-control px-1.5 text-2xs sm:min-h-6 text-ink-300 hover:text-link hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-accent" onClick={onFullTopology}>+{counted(moreKinds, "more kind")}</button>}
+            {moreKinds > 0 && <button type="button" data-more-kinds className="-ml-1.5 mt-1 inline-flex min-h-11 items-center rounded-control px-1.5 text-2xs sm:min-h-6 text-ink-300 hover:text-link hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-link" onClick={onFullTopology}>+{counted(moreKinds, "more kind")}</button>}
           </div>}
           {unreportedKinds > 0 && <p className="text-2xs text-ink-300">+{counted(unreportedKinds, "kind")} not reported</p>}
         </div>
@@ -1105,7 +1098,7 @@ function UnfocusedTimelineView({ onSelectResource }: { onSelectResource: Resourc
       <VirtualList ariaLabel="Breaks and changes" items={rows} itemKey={(row) => row.id} itemHeight={resourceRowHeight} renderItem={(row) => <article className={`relative grid h-full ${datedRows ? "grid-cols-[7.5rem_minmax(0,1fr)]" : "grid-cols-[5rem_minmax(0,1fr)]"} items-center gap-3 border-b border-ink-700 px-4 text-xs`}>
         <time dateTime={row.at} title={new Date(row.at).toLocaleString()} className="whitespace-nowrap tabular-nums text-ink-300">{datedClock(row.at, hourMinute, now) ?? "Time unavailable"}</time>
         <div id={`timeline-row-${row.id}`} className="min-w-0"><p className="truncate" title={`${row.kind} ${row.namespace ? `${row.namespace}/` : ""}${row.name}`}><span className="text-ink-400">{row.kind}</span> {row.name}</p><p className="truncate text-ink-400">{row.summary}</p></div>
-        <div className="absolute inset-0 rounded-control text-transparent hover:bg-ink-500/10 focus-within:ring-2 focus-within:ring-inset focus-within:ring-accent">{row.content}</div>
+        <div className="absolute inset-0 rounded-control text-transparent hover:bg-ink-500/10 focus-within:ring-2 focus-within:ring-inset focus-within:ring-link">{row.content}</div>
       </article>} />
       {!rows.length && data && !data.next && !data.gaps?.length && !timelineFault && !incompleteKubernetesSnapshot(data) && <p className="p-4 text-xs text-ink-400">{breaksOnly ? "No breaks in this range." : "No changes or crashes in this range."}</p>}
       <nav aria-label="Timeline pages"><CursorPagination state={paging} busy={timeline.isFetching} next={data?.next} total={paging.cursor || data?.count_unknown ? undefined : data?.total} limit={data?.limit} capped={data?.count_capped} count={data?.items.length} /></nav>

@@ -79,26 +79,41 @@ func TestResourceDetailRunsForOpenIncreases(t *testing.T) {
 
 // TestTiedSuspectsAreAllPossibleWithTheResourceHint: without resource-level
 // cost the two deploys are listed together, the most recent before the end
-// of the start day first, each Possible,
-// with the hint; the sentence names none of them.
+// of the start day first, each Possible; the sentence names none of them.
+// The hint follows the payer's resource state: turn it on only when the
+// payer answered that it is off, and the next daily refresh when it is not
+// read yet.
 func TestTiedSuspectsAreAllPossibleWithTheResourceHint(t *testing.T) {
-	_, _, svc := natSpikeScenario(t, "cost-nat-spike-two-nats", func(h *harness, _ *scenario) {
-		h.opts.ResourceServices = nil
-		if err := h.adapter.Update(h.opts); err != nil {
-			t.Fatal(err)
-		}
-	})
-	inc := natIncreaseView(t, svc)
-	if len(inc.Suspects) != 2 || inc.Suspects[0].Ref != "change:evt-checkout-42" || inc.Suspects[1].Ref != "change:evt-inventory-7" {
-		t.Fatalf("tied order %+v", inc.Suspects)
-	}
-	for _, s := range inc.Suspects {
-		if !s.Tied || s.Confidence != "possible" || !strings.Contains(s.Note, "turn on resource-level data") {
-			t.Fatalf("tied suspect %+v", s)
-		}
-	}
-	if !strings.Contains(inc.Sentence, "2 changes in the 48 h before fit equally well") || strings.Contains(inc.Sentence, "after Service") {
-		t.Fatalf("sentence %q", inc.Sentence)
+	for _, tc := range []struct {
+		name         string
+		mutate       func(*harness, *scenario)
+		want, absent string
+	}{
+		{"off", func(h *harness, _ *scenario) {
+			h.fake.failures[callResources] = fakeFailure{Type: "AccessDeniedException", Message: "Resource-level data granularity is an opt-in only feature"}
+		}, "turn on resource-level data", "next daily cost refresh"},
+		{"not read yet", func(h *harness, _ *scenario) {
+			h.opts.ResourceServices = nil
+			if err := h.adapter.Update(h.opts); err != nil {
+				t.Fatal(err)
+			}
+		}, "next daily cost refresh", "turn on"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, svc := natSpikeScenario(t, "cost-nat-spike-two-nats", tc.mutate)
+			inc := natIncreaseView(t, svc)
+			if len(inc.Suspects) != 2 || inc.Suspects[0].Ref != "change:evt-checkout-42" || inc.Suspects[1].Ref != "change:evt-inventory-7" {
+				t.Fatalf("tied order %+v", inc.Suspects)
+			}
+			for _, s := range inc.Suspects {
+				if !s.Tied || s.Confidence != "possible" || !strings.Contains(s.Note, tc.want) || strings.Contains(strings.ToLower(s.Note), tc.absent) {
+					t.Fatalf("tied suspect %+v, want a note with %q and without %q", s, tc.want, tc.absent)
+				}
+			}
+			if !strings.Contains(inc.Sentence, "2 changes in the 48 h before fit equally well") || strings.Contains(inc.Sentence, "after Service") {
+				t.Fatalf("sentence %q", inc.Sentence)
+			}
+		})
 	}
 }
 

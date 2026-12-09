@@ -18,6 +18,7 @@ import {
 } from "@/lib/awsChanges";
 import { AwsChangesPage } from "./AwsChangesPage";
 import { SAVE_DEBOUNCE_MS } from "./useServiceFilter";
+import { coverageView } from "../shared/estateFixtures";
 import { SUSPECT, changesStates, usualCompare, usualView } from "./changesFixtures";
 
 // The Changes page's service filter: the saved choice (RDS and IAM by
@@ -32,6 +33,7 @@ vi.mock("@/lib/api", async (importActual) => {
     api: {
       ...actual.api,
       awsChanges: vi.fn(),
+      awsCoverage: vi.fn(),
       awsChangesGroup: vi.fn(),
       awsChangesCompare: vi.fn(),
       awsChangesPreferences: vi.fn(),
@@ -115,6 +117,7 @@ async function afterDebounce() {
 beforeEach(() => {
   Element.prototype.scrollIntoView = vi.fn();
   search = "";
+  vi.mocked(api.awsCoverage).mockResolvedValue(coverageView());
   vi.mocked(api.awsChanges).mockResolvedValue(view());
   vi.mocked(api.awsChangesCompare).mockResolvedValue(usualCompare());
   vi.mocked(api.awsChangesGroup).mockResolvedValue({ items: [], next_cursor: null });

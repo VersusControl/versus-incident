@@ -27,6 +27,7 @@ import {
 import { idHintText, partialLines } from "./compareWords";
 import { AwsChangesPage, PANEL_HEIGHT } from "./AwsChangesPage";
 import { HATCH } from "./ActivityGrid";
+import { coverageView } from "../shared/estateFixtures";
 import {
   ALARM,
   BURST,
@@ -62,6 +63,7 @@ vi.mock("@/lib/api", async (importActual) => {
     api: {
       ...actual.api,
       awsChanges: vi.fn(),
+      awsCoverage: vi.fn(),
       awsChangesGroup: vi.fn(),
       awsChangesCompare: vi.fn(),
       awsChangesPreferences: vi.fn(),
@@ -165,6 +167,7 @@ async function openNotCompared(): Promise<HTMLElement> {
 beforeEach(() => {
   // jsdom has no layout; the Dropdown and Show › scroll into view.
   Element.prototype.scrollIntoView = vi.fn();
+  vi.mocked(api.awsCoverage).mockResolvedValue(coverageView());
   vi.mocked(api.awsChangesGroup).mockResolvedValue({ items: [], next_cursor: null });
   // These pages answer for every service; the service filter has its own tests.
   vi.mocked(api.awsChangesPreferences).mockResolvedValue({ services: [] });
@@ -174,6 +177,48 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+});
+
+describe("Changes page — connector off or no account", () => {
+  it("shows only the connector-off card under the scope bar and reads no changes or Compare", async () => {
+    serve(usualView());
+    vi.mocked(api.awsCoverage).mockResolvedValue(coverageView({ enabled: false, summary: { accounts_read: 0, accounts_total: 0, not_read: 0, capped: 0, off_in_aws: 0 } }));
+    renderPage();
+    await waitFor(() => expect(document.querySelector("[data-aws-off]")).toBeTruthy());
+    expect(screen.getByRole("link", { name: "Settings ›" }).getAttribute("href")).toBe("/aws/settings");
+    expect(document.querySelector("[data-scope-bar]")).toBeTruthy();
+    for (const sel of ["[data-summary-card]", "[data-panels]", "[data-panel='compare']", "[data-empty]", "[role='search']"]) {
+      expect(document.querySelector(sel), sel).toBeNull();
+    }
+    expect(api.awsChanges).not.toHaveBeenCalled();
+    expect(api.awsChangesCompare).not.toHaveBeenCalled();
+  });
+
+  it("shows the no-accounts card when the connector is on with no account, and reads no changes", async () => {
+    serve(usualView());
+    vi.mocked(api.awsCoverage).mockResolvedValue(coverageView({ summary: { accounts_read: 0, accounts_total: 0, not_read: 0, capped: 0, off_in_aws: 0 } }));
+    renderPage();
+    await waitFor(() => expect(document.querySelector("[data-empty]")?.textContent).toContain("No AWS account is connected."));
+    expect(document.querySelector("[data-aws-off]")).toBeNull();
+    expect(document.querySelector("[data-summary-card]")).toBeNull();
+    expect(api.awsChanges).not.toHaveBeenCalled();
+    expect(api.awsChangesCompare).not.toHaveBeenCalled();
+  });
+});
+
+describe("Changes page — coverage cannot be read", () => {
+  it.each([
+    ["refused", 403],
+    ["failed", 500],
+  ])("shows the changes when the coverage read is %s", async (_why, status) => {
+    serve(usualView());
+    vi.mocked(api.awsCoverage).mockRejectedValue(new ApiError(status, "coverage"));
+    renderPage();
+    await summary();
+    expect(num("changes")).toBe("37");
+    expect(document.querySelector("[data-aws-off]")).toBeNull();
+    expect(document.querySelector("[data-empty]")).toBeNull();
+  });
 });
 
 describe("Changes page — the usual day", () => {

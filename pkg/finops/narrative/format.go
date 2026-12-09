@@ -51,6 +51,37 @@ func Money(micros int64, currency string) string {
 	return moneyString(micros, currency, false)
 }
 
+// RowMoney formats an amount as a report row prints it (the page's
+// fmtMoney): whole dollars from $10 up; under $10, two decimals whenever
+// the amount is not whole dollars ("$4.00" for 4.001, "$10.00" for 9.999)
+// and whole dollars otherwise. Rounding is half away from zero. A note
+// that repeats a row's figure uses it, so the reader sees the same number
+// twice; ui/src/lib/finops.test.ts pins the same table as this package's
+// test.
+func RowMoney(micros int64, currency string) string {
+	neg := micros < 0
+	abs := uint64(micros)
+	if neg {
+		abs = uint64(-(micros + 1)) + 1
+	}
+	var body string
+	var zero bool
+	switch {
+	case abs >= 10*micro || abs%micro == 0:
+		dollars := (abs + micro/2) / micro
+		body, zero = groupThousands(strconv.FormatUint(dollars, 10)), dollars == 0
+	default:
+		cents := (abs + 5_000) / 10_000
+		body, zero = strconv.FormatUint(cents/100, 10)+"."+pad2(cents%100), cents == 0
+	}
+	sym, suffix := currencySymbol(currency)
+	out := sym + body + suffix
+	if neg && !zero {
+		return minus + out
+	}
+	return out
+}
+
 // SignedMoney is Money with an explicit sign ("+$3,640", "−$2,310").
 // Zero has no sign.
 func SignedMoney(micros int64, currency string) string {

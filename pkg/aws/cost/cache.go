@@ -213,6 +213,14 @@ type payerState struct {
 	// ResourceFailedOn is the day resource-level cost last failed (off in
 	// the payer); it is not asked again for a week.
 	ResourceFailedOn finops.Date `json:"resource_failed_on,omitzero"`
+	// ResourceReadOn and ResourceReadServices are the day resource-level
+	// cost was last asked for and the services asked, so the same open
+	// increases are not paid for twice in a day.
+	ResourceReadOn       finops.Date `json:"resource_read_on,omitzero"`
+	ResourceReadServices []string    `json:"resource_read_services,omitempty"`
+	// ResourceFollowUpOn is the day resource-level cost was read right after
+	// a scheduled refresh opened increases; that read runs once a day.
+	ResourceFollowUpOn finops.Date `json:"resource_follow_up_on,omitzero"`
 	// Drilled records the day each account and service was last drilled.
 	Drilled map[string]finops.Date `json:"drilled,omitempty"`
 	// PendingDrill holds drill-down detail for days whose tables do not

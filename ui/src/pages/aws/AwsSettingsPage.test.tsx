@@ -101,10 +101,13 @@ beforeEach(() => {
   vi.mocked(api.updateAwsPrivacy).mockResolvedValue(awsSettings());
 });
 
+let coverageClient: QueryClient | null = null;
+
 function renderPage(url = "/aws/settings") {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, retryDelay: 0, staleTime: Infinity } },
   });
+  coverageClient = client;
   return render(
     <QueryClientProvider client={client}>
       <ToastProvider>
@@ -484,6 +487,29 @@ describe("AWS account removal", () => {
     vi.mocked(api.deleteAwsAccount).mockResolvedValue({ purge: "pending" });
     await removeFirstAccount();
     expect(screen.getByText("Cost data clears at the next refresh.")).toBeTruthy();
+  });
+
+  it("reads coverage and the scope-bar account list again after a remove and after a recheck", async () => {
+    vi.mocked(api.deleteAwsAccount).mockResolvedValue({});
+    renderPage();
+    await screen.findByText("Accounts");
+    const key = ["aws-coverage", "", ""];
+    const seed = () => {
+      coverageClient!.setQueryData(key, { enabled: true, summary: { accounts_read: 1, accounts_total: 1 } });
+      coverageClient!.setQueryData(["aws-settings"], { enabled: true, accounts: [] });
+    };
+    const bothInvalidated = () =>
+      [key, ["aws-settings"]].map((k) => coverageClient!.getQueryState(k)?.isInvalidated);
+    seed();
+    fireEvent.click(screen.getAllByRole("button", { name: /^Remove / })[0]);
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Remove" }));
+    expect(await screen.findByText("Account removed")).toBeTruthy();
+    await waitFor(() => expect(bothInvalidated()).toEqual([true, true]));
+    seed();
+    expect(bothInvalidated()).toEqual([false, false]);
+    fireEvent.click(screen.getAllByRole("button", { name: /^Recheck / })[0]);
+    expect(await screen.findByText("Recheck started")).toBeTruthy();
+    await waitFor(() => expect(bothInvalidated()).toEqual([true, true]));
   });
 
   it("shows only the success title when no purge is pending", async () => {

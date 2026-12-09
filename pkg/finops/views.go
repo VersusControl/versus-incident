@@ -422,9 +422,22 @@ type CauseNode struct {
 	Label     string         `json:"label"`
 	Amount    Micros         `json:"amount_micros"`
 	Resources []ResourceCost `json:"resources,omitempty"`
+	// Split says how the usage type's increase is split between its
+	// resources: "by_change" by each resource's own change over its
+	// baseline (each part is that resource's increase), or "by_cost" by
+	// each resource's cost in the increase window when resource detail
+	// does not reach back to the baseline (each part is a share, not that
+	// resource's increase). Empty without resources.
+	Split string `json:"split,omitempty"`
+	// NoResourceChange is set when resource detail covers the baseline and
+	// no single resource accounts for the increase: none went up, or the
+	// increase came from cost billed without a resource ID.
+	NoResourceChange bool `json:"no_resource_change,omitempty"`
 }
 
-// ResourceCost is one resource's change under a usage type.
+// ResourceCost is one resource's part of its usage type's increase (see
+// CauseNode.Split). The parts never add up to more than the usage type
+// added, and no part is more than the resource billed in the window.
 type ResourceCost struct {
 	ID     string `json:"id"`
 	Amount Micros `json:"amount_micros"`
@@ -445,9 +458,13 @@ type IncreaseDetailView struct {
 	// Series runs from the baseline start to the last complete day.
 	Series    []DayAmount `json:"series"`
 	CauseTree []CauseNode `json:"cause_tree"`
-	// ResourceData is "available", "off", or "too_large" when the resource
-	// lines of the increase's account and service were more than one read
-	// holds; ResourceNote explains how to turn it on or why none are named.
+	// ResourceData is "available"; "off" when the provider answered that
+	// resource-level data is not turned on; "pending" when it was not read
+	// yet for an open increase; "not_read" when it is not read for this
+	// increase (Organization billing, or an increase no longer open); or
+	// "too_large" when the resource lines of the increase's account and
+	// service were more than one read holds. ResourceNote explains how to
+	// turn it on, when it is read, or why none are named.
 	ResourceData   string        `json:"resource_data"`
 	ResourceNote   string        `json:"resource_note,omitempty"`
 	UsageSignal    *UsageSignal  `json:"usage_signal"`

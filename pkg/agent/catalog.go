@@ -368,10 +368,12 @@ func (c *Catalog) Len() int {
 // SQL (a store implementing CatalogPager, e.g. the Postgres catalog store) the
 // page and count are served without loading the whole catalog; otherwise the
 // bounded working set is read once (a store's Snapshot, or the default
-// in-memory map) and sliced. The page is ordered by Count descending with id
-// as a stable tie-break — the same order All() sorts by — filtered to
-// opts.Search when set. total is the count AFTER the search filter, so the UI
-// drives load-more off the true match count.
+// in-memory map) and sliced. The page is ordered by opts.Sort: count
+// descending by default (the order All() sorts by), or by last seen, in either
+// direction. Rows with equal sort values fall back to id ascending, so offset
+// pages never repeat or skip a row. The page is filtered to opts.Search when
+// set. total is the count AFTER the search filter, so the UI drives load-more
+// off the true match count.
 func (c *Catalog) PatternsPage(opts CatalogPageOptions) ([]*Pattern, int, error) {
 	if s := catalogStore(); s != nil {
 		if pager, ok := s.(CatalogPager); ok {
@@ -402,8 +404,9 @@ func (c *Catalog) PatternsPage(opts CatalogPageOptions) ([]*Pattern, int, error)
 }
 
 // pagePatterns filters (by case-insensitive substring on template/id/service),
-// sorts (Count desc, id asc) and slices a materialized pattern set into one
-// page, returning the page and the post-filter total. It is the in-memory twin
+// sorts (by opts.Sort, default count descending, ties on id ascending) and
+// slices a materialized pattern set into one page, returning the page and the
+// post-filter total. It is the in-memory twin
 // of the paged SQL: same order, same search columns, so the file/in-memory
 // backend and the Snapshot fallback page identically to the Postgres store.
 func pagePatterns(all []*Pattern, opts CatalogPageOptions) ([]*Pattern, int) {
@@ -428,10 +431,7 @@ func pagePatterns(all []*Pattern, opts CatalogPageOptions) ([]*Pattern, int) {
 		all = kept
 	}
 	sort.Slice(all, func(i, j int) bool {
-		if all[i].Count != all[j].Count {
-			return all[i].Count > all[j].Count
-		}
-		return all[i].ID < all[j].ID
+		return opts.Sort.lessPattern(all[i], all[j])
 	})
 	total := len(all)
 	page := all[sliceBounds(total, opts):sliceEnd(total, opts)]

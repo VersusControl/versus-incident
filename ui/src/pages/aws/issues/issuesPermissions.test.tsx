@@ -5,6 +5,7 @@ import { api, ApiError } from "@/lib/api";
 import { AwsIssuesPage } from "./AwsIssuesPage";
 import { AwsIssuePage } from "./AwsIssuePage";
 import { renderAwsPage } from "../shared/renderAwsPage";
+import { coverageView } from "../shared/estateFixtures";
 import { issueDetail, issuesPage, rejectedIssues } from "./issuesFixtures";
 
 // Who sees the write buttons, per role, on the queue and on one issue.
@@ -26,7 +27,7 @@ vi.mock("@/lib/api", async (importActual) => {
   const actual = await importActual<typeof import("@/lib/api")>();
   return {
     ...actual,
-    api: { ...actual.api, awsIssues: vi.fn(), awsIssue: vi.fn(), awsSettings: vi.fn(), awsTopology: vi.fn() },
+    api: { ...actual.api, awsIssues: vi.fn(), awsIssue: vi.fn(), awsCoverage: vi.fn(), awsSettings: vi.fn(), awsTopology: vi.fn() },
   };
 });
 
@@ -39,6 +40,7 @@ vi.mock("../topology/FocusMap", () => ({ FocusMap: () => <div data-focus-map /> 
 beforeEach(() => {
   who.loading = false;
   who.session = undefined;
+  vi.mocked(api.awsCoverage).mockResolvedValue(coverageView());
   vi.mocked(api.awsSettings).mockRejectedValue(new ApiError(404, "not found"));
   vi.mocked(api.awsTopology).mockRejectedValue(new ApiError(404, "not found"));
 });

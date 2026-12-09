@@ -90,7 +90,7 @@ export function KubernetesFleet({ clusters, reports = {}, notice, retry, retryin
         <span id={healthLabelID} className="sr-only">{healthLabel}</span>
       </div>
       {clusters.length > 6 && <label className="block text-xs text-ink-300">Filter clusters<input className="input mt-1 max-w-sm" type="search" value={filter} onChange={(event) => setFilter(event.target.value)} /></label>}
-      <div role="region" aria-label="Cluster rows" tabIndex={0} className="overflow-x-auto rounded-card focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
+      <div role="region" aria-label="Cluster rows" tabIndex={0} className="overflow-x-auto rounded-card focus-visible:outline focus-visible:outline-2 focus-visible:outline-link">
         <div className="space-y-2 pb-2 lg:min-w-[1160px]">
           <div aria-hidden="true" className={`hidden lg:grid ${rowColumns} px-4 py-2 text-2xs font-medium uppercase text-ink-300`}>
             <span>Cluster</span><span>Health</span><span>Ready nodes</span><span>Running pods</span><span>Signals</span><span>Snapshot</span><span className="text-right">Actions</span>
@@ -110,7 +110,7 @@ export function KubernetesFleet({ clusters, reports = {}, notice, retry, retryin
                   lets clicks fall through to the link, except the row's own
                   action controls, so empty space anywhere in the card opens
                   the cluster. */}
-              <Link to={`?cluster=${encodeURIComponent(cluster.id)}`} aria-label={preparing ? `${open}: Preparing first data, ${firstSyncProgressText(cluster.sync?.progress)}` : open} className="absolute inset-0 rounded-card focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent" />
+              <Link to={`?cluster=${encodeURIComponent(cluster.id)}`} aria-label={preparing ? `${open}: Preparing first data, ${firstSyncProgressText(cluster.sync?.progress)}` : open} className="absolute inset-0 rounded-card focus-visible:outline focus-visible:outline-2 focus-visible:outline-link" />
               <div data-row-grid className={`pointer-events-none relative grid ${rowColumns}`}>
                 <div className="pointer-events-none relative col-span-2 min-w-0 space-y-1 lg:col-span-1">
                   <h2 className="break-words text-sm font-semibold text-ink-50">{cluster.display_name || cluster.id}</h2>

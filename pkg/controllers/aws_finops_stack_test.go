@@ -555,14 +555,15 @@ func natSpikeFinOpsGroup(t *testing.T) {
 		t.Errorf("meter used %d, fixture paid requests %d (cap 20)", used, paid)
 	}
 
-	// The next daily refresh reads resource-level cost for the service with
-	// the open increase, and the suspect stays the checkout-api release.
+	// The refresh that opened the increase reads its resource-level cost
+	// once, right after the increases are found; the next daily refresh
+	// reads it again, and the suspect stays the checkout-api release.
 	firstDayCalls := stack.fake.CostCalls()
 	stack.clock.Set(finopsStackDay.Add(24 * time.Hour))
 	stack.refresh()
 	_, nextDay, _ := stack.get("/api/admin/aws/finops/summary?period=2026-10")
 	resourceCalls := stack.fake.CostCalls()["ce:GetCostAndUsageWithResources"]
-	if firstDayCalls["ce:GetCostAndUsageWithResources"] != 0 || resourceCalls == 0 || jsonPath(nextDay, "sync", "resource_data") != true {
+	if firstDayCalls["ce:GetCostAndUsageWithResources"] != 1 || resourceCalls <= 1 || jsonPath(nextDay, "sync", "resource_data") != true {
 		t.Errorf("resource-level cost for the open increase: day 1 %d calls, day 2 %d calls, resource_data=%v", firstDayCalls["ce:GetCostAndUsageWithResources"], resourceCalls, jsonPath(nextDay, "sync", "resource_data"))
 	}
 	if again := natIncrease(t, stack); !likelyCheckoutRelease(again) {

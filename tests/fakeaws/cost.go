@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -104,6 +105,19 @@ func loadCostData(scenario string) (*costData, error) {
 		return data, nil
 	}
 	data := costData{CostScenario: CostScenarioData(scenario)}
+	if envOn(EnvCostExtraIncreases) {
+		addCostIncreases(data.CostScenario)
+	}
+	if strings.TrimSpace(os.Getenv(EnvCostLinkedChange)) != "" {
+		// Bill the NAT lines to the world's NAT gateway, so resource-level
+		// cost names the gateway the linked route change sends traffic to.
+		for i := range data.Series {
+			if strings.Contains(data.Series[i].UsageType, "NatGateway") && data.Series[i].ResourceID != "" {
+				data.Series[i].ResourceID = "nat-0a1b2c3d"
+			}
+		}
+	}
+	shiftCostDates(data.CostScenario, time.Now().UTC())
 	start, err1 := time.Parse(time.DateOnly, data.Range.Start)
 	end, err2 := time.Parse(time.DateOnly, data.Range.End)
 	if err1 != nil || err2 != nil {
@@ -134,6 +148,162 @@ func loadCostData(scenario string) (*costData, error) {
 	}
 	costCache[name] = &data
 	return &data, nil
+}
+
+// EnvCostMonthShift moves the dated changes of a cost scenario this many
+// calendar months later (for example 1 moves the Oct 1-Nov 9 changes to
+// Nov 1-Dec 9 and bills the first rates from Oct 1), so a browser stack run
+// after the data set's dates still sees an open month with full months
+// before it. Unset or 0 keeps the data set's own dates.
+const EnvCostMonthShift = "FAKEAWS_COST_MONTH_SHIFT"
+
+// EnvCostStepDays moves the dated changes (not the range) this many more
+// days, so they fall inside a change history read back a set number of days.
+const EnvCostStepDays = "FAKEAWS_COST_STEP_DAYS"
+
+func costMonthShift() int { return envInt(EnvCostMonthShift) }
+
+func costStepDays() int { return envInt(EnvCostStepDays) }
+
+func envInt(name string) int {
+	value, err := strconv.Atoi(strings.TrimSpace(os.Getenv(name)))
+	if err != nil {
+		return 0
+	}
+	return value
+}
+
+// EnvCostExtraIncreases=1 adds three more cost increases to a data set's
+// first account, each from another service and with its own cause: two
+// more compute instances behind checkout, a database read replica for
+// platform, and more data sent out of object storage.
+const EnvCostExtraIncreases = "FAKEAWS_COST_EXTRA_INCREASES"
+
+// addCostIncreases appends the EnvCostExtraIncreases lines. Their dates are
+// the data sets' own (October 2026), so a month shift moves them too. With
+// EnvCostEndToday on, each starts its own number of days before today
+// instead (compute 6, object storage 5, database 4), with a larger step, so
+// all three show as increases on any run date.
+func addCostIncreases(data *awsfix.CostScenario) {
+	if len(data.Series) == 0 {
+		return
+	}
+	account := data.Series[0].Account
+	line := func(service, usage, team, unit string, steps ...awsfix.CostStep) awsfix.CostSeries {
+		return awsfix.CostSeries{Account: account, Service: service, UsageType: usage, RecordType: "Usage", Team: team, Unit: unit, Steps: steps}
+	}
+	compute, database, storage := "2026-10-27", "2026-10-29", "2026-10-26"
+	computeCost, databaseCost, storageCost := "24.48", "49.92", "13.5"
+	if end, err := time.Parse(time.DateOnly, data.Range.End); err == nil && envOn(EnvCostEndToday) {
+		// shiftCostDates moves these by (today - end) + EnvCostStepDays, so
+		// end - k - stepDays lands k days before today.
+		before := func(k int) string { return end.AddDate(0, 0, -k-costStepDays()).Format(time.DateOnly) }
+		compute, storage, database = before(6), before(5), before(4)
+		computeCost, databaseCost, storageCost = "32.64", "62.4", "36"
+	}
+	data.Series = append(data.Series,
+		line("Amazon Elastic Compute Cloud - Compute", "USE1-BoxUsage:c6i.2xlarge", "checkout", "Hrs",
+			awsfix.CostStep{From: "2026-10-01", Cost: "8.16", Quantity: "24"}, awsfix.CostStep{From: compute, Cost: computeCost, Quantity: "72"}),
+		line("Amazon Relational Database Service", "USE1-InstanceUsage:db.r6g.2xlarge", "platform", "Hrs",
+			awsfix.CostStep{From: "2026-10-01", Cost: "24.96", Quantity: "24"}, awsfix.CostStep{From: database, Cost: databaseCost, Quantity: "48"}),
+		line("Amazon Simple Storage Service", "USE1-DataTransfer-Out-Bytes", "platform", "GB",
+			awsfix.CostStep{From: "2026-10-01", Cost: "4.5", Quantity: "50"}, awsfix.CostStep{From: storage, Cost: storageCost, Quantity: "150"}),
+	)
+}
+
+// EnvCostLinkedChange names a cost scenario (for example cost-credits) whose
+// NAT increase gets the change that started it: a console change by a
+// person, the day before the NAT step, sending the world VPC's default
+// route through the NAT gateway (ReplaceRoute on the world route table,
+// us-east-1), and the NAT lines are billed to that gateway (nat-0a1b2c3d).
+// The step date follows EnvCostMonthShift and EnvCostStepDays. Unset, the
+// world serves no such change.
+const EnvCostLinkedChange = "FAKEAWS_COST_LINKED_CHANGE"
+
+// costLinkedChange is the EnvCostLinkedChange event for the world account
+// and Region, if any.
+func costLinkedChange(w world) []trailEvent {
+	scenario := strings.TrimSpace(os.Getenv(EnvCostLinkedChange))
+	if scenario == "" || w.region != "us-east-1" {
+		return nil
+	}
+	data := CostScenarioData(scenario)
+	if data == nil {
+		return nil
+	}
+	shiftCostDates(data, w.now)
+	var stepDay time.Time
+	for _, line := range data.Series {
+		if !strings.Contains(line.UsageType, "NatGateway") || len(line.Steps) < 2 {
+			continue
+		}
+		stepDay, _ = time.Parse(time.DateOnly, line.Steps[len(line.Steps)-1].From)
+	}
+	if stepDay.IsZero() {
+		return nil
+	}
+	at := stepDay.Add(-7*time.Hour - 42*time.Minute)
+	if !at.Before(w.now) {
+		return nil
+	}
+	return []trailEvent{{id: "00000000-0000-0000-0000-0000000000c7", name: "ReplaceRoute", source: "ec2.amazonaws.com", at: at,
+		resources: []string{"rtb-0a1b2c3d"},
+		document: map[string]any{
+			"userIdentity":      map[string]any{"type": "IAMUser", "arn": "arn:aws:iam::" + w.account + ":user/priya.natarajan", "userName": "priya.natarajan"},
+			"userAgent":         "AWS Internal",
+			"requestParameters": map[string]any{"routeTableId": "rtb-0a1b2c3d", "destinationCidrBlock": "0.0.0.0/0", "natGatewayId": "nat-0a1b2c3d"},
+		}}}
+}
+
+// EnvCostEndToday=1 moves a cost scenario so its last billed day is the day
+// before now, whatever the date (instead of EnvCostMonthShift, which it
+// overrides): the steps keep their distance to the end, so a rerun on another
+// day sees the same picture. EnvCostStepDays still moves the steps on top.
+const EnvCostEndToday = "FAKEAWS_COST_END_TODAY"
+
+// shiftCostDates applies EnvCostEndToday or EnvCostMonthShift, and
+// EnvCostStepDays, to a scenario's dates.
+func shiftCostDates(data *awsfix.CostScenario, now time.Time) {
+	months, days, stepDays := costMonthShift(), 0, costStepDays()
+	if envOn(EnvCostEndToday) {
+		end, err := time.Parse(time.DateOnly, data.Range.End)
+		if err == nil {
+			today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+			months, days = 0, int(today.Sub(end).Hours()/24)
+		}
+	}
+	if months != 0 || days != 0 || stepDays != 0 {
+		shiftCostMonths(data, months, days, stepDays)
+	}
+}
+
+// shiftCostMonths moves the scenario's end and its estimated-from day by
+// months and days, and every step start after the first day by months and
+// days plus stepDays.
+func shiftCostMonths(data *awsfix.CostScenario, months, days, stepDays int) {
+	shift := func(day string, extra int) string {
+		t, err := time.Parse(time.DateOnly, day)
+		if err != nil {
+			return day
+		}
+		return t.AddDate(0, months, days+extra).Format(time.DateOnly)
+	}
+	move := func(day string) string { return shift(day, 0) }
+	// The range keeps its first day, so the history grows by the shift: a
+	// line that billed from the first day bills from it still, at its first
+	// rate, and the months before the moved steps are whole.
+	first := data.Range.Start
+	data.Range.End = move(data.Range.End)
+	if data.PartialFrom != "" {
+		data.PartialFrom = move(data.PartialFrom)
+	}
+	for i := range data.Series {
+		for j := range data.Series[i].Steps {
+			if data.Series[i].Steps[j].From != first {
+				data.Series[i].Steps[j].From = shift(data.Series[i].Steps[j].From, stepDays)
+			}
+		}
+	}
 }
 
 // parseCostMicros parses a decimal amount into millionths, rounding half away

@@ -932,7 +932,7 @@ func (s *Server) estateFunctionURL(writer http.ResponseWriter, call estateCall) 
 	switch {
 	case !ok:
 		estateError(writer, call, http.StatusNotFound, "ResourceNotFoundException", "Function not found: "+arn)
-	case function.denied:
+	case function.denied && !estateAllReadable():
 		estateError(writer, call, http.StatusForbidden, "AccessDeniedException", estateLambdaURLDenied)
 	case function.url == "":
 		estateError(writer, call, http.StatusNotFound, "ResourceNotFoundException", "The resource you requested does not exist.")
@@ -956,7 +956,7 @@ func (s *Server) estateFunctionURLs(writer http.ResponseWriter, call estateCall)
 	switch {
 	case !ok:
 		estateError(writer, call, http.StatusNotFound, "ResourceNotFoundException", "Function not found: "+arn)
-	case function.denied:
+	case function.denied && !estateAllReadable():
 		estateError(writer, call, http.StatusForbidden, "AccessDeniedException", estateLambdaURLDenied)
 	case function.url == "":
 		writeRESTJSONBody(writer, `{"FunctionUrlConfigs":[]}`)

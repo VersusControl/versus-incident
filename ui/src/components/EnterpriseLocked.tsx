@@ -9,9 +9,12 @@ import { Lock } from "lucide-react";
 export function EnterpriseLockedBody({
   title,
   children,
+  as: Heading = "h3",
 }: {
   title: string;
   children: React.ReactNode;
+  // as sets the heading level: h4 inside a Settings card, whose title is h3.
+  as?: "h3" | "h4";
 }) {
   return (
     <div
@@ -21,7 +24,7 @@ export function EnterpriseLockedBody({
       <div className="rounded-full bg-accent-subtle p-3 text-link">
         <Lock size={20} />
       </div>
-      <h3 className="text-sm font-semibold text-ink-50">{title}</h3>
+      <Heading className="text-sm font-semibold text-ink-50">{title}</Heading>
       <p className="text-xs text-ink-300">{children}</p>
       <a
         className="btn btn-primary mt-1"

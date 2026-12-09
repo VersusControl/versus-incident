@@ -38,6 +38,8 @@ import {
 } from "@/lib/finops";
 import { Card, ClippedText, InfoTip, ResourcesNotNamed, StatusWord } from "./parts";
 import { useNarrow } from "./useNarrow";
+import { AwsOff, NoAccounts } from "../shared/AwsPage";
+import { useAwsConnectorForCost } from "../shared/useAwsConnector";
 
 // Increase detail (/aws/finops/increases/{id}): the title sentence, the
 // daily cost before and after, where the increase came from, why (the
@@ -160,8 +162,17 @@ function CauseTree({ view, currency }: { view: FinOpsIncreaseDetailView; currenc
       </a>
     </div>
   );
+  // Not read is not off: say so, with nothing to turn on. "pending" is read
+  // by the next daily refresh; "not_read" is not read for this increase.
+  const unread = view.resource_data === "pending" ? "Resources not read yet" : view.resource_data === "not_read" ? "Resources not read" : "";
+  const unreadLine = unread && nodes.length > 0 && (
+    <div className="mt-3 flex items-center gap-2 rounded border border-dashed border-ink-500 px-2 py-1 text-2xs text-ink-300">
+      {unread}
+      {view.resource_note && <InfoTip label="About resource data">{view.resource_note}</InfoTip>}
+    </div>
+  );
   const resources = (n: FinOpsCauseNode) => {
-    if (off) return null;
+    if (off || unread) return null;
     const list = n.resources ?? [];
     if (list.length === 0 && view.resource_data === "too_large") {
       return (
@@ -170,19 +181,28 @@ function CauseTree({ view, currency }: { view: FinOpsIncreaseDetailView; currenc
         </div>
       );
     }
+    if (list.length === 0 && n.no_resource_change && view.resource_data === "available") {
+      return <div className="ml-3 mt-1 pl-3 text-2xs text-ink-400">No single resource accounts for the increase.</div>;
+    }
     if (list.length === 0) return null;
-    const only = list.length === 1 && list[0].amount_micros === n.amount_micros;
+    // A split by cost is each resource's share of the increase by what it
+    // billed, not its own increase: say so and drop the sign.
+    const byCost = n.split === "by_cost";
+    const only = !byCost && list.length === 1 && list[0].amount_micros === n.amount_micros;
     return (
-      <ul className="ml-3 mt-1 border-l border-ink-500 pl-3">
-        {list.map((r) => (
-          <li key={r.id} className="flex items-center justify-between py-1 text-xs">
-            <span className="font-mono text-ink-100">{r.id}</span>
-            <span className="font-mono text-2xs tabular-nums text-ink-300">
-              {only ? "All of it" : fmtMoney(r.amount_micros, { signed: true, currency })}
-            </span>
-          </li>
-        ))}
-      </ul>
+      <div className="ml-3 mt-1 border-l border-ink-500 pl-3">
+        {byCost && <div className="pt-1 text-2xs text-ink-400">Share by cost</div>}
+        <ul>
+          {list.map((r) => (
+            <li key={r.id} className="flex items-center justify-between py-1 text-xs">
+              <span className="font-mono text-ink-100">{r.id}</span>
+              <span className="font-mono text-2xs tabular-nums text-ink-300">
+                {only ? "All of it" : fmtMoney(r.amount_micros, { signed: !byCost, currency })}
+              </span>
+            </li>
+          ))}
+        </ul>
+      </div>
     );
   };
   return (
@@ -207,6 +227,7 @@ function CauseTree({ view, currency }: { view: FinOpsIncreaseDetailView; currenc
         ))}
       </ul>
       {offLine}
+      {unreadLine}
     </>
   );
 }
@@ -270,7 +291,7 @@ function DrillDown({ id, account, serviceLabel }: { id: string; account: string;
               <button type="button" className="btn" onClick={() => setConfirming(false)} disabled={drill.isPending}>
                 Cancel
               </button>
-              <button type="button" className="btn btn-primary-strong" onClick={() => drill.mutate()} disabled={drill.isPending}>
+              <button type="button" className="btn btn-primary" onClick={() => drill.mutate()} disabled={drill.isPending}>
                 {drill.isPending ? "Reading…" : "Read for about $0.01"}
               </button>
             </>
@@ -323,7 +344,7 @@ function MarkExpectedDialog({ id, onClose }: { id: string; onClose: () => void }
           <button type="button" className="btn" onClick={onClose} disabled={save.isPending}>
             Cancel
           </button>
-          <button type="button" className="btn btn-primary-strong" disabled={!valid || save.isPending} onClick={() => save.mutate()}>
+          <button type="button" className="btn btn-primary" disabled={!valid || save.isPending} onClick={() => save.mutate()}>
             Mark expected
           </button>
         </>
@@ -350,10 +371,13 @@ export function IncreaseDetailPage() {
   const toast = useToast();
   const [marking, setMarking] = useState(false);
   const narrow = useNarrow();
+  // "Cost data is off" is for Cost Explorer reads only; with the connector
+  // off or no account connected the shared AWS cards say so instead.
+  const connector = useAwsConnectorForCost();
   const detail = useQuery({
     queryKey: ["finops", "increase", id, depth],
     queryFn: () => api.finopsIncrease(id, { depth }),
-    enabled: id !== "",
+    enabled: id !== "" && connector === "on",
   });
   const qc = useQueryClient();
   const access = useEffectiveRole();
@@ -392,6 +416,7 @@ export function IncreaseDetailPage() {
   const suspect = inc?.suspect_change;
   // Tied candidates are shown alike, none highlighted.
   const tied = (inc?.suspects ?? []).some((x) => x.tied);
+  const tieNote = (inc?.suspects ?? []).find((x) => x.tied)?.note;
   const signal = v?.usage_signal;
   const fix = v?.related_savings?.[0];
   const ratio = signal ? signalRatio(signal.before_micros, signal.after_micros) : "";
@@ -402,7 +427,11 @@ export function IncreaseDetailPage() {
       <TopBar title="FinOps" subtitle="AWS" />
       <div className="mx-auto w-full max-w-7xl p-4 lg:p-6">
         <Breadcrumb items={[{ label: "AWS", to: "/aws" }, { label: "FinOps", to: "/aws/finops" }, { label: title }]} className="mb-3" />
-        {detail.isPending ? (
+        {connector === "off" ? (
+          <AwsOff />
+        ) : connector === "no-accounts" ? (
+          <NoAccounts />
+        ) : detail.isPending ? (
           <SkCard lines={6} />
         ) : detail.isError ? (
           <RetryableError error={detail.error} onRetry={() => void detail.refetch()} retrying={detail.isFetching} context="Couldn't load the increase" />
@@ -511,9 +540,6 @@ export function IncreaseDetailPage() {
                         <Link to={`/aws/changes${suspect.ref ? `?ref=${encodeURIComponent(suspect.ref)}` : ""}`} className="text-link hover:underline">
                           Open in Changes ›
                         </Link>
-                        <Link to="/aws/map" className="text-link hover:underline">
-                          Show on Map ›
-                        </Link>
                       </div>
                     </div>
                   ) : (
@@ -558,7 +584,8 @@ export function IncreaseDetailPage() {
                       </p>
                     </div>
                   ))}
-                  {tied && (
+                  {/* The turn-on link only when AWS answered that resource data is off; otherwise the server's note says what resource data can still do. */}
+                  {tied && v.resource_data === "off" && (
                     <p className="mt-2 text-2xs text-ink-300">
                       Several changes fit;{" "}
                       <a
@@ -571,6 +598,7 @@ export function IncreaseDetailPage() {
                       </a>
                     </p>
                   )}
+                  {tied && v.resource_data !== "off" && <p className="mt-2 text-2xs text-ink-300">{tieNote || "Several changes fit."}</p>}
                   {signal && (
                     <div className="mt-4 border-t border-ink-500/40 pt-3">
                       <h3 className="text-2xs font-semibold uppercase tracking-wider text-ink-300">Usage signal</h3>

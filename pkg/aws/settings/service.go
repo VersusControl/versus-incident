@@ -396,21 +396,28 @@ func (conn *Service) CreateDraft(ctx context.Context, org, method string) (Draft
 	}, nil
 }
 
+// readerModuleSource is the public location of the versus-reader Terraform
+// module that ships in this repository. The ref follows the default branch,
+// matching the other copy-paste install commands in the docs.
+const readerModuleSource = "git::https://github.com/VersusControl/versus-incident.git//scripts/aws/terraform/versus-reader?ref=dev"
+
 func terraformSnippet(principal, draftID string) string {
 	return strings.Join([]string{
 		"variable \"versus_principal_arn\" {",
 		"  default = " + quoteHCL(principal) + " // empty means this deployment has no AWS identity yet",
 		"}",
-		"variable \"versus_external_id\" {}",
+		"variable \"external_id\" {",
+		"  sensitive = true",
+		"}",
 		"",
 		"module \"versus_reader\" {",
-		"  source        = \"github.com/versus/versus-aws-reader\"",
-		"  principal_arn = var.versus_principal_arn",
-		"  external_id   = var.versus_external_id",
+		"  source               = \"" + readerModuleSource + "\"",
+		"  versus_principal_arn = var.versus_principal_arn",
+		"  external_id          = var.external_id",
 		"}",
 		"",
 		"// Draft " + draftID + " generated this snippet. Reveal the external ID",
-		"// through the audited endpoint and pass it as versus_external_id.",
+		"// through the audited endpoint and pass it as external_id.",
 	}, "\n")
 }
 

@@ -204,7 +204,7 @@ const (
 // estateLookupEvents serves the events tests added for the estate
 // account; the estate has no history of its own.
 func (s *Server) estateLookupEvents(writer http.ResponseWriter, call estateCall) {
-	s.serveLookupEvents(writer, call.request, s.worldFor(call.request), nil)
+	s.serveLookupEvents(writer, call.request, s.worldFor(call.request), estatePeopleTrail(call))
 }
 
 func (s *Server) estateTrailStatus(writer http.ResponseWriter, call estateCall) {

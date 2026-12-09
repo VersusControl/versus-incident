@@ -4,14 +4,16 @@ import { cleanup, screen, waitFor } from "@testing-library/react";
 import { api, ApiError, type AwsIssueReport } from "@/lib/api";
 import { IssuesReportPage } from "./IssuesReportPage";
 import { renderAwsPage } from "../shared/renderAwsPage";
+import { coverageView } from "../shared/estateFixtures";
 import { issuesReport } from "./issuesFixtures";
 
 vi.mock("@/lib/api", async (importActual) => {
   const actual = await importActual<typeof import("@/lib/api")>();
-  return { ...actual, api: { ...actual.api, awsIssuesReport: vi.fn(), awsSettings: vi.fn(), getSSODeployment: vi.fn() } };
+  return { ...actual, api: { ...actual.api, awsIssuesReport: vi.fn(), awsCoverage: vi.fn(), awsSettings: vi.fn(), getSSODeployment: vi.fn() } };
 });
 
 beforeEach(() => {
+  vi.mocked(api.awsCoverage).mockResolvedValue(coverageView());
   vi.mocked(api.awsSettings).mockRejectedValue(new ApiError(404, "not found"));
   vi.mocked(api.getSSODeployment).mockRejectedValue(new ApiError(404, "not found"));
   window.print = vi.fn();
@@ -153,7 +155,25 @@ describe("AWS issues report", () => {
   it("does not print when the connector is off", async () => {
     vi.mocked(api.awsIssuesReport).mockResolvedValue({ enabled: false } as AwsIssueReport);
     renderAwsPage(<IssuesReportPage />, "/aws/issues/report?print=1", "/aws/issues/report");
-    await screen.findByText("The AWS connector is off");
+    await waitFor(() => expect(document.querySelector("[data-aws-off]")).toBeTruthy());
     expect(window.print).not.toHaveBeenCalled();
+  });
+
+  it("shows the shared connector-off card with its Settings link and reads no report", async () => {
+    vi.mocked(api.awsCoverage).mockResolvedValue(coverageView({ enabled: false, summary: { accounts_read: 0, accounts_total: 0, not_read: 0, capped: 0, off_in_aws: 0 } }));
+    render(issuesReport());
+    await waitFor(() => expect(document.querySelector("[data-aws-off]")).toBeTruthy());
+    expect(screen.getByRole("link", { name: "Settings ›" }).getAttribute("href")).toBe("/aws/settings");
+    expect(document.querySelector("[data-report-section]")).toBeNull();
+    expect(api.awsIssuesReport).not.toHaveBeenCalled();
+    expect(window.print).not.toHaveBeenCalled();
+  });
+
+  it("shows the no-accounts card, never a report of zeros, when no account is connected", async () => {
+    vi.mocked(api.awsCoverage).mockResolvedValue(coverageView({ summary: { accounts_read: 0, accounts_total: 0, not_read: 0, capped: 0, off_in_aws: 0 } }));
+    render(issuesReport());
+    await waitFor(() => expect(document.querySelector("[data-empty]")?.textContent).toContain("No AWS account is connected."));
+    expect(document.querySelector("[data-report-section]")).toBeNull();
+    expect(api.awsIssuesReport).not.toHaveBeenCalled();
   });
 });

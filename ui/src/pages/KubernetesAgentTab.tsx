@@ -59,7 +59,7 @@ function AgentSettings({ settings }: { settings: KubernetesAgentSettings }) {
         <div className="min-w-0 flex-1"><h4 className="font-medium text-ink-200">{row.title}</h4><p className="mt-1 text-ink-400">{row.status}</p>
           {row.field === "logs" && <div className="mt-2 flex flex-wrap gap-3"><span className="break-all text-ink-400">{settings.learning.scope.include?.length ? `Include: ${settings.learning.scope.include.join(", ")}` : "All namespaces"}{settings.learning.scope.exclude?.length ? `; exclude: ${settings.learning.scope.exclude.join(", ")}` : ""}</span><button type="button" className="text-ink-400 disabled:cursor-not-allowed" disabled>Edit scope</button></div>}
         </div>
-        <input type="checkbox" role="switch" aria-label={`${row.title} learning`} className="size-4 shrink-0 accent-accent" checked={settings.learning[row.field]} disabled />
+        <input type="checkbox" role="switch" aria-label={`${row.title} learning`} className="size-4 shrink-0 accent-accent-bright" checked={settings.learning[row.field]} disabled />
       </div>)}</div>
     </section>
   </>;
