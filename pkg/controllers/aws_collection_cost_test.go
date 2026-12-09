@@ -73,7 +73,11 @@ func TestCollectionCostRouteShape(t *testing.T) {
 	snapshots := snapshot.New(provider, tenancy.DefaultOrgScope())
 	source := func(context.Context) (callcost.Inputs, bool, error) {
 		return callcost.Inputs{Ledger: ledger, Scope: tenancy.DefaultOrgScope(), Snapshots: snapshots, Accounts: []string{"123400000001"},
-			Budgets: collect.DefaultCallBudgets(), CallsPerDay: 20000, Now: now}, true, nil
+			Budgets: collect.DefaultCallBudgets(), CallsPerDay: 20000, Now: now,
+			Plans: func() map[string]collect.PlanView {
+				return map[string]collect.PlanView{"123400000001": {Account: "123400000001", Plan: collect.StretchPlan{Quiet: 4, Healthy: 2, Rotation: 1, Inventory: 1},
+					ProjectedCalls: 19400, Target: 20000, Reason: collect.PlanDailyTarget, FirstDay: true, ObservedSeconds: 1980}}
+			}}, true, nil
 	}
 	app := collectionCostApp(t, map[string]bool{string(core.PermissionInfrastructureView): true}, source)
 	res, body := awsTestRequest(t, app, http.MethodGet, "/api/admin/aws/settings/cost", "")
@@ -84,7 +88,7 @@ func TestCollectionCostRouteShape(t *testing.T) {
 	if err := json.Unmarshal(body, &answer); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"enabled", "calls_24h", "events_24h", "metered_24h", "estimate_month", "sources_capped", "stretched", "by_account_source", "budgets", "optional_off"} {
+	for _, key := range []string{"enabled", "calls_24h", "events_24h", "metered_24h", "estimate_month", "sources_capped", "stretched", "by_account_source", "budgets", "optional_off", "plans"} {
 		if _, ok := answer[key]; !ok {
 			t.Errorf("answer has no %s: %s", key, body)
 		}
@@ -113,6 +117,36 @@ func TestCollectionCostRouteShape(t *testing.T) {
 	}
 	if string(answer["calls_24h"]) != "340" || string(answer["metered_24h"]) != "40" || string(answer["stretched"]) != "[]" {
 		t.Errorf("counts = %s / %s / %s", answer["calls_24h"], answer["metered_24h"], answer["stretched"])
+	}
+	// The projected day the plan was chosen from, the plan and why: on the
+	// first day it, not calls_24h, explains a stretch.
+	var plans []map[string]any
+	if err := json.Unmarshal(answer["plans"], &plans); err != nil || len(plans) != 1 {
+		t.Fatalf("plans = %s, %v", answer["plans"], err)
+	}
+	plan := plans[0]
+	if plan["account"] != "123400000001" || plan["projected_calls_per_day"] != float64(19400) || plan["target"] != float64(20000) ||
+		plan["reason"] != "daily_target" || plan["first_day"] != true || plan["observed_seconds"] != float64(1980) {
+		t.Errorf("plan = %v", plan)
+	}
+	if level, ok := plan["plan"].(map[string]any); !ok || level["quiet"] != float64(4) || level["healthy_target_groups"] != float64(2) ||
+		level["rotation"] != float64(1) || level["inventory"] != float64(1) {
+		t.Errorf("plan level = %v", plan["plan"])
+	}
+	// The daily call budget row holds each account against its own target.
+	var budgets []map[string]any
+	if err := json.Unmarshal(answer["budgets"], &budgets); err != nil || len(budgets) == 0 {
+		t.Fatalf("budgets = %s, %v", answer["budgets"], err)
+	}
+	daily := budgets[0]
+	accounts, _ := daily["accounts"].([]any)
+	if daily["source"] != "calls_per_day" || daily["limit"] != float64(20000) || daily["used"] != float64(340) || daily["reached"] != false ||
+		daily["not_counted"] != float64(0) || daily["limits"] != false || len(accounts) != 1 {
+		t.Fatalf("daily budget row = %v", daily)
+	}
+	if account, _ := accounts[0].(map[string]any); account["account"] != "123400000001" || account["limit"] != float64(20000) || account["used"] != float64(340) ||
+		account["not_counted"] != float64(0) || account["reached"] != false || account["limits"] != false {
+		t.Errorf("daily budget account = %v", accounts[0])
 	}
 
 	off := collectionCostApp(t, map[string]bool{string(core.PermissionInfrastructureView): true},

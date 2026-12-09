@@ -13,7 +13,7 @@
 // run's HARNESS_IMAGES_DIR. Screens hold a real account: they stay in the
 // git-ignored run folder.
 //
-// Run: plans/harness-run/tests/aws/aws-finops-browser-real.sh specs '<grep>'
+// Run: the harness's aws-finops-browser-real.sh specs '<grep>'
 // (sets E2E_AWS_LIVE=1). A paid drill-down runs only with E2E_AWS_ALLOW_DRILL=1.
 import { expect, test, type Browser, type BrowserContext, type Locator, type Page } from "@playwright/test";
 import * as fs from "node:fs";

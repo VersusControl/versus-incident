@@ -164,11 +164,11 @@ export const severityText: Record<Severity, string> = {
 };
 
 export const severityChip: Record<Severity, string> = {
-  critical: "border-sev-critical/30 bg-sev-critical/15 text-sev-critical",
+  critical: "border-sev-critical/30 bg-sev-critical/15 text-sev-critical-text",
   high: "border-sev-high/30 bg-sev-high/15 text-sev-high",
-  warn: "border-sev-warn/30 bg-sev-warn/15 text-sev-warn",
+  warn: "border-sev-warn/30 bg-sev-warn/15 text-sev-warning-text",
   info: "border-sev-info/30 bg-sev-info/15 text-sev-info",
-  ok: "border-sev-ok/30 bg-sev-ok/15 text-sev-ok",
+  ok: "border-sev-ok/30 bg-sev-ok/15 text-sev-ok-text",
 };
 
 export const severityRail: Record<Severity, string> = {

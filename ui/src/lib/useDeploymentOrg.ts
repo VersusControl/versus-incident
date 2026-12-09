@@ -13,6 +13,15 @@ export function useDeploymentOrg(): UseQueryResult<SSODeployment, unknown> {
     queryKey: ["sso-deployment"],
     queryFn: () => api.getSSODeployment(),
     staleTime: Infinity,
+    // The answer cannot change without a restart. A community answer (403,
+    // 404) has no data, and react-query puts a query with no data back to
+    // "pending" whenever it refetches: a component mounting later must not
+    // ask again, or every page that reads the role would send the shell back
+    // to loading for a moment and unmount the page.
+    refetchOnMount: false,
+    retryOnMount: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
     retry: (count, err) => {
       if (err instanceof ApiError && [401, 403, 404, 503].includes(err.status)) {
         return false;

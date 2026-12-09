@@ -75,7 +75,7 @@ func ErrorCode(err error) string {
 	}
 	var apiError smithy.APIError
 	if errors.As(err, &apiError) {
-		switch apiError.ErrorCode() {
+		switch awsauth.KnownCode(apiError.ErrorCode()) {
 		case "AccessDeniedException", "AccessDenied", "UnauthorizedOperation",
 			"UnauthorizedException", "AuthorizationError", "Forbidden":
 			if notEnabled(apiError.ErrorMessage()) {
@@ -119,7 +119,7 @@ func credentialsRejected(err error) bool {
 	if !errors.As(err, &apiError) || notEnabled(apiError.ErrorMessage()) {
 		return false
 	}
-	switch apiError.ErrorCode() {
+	switch awsauth.KnownCode(apiError.ErrorCode()) {
 	case "ExpiredToken", "ExpiredTokenException", "InvalidClientTokenId", "UnrecognizedClientException",
 		"InvalidAccessKeyId", "SignatureDoesNotMatch", "MissingAuthenticationToken",
 		"MissingAuthenticationTokenException", "AuthFailure":

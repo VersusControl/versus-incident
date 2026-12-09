@@ -72,6 +72,40 @@ type world struct {
 	mu       sync.Mutex
 	scenario string
 	held     chan struct{} // nil: Cost Explorer requests pass
+	// slow keeps every request to a service (its signing name) waiting
+	// until releaseService, at most serviceHoldLimit: a unit of it stays
+	// in flight, so the account's first read is not finished.
+	slow map[string]chan struct{}
+}
+
+// serviceHoldLimit bounds a service hold below the collector's unit
+// timeout, so a forgotten hold never fails the unit.
+const serviceHoldLimit = 4 * time.Minute
+
+func (w *world) holdService(service string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.slow == nil {
+		w.slow = map[string]chan struct{}{}
+	}
+	if w.slow[service] == nil {
+		w.slow[service] = make(chan struct{})
+	}
+}
+
+func (w *world) releaseService(service string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if wait := w.slow[service]; wait != nil {
+		close(wait)
+		delete(w.slow, service)
+	}
+}
+
+func (w *world) serviceHold(service string) chan struct{} {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.slow[service]
 }
 
 func (w *world) setScenario(name string) {
@@ -126,6 +160,13 @@ func (f *front) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	service := ""
 	if match := credentialScope.FindStringSubmatch(request.Header.Get("Authorization")); match != nil {
 		service = match[1]
+	}
+	if wait := f.world.serviceHold(service); wait != nil {
+		select {
+		case <-wait:
+		case <-time.After(serviceHoldLimit):
+		case <-request.Context().Done():
+		}
 	}
 	if service == "ce" {
 		f.ce.Add(1)
@@ -586,10 +627,12 @@ func (d *database) scheduledToday() bool {
 	return scheduled == today()
 }
 
-// lockHolders is how many sessions hold the cost refresh's advisory lock.
+// lockHolders is how many sessions hold the cost refresh's advisory lock in
+// this database (pg_locks lists every database of the server).
 func (d *database) lockHolders() int {
 	key := uint64(replicaLockKey)
 	return d.count(`SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted
+		AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
 		AND classid = $1::bigint::oid AND objid = $2::bigint::oid AND objsubid = 1`,
 		int64(key>>32), int64(key&0xffffffff))
 }

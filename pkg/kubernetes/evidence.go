@@ -8,8 +8,10 @@ import (
 	"net/url"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	kubebreaks "github.com/VersusControl/versus-incident/pkg/kubernetes/breaks"
@@ -244,6 +246,9 @@ func (service *Service) prepareEvidence(ctx context.Context, generation *invento
 	if err != nil {
 		return err
 	}
+	// The broken issues of this generation are kept for the reads that
+	// follow its publication, so the Overview answers without classifying.
+	service.captureIssueSet(*generation)
 	if page.Sync.Partial {
 		batch.CoveredThrough = time.Time{}
 	}
@@ -258,13 +263,7 @@ func (service *Service) prepareEvidence(ctx context.Context, generation *invento
 		if err != nil {
 			return err
 		}
-		authorizationKind := issue.Root.Kind
-		if strings.HasPrefix(issue.Rule, "event.") {
-			authorizationKind = "Event"
-		} else if strings.HasPrefix(issue.Rule, "pod.") {
-			authorizationKind = "Pod"
-		}
-		batch.Issues = append(batch.Issues, storage.EvidenceIssue{AuthorizationKind: authorizationKind, Broken: issue.Broken, LastSeen: latest, Key: key, Namespace: issue.Root.Namespace, Kind: issue.Root.Kind, UID: issue.Root.UID, Rule: issue.Rule, Payload: raw})
+		batch.Issues = append(batch.Issues, storage.EvidenceIssue{AuthorizationKind: issueAuthorizationKind(issue), Broken: issue.Broken, LastSeen: latest, Key: key, Namespace: issue.Root.Namespace, Kind: issue.Root.Kind, UID: issue.Root.UID, Rule: issue.Rule, Payload: raw})
 	}
 	// A capture over the save limits is saved without its oldest, least
 	// needed records rather than lost whole. What "now" needs (issues, crash
@@ -637,7 +636,7 @@ func (service *Service) evidenceRecordAuthorizationKind(record storage.EvidenceR
 		if !change.Valid() || change.UID == "" || change.Cluster != service.scope.ClusterID ||
 			record.ID != "change:"+change.ID || record.Namespace != change.Namespace || record.Name != change.Name ||
 			record.Kind != change.Kind || record.UID != change.UID || record.RootUID != change.RootUID ||
-			record.Rule != string(change.Type) || !record.At.Equal(change.At) {
+			record.Rule != string(change.Type) || !storage.SameEvidenceInstant(record.At, change.At) {
 			return "", ErrIncompleteInventory
 		}
 		kind := change.Kind
@@ -697,19 +696,27 @@ func mergeEvidenceProofError(previous, next error) error {
 }
 
 func (service *Service) queryEvidence(ctx context.Context, query storage.EvidenceQuery) (storage.EvidencePage, error) {
-	store := service.evidenceStore()
-	if store == nil {
-		return storage.EvidencePage{}, evidenceReadFailure(evidenceStoreSelection, storage.ErrUnsupported)
+	if err := service.checkEvidenceQuery(query); err != nil {
+		return storage.EvidencePage{}, err
+	}
+	return service.persistedHistoryQuery(ctx, query)
+}
+
+// checkEvidenceQuery refuses a history read before any store is asked: no
+// history store, or a filter or range the store must never see.
+func (service *Service) checkEvidenceQuery(query storage.EvidenceQuery) error {
+	if service.evidenceStore() == nil {
+		return evidenceReadFailure(evidenceStoreSelection, storage.ErrUnsupported)
 	}
 	for _, value := range []string{query.Namespace, query.Kind, query.UID, query.RootUID, query.PodUID, query.Rule} {
 		if value != "" && (!safeSegment(value) || len(value) > 256) {
-			return storage.EvidencePage{}, ErrInvalidArguments
+			return ErrInvalidArguments
 		}
 	}
 	if !query.Since.IsZero() && !query.Until.IsZero() && query.Since.After(query.Until) {
-		return storage.EvidencePage{}, ErrInvalidArguments
+		return ErrInvalidArguments
 	}
-	return service.persistedHistoryQuery(ctx, query)
+	return nil
 }
 
 func (service *Service) evidenceTimeline(ctx context.Context, query TimelineQuery) (TimelinePage, error) {
@@ -1007,6 +1014,7 @@ func (service *Service) persistedRootContext(ctx context.Context, options IssueO
 }
 
 func (service *Service) evidenceChanges(ctx context.Context, query ChangeQuery) (ChangePage, error) {
+	times := startStages()
 	now := time.Now().UTC()
 	if query.Cursor == "" {
 		if query.Until.IsZero() {
@@ -1016,13 +1024,58 @@ func (service *Service) evidenceChanges(ctx context.Context, query ChangeQuery) 
 			query.Since = query.Until.Add(-24 * time.Hour)
 		}
 	}
+	requested := query
+	query.Since, query.Until = minuteWindow(query.Since, query.Until)
+	if query.Cursor != "" {
+		// A page link carries the window it was issued for: whole minutes for
+		// a link of this release, the exact window for one of an earlier
+		// release. The store reads that window, and the request's own window
+		// must name it, exact or rounded.
+		query.Since, query.Until = time.Time{}, time.Time{}
+	}
 	// Total counts changes only: coverage gaps, and changes this reader may not
 	// see, are kept out of the keyset and arrive as the page's gaps.
-	source, err := service.queryEvidence(ctx, storage.EvidenceQuery{Since: query.Since, Until: query.Until, Namespace: query.Namespace, Kind: query.Kind, RootUID: query.RootUID, Name: query.Name, Rule: string(query.Type), Type: "change", GapsApart: true, Limit: normalizePageLimit(query.Limit), Cursor: query.Cursor})
-	page := ChangePage{Authority: source.Authority, CountCapped: source.CountCapped, Items: []Change{}, Gaps: []kubechanges.Gap{}, Next: source.Next, Sync: SyncStatus{State: "ready"}}
+	evidenceQuery := storage.EvidenceQuery{Since: query.Since, Until: query.Until, Namespace: query.Namespace, Kind: query.Kind, RootUID: query.RootUID, Name: query.Name, Rule: string(query.Type), Type: "change", GapsApart: true, Limit: normalizePageLimit(query.Limit), Cursor: query.Cursor}
+	if query.Cursor == "" {
+		// Whole-minute intervals that end at the window's end: an hour's
+		// window, widened to whole minutes, is twelve five-minute intervals.
+		evidenceQuery.Buckets = changeBuckets
+		evidenceQuery.BucketWidth = max(time.Minute, (query.Until.Sub(query.Since) / changeBuckets).Round(time.Minute))
+	}
+	if err := service.checkEvidenceQuery(evidenceQuery); err != nil {
+		return ChangePage{Items: []Change{}, Gaps: []kubechanges.Gap{}, Sync: SyncStatus{State: "ready"}, Limit: normalizePageLimit(query.Limit)}, evidenceReadFailure(evidenceStoreQuery, err)
+	}
+	// One checkpoint read decides whether a page read under the same history
+	// and authority can answer again: polls of an unchanged minute window
+	// cost that read alone.
+	view, err := service.readHistoryView(ctx)
+	times.mark("authority")
+	if err != nil {
+		return ChangePage{Items: []Change{}, Gaps: []kubechanges.Gap{}, Sync: SyncStatus{State: "ready"}, Limit: normalizePageLimit(query.Limit)}, evidenceReadFailure(evidenceStoreQuery, err)
+	}
+	key := ""
+	if _, authority, _, authorityErr := historyAuthorityQuery(view.checkpoint, evidenceQuery); authorityErr == nil && query.Cursor == "" {
+		key = service.historyAnswerKey("changes", authority, evidenceQuery.Since.Format(time.RFC3339Nano), evidenceQuery.Until.Format(time.RFC3339Nano), evidenceQuery.Namespace, evidenceQuery.Kind, evidenceQuery.RootUID, evidenceQuery.Name, evidenceQuery.Rule, strconv.Itoa(evidenceQuery.Limit), evidenceQuery.Cursor)
+	}
+	if kept, found := service.historyAnswers().find(key, view.stamp); key != "" && found {
+		page := kept.(ChangePage).clone()
+		page.Capture = service.historyCaptureContext(ctx, view.checkpoint)
+		times.mark("cached")
+		logging.Debugf("kubernetes: cluster %q change page answered from kept history window=%s/%s %s", service.scope.ClusterID, query.Since.Format(time.RFC3339), query.Until.Format(time.RFC3339), times)
+		return page, nil
+	}
+	read, cancel := context.WithTimeout(ctx, persistedHistoryReadTimeout)
+	source, err := service.persistedHistoryRead(read, view.scope, view.checkpoint, evidenceQuery)
+	cancel()
+	times.mark("page")
+	page := ChangePage{Authority: source.Authority, CountCapped: source.CountCapped, Items: []Change{}, Gaps: []kubechanges.Gap{}, Next: source.Next, Sync: SyncStatus{State: "ready"}, Revision: view.revision(), EvidenceSequence: view.sequence()}
 	page.Total, page.Limit = source.Total, normalizePageLimit(query.Limit)
 	if err != nil {
 		return page, evidenceReadFailure(evidenceStoreQuery, err)
+	}
+	page.setBuckets(source, evidenceQuery)
+	if query.Cursor != "" && !linkWindowRequested(requested, source.Since, source.Until) {
+		return ChangePage{Items: []Change{}, Gaps: []kubechanges.Gap{}, Sync: SyncStatus{State: "ready"}, Limit: normalizePageLimit(query.Limit)}, evidenceReadFailure(evidenceStoreQuery, ErrInvalidArguments)
 	}
 	if query.Cursor != "" {
 		// A cursor page is not recounted; the client keeps the first page's count.
@@ -1051,8 +1104,67 @@ func (service *Service) evidenceChanges(ctx context.Context, query ChangeQuery) 
 		page.Gaps = append(page.Gaps, kubechanges.Gap{From: query.Since, To: source.Checkpoint.PrunedThrough})
 	}
 	page.Gaps = mergeEvidenceGaps(page.Gaps, source.Since, source.Until)
+	service.historyAnswers().keep(key, view.stamp, page.clone())
 	page.Capture = service.historyCaptureContext(ctx, source.Checkpoint)
+	logging.Debugf("kubernetes: cluster %q change page read window=%s/%s items=%d total=%d capped=%t %s", service.scope.ClusterID, query.Since.Format(time.RFC3339), query.Until.Format(time.RFC3339), len(page.Items), page.Total, page.CountCapped, times)
 	return page, nil
+}
+
+// changeBuckets is how many intervals a first change page counts its window
+// in: five minutes each for the Overview's hour.
+const changeBuckets = 12
+
+// setBuckets copies the interval counts the store answered. Intervals end at
+// the window's end; changes older than the first are in the total only: counted in full
+// for the newest BucketsCounted intervals, unknown (null) for the older ones.
+func (page *ChangePage) setBuckets(source storage.EvidencePage, query storage.EvidenceQuery) {
+	if len(source.Buckets) == 0 || query.Buckets <= 0 || !query.Until.After(query.Since) {
+		return
+	}
+	width := query.Until.Sub(query.Since) / time.Duration(len(source.Buckets))
+	since := query.Since
+	if query.BucketWidth > 0 {
+		width, since = query.BucketWidth, query.Until.Add(-time.Duration(len(source.Buckets))*query.BucketWidth)
+	}
+	page.BucketsSince, page.BucketSeconds = &since, int(width/time.Second)
+	page.Buckets = make([]*int, len(source.Buckets))
+	unknown := len(source.Buckets) - source.BucketsCounted
+	for i, count := range source.Buckets {
+		if i < unknown {
+			page.BucketsCapped = true
+			continue
+		}
+		value := count
+		page.Buckets[i] = &value
+	}
+}
+
+// linkWindowRequested reports whether a page link's window [since, until] is
+// the one the request names, exactly or widened to whole minutes. A request
+// that names no bound accepts the link's.
+func linkWindowRequested(request ChangeQuery, since, until time.Time) bool {
+	roundedSince, roundedUntil := minuteWindow(request.Since, request.Until)
+	sinceMatches := request.Since.IsZero() || since.Equal(request.Since) || since.Equal(roundedSince)
+	untilMatches := request.Until.IsZero() || until.Equal(request.Until) || until.Equal(roundedUntil)
+	return sinceMatches && untilMatches
+}
+
+// minuteWindow widens a history window to whole minutes: since is floored and
+// until is ceiled, never floored, so polls within one minute ask for the same
+// window and a change saved a moment ago is still inside it. A zero bound
+// stays zero.
+func minuteWindow(since, until time.Time) (time.Time, time.Time) {
+	if !since.IsZero() {
+		since = since.UTC().Truncate(time.Minute)
+	}
+	if !until.IsZero() {
+		floor := until.UTC().Truncate(time.Minute)
+		if floor.Before(until) {
+			floor = floor.Add(time.Minute)
+		}
+		until = floor
+	}
+	return since, until
 }
 
 func (service *Service) evidenceCrashes(ctx context.Context, query kubechanges.CrashQuery) (CrashPage, error) {
@@ -1107,12 +1219,24 @@ func (service *Service) evidenceCrashes(ctx context.Context, query kubechanges.C
 }
 
 func (service *Service) evidenceChangeWindow(ctx context.Context, since, until time.Time, namespace, kind string) (kubechanges.Page, error) {
-	// Gaps are read apart from changes, so only changes fill the 500-row cap.
-	source, err := service.queryEvidence(ctx, storage.EvidenceQuery{Since: since, Until: until, Namespace: namespace, Kind: kind, Type: "change", GapsApart: true, Limit: 500})
-	page := kubechanges.Page{Items: []Change{}, Next: source.Next, Coverage: map[string]kubechanges.Gap{}}
+	source, err := service.queryEvidence(ctx, issueChangeQuery(since, until, namespace, kind))
 	if err != nil {
-		return page, evidenceReadFailure(evidenceStoreQuery, err)
+		return kubechanges.Page{Items: []Change{}, Next: source.Next, Coverage: map[string]kubechanges.Gap{}}, evidenceReadFailure(evidenceStoreQuery, err)
 	}
+	return changeWindowPage(source, since)
+}
+
+// issueChangeQuery is the bounded history read of one change window. Gaps are
+// read apart from changes, so only changes fill the 500-row cap, and no total
+// is counted: correlation reads the rows only.
+func issueChangeQuery(since, until time.Time, namespace, kind string) storage.EvidenceQuery {
+	return storage.EvidenceQuery{Since: since, Until: until, Namespace: namespace, Kind: kind, Type: "change", GapsApart: true, Limit: 500, ItemsOnly: true}
+}
+
+// changeWindowPage decodes one read change window.
+func changeWindowPage(source storage.EvidencePage, since time.Time) (kubechanges.Page, error) {
+	page := kubechanges.Page{Items: []Change{}, Next: source.Next, Coverage: map[string]kubechanges.Gap{}}
+	var err error
 	for _, record := range source.Items {
 		if record.Type == "coverage_gap" {
 			var gap kubechanges.Gap
@@ -1402,6 +1526,47 @@ func restoreCheckUnfinished(err error) bool {
 	return errors.As(err, &unanswered) && unanswered.error == ErrInventoryNotReady
 }
 
+// restoreCheckOutOfTime reports a restore check that ended because its time
+// or request budget ran out before the cluster answered. A cluster that
+// refused the check, or a store fault, keeps its own error.
+func restoreCheckOutOfTime(err error) bool {
+	if err == nil || errors.Is(err, ErrForbidden) || errors.Is(err, ErrUnauthorized) || isStoreFailure(err) {
+		return false
+	}
+	return errors.Is(err, ErrOperationBudget) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// restoreCheckTimedOut is a restore check that spent its time or budget
+// before the cluster answered: a cluster fault. A read answers it as the
+// cluster not responding (ErrClusterUnavailable), to be asked again shortly;
+// the sync report names the fault that spent the budget, from cause.
+type restoreCheckTimedOut struct{ cause error }
+
+func (err restoreCheckTimedOut) Error() string {
+	return "kubernetes: the cluster did not answer the restore check in time: " + err.cause.Error()
+}
+
+func (err restoreCheckTimedOut) Unwrap() error { return ErrClusterUnavailable }
+
+// restoreCheckTimeoutCause returns the fault that spent a timed-out restore
+// check's budget, or nil for any other error.
+func restoreCheckTimeoutCause(err error) error {
+	var timedOut restoreCheckTimedOut
+	if errors.As(err, &timedOut) {
+		return timedOut.cause
+	}
+	return nil
+}
+
+// RestoreCheckRetryAfter returns how soon a read answered because a restore
+// check ran out of time should be asked again, or zero for any other error.
+func RestoreCheckRetryAfter(err error) time.Duration {
+	if restoreCheckTimeoutCause(err) != nil {
+		return restoreCheckRetryAfter
+	}
+	return 0
+}
+
 // isRestoreCheckPending reports a read answered as warming because its
 // stored generation's restore check has not finished.
 func isRestoreCheckPending(err error) bool {
@@ -1555,6 +1720,28 @@ func (service *Service) authorizeRestore(ctx context.Context, generation invento
 	return err
 }
 
+// issueAuthorizationKind is the kind whose read authority a saved occurrence
+// of issue is shown under: the events or pods the rule reads, else the kind of
+// the issue's root.
+func issueAuthorizationKind(issue Issue) string {
+	switch {
+	case strings.HasPrefix(issue.Rule, "event."):
+		return "Event"
+	case strings.HasPrefix(issue.Rule, "pod."):
+		return "Pod"
+	}
+	return issue.Root.Kind
+}
+
+// readsKind reports whether the connector lists kind, and so can ever prove
+// the authority its saved history is shown under. A root of any other kind, a
+// custom resource that owns a Job for example, is only ever seen through what
+// it owns.
+func readsKind(kind string) bool {
+	_, read := indexedResourceIDs[kind]
+	return read
+}
+
 // errStoredGenerationUnbound reports a stored generation that carries no
 // cluster identity, as one collected by an identity that may read only inside
 // namespaces does. It can never be proved, so it is never restored: the
@@ -1567,13 +1754,20 @@ var errStoredGenerationUnbound = errors.Join(errors.New("kubernetes: stored inve
 // cluster-wide, and every kind it stored only for a namespace, in that
 // namespace.
 func (service *Service) proveStoredGeneration(ctx context.Context, generation inventoryGeneration) error {
+	checks, err := storedGenerationChecks(generation)
+	if err != nil {
+		return err
+	}
 	bound, cancelIdentity := service.credentialContext(ctx)
 	defer cancelIdentity()
 	proofTime := 10 * time.Second
 	if service.restoreProofTime > 0 {
 		proofTime = service.restoreProofTime
 	}
-	proofCtx, cancel := withOperationBudget(bound, proofTime, 64, defaultOperationBytes, defaultOperationItems)
+	// The identity and base proof take their own budget of requests; each
+	// stored kind takes one more, so a cluster with many optional APIs is
+	// never refused for holding them.
+	proofCtx, cancel := withOperationBudget(bound, proofTime, restoreProofBaseRequests+len(checks), defaultOperationBytes, defaultOperationItems)
 	defer cancel()
 	scope, err := service.authorizeEvidence(proofCtx, "")
 	if err != nil {
@@ -1603,12 +1797,53 @@ func (service *Service) proveStoredGeneration(ctx context.Context, generation in
 	if expected != scope.ClusterUID {
 		return inventoryPayloadError{ErrClusterUnavailable}
 	}
+	if err = service.proveStoredKinds(proofCtx, checks); err != nil {
+		return inventoryPayloadError{err}
+	}
+	return nil
+}
+
+// restoreProofBaseRequests is the request budget of a restore check's
+// identity and base proof, before the kinds the generation holds.
+const restoreProofBaseRequests = 32
+
+// restoreProofParallel is how many kinds a restore check proves at once. A
+// cluster with many optional APIs is proved in a few round trips instead of
+// one per kind, while a check never opens more reads than a list cycle does.
+const restoreProofParallel = 8
+
+// storedKindCheck is one read a restore check makes: a kind or resource, in a
+// namespace or cluster-wide when namespace is empty.
+type storedKindCheck struct{ namespace, id string }
+
+// storedGenerationChecks lists, in a fixed order, every read that proves this
+// credential may read what one stored generation holds: every kind it stored
+// cluster-wide, every optional resource, and every kind it stored only for a
+// namespace, in that namespace. A kind proved cluster-wide covers every
+// namespace.
+func storedGenerationChecks(generation inventoryGeneration) ([]storedKindCheck, error) {
 	held := map[string]bool{}
 	for _, record := range generation.View.Records {
 		held[record.Kind] = true
 	}
+	checks := []storedKindCheck{}
 	checked := map[string]bool{}
-	for kind, state := range generation.View.Kinds {
+	add := func(namespace, id string) {
+		if namespace == "" {
+			if checked[id] {
+				return
+			}
+			checked[id] = true
+		}
+		checks = append(checks, storedKindCheck{namespace: namespace, id: id})
+	}
+	kinds := make([]string, 0, len(generation.View.Kinds))
+	for kind := range generation.View.Kinds {
+		kinds = append(kinds, kind)
+	}
+	sort.Strings(kinds)
+	for _, kind := range kinds {
+		state := generation.View.Kinds[kind]
 		// A kind denied cluster-wide holds no cluster-wide records to prove; one
 		// that still holds some is proved like any other.
 		if state.Absent || (state.Error == "forbidden" || state.Error == "unauthorized") && !held[kind] {
@@ -1616,24 +1851,20 @@ func (service *Service) proveStoredGeneration(ctx context.Context, generation in
 		}
 		id := indexedResourceIDs[kind]
 		if id == "" {
-			return inventoryPayloadError{ErrInvalidArguments}
+			return nil, inventoryPayloadError{ErrInvalidArguments}
 		}
-		if err = service.authorizeEvidenceKind(proofCtx, "", id); err != nil {
-			return inventoryPayloadError{err}
-		}
-		checked[id] = true
+		add("", id)
 	}
+	resources := make([]string, 0, len(generation.Resources))
 	for id := range generation.Resources {
-		if checked[id] {
-			continue
-		}
-		if err = service.authorizeEvidenceKind(proofCtx, "", id); err != nil {
-			return inventoryPayloadError{err}
-		}
+		resources = append(resources, id)
+	}
+	sort.Strings(resources)
+	for _, id := range resources {
+		add("", id)
 	}
 	// Records stored only for a namespace were listed with a namespace grant,
-	// which a cluster-wide proof of another kind says nothing about. A kind
-	// proved cluster-wide above covers every namespace.
+	// which a cluster-wide proof of another kind says nothing about.
 	namespaces := make([]string, 0, len(generation.Namespaces))
 	for namespace := range generation.Namespaces {
 		namespaces = append(namespaces, namespace)
@@ -1644,18 +1875,94 @@ func (service *Service) proveStoredGeneration(ctx context.Context, generation in
 		for _, record := range generation.Namespaces[namespace].Records {
 			kinds[record.Kind] = true
 		}
+		names := make([]string, 0, len(kinds))
 		for kind := range kinds {
+			names = append(names, kind)
+		}
+		sort.Strings(names)
+		for _, kind := range names {
 			id := indexedResourceIDs[kind]
 			if id == "" {
-				return inventoryPayloadError{ErrInvalidArguments}
+				return nil, inventoryPayloadError{ErrInvalidArguments}
 			}
-			if checked[id] {
-				continue
-			}
-			if err = service.authorizeEvidenceKind(proofCtx, namespace, id); err != nil {
-				return inventoryPayloadError{err}
+			if !checked[id] {
+				add(namespace, id)
 			}
 		}
+	}
+	return checks, nil
+}
+
+// proveStoredKinds makes every check, restoreProofParallel at a time. Once a
+// check fails no further check starts. A rejected credential stops the reads
+// still running too, since no answer outranks it; any other failure lets them
+// finish, so a denial read side by side with a transient error is never lost
+// to the timing of the two. The answer is the strongest failure (rejected
+// credential, then forbidden, then any other, each by the checks' order),
+// and a cancellation only when nothing else failed. The answer is nil only
+// when every check was read and passed: checks left unread because the
+// context ended make the answer the context's error, never a proof.
+func (service *Service) proveStoredKinds(ctx context.Context, checks []storedKindCheck) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	failures := make([]error, len(checks))
+	next := atomic.Int64{}
+	var passed atomic.Int64
+	var failed atomic.Bool
+	var workers sync.WaitGroup
+	for worker := 0; worker < min(restoreProofParallel, len(checks)); worker++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for {
+				if failed.Load() || ctx.Err() != nil {
+					return
+				}
+				position := int(next.Add(1) - 1)
+				if position >= len(checks) {
+					return
+				}
+				check := checks[position]
+				if err := service.authorizeEvidenceKind(ctx, check.namespace, check.id); err != nil {
+					failures[position] = err
+					failed.Store(true)
+					if errors.Is(err, ErrUnauthorized) {
+						cancel()
+					}
+					return
+				}
+				passed.Add(1)
+			}
+		}()
+	}
+	workers.Wait()
+	// A read stopped because another failed carries only the cancellation;
+	// the failure that stopped it is the answer.
+	var answer, stopped error
+	for _, err := range failures {
+		if err == nil {
+			continue
+		}
+		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+			if stopped == nil {
+				stopped = err
+			}
+			continue
+		}
+		answer = mergeEvidenceProofError(answer, err)
+	}
+	if answer != nil {
+		return answer
+	}
+	if stopped != nil {
+		return stopped
+	}
+	if int(passed.Load()) != len(checks) {
+		// Some checks never ran: the context ended before a worker took them.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return context.Canceled
 	}
 	return nil
 }

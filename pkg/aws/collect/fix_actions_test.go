@@ -32,6 +32,11 @@ func detailOperations(t *testing.T) map[string][]string {
 		name := runtime.FuncForPC(reflect.ValueOf(entry.run).Pointer()).Name()
 		serviceOf[name[strings.LastIndex(name, ".")+1:]] = entry.service
 	}
+	// A re-read of named resources is its unit's run too.
+	for service, read := range namedReaders {
+		name := runtime.FuncForPC(reflect.ValueOf(read).Pointer()).Name()
+		serviceOf[name[strings.LastIndex(name, ".")+1:]] = service
+	}
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
@@ -102,7 +107,8 @@ func TestEveryDetailOperationFixNamesItsOwnAction(t *testing.T) {
 			}
 			found := false
 			for _, entry := range fix {
-				if strings.HasSuffix(entry, ":"+action) {
+				// API Gateway authorizes every read as apigateway:GET.
+				if strings.HasSuffix(entry, ":"+action) || entry == "apigateway:GET" && strings.HasPrefix(service, "api-gateway") {
 					found = true
 				}
 			}

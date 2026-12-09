@@ -20,6 +20,7 @@ import { useTheme } from "@/lib/theme";
 import { roleLabel, isAdminRole } from "@/lib/role";
 import { useEffectiveRole } from "@/lib/useEffectiveRole";
 import { badgeRole, retryUnlessForbidden, useAccess } from "@/lib/access";
+import { agentModeTone, statusChipTone } from "@/lib/statusChipTone";
 import { ShellContext } from "./shellContext";
 
 // TopBar truth table (the old bar showed a red "Agent
@@ -150,11 +151,12 @@ export function TopBar({
           <Link
             to="/incidents?status=open"
             title={`${open} open in the ${windowLabel} window — AI-detected vs webhook/alerts${countedAtHint ? ` · ${countedAtHint}` : ""}`}
-            className="flex items-center gap-1.5 rounded-full bg-sev-critical/15 px-2 py-0.5 text-2xs font-semibold tabular-nums text-sev-critical hover:bg-sev-critical/25"
+            // The darker critical text token on the tint: AA in both themes, for the counts and the window alike.
+            className="flex items-center gap-1.5 rounded-full bg-sev-critical/10 px-2 py-0.5 text-2xs font-semibold tabular-nums text-sev-critical-text hover:bg-sev-critical/20"
           >
             {formatOriginCounts(originCounts)}
             {showCountWindow && (
-              <span className="font-normal text-sev-critical/70">
+              <span className="font-normal text-sev-critical-text">
                 {windowLabel}
               </span>
             )}
@@ -173,7 +175,7 @@ export function TopBar({
   );
 }
 
-function AgentChip({
+export function AgentChip({
   configLoading,
   agentEnabled,
   mode,
@@ -203,23 +205,23 @@ function AgentChip({
   } else if (livenessError) {
     if (failures >= 3) {
       label = "unreachable";
-      cls = "border-sev-critical/40 bg-sev-critical/15 text-sev-critical";
+      cls = statusChipTone.critical;
       dot = "bg-sev-critical";
     } else {
       label = "reconnecting…";
-      cls = "border-sev-warn/40 bg-sev-warn/15 text-sev-warn";
+      cls = statusChipTone.warn;
       dot = "motion-safe:animate-pulse bg-sev-warn";
     }
   } else if (mode) {
     label = mode;
     if (mode === "detect") {
-      cls = "border-sev-ok/40 bg-sev-ok/15 text-sev-ok";
+      cls = agentModeTone.detect;
       dot = "bg-sev-ok";
     } else if (mode === "shadow") {
-      cls = "border-sev-warn/40 bg-sev-warn/15 text-sev-warn";
+      cls = agentModeTone.shadow;
       dot = "bg-sev-warn";
     } else {
-      cls = "border-sev-info/40 bg-sev-info/15 text-sev-info";
+      cls = agentModeTone.training;
       dot = "bg-sev-info";
     }
   }
@@ -245,8 +247,8 @@ function AgentChip({
 // AuthGate would re-admit on reload. The deployment-org probe 403s on a
 // community/OSS binary (no SSO) and is simply skipped, so a gateway-secret-only
 // operator just clears the secret. A BUILT-IN default-admin (local) session is
-// revoked via the local-admin logout route; an SSO session via the SSO route
-// (G4). Both revoke the same shared session cookie, so the SSO route is a safe
+// revoked via the local-admin logout route; an SSO session via the SSO route.
+// Both revoke the same shared session cookie, so the SSO route is a safe
 // fallback when the session kind can't be determined.
 function SignOutButton() {
   return (

@@ -14,6 +14,10 @@ package storage_test
 
 import (
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -202,4 +206,89 @@ func TestPostgresCreateIfAbsent(t *testing.T) {
 
 func TestPostgresCreateRace(t *testing.T) {
 	runCreateRace(t, newTestPostgres(t))
+}
+
+// In file mode a secret blob is readable by the server's user only, however
+// it was written; any other blob stays readable by all.
+func TestFileSecretBlobsAreOwnerOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file permissions are POSIX")
+	}
+	dir := t.TempDir()
+	p, err := storage.NewFile(storage.FileOptions{DataDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := asCreator(t, p).CreateBlobIfAbsent(storage.SecretBlobPrefix+"created", []byte("one")); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.WriteBlob(storage.SecretBlobPrefix+"written", []byte("two")); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.WriteBlob(storage.SecretBlobPrefix+"swapped", []byte("three")); err != nil {
+		t.Fatal(err)
+	}
+	if swapped, err := p.(storage.BlobCAS).CompareAndSwapBlob(storage.SecretBlobPrefix+"swapped", []byte("three"), []byte("four")); err != nil || !swapped {
+		t.Fatalf("swap = %v, %v", swapped, err)
+	}
+	if err := p.WriteBlob("settings/plain", []byte("five")); err != nil {
+		t.Fatal(err)
+	}
+	// A secret under an org-scoped name, as Enterprise writes it.
+	if _, err := asCreator(t, p).CreateBlobIfAbsent("org/acme/"+storage.SecretBlobPrefix+"scoped", []byte("six")); err != nil {
+		t.Fatal(err)
+	}
+	// A name that only contains the word is not a secret.
+	if err := p.WriteBlob("settings/secrets-help", []byte("seven")); err != nil {
+		t.Fatal(err)
+	}
+	modes := map[string]fs.FileMode{}
+	if err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
+		modes[entry.Name()] = info.Mode().Perm()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The process umask narrows every mode the store asks for, as it should:
+	// an operator who runs the server under umask 077 wants no file readable
+	// by others. So the expected mode is the requested one less the umask,
+	// and a secret blob never has a group or world bit under any umask.
+	umask := processUmask(t)
+	for name, requested := range map[string]fs.FileMode{"created.json": 0o600, "written.json": 0o600, "swapped.json": 0o600, "plain.json": 0o644,
+		"scoped.json": 0o600, "secrets-help.json": 0o644} {
+		want := requested &^ umask
+		got, ok := modes[name]
+		if !ok || got != want {
+			t.Errorf("%s mode = %o (found %v); want %o (%o under umask %03o)", name, got, ok, want, requested, umask)
+		}
+		if requested == 0o600 && got&0o077 != 0 {
+			t.Errorf("%s mode = %o; a secret blob must not be readable by group or others", name, got)
+		}
+	}
+}
+
+// processUmask reports the umask files are created under, read from a probe
+// file rather than by setting the umask, which is process-wide state.
+func processUmask(t *testing.T) fs.FileMode {
+	t.Helper()
+	probe := filepath.Join(t.TempDir(), "umask-probe")
+	f, err := os.OpenFile(probe, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o777)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return 0o777 &^ info.Mode().Perm()
 }

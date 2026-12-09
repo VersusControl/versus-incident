@@ -25,14 +25,12 @@
   --ink-800: 22 26 37;
   --ink-700: 29 34 48;
   --ink-600: 38 44 61;
-  /* 500/400 raised from 58,66,87 / 91,101,127 — measured 1.5:1 and 2.6:1
-     on --surface, below the 3:1 secondary-text floor and invisible as
-     borders. Now: 400 = 3.7:1 text, 500 = visible hairline at /50-/60. */
+  /* 400 and 300 carry 11-12px text, so both clear 4.5:1 on --surface;
+     300 also clears it on --surface-raised (filter chips, table heads).
+     500 is the visible hairline at /50-/60. */
   --ink-500: 76 86 110;
-  --ink-400: 115 126 153;
-  /* Secondary text. Raised to 148,158,184 so an 11-12px label clears AA on
-     both card surfaces: 4.64:1 on --surface-raised, 5.64:1 on --surface. */
-  --ink-300: 148 158 184;
+  --ink-400: 133 144 168; /* 4.7:1 on surface */
+  --ink-300: 150 160 182; /* 4.7:1 on surface-raised */
   --ink-200: 181 188 202;
   --ink-100: 221 224 232;
   --ink-50: 244 245 248;
@@ -63,15 +61,16 @@
   );
 
   --sev-critical: 248 113 113;
-  /* Status words set directly on the page surface (not on a tinted pill). */
-  --sev-critical-text: 248 113 113;
+  /* Status words on the page and on the severity chip tint over a card:
+     red-300, 6.4:1 on that tint (red-400 is 4.4:1). */
+  --sev-critical-text: 252 165 165;
   --sev-warn-text: 251 191 36;
   --sev-critical-solid: 220 38 38;
   --sev-high: 251 146 60;
   --sev-high-solid: 234 88 12;
   --sev-warn: 251 191 36;
   --sev-warn-solid: 217 119 6;
-  --sev-info: 96 165 250;
+  --sev-info: 147 197 253; /* blue-300, 5.0:1 on its tint over surface-raised */
   --sev-info-solid: 37 99 235;
   --sev-ok: 74 222 128;
   --sev-ok-text: 74 222 128;
@@ -87,7 +86,7 @@
   --ink-100: 29 34 48; /* primary text */
   --ink-200: 58 66 87;
   --ink-300: 91 101 127; /* secondary text */
-  --ink-400: 133 144 168; /* faint text */
+  --ink-400: 95 105 130; /* faint text, 4.8:1 on surface-sunken */
   /* Fill end: light grays. */
   --ink-500: 195 201 214; /* borders, controls */
   --ink-600: 227 231 238; /* pills, skeletons, hover fills */
@@ -108,18 +107,17 @@
   --card-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
   --page-glow: none;
 
-  /* Severity text needs 600-700-level tones for AA on white tints. */
-  --sev-critical: 220 38 38;
-  /* Status words set directly on the page surface need 700/800 tones: the
-     600 tone is 4.27:1 on the sunken background, below AA for small text. */
-  --sev-critical-text: 185 28 28; /* red-700, 5.7:1 on surface-sunken */
+  /* Severity text needs 700-level tones for AA on its own 15% tint over
+     every surface (red-600 is 4.0:1 on its tint, blue-600 3.7:1). */
+  --sev-critical: 180 24 24; /* 4.7:1 on its tint over surface-sunken */
+  --sev-critical-text: 180 24 24; /* 6.0:1 on surface-sunken */
   --sev-warn-text: 146 64 14; /* amber-800, 6.3:1 on surface-sunken */
   --sev-critical-solid: 220 38 38;
-  --sev-high: 194 65 12;
+  --sev-high: 154 52 18; /* orange-800, 5.1:1 on its tint over surface-sunken */
   --sev-high-solid: 234 88 12;
   --sev-warn: 180 83 9;
   --sev-warn-solid: 217 119 6;
-  --sev-info: 37 99 235;
+  --sev-info: 29 78 216; /* blue-700, 4.7:1 on its tint over surface-sunken */
   --sev-info-solid: 37 99 235;
   --sev-ok: 21 128 61;
   --sev-ok-text: 22 101 52; /* green-800, 6.3:1 on surface-sunken (green-700 is 4.43:1) */
@@ -178,7 +176,7 @@ body {
   color: rgb(var(--ink-50));
 }
 
-/* Global keyboard focus visibility — one rule, whole app (audit A1). */
+/* Global keyboard focus visibility — one rule, whole app. */
 *:focus-visible {
   outline: 2px solid rgb(var(--accent));
   outline-offset: 2px;
@@ -280,9 +278,13 @@ body {
     @apply inline-flex items-center gap-1 rounded-full border border-ink-500
            bg-ink-600 px-2 py-0.5 text-2xs font-medium text-ink-100;
   }
-  .pill-good   { @apply border-sev-ok/30       bg-sev-ok/15       text-sev-ok; }
-  .pill-warn   { @apply border-sev-warn/30     bg-sev-warn/15     text-sev-warn; }
-  .pill-bad    { @apply border-sev-critical/30 bg-sev-critical/15 text-sev-critical; }
+  /* The *-text tones hold 4.5:1 on the tint over every light surface; the
+     dark critical tone does not on raised cards, so dark keeps the red in the
+     border and tint and sets the word in ink. */
+  .pill-good   { @apply border-sev-ok/30       bg-sev-ok/15       text-sev-ok-text; }
+  .pill-warn   { @apply border-sev-warn/30     bg-sev-warn/15     text-sev-warning-text; }
+  .pill-bad    { @apply border-sev-critical/30 bg-sev-critical/15 text-ink-100; }
+  [data-theme="light"] .pill-bad { @apply text-sev-critical-text; }
   .pill-accent { @apply border-sev-info/30     bg-sev-info/15     text-sev-info; }
 
   /* Severity left rails for rows/cards — color + the badge text means the
@@ -298,7 +300,8 @@ body {
     @apply inline-flex cursor-pointer items-center gap-1.5 rounded-control
            border border-ink-500 bg-surface-raised px-3 py-1.5 text-xs
            font-medium text-ink-100 transition-colors hover:bg-ink-600
-           disabled:cursor-not-allowed disabled:opacity-50;
+           disabled:cursor-not-allowed disabled:opacity-50
+           aria-disabled:cursor-not-allowed aria-disabled:opacity-50;
   }
   .btn-primary {
     @apply border-accent bg-accent text-white hover:border-accent-hover hover:bg-accent-hover;
@@ -549,5 +552,12 @@ body {
   .scroll-visible {
     scrollbar-width: thin;
     scrollbar-color: rgb(var(--ink-400)) rgb(var(--ink-600) / 0.35);
+  }
+}
+
+@layer utilities {
+  /* The card or row a link landed on, marked for a moment (useScrollToHash). */
+  [data-hash-target] {
+    @apply ring-2 ring-accent;
   }
 }

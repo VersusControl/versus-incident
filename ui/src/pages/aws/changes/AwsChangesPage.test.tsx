@@ -602,7 +602,7 @@ describe("Changes page — completeness rules", () => {
     expect(pop.textContent).toContain(`not available before ${fmtClock(utc(8, 0))}`);
   });
 
-  it("H13: Load more walks the keyset cursor; a group never repeats across pages", async () => {
+  it("Load more walks the keyset cursor; a group never repeats across pages", async () => {
     const page1 = usualView({ next_cursor: "cur-2" });
     const page2 = usualView({
       items: [STACK_GROUP, item({ id: "ev-old", time: utc(7, 2), summary: "Renewed certificate for CloudFront checkout-cdn" })],
@@ -662,16 +662,29 @@ describe("Changes page — contract amendments", () => {
     expect(screen.queryByText(/no change matches/i)).toBeNull();
   });
 
-  it("too_busy gap: names the event rate against the collector's budget on hover and in the popover", async () => {
+  it("too_busy gap: names the event rate against the cycle's Changes budget on hover and in the popover", async () => {
     serveAmend("too-busy");
     renderPage();
     await summary();
     expect(warningText()).toBe(`Data not complete from ${fmtClock(utc(9, 0))} to ${fmtClock(utc(10, 0))}: Prod in eu-west-1 had too many events to fetch in time.`);
     const band = document.querySelector('[data-band="too_busy"]') as HTMLElement;
-    expect(band.getAttribute("title")).toContain("(~3,880 events/hour, above the collector's budget)");
-    expect(openWarning().querySelector('[data-stretch="too_busy"] [data-stretch-reason]')?.textContent).toBe(
-      "too many events to fetch in time (~3,880 events/hour, above the collector's budget)",
-    );
+    expect(band.getAttribute("title")).toContain("(~3,880 events/hour, more than the Changes budget per cycle reads)");
+    const popover = openWarning();
+    expect(popover.querySelector('[data-stretch="too_busy"] [data-stretch-reason]')?.textContent).toBe("too many events to fetch in time (~3,880 events/hour)");
+    expect(popover.querySelector("[data-too-busy-limit]")?.textContent).toBe("Too many events: more than the Changes budget per cycle reads");
+    expect(popover.textContent).not.toContain("collector's budget");
+  });
+
+  it("too_busy gaps in several Regions: the popover names the limit once, not on every Region row", async () => {
+    const gap = (account: string, region: string) => ({ account, region, from: utc(9, 0), to: utc(10, 0), reason: "too_busy" as const, events_per_hour: 154 });
+    serve(usualView({ complete: false, gaps: [gap(PROD, "us-east-1"), gap(PROD, "eu-west-1"), gap(PROD, "global"), gap(STAGING, "us-east-1")] }));
+    renderPage();
+    await summary();
+    const popover = openWarning();
+    const reasons = [...popover.querySelectorAll('[data-stretch="too_busy"] [data-stretch-reason]')].map((r) => r.textContent);
+    expect(reasons).toHaveLength(4);
+    for (const r of reasons) expect(r).toBe("too many events to fetch in time (~154 events/hour)");
+    expect(popover.querySelectorAll("[data-too-busy-limit]")).toHaveLength(1);
   });
 
   it("dropped rows: the warning counts the malformed events skipped and the popover lists them; none when zero", async () => {
@@ -719,7 +732,7 @@ describe("Changes page — contract amendments", () => {
   });
 });
 
-describe("Changes page — Amendment 1 fields and the exact span", () => {
+describe("Changes page — suspect, Regions, top actors and the exact span", () => {
   const amend = amendmentStates();
   function serveAmend(name: string) {
     const f = amend[name];
@@ -1374,6 +1387,57 @@ describe("Changes page — second browser pass", () => {
     });
     const span = fmtSpanOrDay(utc(2, 26), utc(12, 2), view.window.until, " to ");
     expect(warningLine(view, "24h")?.text).toBe(`Data not complete from ${span}: Prod in eu-west-1 and us-east-1 had too many events to fetch in time, and 1 more.`);
+  });
+
+  it("the warning never counts global changes as a Region", () => {
+    const gap = (region: string) => ({ account: PROD, region, from: utc(2, 26), to: utc(12, 1), reason: "too_busy" as const });
+    const span = fmtSpanOrDay(utc(2, 26), utc(12, 1), usualView().window.until, " to ");
+    const text = (regions: string[]) => warningLine(usualView({ complete: false, gaps: regions.map(gap) }), "24h")?.text;
+    expect(text(["us-east-1", "eu-west-1", "global"])).toBe(`Data not complete from ${span}: Prod in us-east-1 and eu-west-1 had too many events to fetch in time.`);
+    expect(text(["us-east-1", "eu-west-1", "ap-south-1", "global"])).toBe(`Data not complete from ${span}: Prod in 3 Regions had too many events to fetch in time.`);
+    expect(text(["global"])).toBe(`Data not complete from ${span}: Prod for global changes had too many events to fetch in time.`);
+  });
+
+  it("names a stretch the daily call budget held, and offers to raise calls per day once", async () => {
+    const view = usualView({
+      complete: false,
+      gaps: [
+        { account: PROD, region: "eu-west-1", from: utc(2, 26), to: utc(12, 1), reason: "daily_call_budget" },
+        { account: STAGING, region: "us-east-1", from: utc(2, 26), to: utc(12, 3), reason: "daily_call_budget" },
+      ],
+    });
+    const span = fmtSpanOrDay(utc(2, 26), utc(12, 1), view.window.until, " to ");
+    const line = warningLine(view, "24h");
+    expect(line?.text).toBe(`Data not complete from ${span}: Prod in eu-west-1 reached the daily call budget, and 1 more.`);
+    expect(line?.raiseCalls).toBe(true);
+    serve(view);
+    renderPage();
+    await summary();
+    const links = [...document.querySelectorAll("[data-raise-calls]")];
+    expect(links).toHaveLength(1);
+    const link = screen.getByRole("link", { name: "Raise calls per day ›" });
+    expect(link.getAttribute("href")).toBe("/aws/settings#calls-per-day");
+    expect((document.querySelector("[data-warning-line]") as HTMLElement).contains(link)).toBe(true);
+    link.focus();
+    expect(document.activeElement).toBe(link);
+  });
+
+  it("offers to raise calls per day for an account whose reason is the daily call budget", () => {
+    const view = usualView({ complete: false, accounts: accounts3({ complete: false, reason: "daily_call_budget", as_of: null }), gaps: [] });
+    expect(warningLine(view, "24h")?.raiseCalls).toBe(true);
+  });
+
+  it("offers no calls-per-day link for a flood of events", async () => {
+    const view = usualView({
+      complete: false,
+      gaps: [{ account: PROD, region: "eu-west-1", from: utc(2, 26), to: utc(12, 1), reason: "too_busy" }],
+    });
+    expect(warningLine(view, "24h")?.raiseCalls).toBe(false);
+    serve(view);
+    renderPage();
+    await summary();
+    expect(document.querySelector("[data-warning-line]")).not.toBeNull();
+    expect(document.querySelector("[data-raise-calls]")).toBeNull();
   });
 
   it("Top actors keep the server's one entry per actor; a label that still repeats names its account", async () => {

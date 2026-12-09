@@ -192,6 +192,7 @@ type larkReceiver struct {
 	server *httptest.Server
 	mu     sync.Mutex
 	bodies []string
+	at     []time.Time
 }
 
 func newLarkReceiver() *larkReceiver {
@@ -200,6 +201,7 @@ func newLarkReceiver() *larkReceiver {
 		body, _ := io.ReadAll(io.LimitReader(request.Body, 1<<20))
 		l.mu.Lock()
 		l.bodies = append(l.bodies, string(body))
+		l.at = append(l.at, time.Now().UTC())
 		l.mu.Unlock()
 		writer.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(writer, `{"code":0,"msg":"success"}`)
@@ -211,6 +213,26 @@ func (l *larkReceiver) count() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return len(l.bodies)
+}
+
+// arrivals lists when each message came, with the start of its text.
+func (l *larkReceiver) arrivals() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]string, 0, len(l.bodies))
+	for index, body := range l.bodies {
+		text := body
+		if _, after, found := strings.Cut(body, `"content":"`); found {
+			if _, after, found = strings.Cut(after, `"content":"`); found {
+				text = after
+			}
+		}
+		if len(text) > 160 {
+			text = text[:160]
+		}
+		out = append(out, l.at[index].Format("15:04:05.000")+" "+text)
+	}
+	return out
 }
 
 func (l *larkReceiver) messages() []string {
@@ -229,9 +251,12 @@ type issueProcess struct {
 	// licence, when set, starts a licensed Enterprise binary.
 	licence    string
 	enterprise bool
+	// pages, when set, turns on-call on: every page goes to this ServiceNow
+	// receiver at once (wait_minutes 0), through the harness Redis.
+	pages *pageReceiver
 }
 
-func issueConfigs(name string, port int, lark string) (string, string) {
+func issueConfigs(name string, port int, lark string, pages *pageReceiver) (string, string) {
 	config := fmt.Sprintf(`name: aws-issues-%s
 host: 127.0.0.1
 port: %d
@@ -250,6 +275,9 @@ storage:
 agent:
   enable: false
 `, name, port, lark)
+	if pages != nil {
+		config += pages.config()
+	}
 	connectors := `connectors:
   aws:
     enable: true
@@ -282,7 +310,7 @@ agent:
 func (r *replica) startIssues(p issueProcess) {
 	t := r.t
 	t.Helper()
-	config, connectors := issueConfigs(r.name, r.port, p.lark.server.URL)
+	config, connectors := issueConfigs(r.name, r.port, p.lark.server.URL, p.pages)
 	if err := os.WriteFile(filepath.Join(r.dir, "config", "config.yaml"), []byte(config), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -317,6 +345,14 @@ func (r *replica) startIssues(p issueProcess) {
 		"LICENSE_CACHE_PATH=",
 		"AWS_ISSUES_EXTERNAL_ID=vrs-ext-issuesreplicas01",
 		"VERSUS_ENTERPRISE_COOKIE_INSECURE=1",
+	}
+	if p.pages != nil {
+		cmd.Env = append(cmd.Env, "REDIS_PASSWORD="+p.pages.redisPassword)
+	}
+	// AWS_ISSUES_SERVER_LOG_LEVEL sets the servers' LOG_LEVEL (debug shows
+	// what a held first-read summary waits for).
+	if level := os.Getenv("AWS_ISSUES_SERVER_LOG_LEVEL"); level != "" {
+		cmd.Env = append(cmd.Env, "LOG_LEVEL="+level)
 	}
 	if err := r.launch(cmd, logFile); err != nil {
 		t.Fatalf("%s: start: %v", r.name, err)
@@ -438,12 +474,15 @@ func (d *database) eventLog(issue string) []string {
 }
 
 // evaluationLockHolders is how many sessions hold the issue evaluator's
-// replica lock for org (pkg/aws/issues evaluator lockKey).
+// replica lock for org (pkg/aws/issues evaluator lockKey) in this
+// database: pg_locks lists every database of the server, and other test
+// databases on it take the same key.
 func (d *database) evaluationLockHolders(org string) int {
 	hash := fnv.New64a()
 	_, _ = hash.Write([]byte("aws-issues\x00" + org))
 	key := hash.Sum64() & 0x7fffffffffffffff
 	return d.count(`SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted
+		AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
 		AND classid = $1::bigint::oid AND objid = $2::bigint::oid AND objsubid = 1`, int64(key>>32), int64(key&0xffffffff))
 }
 
@@ -517,8 +556,8 @@ func idsOf(list any) []string {
 // ---- the suite ----
 
 // TestAWSIssuesTwoReplicasOnOnePostgres runs two replicas on one database
-// against the bad-deploy estate: one critical issue and one alert through a
-// replica killed mid-evaluation, a reject on one replica that lands while the
+// against the bad-deploy estate: one critical issue and one first-read
+// summary through a replica killed mid-evaluation, a reject on one replica that lands while the
 // other evaluates, and a bulk reject the other replica reads at once.
 func TestAWSIssuesTwoReplicasOnOnePostgres(t *testing.T) {
 	dsn, bin, root := os.Getenv("TEST_POSTGRES_DSN"), os.Getenv("AWS_ISSUES_SERVER_BIN"), os.Getenv("AWS_REPLICAS_DIR")
@@ -536,7 +575,7 @@ func TestAWSIssuesTwoReplicasOnOnePostgres(t *testing.T) {
 	other := map[string]*replica{a.name: b, b.name: a}
 	var issueID string
 
-	ok := t.Run("one_issue_and_one_alert_through_a_kill_mid_evaluation", func(t *testing.T) {
+	ok := t.Run("one_issue_and_one_first_read_summary_through_a_kill_mid_evaluation", func(t *testing.T) {
 		a.t, b.t, db.t = t, t, t
 		// The first evaluation that finds the alarm is held inside the rule,
 		// with the replica lock held and nothing written yet.
@@ -577,12 +616,24 @@ func TestAWSIssuesTwoReplicasOnOnePostgres(t *testing.T) {
 			t.Errorf("alerts: %d alerted events, %d opened events, %d Lark messages (most seen %d); want exactly one each. events: %v",
 				alerted, opened, lark.count(), maxAlerts, db.eventLog(row.id))
 		}
+		// The first evaluation is the account's first read: its one message
+		// is the first-read summary, which names the issue and pages nobody,
+		// and the issue's one alerted event records it.
 		message := ""
 		if messages := lark.messages(); len(messages) > 0 {
 			message = messages[0]
 		}
-		if !strings.Contains(message, "checkout-5xx") {
-			t.Errorf("the Lark message does not name the alarm: %.400s", message)
+		// The real rules in the binary find more in the world than the test
+		// rule: the summary counts every issue the first read opened.
+		if want := db.firstReadOpened(); !strings.Contains(message, "checkout-5xx") || firstReadCount(message) != want {
+			t.Logf("first-read issues in the database: %d", want)
+			t.Errorf("the Lark message is not the first-read summary naming the alarm: %.400s", message)
+		}
+		if opened := db.eventDetails(row.id, "opened"); len(opened) != 1 || opened[0] != "existed when first read" {
+			t.Errorf("issue %s opened %q, want once, as existed when first read", row.id, opened)
+		}
+		if alertedDetails := db.eventDetails(row.id, "alerted"); len(alertedDetails) != 1 || !strings.Contains(alertedDetails[0], "first-read summary") {
+			t.Errorf("issue %s alerted %q, want once, in the first-read summary", row.id, alertedDetails)
 		}
 		s.out.put("kill_mid_evaluation", map[string]any{
 			"held_replica": victimName, "opened_by": openedBy, "held": map[string]any{"rows": heldRows, "lock_holders": heldLock, "alerts": heldAlerts},
@@ -723,6 +774,15 @@ func TestAWSIssuesTwoReplicasOnOnePostgres(t *testing.T) {
 			t.Errorf("repeated bulk reject = %d %.600s, want every known issue already_rejected", repeat.status, repeat.body)
 		}
 		wantRejected := len(medium) + 1
+		// The real rules in the binary also find issues in the world; the
+		// bulk reject leaves those open, and only those.
+		active := `SELECT count(*) FROM aws_issues WHERE state IN ('open', 'acknowledged', 'regressed') AND rule NOT LIKE 'replica-test.%'`
+		otherOpen := db.count(active)
+		otherActNow := db.count(active + ` AND tier = 'act_now'`)
+		otherLook := db.count(active + ` AND tier = 'worth_a_look'`)
+		if left := db.count(`SELECT count(*) FROM aws_issues WHERE state IN ('open', 'acknowledged', 'regressed') AND rule LIKE 'replica-test.%'`); left != 0 {
+			t.Errorf("%d test-rule issues still open after the bulk reject", left)
+		}
 		summaryA, summaryB := pathOf(listA.json(), "summary"), pathOf(listB.json(), "summary")
 		if fmt.Sprint(summaryA) != fmt.Sprint(summaryB) {
 			t.Errorf("summaries differ: A %v, B %v", summaryA, summaryB)
@@ -735,8 +795,8 @@ func TestAWSIssuesTwoReplicasOnOnePostgres(t *testing.T) {
 			if n, _ := doc["rejected_count"].(float64); int(n) != wantRejected {
 				t.Errorf("%s rejected_count = %v, want %d", got.name, doc["rejected_count"], wantRejected)
 			}
-			if n, _ := pathOf(doc, "summary", "open").(float64); n != 0 {
-				t.Errorf("%s summary open = %v, want 0 after the bulk reject", got.name, n)
+			if n, _ := pathOf(doc, "summary", "open").(float64); int(n) != otherOpen {
+				t.Errorf("%s summary open = %v, want %d (the real rules' issues) after the bulk reject", got.name, n, otherOpen)
 			}
 		}
 		if listed := idsOf(rejectedB.json()["items"]); len(listed) != wantRejected {
@@ -751,8 +811,8 @@ func TestAWSIssuesTwoReplicasOnOnePostgres(t *testing.T) {
 			list, _ := pathOf(report, "sections", name).([]any)
 			sections[name] = len(list)
 		}
-		if sections["act_now"] != 0 || sections["worth_a_look"] != 0 || sections["rejected"] != wantRejected {
-			t.Errorf("B's report sections = %v, want act_now 0, worth_a_look 0, rejected %d", sections, wantRejected)
+		if sections["act_now"] != otherActNow || sections["worth_a_look"] != otherLook || sections["rejected"] != wantRejected {
+			t.Errorf("B's report sections = %v, want act_now %d, worth_a_look %d, rejected %d", sections, otherActNow, otherLook, wantRejected)
 		}
 		dbRejected := db.count(`SELECT count(*) FROM aws_issues WHERE state = 'rejected'`)
 		if dbRejected != wantRejected {

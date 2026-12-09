@@ -546,10 +546,15 @@ func loadConfigFromPath(path string) (*Config, error) {
 	setEnableFromEnv("VERSUS_CONNECTORS_AWS_ENABLE", &loaded.Connectors.AWS.Enable)
 	// The FinOps switch: Cost Explorer reads are opt-in.
 	setEnableFromEnv("VERSUS_CONNECTORS_AWS_OPTIONAL_DATA_COST_EXPLORER", &loaded.Connectors.AWS.OptionalData.CostExplorer)
+	// Generating the IAM credential report is opt-in too.
+	setEnableFromEnv("VERSUS_CONNECTORS_AWS_OPTIONAL_DATA_CREDENTIAL_REPORT", &loaded.Connectors.AWS.OptionalData.CredentialReport)
 	if err := applyAWSCollectEnvironment(&loaded.Connectors.AWS); err != nil {
 		return nil, err
 	}
 	if err := applyAWSFinOpsEnvironment(&loaded.Connectors.AWS.FinOps); err != nil {
+		return nil, err
+	}
+	if err := applyAWSIssuesEnvironment(&loaded.Connectors.AWS); err != nil {
 		return nil, err
 	}
 

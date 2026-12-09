@@ -7,14 +7,17 @@ import (
 	"time"
 
 	awscollect "github.com/VersusControl/versus-incident/pkg/aws/collect"
+	"github.com/VersusControl/versus-incident/pkg/aws/graph"
 	"github.com/VersusControl/versus-incident/pkg/aws/issues"
 	"github.com/VersusControl/versus-incident/pkg/aws/model"
+	awsrules "github.com/VersusControl/versus-incident/pkg/aws/rules"
 	awssettings "github.com/VersusControl/versus-incident/pkg/aws/settings"
 	awssnapshot "github.com/VersusControl/versus-incident/pkg/aws/snapshot"
 	c "github.com/VersusControl/versus-incident/pkg/config"
 	"github.com/VersusControl/versus-incident/pkg/controllers"
 	"github.com/VersusControl/versus-incident/pkg/logging"
 	"github.com/VersusControl/versus-incident/pkg/services"
+	"github.com/VersusControl/versus-incident/pkg/storage"
 	"github.com/VersusControl/versus-incident/pkg/tenancy"
 )
 
@@ -60,23 +63,48 @@ func mountIssues(deps Deps, mounted *Mounted) {
 	}
 	current := liveAWS(deps.Config)
 	settingsStore := awssettings.NewStore(deps.Store, deps.Scope)
-	source := issues.NewSnapshotSource(mounted.Snapshots)
+	// The rules are registered here, the composition root both the
+	// open-source and Enterprise servers mount, never from init().
+	registry := issues.Default
+	if err := awsrules.Register(registry); err != nil {
+		logging.Warnf("aws issues: %v; the other rules still run; report it with this line", err)
+	}
+	source := issues.NewSnapshotSource(mounted.Snapshots, issues.WithLabeler(accountLabeler(deps, mounted, settingsStore, current)),
+		issues.WithSavings(func(ctx context.Context, account string) (map[string]int64, error) {
+			// FinOps is mounted after the issues; until it is, and where
+			// it is off, every saving reads not known.
+			if mounted.FinOps == nil {
+				return nil, nil
+			}
+			return mounted.FinOps.UnattachedVolumeSavings(ctx, account)
+		}))
 	defer func() {
 		controllers.NewAWSIssuesController(mounted.IssueActions, issueCoverage(deps, mounted, settingsStore, clock),
 			func(ctx context.Context, accounts []string) ([]issues.AccountNotAssessed, error) {
 				if !current().Enable {
 					return []issues.AccountNotAssessed{}, nil
 				}
-				return issues.NotAssessedNow(ctx, source, issues.Default, accounts)
-			}, clock).Register(deps.Router)
+				return issues.NotAssessedNow(ctx, source, registry, accounts)
+			}, clock).WithPlaces(func(ctx context.Context, list []issues.Issue) (map[string]issues.Place, error) {
+			// The estate is mounted after the issues; it places issues
+			// with the words Overview uses.
+			if mounted.Estate == nil {
+				return map[string]issues.Place{}, nil
+			}
+			return mounted.Estate.Places(ctx, list)
+		}).Register(deps.Router)
 	}()
-	options := []issues.Option{issues.WithLogger(logging.Warnf), issues.WithDebug(logging.Debugf)}
+	options := []issues.Option{issues.WithRules(registry), issues.WithLogger(logging.Warnf), issues.WithDebug(logging.Debugf),
+		issues.WithCadence(func(service string) time.Duration {
+			return awscollect.CadenceOf(service, CollectIntervals(current().Collect))
+		})}
 	options = append(options, issues.WithConnectedAccounts(connectedAccounts(settingsStore, deps.Scope, current, clock)))
 	alerter, err := issues.NewAlerter(deps.Store, deps.Scope, issueAlertSink{org: deps.Scope.Write},
 		issues.WithAlertLogger(logging.Warnf), issues.WithAlertClock(deps.Clock),
 		issues.WithCauseFinder(issues.NewCauseFinder(mounted.Snapshots, func() time.Duration { return current().Collect.ChangeRetention() }, clock)),
-		issues.WithUnreadFinder(issues.NewUnreadFinder(source, issues.Default)),
-		issues.WithAccountNames(accountNames(settingsStore, deps.Scope.Write, current)))
+		issues.WithUnreadFinder(issues.NewUnreadFinder(source, registry)),
+		issues.WithAccountNames(accountNames(settingsStore, deps.Scope.Write, current)),
+		issues.WithCriticalPageCap(func() int { return current().Issues.CriticalPages() }))
 	if err != nil {
 		return
 	}
@@ -89,15 +117,16 @@ func mountIssues(deps Deps, mounted *Mounted) {
 	if err != nil {
 		return
 	}
-	actions, err := issues.NewActions(deps.Store, deps.Scope, deps.Clock, issues.WithConnectedSet(func(ctx context.Context) (map[string]bool, bool) {
-		// The cached connected-account set: an issue of an account no
-		// longer connected stays out of every count until the evaluator
-		// resolves it.
-		if mounted.Settings == nil {
-			return nil, false
-		}
-		return mounted.Settings.ConnectedAccountSet(ctx)
-	}))
+	actions, err := issues.NewActions(deps.Store, deps.Scope, deps.Clock, issues.WithSearchNames(accountNames(settingsStore, deps.Scope.Write, current)),
+		issues.WithConnectedSet(func(ctx context.Context) (map[string]bool, bool) {
+			// The cached connected-account set: an issue of an account no
+			// longer connected stays out of every count until the evaluator
+			// resolves it.
+			if mounted.Settings == nil {
+				return nil, false
+			}
+			return mounted.Settings.ConnectedAccountSet(ctx)
+		}))
 	if err != nil {
 		return
 	}
@@ -126,6 +155,52 @@ func (sink issueAlertSink) Send(ctx context.Context, alert issues.Alert) error {
 
 func (sink issueAlertSink) SendDigest(ctx context.Context, alerts []issues.Alert) error {
 	return services.CreateIncidentFromAWSIssueDigest(ctx, sink.org, alerts)
+}
+
+func (sink issueAlertSink) SendFirstRead(ctx context.Context, alerts []issues.Alert) error {
+	return services.CreateIncidentFromAWSIssueFirstRead(ctx, sink.org, alerts)
+}
+
+// accountLabeler labels the accounts a rule's view names the way the
+// topology does: from the connected accounts, the stored organization
+// records and the user's account labels. With the connector off, or when
+// any of them can't be read, it fails and the view carries no labels.
+func accountLabeler(deps Deps, mounted *Mounted, store *awssettings.Store, current func() c.AWSConnectorConfig) issues.Labeler {
+	org := deps.Scope.Normalized().Write
+	labelStore, hasLabels := storage.AWSAccountLabelsOf(deps.Store)
+	return func(ctx context.Context) (func(string) issues.AccountLabel, error) {
+		conn := current()
+		if !conn.Enable || mounted.Snapshots == nil {
+			return nil, issues.ErrConnectedUnknown
+		}
+		stored, err := store.ListAccountsStrict(org)
+		if err != nil {
+			return nil, err
+		}
+		var accounts []graph.Account
+		for _, account := range awssettings.MergeAccounts(stored, conn.Accounts) {
+			accounts = append(accounts, graph.Account{ID: account.AccountID, Name: account.DisplayName, Connected: true})
+		}
+		var labels []graph.Label
+		if hasLabels {
+			held, err := labelStore.AWSAccountLabels(ctx, deps.Scope)
+			if err != nil {
+				return nil, err
+			}
+			for _, label := range held {
+				labels = append(labels, graph.Label{AccountID: label.AccountID, Label: label.Label, Name: label.Name})
+			}
+		}
+		organizations, err := mounted.Snapshots.Resources(ctx, awssnapshot.Query{Type: "organization"})
+		if err != nil {
+			return nil, err
+		}
+		labeler := graph.NewAccountLabeler(organizations.Resources, accounts, labels)
+		return func(account string) issues.AccountLabel {
+			label, name := labeler.Label(account)
+			return issues.AccountLabel{Label: label, Name: name}
+		}, nil
+	}
 }
 
 // accountNames reads the connected accounts' display names for alerts. A
@@ -177,6 +252,8 @@ func issueCoverage(deps Deps, mounted *Mounted, store *awssettings.Store, clock 
 // whose Regions are not known yet (none selected, none found by a health
 // check) has nil Regions, so none of its Regions counts as removed. With the
 // connector off the list is not known, and nothing is resolved as removed.
+// An account added in the wizard carries when it was added; one only in the
+// configuration file has no stored connect time.
 func connectedAccounts(store *awssettings.Store, scope tenancy.OrgScope, current func() c.AWSConnectorConfig, now func() time.Time) func(context.Context) ([]issues.ConnectedAccount, error) {
 	org := scope.Normalized().Write
 	return func(context.Context) ([]issues.ConnectedAccount, error) {
@@ -188,13 +265,17 @@ func connectedAccounts(store *awssettings.Store, scope tenancy.OrgScope, current
 		if err != nil {
 			return nil, err
 		}
+		added := make(map[string]time.Time, len(stored))
+		for _, record := range stored {
+			added[record.AccountID] = record.CreatedAt
+		}
 		var out []issues.ConnectedAccount
 		for _, account := range awssettings.MergeAccounts(stored, conn.Accounts) {
 			health, err := store.GetHealth(org, account.AccountID)
 			if err != nil && !errors.Is(err, awssettings.ErrNotFound) {
 				return nil, err
 			}
-			entry := issues.ConnectedAccount{Account: account.AccountID}
+			entry := issues.ConnectedAccount{Account: account.AccountID, ConnectedAt: added[account.AccountID]}
 			if regions, _ := awssettings.CollectRegions(account, health, now().UTC()); len(regions) > 0 {
 				entry.Regions = regions
 			}

@@ -23,9 +23,15 @@ var ErrSchemaOutOfDate = errors.New("storage: database schema is out of date")
 type SchemaOutOfDateError struct {
 	Table  string
 	Column string
+	// Key is set when the column exists but the table's primary key
+	// lacks it.
+	Key bool
 }
 
 func (e *SchemaOutOfDateError) Error() string {
+	if e.Key {
+		return fmt.Sprintf("%s: table %s has no column %s in its primary key; the database was created by an older schema and cannot be upgraded in place — recreate it", ErrSchemaOutOfDate, e.Table, e.Column)
+	}
 	return fmt.Sprintf("%s: table %s has no column %s; the database was created by an older schema and cannot be upgraded in place — recreate it", ErrSchemaOutOfDate, e.Table, e.Column)
 }
 
@@ -53,9 +59,9 @@ var requiredTableColumns = []struct {
 	{"finops_increase_events", []string{"until_day"}},
 	{"finops_saving_decisions", []string{"payer", "account", "kind", "title", "orphaned_at"}},
 	{"aws_changes", []string{"error_code", "template", "session_class", "via", "recorded_at"}},
-	{"aws_change_counts", []string{"kind", "event_name", "minute", "events"}},
+	{"aws_change_counts", []string{"kind", "event_name", "minute", "events", "actor_key"}},
 	{"aws_change_gaps", []string{"gap_from", "gap_to", "reason", "detail"}},
-	{"aws_change_pairs", []string{"connected_at", "history_from", "last_poll_at", "late_arrivals", "dropped", "not_changes", "clock_skew_ms"}},
+	{"aws_change_pairs", []string{"connected_at", "history_from", "last_poll_at", "late_arrivals", "dropped", "not_changes", "clock_skew_ms", "read_every_ms", "read_run"}},
 }
 
 // assertTableSchema fails closed when the database lacks a column the code

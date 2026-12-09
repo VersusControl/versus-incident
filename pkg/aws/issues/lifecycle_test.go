@@ -459,3 +459,136 @@ func TestDisconnectResolvesOpenIssuesOnly(t *testing.T) {
 		}
 	}
 }
+
+// A finding a rule now files on the resource it names, where it filed it
+// on the account before, keeps the key of the issue already open (or
+// rejected) under the account with the same material: nothing resolves,
+// nothing opens again, and the issue's activity gains no line. A new
+// finding of the same kind, with nothing open under the account, opens on
+// the resource; a former owner another finding still holds is that
+// finding's; only one finding keeps the account issue; an account issue of
+// another material is never taken.
+func TestFormerOwnerKeepsTheOpenIssueKey(t *testing.T) {
+	const cluster = "arn:aws:eks:eu-west-1:123456789012:cluster/prod"
+	account := Finding{Owner: "guardduty/eu-west-1", Region: "eu-west-1", Severity: SeverityCritical, Title: "on the account",
+		Material: Material{"types": "AttackSequence:EKS/CompromisedCluster"}}
+	named := account
+	// The sequence began two days before the account issue was first seen.
+	named.Owner, named.FormerOwner, named.Title, named.Since = cluster, account.Owner, "on the cluster", start.Add(-48*time.Hour)
+	outcome := func(findings ...Finding) RuleOutcome {
+		return RuleOutcome{Rule: testRuleID, Kind: KindSecurity, Assessment: AssessComplete, Findings: findings}
+	}
+	for _, rejected := range []bool{false, true} {
+		h := newHistory(t, start)
+		h.cycle(outcome(account))
+		if rejected {
+			h.reject("expected in this sandbox", "")
+		}
+		before := h.only()
+		events := len(h.events)
+		for range 3 {
+			h.cycle(outcome(named))
+		}
+		after := h.only()
+		if after.ID != before.ID || after.State != before.State || after.Title != "on the cluster" {
+			t.Fatalf("rejected %v: after the owner is named the issue is %+v; want the same issue %s, %s, retitled", rejected, after, before.ID, before.State)
+		}
+		for _, event := range h.events[events:] {
+			if event.Kind == EventOpened || event.Kind == EventResolved || event.Kind == EventRegressed {
+				t.Fatalf("rejected %v: naming the owner wrote %s %q", rejected, event.Kind, event.Detail)
+			}
+		}
+	}
+
+	fresh := newHistory(t, start)
+	fresh.cycle(outcome(named))
+	if issue := fresh.only(); issue.ID != IssueID(testRuleID, cluster) || issue.Owner != cluster {
+		t.Fatalf("a new finding opened %+v; want it on the cluster", issue)
+	}
+
+	both := newHistory(t, start)
+	both.cycle(outcome(account))
+	both.cycle(outcome(account, named))
+	if len(both.issues) != 2 || both.issues[IssueID(testRuleID, cluster)].State != StateOpen {
+		t.Fatalf("with the account owner still found: %+v; want the account issue and a new one on the cluster", both.issues)
+	}
+
+	// A second sequence, on another cluster, is a new issue: the account
+	// issue is kept by one finding only.
+	const other = "arn:aws:eks:eu-west-1:123456789012:cluster/batch"
+	second := named
+	second.Owner, second.Title = other, "on the other cluster"
+	two := newHistory(t, start)
+	two.cycle(outcome(account))
+	kept := two.only().ID
+	for range 3 {
+		two.cycle(outcome(named, second))
+	}
+	if len(two.issues) != 2 || two.issues[kept].State != StateOpen || two.issues[IssueID(testRuleID, other)].State != StateOpen {
+		t.Fatalf("two sequences after the upgrade: %+v; want the kept account issue and a new one on the other cluster", two.issues)
+	}
+
+	// The old sequence is on beta; a new one on alpha (first in order)
+	// began after the account issue was first seen: beta keeps the issue,
+	// and alpha opens as new.
+	const alpha, beta = "arn:aws:eks:eu-west-1:123456789012:cluster/alpha", "arn:aws:eks:eu-west-1:123456789012:cluster/beta"
+	older, newer := named, named
+	older.Owner, older.Title = beta, "on beta"
+	newer.Owner, newer.Title, newer.Since = alpha, "on alpha", start.Add(2*time.Hour)
+	order := newHistory(t, start)
+	order.cycle(outcome(account))
+	kept = order.only().ID
+	order.now = start.Add(3 * time.Hour)
+	order.cycle(outcome(newer, older))
+	if order.issues[kept].Title != "on beta" || order.issues[IssueID(testRuleID, alpha)].State != StateOpen {
+		t.Fatalf("an old sequence on beta and a new one on alpha: %+v; want beta to keep the account issue and alpha to open", order.issues)
+	}
+
+	// Alone, a sequence that began after the account issue was first seen
+	// is new: it opens and the old issue resolves.
+	alone := newHistory(t, start)
+	alone.cycle(outcome(account))
+	kept = alone.only().ID
+	alone.now = start.Add(3 * time.Hour)
+	alone.cycle(outcome(newer))
+	if alone.issues[kept].State != StateResolved || alone.issues[IssueID(testRuleID, alpha)].State != StateOpen {
+		t.Fatalf("a new sequence alone: %+v; want it opened on alpha", alone.issues)
+	}
+
+	// Two sequences that both began before the account issue: the earliest
+	// keeps it, whatever the order.
+	early := older
+	early.Since = start.Add(-72 * time.Hour)
+	later := named
+	later.Owner, later.Title, later.Since = alpha, "on alpha", start.Add(-24*time.Hour)
+	both2 := newHistory(t, start)
+	both2.cycle(outcome(account))
+	kept = both2.only().ID
+	both2.cycle(outcome(later, early))
+	if both2.issues[kept].Title != "on beta" || both2.issues[IssueID(testRuleID, alpha)].State != StateOpen {
+		t.Fatalf("two sequences older than the account issue: %+v; want the earliest, on beta, to keep it", both2.issues)
+	}
+
+	// A sequence that does not say when it began never keeps the issue.
+	unknown := named
+	unknown.Since = time.Time{}
+	blind := newHistory(t, start)
+	blind.cycle(outcome(account))
+	kept = blind.only().ID
+	blind.cycle(outcome(unknown))
+	if blind.issues[kept].State != StateResolved || blind.issues[IssueID(testRuleID, cluster)].State != StateOpen {
+		t.Fatalf("a sequence with no start: %+v; want it opened on its cluster", blind.issues)
+	}
+
+	// An account issue of other findings (another material) is never
+	// taken by a sequence that now names its resource.
+	high := account
+	high.Material = Material{"types": "Backdoor:EC2/DenialOfService.Tcp"}
+	mixed := newHistory(t, start)
+	mixed.cycle(outcome(high))
+	held := mixed.only().ID
+	mixed.cycle(outcome(named))
+	if mixed.issues[held].State != StateResolved || mixed.issues[IssueID(testRuleID, cluster)].State != StateOpen {
+		t.Fatalf("a sequence and an account issue of another finding: %+v; want the old one resolved and the sequence opened on its cluster", mixed.issues)
+	}
+}

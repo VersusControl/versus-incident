@@ -27,7 +27,11 @@ afterEach(() => {
 
 const accounts = [awsAccount({ account_id: NETWORK, display_name: "network" }), awsAccount({ account_id: PROD, display_name: "prod" })];
 const card = () => renderAwsPage(<CollectionCostCard accounts={accounts} />, "/aws/settings");
-const headline = () => document.querySelector('[data-number="Estimate a month"] dd')?.textContent ?? "";
+// What the headline shows on screen; a lower bound's spoken words are checked apart.
+const headline = () => {
+  const dd = document.querySelector('[data-number="Estimate a month"] dd');
+  return (dd?.querySelector('[aria-hidden="true"]') ?? dd)?.textContent ?? "";
+};
 
 describe("Collection cost estimate over parts not read", () => {
   it("keeps the exact estimate when every part is known", async () => {
@@ -45,7 +49,7 @@ describe("Collection cost estimate over parts not read", () => {
     card();
     await screen.findByText("Calls 24 h");
     expect(document.querySelector('[data-estimate="trail"] dd')?.textContent).toBe("not read");
-    expect(headline()).toMatch(/more than|at least|not all read|not read|not known/i);
+    expect(headline()).toMatch(/^\$[\d,.]+\+$/);
   });
 
   it("never shows the month's estimate as complete when the GuardDuty part is not known", async () => {
@@ -56,7 +60,7 @@ describe("Collection cost estimate over parts not read", () => {
     card();
     await screen.findByText("Calls 24 h");
     expect(document.querySelector('[data-estimate="guardduty"] dd')?.textContent).toBe("not known");
-    expect(headline()).toMatch(/more than|at least|not all read|not read|not known/i);
+    expect(headline()).toMatch(/^\$[\d,.]+\+$/);
   });
 
   it("carries the trail line's lower bound to the headline when some accounts were not read", async () => {
@@ -64,8 +68,8 @@ describe("Collection cost estimate over parts not read", () => {
     vi.mocked(api.awsCollectionCost).mockResolvedValue(costView({ estimate_month: { ...base.estimate_month, unknown_accounts: [PROD] } }));
     card();
     await screen.findByText("Calls 24 h");
-    expect(document.querySelector('[data-estimate="trail"] dd')?.textContent).toBe("more than $38");
-    expect(headline()).toMatch(/more than|at least|not all read/i);
+    expect(document.querySelector('[data-estimate="trail"] dd')?.textContent).toBe("$38+");
+    expect(headline()).toMatch(/^\$[\d,.]+\+$/);
   });
 
   it("never paints a cost green", async () => {

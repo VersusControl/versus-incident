@@ -34,15 +34,18 @@ describe("Shared summary card", () => {
     expect(document.querySelector('[data-number="b"] dd')?.className).toContain("text-ink-300");
   });
 
-  it("draws a count with no number to stand on as small grey words, not a headline figure", () => {
+  it("draws a lower bound as a plain bright figure named in full for screen readers", () => {
     wrap(
       <dl>
-        <SummaryNumber k="c" label="Changes by people" words={{ value: "Not all read", state: "capped" }} />
+        <SummaryNumber k="c" label="Changes by people" words={{ value: "14+", label: "at least 14", state: "capped" }} to="/aws/changes" />
       </dl>,
     );
     const dd = document.querySelector('[data-number="c"] dd') as HTMLElement;
-    expect(dd.getAttribute("data-words-only")).toBe("true");
-    expect(dd.className).toContain("text-xs");
-    expect(dd.className).not.toContain("text-2xl");
+    expect(dd.querySelector('[aria-hidden="true"]')?.textContent).toBe("14+");
+    expect(dd.className).toContain("text-2xl");
+    expect(dd.className).toContain("text-ink-50");
+    expect(dd.textContent).not.toMatch(/more than|not all read/);
+    expect(screen.getByRole("link", { name: "at least 14" }).getAttribute("href")).toBe("/aws/changes");
+    expect(screen.getByTitle("at least 14")).toBeTruthy();
   });
 });

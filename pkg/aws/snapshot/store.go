@@ -53,6 +53,10 @@ var (
 	// ErrPurged means the account or region was purged after the writer
 	// started; the write was dropped so a purged account cannot come back.
 	ErrPurged = errors.New("aws snapshot account purged")
+	// ErrGenerationMoved means a candidate built on a stored generation
+	// (Candidate.ExpectSeq) was not committed: another writer committed a
+	// newer one in between.
+	ErrGenerationMoved = errors.New("aws snapshot generation changed since it was read")
 )
 
 var (
@@ -78,6 +82,10 @@ type Options struct {
 	// AppSources is the resolver order; any of appregistry, cloudformation,
 	// tags. Empty means all three in that order.
 	AppSources []string
+	// FailureKeep is how many failed attempts per principal, error code,
+	// event and hour the change feed keeps as rows; zero is the storage
+	// default. The rules read it to tell a thinned hour.
+	FailureKeep int
 }
 
 // Candidate is one sync's output for a unit. DetailGaps name parts of the
@@ -88,6 +96,13 @@ type Candidate struct {
 	Health     []model.Health
 	Flags      []model.SecurityFlag
 	DetailGaps []model.Gap
+	// NotSet counts the settings AWS answered as not set (no bucket
+	// policy, no tag set, no public access block): answers, not gaps.
+	NotSet int
+	// ExpectSeq, when set, commits only while the unit's current
+	// generation is this one (ErrGenerationMoved otherwise): a candidate
+	// merged into a stored generation never replaces a newer one.
+	ExpectSeq uint64
 }
 
 // Generation is one committed, immutable snapshot of a unit.
@@ -113,7 +128,12 @@ type Store struct {
 	scope     tenancy.OrgScope
 	bounded   bool
 	now       func() time.Time
-	options   func() Options
+	// clockSet is set when a test gave the store its clock, and storeClock
+	// when it gave the database's: unit claims are then judged on that
+	// clock rather than on the database's own.
+	clockSet   bool
+	storeClock func() time.Time
+	options    func() Options
 	// afterWrite runs after a unit's read was committed or recorded as
 	// failed; nil when not wired.
 	afterWrite func(unit model.Unit)
@@ -126,6 +146,11 @@ type Store struct {
 	sweepBudget time.Duration
 	sweepBatch  int
 
+	// deniedCaps are the denied-call read's caps; zero fields take
+	// RuleDeniedCallerCap, RuleDeniedMinuteCap and RuleDeniedCellBudget.
+	// Tests set them small to reach the caps with little data.
+	deniedCaps deniedCaps
+
 	mu        sync.Mutex
 	views     map[string]cachedView
 	viewOrder []string
@@ -134,13 +159,22 @@ type Store struct {
 // Option adjusts a Store.
 type Option func(*Store)
 
-// WithClock injects the clock used for commit times and pruning.
+// WithClock injects the clock used for commit times and pruning. Unless
+// WithStoreClock sets another, unit claims are judged on it too in place
+// of the database's clock, so tests can run simulated days.
 func WithClock(now func() time.Time) Option {
 	return func(store *Store) {
 		if now != nil {
-			store.now = now
+			store.now, store.clockSet = now, true
 		}
 	}
+}
+
+// WithStoreClock injects the database's clock as a test simulates it:
+// unit claims are judged on it. Replicas sharing one database share it,
+// while each keeps its own clock (WithClock), which may disagree.
+func WithStoreClock(now func() time.Time) Option {
+	return func(store *Store) { store.storeClock = now }
 }
 
 // WithOptions wires a live reader for the history bounds and app sources.
@@ -312,7 +346,8 @@ func (store *Store) commit(unit model.Unit, candidate Candidate, guard *uint64) 
 		return Generation{}, err
 	}
 	now := store.now().UTC()
-	rows := storage.AWSCandidate{At: now, Digest: generation.Digest, Gaps: encodeGaps(generation.DetailGaps)}
+	rows := storage.AWSCandidate{At: now, Digest: generation.Digest, Gaps: encodeGaps(generation.DetailGaps), NotSet: max(candidate.NotSet, 0),
+		ExpectSeq: candidate.ExpectSeq}
 	for _, resource := range generation.Resources {
 		rows.Resources = append(rows.Resources, resourceRow(resource))
 	}
@@ -494,14 +529,34 @@ func (store *Store) clock() time.Time {
 	return store.now().UTC()
 }
 
-// HasGeneration reports whether the write organization holds a committed
-// generation for unit.
+// HasGeneration reports whether a committed generation of unit is visible
+// to the store's reads: its own organization's, or one it inherits (an
+// install's read before a licence was applied), so a unit read before the
+// licence is not taken for one never read.
 func (store *Store) HasGeneration(unit model.Unit) bool {
 	if !store.ready() {
 		return false
 	}
-	units, err := store.inventory.AWSUnits(context.Background(), store.writeScope(), storage.AWSUnitQuery{Account: unit.Account, Region: unit.Region, Service: unit.Service})
-	return err == nil && len(units) == 1 && units[0].Generation != nil
+	known, err := store.GenerationKnown(unit)
+	return err == nil && known
+}
+
+// GenerationKnown is HasGeneration with the store's error: a caller that
+// must not take a failed read for "never read" tells the two apart.
+func (store *Store) GenerationKnown(unit model.Unit) (bool, error) {
+	if !store.ready() {
+		return false, ErrNoStorage
+	}
+	units, err := store.units(store.inherited(context.Background()), unit.Account, unit.Region, unit.Service, time.Time{})
+	if err != nil {
+		return false, err
+	}
+	for _, held := range units {
+		if held.Generation != nil {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // RecordSuccess marks a unit without generations (the change poller) as
@@ -515,6 +570,9 @@ func (store *Store) recordSuccess(unit model.Unit, detailGaps []model.Gap, guard
 	return store.updateSync(unit, guard, func(state *storage.AWSSyncState, _ bool) bool {
 		state.State, state.LastGoodAt, state.AttemptedAt, state.ErrorCode = string(model.SyncOK), now, now, ""
 		state.Gaps = encodeGaps(detailGaps)
+		// A unit recorded without a generation asks about no setting.
+		none := 0
+		state.NotSet = &none
 		return true
 	})
 }

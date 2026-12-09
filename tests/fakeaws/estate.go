@@ -163,6 +163,9 @@ var estateQueryServices = map[string]string{
 	"GetAccountAuthorizationDetails":       "iam",
 	"GetRole":                              "iam",
 	"GetCredentialReport":                  "iam",
+	"GenerateCredentialReport":             "iam",
+	"ListAttachedRolePolicies":             "iam",
+	"ListRolePolicies":                     "iam",
 	"DescribeTransitGateways":              "ec2",
 	"DescribeTransitGatewayAttachments":    "ec2",
 	"DescribeTransitGatewayVpcAttachments": "ec2",
@@ -207,6 +210,8 @@ func estateRESTOperation(request awsRequest) (string, string) {
 	switch {
 	case get && path == "/detector":
 		return "guardduty", "ListDetectors"
+	case get && len(parts) == 2 && parts[0] == "detector":
+		return "guardduty", "GetDetector"
 	case post && len(parts) == 3 && parts[0] == "detector" && parts[2] == "findings":
 		return "guardduty", "ListFindings"
 	case post && len(parts) == 4 && parts[0] == "detector" && parts[3] == "get":
@@ -219,6 +224,8 @@ func estateRESTOperation(request awsRequest) (string, string) {
 		return "inspector2", "BatchGetAccountStatus"
 	case get && path == "/analyzer":
 		return "access-analyzer", "ListAnalyzers"
+	case post && path == "/finding":
+		return "access-analyzer", "ListFindings"
 	case post && path == "/getresourceshares":
 		return "ram", "GetResourceShares"
 	case post && path == "/getresourceshareassociations":
@@ -253,6 +260,12 @@ func estateRESTOperation(request awsRequest) (string, string) {
 		return "s3", "ListBuckets"
 	case get && len(parts) == 1 && request.params.Has("policy"):
 		return "s3", "GetBucketPolicy"
+	}
+	if operation, ok := estateS3Operation(request); ok && request.service == "s3" {
+		return "s3", operation
+	}
+	if operation, ok := exposureOperation(request, request.service, path, parts); ok {
+		return request.service, operation
 	}
 	return request.service, request.action
 }

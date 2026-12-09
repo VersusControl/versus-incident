@@ -8,8 +8,8 @@
 #       plain_packages=...   changed packages that no running shard covers;
 #                            they get a plain (non-race) run
 #   scripts/ci-tests.sh check-lists
-#       Checks the Kubernetes race shard lists against the test names in the
-#       source, without compiling anything.
+#       Checks the Kubernetes and AWS race shard lists against the test names
+#       in the source, without compiling anything.
 #   scripts/ci-tests.sh run <shard>
 #       Runs one shard under -race.
 #   scripts/ci-tests.sh plain <package>...
@@ -40,6 +40,14 @@
 # and names no subpackage test; CI runs it once, in the job that plans the
 # shards.
 #
+# pkg/aws/collect is split the same way. The "aws-collect-*" shards in
+# aws_listed_shards run only the top-level tests of pkg/aws/collect listed
+# in .github/race-shards/<shard>.txt; "aws" skips every listed name and runs
+# everything else under pkg/aws, pkg/awsauth and pkg/finops. Its skip pattern
+# applies to all those packages, so "check-lists" also makes sure no other
+# package there defines a listed name. These shards run through go test, not
+# prebuilt binaries.
+#
 # Every shard runs at most 4 parallel tests, one per vCPU of the hosted runner
 # (the go test default there; set here so a laptop with more cores runs the
 # same). Under the race detector more parallel tests than CPUs starve each
@@ -50,7 +58,9 @@ caller_dir=$PWD
 cd "$(dirname "$0")/.."
 
 lists_dir=.github/race-shards
-listed_shards=(kubernetes-rbac kubernetes-slow)
+kubernetes_listed_shards=(kubernetes-rbac kubernetes-slow)
+aws_listed_shards=(aws-collect-hot-spell aws-collect-shapes aws-collect-scale aws-collect-pacing)
+aws_dirs="pkg/aws pkg/awsauth pkg/finops"
 
 # Which shard owns a package directory (relative to the module root).
 shard_of() {
@@ -67,7 +77,7 @@ plan() {
   case "$decision" in /*) ;; *) decision="$caller_dir/$decision" ;; esac
   on() { grep -qx "$1=true" "$decision"; }
   skip() { echo "::notice::Race shard $1: skipped, no changes in $2" >&2; }
-  local shards=() running=" "
+  local shards=() running=" " s
   if on go-kubernetes; then
     shards+=(kubernetes-rbac kubernetes-slow kubernetes); running+="kubernetes "
   else
@@ -79,8 +89,9 @@ plan() {
     skip storage-controllers "pkg/storage, pkg/controllers, pkg/routes"
   fi
   if on go-aws; then
-    shards+=(aws); running+="aws "
+    shards+=("${aws_listed_shards[@]}" aws); running+="aws "
   else
+    for s in "${aws_listed_shards[@]}"; do skip "$s" "pkg/aws, pkg/awsauth, pkg/finops"; done
     skip aws "pkg/aws, pkg/awsauth, pkg/finops"
   fi
   # pkg/routes runs under -race in the rest shard.
@@ -90,7 +101,7 @@ plan() {
     skip rest "pkg/agent, pkg/core, pkg/services, pkg/controllers, pkg/routes or the shared Go code"
   fi
 
-  local json="" s
+  local json=""
   for s in ${shards[@]+"${shards[@]}"}; do json="${json:+$json,}\"$s\""; done
   echo "race_shards=[$json]"
 
@@ -120,25 +131,30 @@ names_of() {
 # digits and underscores, so none needs escaping.
 pattern_of() { printf '^(%s)$' "$(printf '%s\n' "$1" | paste -sd '|' -)"; }
 
+# The names in the lists of the given shards.
 all_listed_names() {
   local s
-  for s in "${listed_shards[@]}"; do names_of "$lists_dir/$s.txt"; done
+  for s in "$@"; do names_of "$lists_dir/$s.txt"; done
 }
 
 # The top-level test names that go test would run, read from the source:
 # "func TestXxx(t *testing.T)" in the test files go list selects for the
 # default build (so files behind a build tag are left out, as go test leaves
-# them out). $1 is "root" for pkg/kubernetes itself, "sub" for its
-# subpackages.
-kubernetes_test_names() {
-  local which=$1 pkg file
+# them out). $1 is "root" for the split package itself, "other" for the
+# other packages the remainder shard runs; $2 is the split package's folder
+# (pkg/kubernetes), the rest are the go list patterns of the remainder shard.
+package_test_names() {
+  local which=$1 root=$2 pkg file
+  shift 2
   # shellcheck disable=SC2016 # a go list template, not a shell expansion
-  go list -f '{{$p := .ImportPath}}{{$d := .Dir}}{{range .TestGoFiles}}{{$p}}{{"\t"}}{{$d}}/{{.}}{{"\n"}}{{end}}{{range .XTestGoFiles}}{{$p}}{{"\t"}}{{$d}}/{{.}}{{"\n"}}{{end}}' ./pkg/kubernetes/... |
+  go list -f '{{$p := .ImportPath}}{{$d := .Dir}}{{range .TestGoFiles}}{{$p}}{{"\t"}}{{$d}}/{{.}}{{"\n"}}{{end}}{{range .XTestGoFiles}}{{$p}}{{"\t"}}{{$d}}/{{.}}{{"\n"}}{{end}}' "$@" |
     while IFS=$'\t' read -r pkg file; do
       [ -n "$file" ] || continue
       case "$which:$pkg" in
-        root:*/pkg/kubernetes | sub:*/pkg/kubernetes/*) ;;
-        *) continue ;;
+        root:*/"$root") ;;
+        root:*) continue ;;
+        other:*/"$root") continue ;;
+        other:*) ;;
       esac
       # go test runs Test, or Test followed by anything but a lower-case
       # letter, taking one *testing.T.
@@ -147,22 +163,27 @@ kubernetes_test_names() {
     done | sort -u
 }
 
-# Every top-level test must land in exactly one Kubernetes shard. Here-strings,
-# not pipes: grep -q stops reading at its first match, and with pipefail the
-# writer's broken pipe would turn a match into a failure.
-check_kubernetes_lists() {
-  if [ ! -d pkg/kubernetes ]; then
-    echo "Kubernetes race shard lists: pkg/kubernetes is not in this branch, nothing to check"
+# Every top-level test of a split package must land in exactly one of its
+# shards. $1 names the split for messages, $2 is the split package's folder,
+# $3 the go list patterns the remainder shard runs (space separated), the rest
+# the listed shards. Here-strings, not pipes: grep -q stops reading at its
+# first match, and with pipefail the writer's broken pipe would turn a match
+# into a failure.
+check_lists() {
+  local label=$1 root_dir=$2 patterns=$3
+  shift 3
+  if [ ! -d "$root_dir" ]; then
+    echo "$label race shard lists: $root_dir is not in this branch, nothing to check"
     return 0
   fi
   local s listed
-  for s in "${listed_shards[@]}"; do
+  for s in "$@"; do
     if [ -z "$(names_of "$lists_dir/$s.txt")" ]; then
       echo "::error::$lists_dir/$s.txt must list top-level test names, one per line"
       exit 1
     fi
   done
-  listed=$(all_listed_names)
+  listed=$(all_listed_names "$@")
   if grep -qv '^Test[A-Za-z0-9_]*$' <<< "$listed"; then
     echo "::error::The files in $lists_dir must list top-level test names only: $(grep -v '^Test[A-Za-z0-9_]*$' <<< "$listed" | paste -sd ',' -)"
     exit 1
@@ -170,14 +191,17 @@ check_kubernetes_lists() {
   local twice
   twice=$(sort <<< "$listed" | uniq -d | paste -sd ',' -)
   if [ -n "$twice" ]; then
-    echo "::error::Tests listed in more than one Kubernetes race shard: $twice"
+    echo "::error::Tests listed in more than one $label race shard: $twice"
     exit 1
   fi
-  local root sub name stale="" shadowed=""
-  root=$(kubernetes_test_names root)
-  sub=$(kubernetes_test_names sub)
+  local root other name stale="" shadowed=""
+  # Word splitting of the pattern list is intended.
+  # shellcheck disable=SC2086
+  root=$(package_test_names root "$root_dir" $patterns)
+  # shellcheck disable=SC2086
+  other=$(package_test_names other "$root_dir" $patterns)
   if [ -z "$root" ]; then
-    echo "::error::Found no top-level tests in pkg/kubernetes; the race shard list check cannot run"
+    echo "::error::Found no top-level tests in $root_dir; the race shard list check cannot run"
     exit 1
   fi
   while IFS= read -r name; do
@@ -185,21 +209,35 @@ check_kubernetes_lists() {
     if ! grep -qxF -- "$name" <<< "$root"; then
       stale="${stale:+$stale, }$name"
     fi
-    # The remainder shard's skip pattern also applies to subpackages, so a
-    # subpackage test with a listed name would run nowhere.
-    if grep -qxF -- "$name" <<< "$sub"; then
+    # The remainder shard's skip pattern also applies to the other packages
+    # it runs, so a test there with a listed name would run nowhere.
+    if grep -qxF -- "$name" <<< "$other"; then
       shadowed="${shadowed:+$shadowed, }$name"
     fi
   done <<< "$listed"
   if [ -n "$stale" ]; then
-    echo "::error::The Kubernetes race shard lists name tests that do not exist in pkg/kubernetes: $stale"
+    echo "::error::The $label race shard lists name tests that do not exist in $root_dir: $stale"
     exit 1
   fi
   if [ -n "$shadowed" ]; then
-    echo "::error::The Kubernetes race shard lists name tests that a pkg/kubernetes subpackage also defines: $shadowed"
+    echo "::error::The $label race shard lists name tests that another package of the remainder shard also defines: $shadowed"
     exit 1
   fi
-  echo "Kubernetes race shard lists: $(wc -l <<< "$listed" | tr -d ' ') names, each a top-level test of pkg/kubernetes in one list only"
+  echo "$label race shard lists: $(wc -l <<< "$listed" | tr -d ' ') names, each a top-level test of $root_dir in one list only"
+}
+
+# The go list patterns of the remainder AWS shard, for the folders this branch has.
+aws_patterns() {
+  local dir patterns=""
+  for dir in $aws_dirs; do
+    if [ -d "$dir" ]; then patterns="${patterns:+$patterns }./$dir/..."; fi
+  done
+  echo "$patterns"
+}
+
+check_all_lists() {
+  check_lists Kubernetes pkg/kubernetes ./pkg/kubernetes/... "${kubernetes_listed_shards[@]}"
+  check_lists AWS pkg/aws/collect "$(aws_patterns)" "${aws_listed_shards[@]}"
 }
 
 # Prints a timing line, and adds it to the GitHub job summary when there is one.
@@ -291,7 +329,7 @@ run_kubernetes_shard() {
     kubernetes)
       targets=./pkg/kubernetes/...
       local listed
-      listed=$(all_listed_names)
+      listed=$(all_listed_names "${kubernetes_listed_shards[@]}")
       if [ -n "$listed" ]; then filter=("-test.skip=$(pattern_of "$listed")"); fi
       ;;
     *)
@@ -376,10 +414,27 @@ run_shard() {
     cover_out="$CI_COVER_DIR/race-$shard.out"
   fi
 
-  local dirs=""
+  local dirs="" listed names
   case "$shard" in
     storage-controllers) dirs="pkg/storage pkg/controllers" ;;
-    aws) dirs="pkg/aws pkg/awsauth pkg/finops" ;;
+    aws)
+      dirs=$aws_dirs
+      listed=$(all_listed_names "${aws_listed_shards[@]}")
+      if [ -n "$listed" ]; then flags+=(-skip "$(pattern_of "$listed")"); fi
+      ;;
+    aws-collect-*)
+      if [[ " ${aws_listed_shards[*]} " != *" $shard "* ]]; then
+        echo "::error::Unknown race shard: $shard"
+        exit 1
+      fi
+      dirs=pkg/aws/collect
+      names=$(names_of "$lists_dir/$shard.txt")
+      if [ -z "$names" ]; then
+        echo "::error::$lists_dir/$shard.txt lists no tests"
+        exit 1
+      fi
+      flags+=(-run "$(pattern_of "$names")")
+      ;;
     rest) ;;
     *)
       echo "::error::Unknown race shard: $shard"
@@ -443,7 +498,7 @@ case "${1:-}" in
     run_plain "$@"
     ;;
   plan) plan "${2:?usage: scripts/ci-tests.sh plan <decision-file>}" ;;
-  check-lists) check_kubernetes_lists ;;
+  check-lists) check_all_lists ;;
   run) run_shard "${2:?usage: scripts/ci-tests.sh run <shard>}" ;;
   *)
     echo "usage: scripts/ci-tests.sh plan <decision-file> | check-lists | run <shard> | plain <package>..." >&2

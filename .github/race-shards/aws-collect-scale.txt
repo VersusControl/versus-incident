@@ -1,0 +1,9 @@
+# Top-level tests of package pkg/aws/collect that run in the aws-collect-scale race shard:
+# the large snapshot set, the slowest busy and quiet Region runs and a busy half hour on the first day.
+# One exact name per line.
+# A name may appear in one shard list only; scripts/ci-tests.sh checks this.
+TestFiveThousandSnapshotsWithThreeHundredNewPerRun
+TestBusyRegionRestartReReadsAChangeMadeWhileDown
+TestCatchUpNeverDrivesTheStretch
+TestQuietRegionsReadOnTheQuietCadence
+TestABusyHalfHourAndTheFirstReadsDoNotStretchTheFirstDay

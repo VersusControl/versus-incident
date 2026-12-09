@@ -154,3 +154,61 @@ func TestAccessClassReadsOfPoliciesAndWildcardWrites(t *testing.T) {
 		}
 	}
 }
+
+// A trust open to every principal but pinned by aws:PrincipalArn or
+// aws:PrincipalAccount lets in only the accounts those values name: the
+// role's own account is no trust at all (the self-assume statement EKS
+// service account roles carry), another account is that account, and a
+// wildcard over the account part stays any account. A principal condition
+// in a form not judged here keeps the open trust, marked as conditional.
+func TestTrustPinnedByPrincipalCondition(t *testing.T) {
+	const self = "arn:aws:iam::" + policyOwner + ":role/karpenter-controller"
+	const other = "arn:aws:iam::123400000009:role/deployer"
+	trust := func(condition string) string {
+		return `{"Version":"2012-10-17","Statement":[{"Sid":"ExplicitSelfRoleAssumption","Effect":"Allow","Principal":{"AWS":"*"},` +
+			`"Action":"sts:AssumeRole","Condition":` + condition + `},{"Effect":"Allow","Principal":{"Federated":"arn:aws:iam::` + policyOwner +
+			`:oidc-provider/oidc.eks.ap-southeast-1.amazonaws.com/id/EXAMPLE"},"Action":"sts:AssumeRoleWithWebIdentity","Condition":` +
+			`{"StringEquals":{"oidc.eks.ap-southeast-1.amazonaws.com/id/EXAMPLE:sub":"system:serviceaccount:kube-system:karpenter"}}}]}`
+	}
+	conditional := model.Relation{Type: model.RelationTrusts, Target: model.AnyPrincipal, Kind: model.RelationKindMayAccess, Source: sourceTrust,
+		Access: model.AccessConditional}
+	open := model.Relation{Type: model.RelationTrusts, Target: model.AnyPrincipal, Kind: model.RelationKindMayAccess, Source: sourceTrust}
+	account := func(id string) model.Relation {
+		return model.Relation{Type: model.RelationTrusts, Target: id, Kind: model.RelationKindMayAccess, Source: sourceTrust}
+	}
+	for name, tc := range map[string]struct {
+		condition string
+		want      []model.Relation
+		another   bool
+	}{
+		"the role itself, ArnLike":         {`{"ArnLike":{"aws:PrincipalArn":"` + self + `"}}`, nil, false},
+		"the role itself, ArnEquals array": {`{"ArnEquals":{"aws:PrincipalArn":["` + self + `"]}}`, nil, false},
+		"own account by StringEquals":      {`{"StringEquals":{"aws:PrincipalArn":"arn:aws:iam::` + policyOwner + `:role/*"}}`, nil, false},
+		"another account's role":           {`{"ArnLike":{"aws:PrincipalArn":"` + other + `"}}`, []model.Relation{account("123400000009")}, true},
+		"account only":                     {`{"StringEquals":{"aws:PrincipalAccount":"123400000009"}}`, []model.Relation{account("123400000009")}, true},
+		"own and another account":          {`{"ArnLike":{"aws:PrincipalArn":["` + self + `","` + other + `"]}}`, []model.Relation{account("123400000009")}, true},
+		"wildcard account part":            {`{"ArnLike":{"aws:PrincipalArn":"arn:aws:iam::*:role/karpenter-controller"}}`, []model.Relation{open}, true},
+		"exact and wildcard account":       {`{"ArnLike":{"aws:PrincipalArn":["` + self + `","arn:aws:iam::*:role/x"]}}`, []model.Relation{open}, true},
+		"negated, not judged":              {`{"ArnNotEquals":{"aws:PrincipalArn":"` + self + `"}}`, []model.Relation{conditional}, true},
+		"for all values, not judged":       {`{"ForAllValues:ArnLike":{"aws:PrincipalArn":["` + self + `"]}}`, []model.Relation{conditional}, true},
+		"if exists, not judged":            {`{"StringEqualsIfExists":{"aws:PrincipalAccount":"123400000009"}}`, []model.Relation{conditional}, true},
+		"null test narrows nothing":        {`{"Null":{"aws:PrincipalArn":"false"}}`, []model.Relation{open}, true},
+		"bool test narrows nothing":        {`{"Bool":{"aws:PrincipalIsAWSService":"false","aws:PrincipalArn":"true"}}`, []model.Relation{open}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			document := trust(tc.condition)
+			var got []model.Relation
+			for _, relation := range grantRelations(model.RelationTrusts, sourceTrust, reducePolicy(document, policyOwner, "", assumeActions)) {
+				if relation.Target != "arn:aws:iam::"+policyOwner+":oidc-provider/oidc.eks.ap-southeast-1.amazonaws.com/id/EXAMPLE" {
+					got = append(got, relation)
+				}
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("trust relations = %+v, want %+v", got, tc.want)
+			}
+			if trustsAnotherAccount(document, policyOwner) != tc.another {
+				t.Fatalf("trusts another account = %v, want %v", !tc.another, tc.another)
+			}
+		})
+	}
+}

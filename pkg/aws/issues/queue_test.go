@@ -2,9 +2,13 @@ package issues
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
 
+	"github.com/VersusControl/versus-incident/pkg/aws/catalog"
 	"github.com/VersusControl/versus-incident/pkg/aws/model"
 	"github.com/VersusControl/versus-incident/pkg/aws/snapshot"
 	"github.com/VersusControl/versus-incident/pkg/storage"
@@ -147,11 +151,60 @@ func TestNotAssessedNow(t *testing.T) {
 	if len(got) != 1 || got[0].Account != testAccount || len(got[0].NotAssessed) != 2 {
 		t.Fatalf("not assessed = %+v; want the account-wide and the eu-west-1 entries of one account", got)
 	}
-	if regional := got[0].NotAssessed[1]; regional.Region != "eu-west-1" || regional.Missing[0] != "s3 off in AWS in eu-west-1" {
+	if regional := got[0].NotAssessed[1]; regional.Region != "eu-west-1" || regional.Missing[0] != "the S3 buckets (off in AWS) in eu-west-1" || regional.Fix != "" {
 		t.Fatalf("regional entry = %+v", regional)
 	}
 	only, err := NotAssessedNow(context.Background(), source, publicBucketRules(), []string{"123400000005"})
 	if err != nil || len(only) != 0 {
 		t.Fatalf("an account read in full = %+v, %v", only, err)
+	}
+}
+
+// A not-assessed row names what it needs as a noun phrase, and carries the
+// catalog's fix when a permission is not enough: the credential report is
+// an optional read, so its row says to turn the setting on. A plain missing
+// permission has no fix beyond the permission to add.
+func TestNotAssessedRowsNameTheInputAndTheFix(t *testing.T) {
+	const optional, plain = "123400000041", "123400000042"
+	rules := NewRegistry()
+	if err := rules.Register(&testRule{id: "old-key", kind: KindSecurity, inputs: []Input{{Service: "credential-report"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rules.Register(&testRule{id: "quota", kind: KindReliability, inputs: []Input{{Service: "service-quotas"}}}); err != nil {
+		t.Fatal(err)
+	}
+	source := newFakeSource(optional, plain)
+	for _, account := range []string{optional, plain} {
+		source.read(account, "credential-report", model.GlobalRegion, ReadOK)
+		source.read(account, "service-quotas", "eu-west-1", ReadOK)
+	}
+	source.read(optional, "credential-report", model.GlobalRegion, ReadNotRead)
+	source.gap(optional, model.Gap{Account: optional, Region: model.GlobalRegion, Service: "credential-report", Operation: "GenerateCredentialReport",
+		Reason: model.GapDenied})
+	source.read(plain, "service-quotas", "eu-west-1", ReadNotRead)
+	source.gap(plain, model.Gap{Account: plain, Region: "eu-west-1", Service: "service-quotas", Operation: "GetServiceQuota", Reason: model.GapDenied})
+	got, err := NotAssessedNow(context.Background(), source, rules, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := map[string]NotAssessed{}
+	for _, account := range got {
+		for _, row := range account.NotAssessed {
+			rows[account.Account+" "+row.Rule+" "+row.Region] = row
+		}
+	}
+	report, ok := rows[optional+" old-key "]
+	fix, _ := catalog.OptionalReadFor("credential-report", "GenerateCredentialReport")
+	if !ok || !slices.Equal(report.Missing, []string{"the IAM credential report"}) || report.Fix == "" || report.Fix != fix.Fix ||
+		!slices.Equal(report.Add, []string{"iam:GenerateCredentialReport"}) {
+		t.Fatalf("credential report row = %+v (rows %v); want the noun phrase, the optional permission and the catalog's fix", report, rows)
+	}
+	quota, ok := rows[plain+" quota eu-west-1"]
+	if !ok || !slices.Equal(quota.Missing, []string{"the service quotas in eu-west-1"}) || quota.Fix != "" || len(quota.Add) == 0 {
+		t.Fatalf("quota row = %+v (rows %v); want the noun phrase, the permission and no fix", quota, rows)
+	}
+	encoded, err := json.Marshal(quota)
+	if err != nil || strings.Contains(string(encoded), `"fix"`) {
+		t.Fatalf("a row with no fix encodes %s; want no fix field", encoded)
 	}
 }

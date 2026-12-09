@@ -3,9 +3,11 @@ package kubernetes
 import (
 	"context"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"net/netip"
 	"net/url"
@@ -187,6 +189,12 @@ type Overview struct {
 	// inside some namespaces; ReadableNamespaces then lists them, sorted.
 	ClusterWide        bool     `json:"cluster_wide"`
 	ReadableNamespaces []string `json:"readable_namespaces,omitempty"`
+	// Revision and EvidenceSequence are the history generation committed
+	// when this answer was built: the pair the commit stream's committed
+	// event carries. Both are absent when no history is kept or its
+	// checkpoint could not be read in time.
+	Revision         uint64 `json:"revision,omitempty"`
+	EvidenceSequence uint64 `json:"evidence_sequence,omitempty"`
 }
 
 // ResourceUsage is one bounded exact pod or node Metrics API sample.
@@ -324,6 +332,9 @@ type Service struct {
 	persistentCredentialID string
 	logSources             func(string) []breaklogs.Source
 	usageHistory           *usageHistoryState
+	// topologyInboundRead replaces the read of the kinds that link namespaces,
+	// for the Topology map; nil reads the published inventory.
+	topologyInboundRead func(ctx context.Context, kinds ...string) (kubeindex.Snapshot, kubeindex.Status, error)
 }
 
 func (service *Service) SetLogStreamContext(ctx context.Context) {
@@ -819,7 +830,7 @@ func (registry *ServiceRegistry) resolveCluster(ctx context.Context, orgID, clus
 			// no probe of a token the cluster already accepted.
 			renewal = true
 		} else {
-			if time.Now().Before(previous.recovery.deadline()) {
+			if time.Now().Before(previous.recovery.deadline()) && !(held != nil && previous.replacedCredentialOffered(validate)) {
 				return nil, previous.recovery.gatedError(orgID)
 			}
 			previous.recovery.reserveReplacement(renewal)
@@ -852,7 +863,16 @@ func (registry *ServiceRegistry) resolveCluster(ctx context.Context, orgID, clus
 			if abandonedAttempt(ctx, err) {
 				return nil, ctx.Err()
 			}
-			previous.recovery.failed(err, previous.client, orgID)
+			failure := err
+			fresh.identity.mu.Lock()
+			refused := fresh.identity.refused
+			fresh.identity.mu.Unlock()
+			if refused && !errors.Is(err, ErrUnauthorized) {
+				// The fresh epoch is thrown away, so the refusal its token
+				// got is kept in the recovery state the cluster list reads.
+				failure = fmt.Errorf("%w: %w", err, ErrUnauthorized)
+			}
+			previous.recovery.failed(failure, previous.client, orgID)
 			return nil, err
 		}
 		if fresh.client.http != nil && !renewal {
@@ -876,6 +896,9 @@ func (registry *ServiceRegistry) resolveCluster(ctx context.Context, orgID, clus
 				return nil, probeErr
 			}
 		}
+		// The fresh credential passed its check: collection starts now, not
+		// after the backoff the rejected one earned.
+		previous.recovery.credentialAccepted()
 		fresh.scrubber, fresh.captureMode, fresh.logStreamContext = previous.scrubber, previous.captureMode, previous.logStreamContext
 		fresh.issueAlertSink = previous.issueAlertSink
 		fresh.SetBreakLogSources(previous.breakLogSourceResolver())
@@ -979,6 +1002,37 @@ func (registry *ServiceRegistry) resolveCluster(ctx context.Context, orgID, clus
 		service.StartCapture(captureContext)
 	}
 	return service, nil
+}
+
+// replacedCredentialOffered reports whether a user request may start a
+// rebuild before the backoff ends: the credential source now offers a
+// credential other than the one this retired epoch held and not yet tried
+// early. Early rebuilds are spaced by a step that starts at the backoff's
+// first step and doubles with each one, and none starts while the cluster
+// asked Versus to back off.
+func (service *Service) replacedCredentialOffered(ctx context.Context) bool {
+	if service.client == nil || service.client.credentials == nil {
+		return false
+	}
+	now := service.recovery.now()
+	service.client.backoffMu.Lock()
+	throttled := time.Now().Before(service.client.backoffUntil)
+	service.client.backoffMu.Unlock()
+	if throttled || !service.recovery.earlyCheckDue(now) {
+		return false
+	}
+	header, err := service.client.credentials.Authorization(ctx)
+	if err != nil || header == "" {
+		return false
+	}
+	certificate, err := service.client.credentials.ClientCertificate(&tls.CertificateRequestInfo{})
+	if err != nil {
+		return false
+	}
+	service.identity.mu.Lock()
+	held := service.identity.fingerprint
+	service.identity.mu.Unlock()
+	return service.recovery.takeEarlyAttempt(now, credentialFingerprint(header, certificate), held)
 }
 
 // acquireForRequest takes the cluster's resolve lock for a user request.
@@ -1398,9 +1452,28 @@ func (service *Service) listPage(ctx context.Context, options ListOptions) (Reso
 }
 
 func (service *Service) Overview(ctx context.Context) (Overview, error) {
+	// The generation is read first, so the answer is never stamped newer
+	// than the inventory it shows.
+	revision, sequence := service.historyGeneration(ctx)
+	answer, err := service.overview(ctx)
+	if err == nil {
+		answer.Revision, answer.EvidenceSequence = revision, sequence
+	}
+	return answer, err
+}
+
+func (service *Service) overview(ctx context.Context) (Overview, error) {
 	generationPinned, pinErr := service.readInventory(ctx)
 	if pinErr != nil {
 		return Overview{}, pinErr
+	}
+	if len(generationPinned.View.Records) > 0 {
+		// The summary is drawn from stored rows, on a replica that does not
+		// collect as much as on the one that does: it is served only while
+		// the identity may still read the cluster's workloads.
+		if err := service.authorizeStoredRead(pinInventory(ctx, generationPinned)); err != nil {
+			return Overview{}, err
+		}
 	}
 	ctx = pinInventory(ctx, generationPinned)
 	ctx, cancel := ensureOperationBudgetRequests(ctx, overviewOperationRequests)
@@ -2089,7 +2162,9 @@ func (service *Service) projectResource(definition ResourceDefinition, raw map[s
 // per-record bounds on top of the response bounds, so the record the index
 // receives is always one the index can hold.
 func (service *Service) projectIndexRecord(definition ResourceDefinition, raw map[string]any) kubeindex.Record {
-	return indexRecord(enforceIndexedRecordBudget(service.projectResource(definition, raw)))
+	record := indexRecord(enforceIndexedRecordBudget(service.projectResource(definition, raw)))
+	record.SetReferences(fullReferenceSet(raw))
+	return record
 }
 
 // enforceProjectionSize keeps one projected resource inside the response size
@@ -2277,9 +2352,9 @@ func dropLastImageContainer(result *ProjectedResource) bool {
 }
 
 // referenceSummaryFields are the summary keys that hold object references. They
-// are the largest repeatable contributor to a record: seven categories of up to
+// are the largest repeatable contributor to a record: eight categories of up to
 // thirty-two names each, so they give way before labels do.
-var referenceSummaryFields = []string{"services", "gateways", "config_maps", "secrets", "persistent_volume_claims", "pods", "service_accounts"}
+var referenceSummaryFields = []string{"services", "gateways", "config_maps", "secrets", "persistent_volume_claims", "pods", "service_accounts", "linked_refs"}
 
 // dropLastReferenceName removes one name from the reference category that holds
 // the most, and marks the reference list as partial.

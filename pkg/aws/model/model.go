@@ -7,9 +7,13 @@
 package model
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -37,6 +41,14 @@ const TrailType = "trail"
 // resources a call budget did not read: it carries the not-read marker so
 // the event reads as incomplete. Like a trail, it is not inventory.
 const HealthEventType = "health-event"
+
+// SettingType is the type of an access setting read beside a resource by
+// another unit than the resource's own: a load balancer's listener, a
+// function URL, the authorization of an API's routes. It names its
+// resource in AttrSubject and, like a health event record, is not
+// inventory: listings, counts, compares, grouping and the graph leave it
+// out, and only readers that join records beside the inventory see it.
+const SettingType = "setting"
 
 // TrailService is the unit that holds only trails.
 const TrailService = "trails"
@@ -140,6 +152,10 @@ const (
 	AccessRead  = "read"
 	AccessWrite = "write"
 	AccessAdmin = "admin"
+	// AccessConditional, on a trust that lets in any principal, says a
+	// condition on the principal narrows it in a form not judged here, so
+	// the trust is not fully proven open to every account.
+	AccessConditional = "conditional"
 )
 
 // Relation targets that are not ARNs. A target may also be a bare 12-digit
@@ -278,7 +294,271 @@ const (
 	// policy's grants, its target health) is not read for this run, never
 	// clear. A resource read in full has no such attribute.
 	AttrNotRead = "not_read"
+	// AttrEngineVersion is a database's or cluster's engine version as AWS
+	// reports it ("14.9", "8.0.mysql_aurora.3.04.0", "1.31").
+	AttrEngineVersion = "engine_version"
+	// AttrTargetStates counts a target group's targets by health state
+	// ("healthy=2,unhealthy=1"), over every target it has.
+	AttrTargetStates = "target_states"
+	// AttrTargets lists up to MaxTargetsListed targets of a target group,
+	// unhealthy first, as "id:port state reason" entries separated by
+	// "; ". The reason is AWS's code (Target.FailedHealthChecks) or empty.
+	AttrTargets = "targets"
+	// AttrNotAfter is when a certificate expires, RFC 3339 in UTC.
+	AttrNotAfter = "not_after"
+	// AttrCertificateType is how a certificate was issued: AMAZON_ISSUED,
+	// IMPORTED or PRIVATE.
+	AttrCertificateType = "certificate_type"
+	// AttrRenewal is a managed certificate's renewal status
+	// (PENDING_AUTO_RENEWAL, PENDING_VALIDATION, SUCCESS, FAILED); empty
+	// when no renewal has started.
+	AttrRenewal = "renewal_status"
+	// AttrInUseBy lists, comma-separated, up to MaxInUseByListed resources
+	// a certificate is attached to; "none" when it is attached to nothing.
+	// Empty means it was not read.
+	AttrInUseBy = "in_use_by"
+	// AttrRolloutStarted is when an ECS service's current (primary)
+	// deployment was created, RFC 3339 in UTC. Unlike the deployment's
+	// updatedAt, it does not move as tasks start and stop.
+	AttrRolloutStarted = "rollout_started"
+	// AttrMaintenanceWindow is a database's weekly maintenance window as AWS
+	// writes it, in UTC ("sun:05:00-sun:05:30").
+	AttrMaintenanceWindow = "maintenance_window"
+	// AttrGlobalCluster is the global database an Aurora cluster belongs
+	// to, by its identifier.
+	AttrGlobalCluster = "global_cluster"
+	// AttrIngress lists a security group's inbound rules, and AttrEntries
+	// a network ACL's entries, in the form EncodePortRules writes.
+	AttrIngress = "ingress"
+	AttrEntries = "entries"
+	// AttrDefault is "yes" on a VPC's main route table and on its default
+	// network ACL: the one that covers every subnet with no other.
+	AttrDefault = "default"
+	// AttrIGWRoute is "yes" on a route table whose IPv4 default route
+	// (0.0.0.0/0) goes to an internet gateway and is active, "partial"
+	// when only a narrower route does, and "no" otherwise; a blackhole
+	// route is no route. Empty means not read.
+	AttrIGWRoute = "igw_route"
+	// AttrIPv6 is "yes" on an instance or network interface that holds an
+	// IPv6 address, and on a dual-stack load balancer (one that takes IPv6
+	// clients). A dual-stack load balancer with no public IPv4 address
+	// also has AttrPublicIP "no".
+	AttrIPv6 = "ipv6"
+	// AttrInterfaceType is a network interface's type as AWS names it
+	// ("interface", "nat_gateway", "vpc_endpoint", ...), and AttrRequester
+	// the service that manages it ("amazon-elb", "amazon-rds"), when one
+	// does.
+	AttrInterfaceType = "interface_type"
+	AttrRequester     = "requester"
+	// AttrPublic is AWS's own answer to "can anyone reach or use this":
+	// "yes" or "no" for a database's public accessibility, a snapshot or
+	// image shared with all accounts, or a repository whose policy lets
+	// anyone pull; "conditional" for a grant to anyone that a condition
+	// we do not model narrows.
+	AttrPublic = "public"
+	// AttrPort is the port a database listens on, or a listener's port.
+	AttrPort = "port"
+	// AttrProtocol is a listener's protocol (HTTPS, TCP, ...).
+	AttrProtocol = "protocol"
+	// AttrEndpointPublic is "yes" when an EKS cluster's API endpoint
+	// accepts connections from the internet, and AttrPublicCIDRs the
+	// addresses it accepts them from, comma-separated.
+	AttrEndpointPublic = "endpoint_public"
+	AttrPublicCIDRs    = "public_cidrs"
+	// AttrBucketBlock and AttrAccountBlock list, comma-separated, the
+	// Block Public Access settings that are on for a bucket and for its
+	// account (BlockPublicAcls, IgnorePublicAcls, BlockPublicPolicy,
+	// RestrictPublicBuckets); "none" when none is.
+	AttrBucketBlock  = "bucket_block"
+	AttrAccountBlock = "account_block"
+	// AttrPolicyPublic is "yes" when AWS says a bucket's policy makes it
+	// public (GetBucketPolicyStatus) and "no" otherwise.
+	AttrPolicyPublic = "policy_public"
+	// AttrPublicGrants lists the ACL grants to everyone or to every AWS
+	// account ("AllUsers:READ,AuthenticatedUsers:WRITE"); "none" when
+	// there are none. Empty means the ACL was not read.
+	AttrPublicGrants = "public_grants"
+	// AttrWebsite is "yes" when a bucket hosts a static website and "no"
+	// when it does not; empty means not read.
+	AttrWebsite = "website"
+	// AttrAuth is how a function URL or an API's routes authenticate
+	// callers: AWS_IAM or NONE for a function URL; "none" or "required"
+	// for an API, by whether any route takes calls with no
+	// authentication at the gateway.
+	AttrAuth = "auth"
+	// AttrEndpointType is an API's endpoint type: EDGE, REGIONAL or
+	// PRIVATE.
+	AttrEndpointType = "endpoint_type"
+	// AttrOpenRoutes lists up to MaxRoutesListed routes of an API that
+	// take calls with no authentication ("GET /orders; POST /orders"),
+	// and AttrOpenRouteCount how many there are in all.
+	AttrOpenRoutes     = "open_routes"
+	AttrOpenRouteCount = "open_route_count"
+	// AttrIGWRoute6 is AttrIGWRoute for IPv6: "yes" when ::/0 goes to an
+	// internet gateway, "partial" when only a narrower route does.
+	AttrIGWRoute6 = "igw_route_v6"
+	// AttrTargetGroups lists, comma-separated, the target groups a
+	// listener forwards to.
+	AttrTargetGroups = "target_groups"
+	// AttrAnyoneActions lists, comma-separated and sorted, the actions a
+	// bucket policy grants to anyone with no narrowing condition.
+	AttrAnyoneActions = "anyone_actions"
+	// AttrURLs lists, comma-separated, a function's URLs (by qualified
+	// function ARN) that take calls with no authentication.
+	AttrURLs = "urls"
+	// AttrKind is the kind of resource a setting record answers for
+	// ("snapshot", "image", "db-snapshot", "db-cluster-snapshot").
+	AttrKind = "kind"
+	// AttrCheckedAt is when a setting record's answer was read as it
+	// stands, RFC 3339 in UTC: a later read that answers the same keeps
+	// it, so an unchanged answer stores the same record. On a credential
+	// record it is when IAM generated the credential report it comes from.
+	AttrCheckedAt = "checked_at"
+	// AttrPassword is "yes" when an IAM user has a console password and
+	// "no" when it has none; the root user has none of its own record.
+	// AttrPasswordUsed is when the password was last used to sign in,
+	// RFC 3339 in UTC; empty when it never was or IAM does not know.
+	AttrPassword     = "password"
+	AttrPasswordUsed = "password_used"
+	// AttrMFA is "yes" when an IAM user or the root user has an MFA device
+	// and "no" otherwise.
+	AttrMFA = "mfa"
+	// AttrAccessKeys lists an identity's access keys in the form
+	// EncodeAccessKeys writes: each key's slot, whether it is active, when
+	// it was created (last rotated) and when it was last used.
+	AttrAccessKeys = "access_keys"
+	// AttrRefresh is "denied" on a credential record whose report could
+	// not be refreshed because the reader may not generate a new one.
+	AttrRefresh = "refresh"
+	// AttrLastUsed is when a role was last used, RFC 3339 in UTC, or
+	// "never"; empty means not read.
+	AttrLastUsed = "last_used"
+	// AttrAdmin is "yes" when a role is an administrator (AdministratorAccess
+	// attached, or an attached customer managed or inline policy allowing
+	// every action on every resource) and "no" when every policy was read
+	// and none is; "pending" when its policies wait for a later read; empty
+	// means a read failed. Only the verdict is kept, never a policy
+	// document.
+	AttrAdmin = "admin"
+	// AttrExternalIDFor lists, comma-separated, the principals a role's
+	// trust lets in only with an ExternalId. The ExternalId itself is
+	// never kept.
+	AttrExternalIDFor = "external_id_for"
+	// AttrCIProvider names the CI identity provider a role trusts through
+	// web identity ("github", "gitlab", "terraform", or "other" for an
+	// OIDC provider the rules do not judge); AttrCIPinning says how its
+	// trust narrows the token's subject ("pinned", "repository wildcard",
+	// "no subject condition"); AttrCISubject is the subject pattern that
+	// leaves it unpinned, when there is one.
+	AttrCIProvider = "ci_provider"
+	AttrCIPinning  = "ci_pinning"
+	AttrCISubject  = "ci_subject"
+	// AttrCIUnrecognised is "yes" on a role that also trusts an OIDC
+	// provider the rules do not recognise, beside the one AttrCIProvider
+	// names.
+	AttrCIUnrecognised = "ci_unrecognised"
+	// AttrCreatedAt is when a volume or an IAM user was created and
+	// AttrDetachedAt when a volume was last detached (from the stored
+	// CloudTrail changes), RFC 3339 in UTC; AttrEncrypted is "yes" or "no".
+	AttrCreatedAt  = "created_at"
+	AttrDetachedAt = "detached_at"
+	AttrEncrypted  = "encrypted"
+	// AttrCreatedBy names what created a volume: "cluster:<name>" for a
+	// Kubernetes cluster that tags its volumes with its name, "kubernetes"
+	// for a CSI driver that does not name the cluster, empty when no tag
+	// says.
+	AttrCreatedBy = "created_by"
+	// AttrFirstPass is set on an item of a capped, rotating per-item read
+	// (snapshot sharing, function URLs, API authorization) that was listed
+	// when the read's first pass began: "pending" until it is attempted,
+	// "failed" when its read failed, then the time of its first answer
+	// (RFC 3339), kept for good. An answer whose check time is that time
+	// is the item's first, so the item existed when the read began unless
+	// its own time or a change event says otherwise; a later change is an
+	// ordinary change.
+	AttrFirstPass = "first_pass"
+	// AttrPassRead and AttrPassTotal are, on a capped read's partial
+	// first-pass record, how many of the pass's items have been attempted
+	// and how many it covers; AttrPassStarted is when the pass began.
+	AttrPassRead    = "pass_read"
+	AttrPassTotal   = "pass_total"
+	AttrPassStarted = "pass_started"
+	// AttrPassListed is "complete" on a first-pass record once the read
+	// has listed its items in full: the items the pass covers are fixed
+	// from that listing on.
+	AttrPassListed = "pass_listed"
+	// FirstPassKind is the AttrKind of a capped read's first-pass record,
+	// whose State is "complete" or "partial".
+	FirstPassKind = "first-pass"
+	// AttrManagedBy says who manages a prefix list: "aws" or "customer".
+	// AttrOpenTo lists, comma-separated, the world ranges (0.0.0.0/0,
+	// ::/0) a customer-managed prefix list holds, "none" when it holds
+	// neither; empty means its entries were not read.
+	AttrManagedBy = "managed_by"
+	AttrOpenTo    = "open_to"
+	// AttrPolicyVersion is the default version a customer managed
+	// policy's admin verdict (AttrAdmin) was judged at. AttrInlinePolicies
+	// is a short digest of the names of a role's inline policies and
+	// AttrInlineAdmin their verdict, "yes" or "no": the names and the
+	// documents are never kept.
+	AttrPolicyVersion  = "policy_version"
+	AttrInlinePolicies = "inline_policies"
+	AttrInlineAdmin    = "inline_admin"
+	// The fields an imported finding (GuardDuty, Inspector, IAM Access
+	// Analyzer, Security Hub) keeps; nothing else of it is stored.
+	// AttrSubject holds the affected resource's ARN. AttrFindingType is
+	// the finding's type (or the vulnerability or control ID),
+	// AttrSeverity its severity as the service gives it (a number or a
+	// label), AttrFirstSeen and AttrLastSeen the finding's own times (RFC
+	// 3339, last seen kept to the day), AttrFindingID the service's ID,
+	// AttrExploit "yes" when a known exploit exists, AttrResourceType the
+	// kind of the affected resource, and AttrPrincipalClass ("any",
+	// "account", "organization", "service", "federated") with
+	// AttrPrincipalAccount the outside principal of an external-access
+	// finding. AttrFindingCount counts findings kept only as a number (a
+	// hygiene count).
+	AttrFindingType      = "finding_type"
+	AttrSeverity         = "severity"
+	AttrFirstSeen        = "first_seen"
+	AttrLastSeen         = "last_seen"
+	AttrFindingID        = "finding_id"
+	AttrExploit          = "exploit"
+	AttrResourceType     = "resource_type"
+	AttrPrincipalClass   = "principal_class"
+	AttrPrincipalAccount = "principal_account"
+	AttrFindingCount     = "finding_count"
+	// AttrLogging is "yes" when a trail is logging now, "no" when it is
+	// stopped; empty means its status was not read. AttrSeenOn is "yes" on
+	// a trail, detector, analyzer, Security Hub or Config recorder once it
+	// has been read on: switching it off is then a loss of detection, not
+	// a service never turned on. AttrKeyState and AttrKeyManager are a KMS
+	// key's state (Enabled, Disabled, PendingDeletion) and who manages it
+	// (CUSTOMER or AWS).
+	AttrLogging    = "logging"
+	AttrSeenOn     = "seen_on"
+	AttrKeyState   = "key_state"
+	AttrKeyManager = "key_manager"
+	// AttrKMSKey is the ARN of the customer KMS key a volume, bucket or
+	// database is encrypted with.
+	AttrKMSKey = "kms_key"
 )
+
+// MaxTargetsListed bounds AttrTargets, and MaxInUseByListed AttrInUseBy,
+// so one large target group or a certificate on many resources does not
+// grow the stored record without bound. The counts stay complete.
+const (
+	MaxTargetsListed = 50
+	MaxInUseByListed = 10
+	// MaxKeyVolumesRead bounds the volumes a Region's read for a key
+	// pending deletion pages through; a key in a Region with more has
+	// "DescribeVolumes" in its AttrNotRead.
+	MaxKeyVolumesRead = 2000
+	MaxRoutesListed   = 10
+)
+
+// DatabaseEventWindow is how long an unplanned database event keeps its
+// issue open.
+const DatabaseEventWindow = 24 * time.Hour
 
 var allowedAttributes = map[string]bool{
 	AttrID: true, AttrVPC: true, AttrZone: true, AttrSize: true, AttrEngine: true,
@@ -287,6 +567,20 @@ var allowedAttributes = map[string]bool{
 	AttrStackName: true, AttrBucketRegion: true, AttrApplicationID: true,
 	AttrResourceID: true, AttrOrganizationID: true, AttrManagementAccount: true,
 	AttrOwnerAccount: true, AttrSubject: true, AttrClusterTags: true, AttrReadEvents: true, AttrNotRead: true,
+	AttrEngineVersion: true, AttrTargetStates: true, AttrTargets: true, AttrNotAfter: true,
+	AttrCertificateType: true, AttrRenewal: true, AttrInUseBy: true, AttrRolloutStarted: true, AttrMaintenanceWindow: true, AttrGlobalCluster: true,
+	AttrIngress: true, AttrEntries: true, AttrDefault: true, AttrIGWRoute: true, AttrIPv6: true, AttrInterfaceType: true, AttrRequester: true,
+	AttrPublic: true, AttrPort: true, AttrProtocol: true, AttrEndpointPublic: true, AttrPublicCIDRs: true, AttrBucketBlock: true,
+	AttrAccountBlock: true, AttrPolicyPublic: true, AttrPublicGrants: true, AttrWebsite: true, AttrAuth: true, AttrEndpointType: true,
+	AttrOpenRoutes: true, AttrOpenRouteCount: true, AttrIGWRoute6: true, AttrTargetGroups: true, AttrAnyoneActions: true, AttrURLs: true,
+	AttrKind: true, AttrCheckedAt: true, AttrPassword: true, AttrPasswordUsed: true, AttrMFA: true, AttrAccessKeys: true,
+	AttrRefresh: true, AttrLastUsed: true, AttrAdmin: true, AttrExternalIDFor: true, AttrCIProvider: true, AttrCIPinning: true,
+	AttrCISubject: true, AttrCIUnrecognised: true, AttrCreatedAt: true, AttrDetachedAt: true, AttrEncrypted: true, AttrCreatedBy: true,
+	AttrManagedBy: true, AttrOpenTo: true, AttrPolicyVersion: true, AttrInlinePolicies: true, AttrInlineAdmin: true,
+	AttrFindingType: true, AttrSeverity: true, AttrFirstSeen: true, AttrLastSeen: true, AttrFindingID: true, AttrExploit: true,
+	AttrResourceType: true, AttrPrincipalClass: true, AttrPrincipalAccount: true, AttrFindingCount: true,
+	AttrLogging: true, AttrSeenOn: true, AttrKeyState: true, AttrKeyManager: true, AttrKMSKey: true,
+	AttrFirstPass: true, AttrPassRead: true, AttrPassTotal: true, AttrPassStarted: true, AttrPassListed: true,
 }
 
 // AllowedAttribute reports whether key is part of the closed attribute set.
@@ -321,6 +615,17 @@ const (
 	SourceDatabaseEvent  = "database_event"
 	SourceAWSHealth      = "aws_health"
 	SourceStackStatus    = "stack_status"
+	// SourceUpgradeInsight and SourceConfigInsight are EKS cluster
+	// insights in error: upgrade readiness and misconfiguration. Ref is
+	// the insight ID.
+	SourceUpgradeInsight = "eks_upgrade_insight"
+	SourceConfigInsight  = "eks_config_insight"
+	// SourceServiceQuota and SourceSupportDates are account facts, not
+	// health: a quota's applied value and a version's support dates. They
+	// name no resource and are always ok; QuotaFactOf and SupportFactOf
+	// read them.
+	SourceServiceQuota = "service_quota"
+	SourceSupportDates = "support_dates"
 )
 
 // Health is one health signal about one resource. Resource is the ARN of the
@@ -361,6 +666,9 @@ type Actor struct {
 	// behalf (cloudformation, servicecatalog). The change is still the
 	// principal's.
 	Via string `json:"via,omitempty"`
+	// Key is PrincipalKey of the principal's ARN before it was masked: a
+	// rule groups and matches on it.
+	Key string `json:"key,omitempty"`
 }
 
 // Change is one write event in plain language. Fields holds only the
@@ -379,7 +687,10 @@ type Change struct {
 	// Resources are canonical ARNs only, resolved at ingest from the
 	// resource type, account and Region. A name that could not be resolved
 	// is kept in Unresolved instead, never guessed into an ARN.
-	Resources  []string          `json:"resources,omitempty"`
+	Resources []string `json:"resources,omitempty"`
+	// MaskedKeys are PrincipalKey of each resource ARN masked for display
+	// (kept as unresolved): a rule matches the resource on them.
+	MaskedKeys []string          `json:"masked_keys,omitempty"`
 	Unresolved []string          `json:"unresolved,omitempty"`
 	Actor      Actor             `json:"actor"`
 	ErrorCode  string            `json:"error_code,omitempty"`
@@ -482,6 +793,10 @@ type Gap struct {
 	// for a single call.
 	Seen  int `json:"seen,omitempty"`
 	Total int `json:"total,omitempty"`
+	// Cause, when known, says in plain words what fills a read the cap
+	// stopped: "Most changes in ap-southeast-5 are denied CreateLogStream
+	// calls from one role (node-group)".
+	Cause string `json:"cause,omitempty"`
 }
 
 // Outcome is the read outcome the gap's reason maps to.
@@ -507,6 +822,10 @@ type SyncState struct {
 	AttemptedAt time.Time  `json:"attempted_at,omitzero"`
 	ErrorCode   string     `json:"error_code,omitempty"`
 	Gaps        []Gap      `json:"gaps,omitempty"`
+	// NotSet is how many settings the last committed read found not set
+	// (no bucket policy, no tag set): answers, not gaps. Nil when not
+	// known.
+	NotSet *int `json:"not_set,omitempty"`
 }
 
 // GapReasonForCode maps the closed error vocabulary onto a gap reason.
@@ -543,6 +862,39 @@ func PartitionForRegion(region string) string {
 }
 
 // ARN builds an ARN from its parts.
+// PrincipalKey is a stable short keyed hash (HMAC-SHA-256 under the
+// deployment's secret, 24 hex characters) of a principal or resource ARN:
+// the identity a rule matches on when the ARN itself is masked for display
+// (an email-named user), so two people never share one, the email is never
+// kept, and a key cannot be reversed by hashing guessed emails.
+// It is "" while no secret is loaded: a masked principal is then neither
+// matched nor stored by key, rather than keyed by a guessable hash.
+func PrincipalKey(arn string) string {
+	principalKeyMu.RLock()
+	secret := principalKeySecret
+	principalKeyMu.RUnlock()
+	if arn == "" || len(secret) == 0 {
+		return ""
+	}
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(arn))
+	return hex.EncodeToString(mac.Sum(nil)[:12])
+}
+
+var (
+	principalKeyMu     sync.RWMutex
+	principalKeySecret []byte
+)
+
+// SetPrincipalKeySecret sets the deployment's secret PrincipalKey is keyed
+// with. It is set once at start, before any change is read; the secret is
+// never logged or exported.
+func SetPrincipalKeySecret(secret []byte) {
+	principalKeyMu.Lock()
+	defer principalKeyMu.Unlock()
+	principalKeySecret = append([]byte(nil), secret...)
+}
+
 func ARN(partition, service, region, account, resource string) string {
 	return "arn:" + partition + ":" + service + ":" + region + ":" + account + ":" + resource
 }

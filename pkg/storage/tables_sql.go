@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -114,6 +115,12 @@ var localTableMigrations = []string{
 	"migrations/042_aws_group_corrections.sql",
 	"migrations/043_aws_call_counts.sql",
 	"migrations/044_aws_issues.sql",
+	"migrations/057_aws_issue_pending.sql",
+	"migrations/058_aws_issue_episodes.sql",
+	"migrations/059_aws_sync_units_not_set.sql",
+	"migrations/060_aws_change_counts_actor_key.sql",
+	"migrations/061_aws_change_counts_caller_index.sql",
+	"migrations/062_aws_unit_claims.sql",
 }
 
 // sqliteAddColumn matches one rendered ALTER TABLE … ADD COLUMN IF NOT
@@ -122,14 +129,31 @@ var localTableMigrations = []string{
 // when the table lacks it.
 var sqliteAddColumn = regexp.MustCompile(`(?m)^ALTER TABLE (\w+) ADD COLUMN IF NOT EXISTS (\w+) ([^;]+);[ \t]*$`)
 
+// sqliteDropConstraint and sqlitePrimaryKey match a migration's primary
+// key change: SQLite can neither drop nor add a table's primary key, so
+// the pair becomes a key the local table must have (localPrimaryKey).
+var (
+	sqliteDropConstraint = regexp.MustCompile(`(?m)^ALTER TABLE \w+ DROP CONSTRAINT IF EXISTS \w+;[ \t]*$`)
+	sqlitePrimaryKey     = regexp.MustCompile(`(?ms)^ALTER TABLE (\w+) ADD CONSTRAINT \w+\s+PRIMARY KEY \(([^)]*)\);[ \t]*$`)
+	sqliteKeyClause      = regexp.MustCompile(`PRIMARY KEY\s*\([^)]*\)`)
+)
+
 // localColumn is one column a migration adds to an existing table.
 type localColumn struct{ table, column, definition string }
 
+// localPrimaryKey is the primary key a migration gives an existing table.
+type localPrimaryKey struct {
+	table   string
+	columns []string
+}
+
 // localSchemaStep is one migration rendered for SQLite: the columns it adds
-// to tables an earlier migration created, then its other statements.
+// to tables an earlier migration created, then its other statements, then
+// the primary keys it changes.
 type localSchemaStep struct {
-	columns    []localColumn
-	statements string
+	columns     []localColumn
+	statements  string
+	primaryKeys []localPrimaryKey
 }
 
 // renderSQLite rewrites Postgres-only types and clauses for SQLite.
@@ -154,7 +178,16 @@ func localTablesSchema() ([]localSchemaStep, error) {
 		for _, match := range sqliteAddColumn.FindAllStringSubmatch(text, -1) {
 			step.columns = append(step.columns, localColumn{table: match[1], column: match[2], definition: strings.TrimSpace(match[3])})
 		}
-		step.statements = sqliteAddColumn.ReplaceAllString(text, "")
+		text = sqliteAddColumn.ReplaceAllString(text, "")
+		for _, match := range sqlitePrimaryKey.FindAllStringSubmatch(text, -1) {
+			key := localPrimaryKey{table: match[1]}
+			for _, column := range strings.Split(match[2], ",") {
+				key.columns = append(key.columns, strings.TrimSpace(column))
+			}
+			step.primaryKeys = append(step.primaryKeys, key)
+		}
+		text = sqlitePrimaryKey.ReplaceAllString(text, "")
+		step.statements = sqliteDropConstraint.ReplaceAllString(text, "")
 		steps = append(steps, step)
 	}
 	return steps, nil
@@ -164,17 +197,116 @@ func localTablesSchema() ([]localSchemaStep, error) {
 // A column a migration adds is added in place when the table lacks it, so a
 // database an earlier version created gains it instead of failing.
 func applyLocalSchema(ctx context.Context, db *sql.DB, steps []localSchemaStep) error {
+	for attempt := 0; ; attempt++ {
+		rebuilt, err := applyLocalSteps(ctx, db, steps)
+		if err != nil || !rebuilt {
+			return err
+		}
+		if attempt > 0 {
+			return fmt.Errorf("storage: local tables: a primary key was rebuilt twice")
+		}
+		// A rebuilt table lost the indexes earlier steps made: every step
+		// is idempotent, so run them all again once.
+	}
+}
+
+// applyLocalSteps runs the steps once and reports whether it rebuilt a
+// table for a primary key.
+func applyLocalSteps(ctx context.Context, db *sql.DB, steps []localSchemaStep) (bool, error) {
+	rebuilt := false
 	for _, step := range steps {
 		for _, column := range step.columns {
 			if err := addLocalColumn(ctx, db, column); err != nil {
-				return err
+				return false, err
 			}
 		}
 		if _, err := db.ExecContext(ctx, step.statements); err != nil {
-			return err
+			return false, err
+		}
+		for _, key := range step.primaryKeys {
+			done, err := ensureLocalPrimaryKey(ctx, db, key)
+			if err != nil {
+				return false, err
+			}
+			rebuilt = rebuilt || done
 		}
 	}
-	return nil
+	return rebuilt, nil
+}
+
+// ensureLocalPrimaryKey gives a local table the primary key a migration
+// set. An empty table with another key is created again with it, a schema
+// change that moves no data. A table that holds rows under another key is
+// out of date: its rows cannot be kept without a data step, which belongs
+// in the release's migration guide, so the open fails closed.
+func ensureLocalPrimaryKey(ctx context.Context, db *sql.DB, key localPrimaryKey) (bool, error) {
+	have, err := localPrimaryKeyColumns(ctx, db, key.table)
+	if err != nil || slices.Equal(have, key.columns) {
+		return false, err
+	}
+	// The table names come from the embedded migrations, never from input.
+	var rows int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+key.table).Scan(&rows); err != nil {
+		return false, err
+	}
+	if rows > 0 {
+		for _, column := range key.columns {
+			if !slices.Contains(have, column) {
+				return false, &SchemaOutOfDateError{Table: key.table, Column: column, Key: true}
+			}
+		}
+		return false, &SchemaOutOfDateError{Table: key.table, Column: key.columns[0], Key: true}
+	}
+	var create string
+	if err := db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?`, key.table).Scan(&create); err != nil {
+		return false, err
+	}
+	create = sqliteKeyClause.ReplaceAllString(create, "PRIMARY KEY ("+strings.Join(key.columns, ", ")+")")
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DROP TABLE `+key.table); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, create); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+// localPrimaryKeyColumns lists a local table's primary key columns in key
+// order.
+func localPrimaryKeyColumns(ctx context.Context, db *sql.DB, table string) ([]string, error) {
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	byPosition := map[int]string{}
+	for rows.Next() {
+		var cid, notNull, position int
+		var name, columnType string
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &position); err != nil {
+			return nil, err
+		}
+		if position > 0 {
+			byPosition[position] = name
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]string, len(byPosition))
+	for position, name := range byPosition {
+		if position-1 >= len(out) {
+			return nil, fmt.Errorf("storage: table %s: primary key position %d out of range", table, position)
+		}
+		out[position-1] = name
+	}
+	return out, nil
 }
 
 func addLocalColumn(ctx context.Context, db *sql.DB, column localColumn) error {
@@ -231,6 +363,13 @@ func openLocalTables(path string) (*sql.DB, error) {
 		// A statement that names a column a newer migration added fails on a
 		// database built by an older one. Report that as the classed drift
 		// error the startup check expects, not as an unclassified SQL error.
+		// A step that already named its drift (a primary key it cannot
+		// change) keeps it: the steps after it never ran, so their columns
+		// are missing too, and naming one of them would hide the cause.
+		if errors.Is(err, ErrSchemaOutOfDate) {
+			_ = db.Close()
+			return nil, err
+		}
 		if driftErr := assertTableSchema(context.Background(), db, false); errors.Is(driftErr, ErrSchemaOutOfDate) {
 			_ = db.Close()
 			return nil, driftErr

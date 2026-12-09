@@ -1,15 +1,20 @@
 package kubernetes
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/VersusControl/versus-incident/pkg/storage"
 )
 
 // awsCaller is the identity a synthetic presigned token was signed for.
@@ -262,5 +267,170 @@ func TestEKSUnprovedTokensStayByteBound(t *testing.T) {
 	}
 	if sts.calls.Load() != 0 {
 		t.Fatalf("unproved tokens reached STS: %d calls", sts.calls.Load())
+	}
+}
+
+// An EKS cluster whose API server answers 401 to a token STS signs without
+// complaint is a rejected credential. Every later read of that cluster, and
+// the cluster list, names the rejection; none of them blames the token
+// endpoint, which answered, or a cluster that did not respond.
+func TestEKSClusterThatRejectsTheTokenIsNeverReportedAsAnUnreachableTokenHost(t *testing.T) {
+	sts := newCallerSTS(t, "production")
+	caller := awsCaller{account: "111122223333", role: "reader", session: "boot", group: "readers"}
+	fixture := newFakeCluster(t, "a-token-this-cluster-never-issued", "api")
+	fleet := newBootFleet(t, "default", storage.NewMemory(), "boot")
+	source := &eksCredentialSource{expiringBearerSource: &expiringBearerSource{now: time.Now, skew: time.Minute, refresh: func(context.Context) (string, time.Time, error) {
+		return strings.TrimPrefix(sts.bearer(caller), "Bearer "), time.Now().Add(15 * time.Minute), nil
+	}}, identity: newEKSIdentityVerifier(sts.server.URL, "production", sts.server.Client())}
+	rejected := fleet.add("rejected", fixture, source, 0)
+	fleet.start()
+	eventually(t, "the rejection to be recorded", func() bool {
+		recovery := rejected.service.recovery
+		recovery.mu.Lock()
+		defer recovery.mu.Unlock()
+		scope := recovery.scopes["default"]
+		return scope != nil && scope.denied
+	})
+	for read := 0; read < 20; read++ {
+		service, err := fleet.registry.ResolveCluster("default", rejected.id)
+		if err == nil {
+			_, err = service.Overview(t.Context())
+		}
+		if err == nil {
+			t.Fatalf("read %d of a cluster that rejects the credential succeeded", read)
+		}
+		if IsCredentialHostFailure(err) {
+			t.Fatalf("read %d answered %v (%s), a host outage for a rejected credential", read, err, DiagnoseError(err).Message)
+		}
+		if !errors.Is(err, ErrCredentialUnavailable) && !errors.Is(err, ErrUnauthorized) {
+			t.Fatalf("read %d answered %v, want the credential fault", read, err)
+		}
+	}
+	summaries := fleet.registry.Summaries(t.Context(), "default", nil)
+	if len(summaries) != 1 || summaries[0].Error == nil || summaries[0].Error.Code != "connector_credential_unresolved" || summaries[0].Health != HealthCredentialRejected {
+		t.Fatalf("the cluster list answered %+v, want the rejected credential", summaries)
+	}
+}
+
+// A cluster whose API server rejects the connector's token shows its own
+// health in the cluster list, not unreachable. Once the credential is fixed
+// and the next sync succeeds, the list reports the cluster's normal health.
+func TestClusterListShowsARejectedCredentialUntilTheNextSuccessfulSync(t *testing.T) {
+	fixture := newFakeCluster(t, "accepted-token", "api")
+	credential := &flexibleCredential{token: "rejected-token"}
+	fleet := newBootFleet(t, "default", storage.NewMemory(), "boot")
+	cluster := fleet.add("rejecting", fixture, credential, 0)
+	fleet.start()
+	var last []ClusterSummary
+	eventually(t, "the cluster list to show the rejected credential", func() bool {
+		last = fleet.registry.Summaries(t.Context(), "default", nil)
+		return len(last) == 1 && last[0].Health == HealthCredentialRejected
+	})
+	if last[0].Error == nil || last[0].Error.Code != "connector_credential_unresolved" {
+		t.Fatalf("a rejected credential answered %+v, want the unresolved credential code", last[0])
+	}
+	credential.rotate("accepted-token")
+	eventually(t, "the next successful sync to clear the rejected credential", func() bool {
+		last = fleet.registry.Summaries(t.Context(), "default", nil)
+		return len(last) == 1 && last[0].Error == nil && last[0].Health != HealthCredentialRejected && last[0].Health != "unreachable" && last[0].Health != "syncing"
+	})
+	if last[0].Health != "healthy" && last[0].Health != "attention" && last[0].Health != "partial" && last[0].Health != "unknown" {
+		t.Fatalf("the recovered cluster %s answered health %q, want its normal health", cluster.id, last[0].Health)
+	}
+}
+
+// Only a credential the cluster rejected has the rejected health: a host
+// that does not answer is unreachable, and a routine renewal that retired the
+// credential stays unreachable while the connector reconnects on its own.
+func TestClusterListKeepsUnreachableForAHostThatDoesNotAnswer(t *testing.T) {
+	fixture := newFakeCluster(t, "accepted-token", "api")
+	fleet := newBootFleet(t, "default", storage.NewMemory(), "boot")
+	fleet.addUnreachable("silent", fixture, &flexibleCredential{token: "accepted-token"})
+	fleet.start()
+	var summaries []ClusterSummary
+	eventually(t, "the first sync of an unreachable host to fail", func() bool {
+		summaries = fleet.registry.Summaries(t.Context(), "default", nil)
+		return len(summaries) == 1 && summaries[0].Health != "syncing"
+	})
+	if summaries[0].Health != "unreachable" {
+		t.Fatalf("an unreachable host answered %+v, want unreachable", summaries)
+	}
+	unreachable := ClusterSummary{Health: "unreachable"}
+	if renewing := failedSummary(unreachable, &ErrorDetail{Code: "connector_reconnecting"}); renewing.Health != "unreachable" {
+		t.Fatalf("a renewal retirement answered health %q, want unreachable", renewing.Health)
+	}
+}
+
+// A token renewal the connector cannot prove belongs to the same identity
+// retires the credential epoch as a routine renewal. The cluster list names
+// it as a connector reconnecting on its own, never as a credential to restore
+// or rotate, which only a rejection by the API server is.
+func TestClusterListNamesARenewalRetirementAsReconnecting(t *testing.T) {
+	fixture := newFakeCluster(t, "first-token", "api")
+	fixture.acceptToken("renewed-token")
+	credential := &flexibleCredential{token: "first-token"}
+	fleet := newBootFleet(t, "default", storage.NewMemory(), "boot")
+	service := fleet.add("renewing", fixture, credential, 0).service
+	if err := service.validateCredential(t.Context()); err != nil {
+		t.Fatalf("the first token was not accepted: %v", err)
+	}
+	credential.rotate("renewed-token")
+	err := service.validateCredential(t.Context())
+	service.identity.mu.Lock()
+	renewal := service.identity.renewal
+	service.identity.mu.Unlock()
+	if !errors.Is(err, ErrCredentialUnavailable) || !renewal {
+		t.Fatalf("the renewed token answered %v renewal=%t, want a renewal retirement", err, renewal)
+	}
+	detail := service.summaryFailure(err)
+	if detail == nil || detail.Code != "connector_reconnecting" || !detail.Retryable || strings.Contains(strings.ToLower(detail.Action), "rotate") {
+		t.Fatalf("the cluster list answers a renewal with %+v, want the retryable reconnecting answer", detail)
+	}
+}
+
+// refusingCredential hands out its token until the token source starts
+// refusing it.
+type refusingCredential struct {
+	flexibleCredential
+	refusal atomic.Value
+}
+
+func (source *refusingCredential) Authorization(ctx context.Context) (string, error) {
+	if refusal, ok := source.refusal.Load().(error); ok && refusal != nil {
+		return "", refusal
+	}
+	return source.flexibleCredential.Authorization(ctx)
+}
+
+// A routine renewal retires the credential, and the token source then
+// refuses the renewed credential. The rebuilt epoch is thrown away with that
+// refusal, and the cluster list still names the rejected credential instead
+// of reconnecting for ever.
+func TestClusterListNamesATokenSourceRefusalDuringARenewal(t *testing.T) {
+	for _, refusal := range []error{ErrForbidden, ErrUnauthorized} {
+		t.Run(refusal.Error(), func(t *testing.T) {
+			fixture := newFakeCluster(t, "first-token", "api")
+			fixture.acceptToken("renewed-token")
+			credential := &refusingCredential{flexibleCredential: flexibleCredential{token: "first-token"}}
+			fleet := newBootFleet(t, "default", storage.NewMemory(), "boot")
+			service := fleet.add("renewing", fixture, credential, 0).service
+			if err := service.validateCredential(t.Context()); err != nil {
+				t.Fatalf("the first token was not accepted: %v", err)
+			}
+			credential.rotate("renewed-token")
+			if err := service.validateCredential(t.Context()); !errors.Is(err, ErrCredentialUnavailable) {
+				t.Fatalf("the renewed token answered %v, want a renewal retirement", err)
+			}
+			credential.refusal.Store(fmt.Errorf("token source refused the credential: %w", refusal))
+			fleet.start()
+			var last []ClusterSummary
+			eventually(t, "the cluster list to name the refused credential", func() bool {
+				last = fleet.registry.Summaries(t.Context(), "default", nil)
+				return len(last) == 1 && last[0].Health == HealthCredentialRejected
+			})
+			if last[0].Error == nil || last[0].Error.Code != "connector_credential_unresolved" {
+				t.Fatalf("a refused renewal answered %+v, want the unresolved credential code", last[0])
+			}
+		})
 	}
 }

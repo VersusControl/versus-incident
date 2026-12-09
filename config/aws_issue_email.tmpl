@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html><head><meta charset="UTF-8"><title>AWS issue</title></head>
 <body style="font-family:system-ui,sans-serif;max-width:720px;margin:auto;padding:16px">
-<h2>{{ if eq .IssueAlert "coverage" }}⚪ Not read{{ else if eq .Severity "critical" }}🔴 Critical{{ else }}🟠 High{{ end }} {{ or .AlertName "AWS issue" }}</h2>
+<h2>{{ if eq .IssueAlert "coverage" }}⚪ Not read{{ else if eq .IssueAlert "first_read" }}🔵 First read{{ else if eq .Severity "critical" }}🔴 Critical{{ else }}🟠 High{{ end }} {{ or .AlertName "AWS issue" }}</h2>
 {{ if .Where }}<p>{{ .Where }}</p>{{ end }}
 {{ if .Reopened }}<p><b>Why it reopened:</b> {{ .Reopened }}</p>{{ end }}
 {{ if .Evidence }}<ul>{{ range .Evidence }}<li>{{ . }}</li>{{ end }}</ul>{{ end }}

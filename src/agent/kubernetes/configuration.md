@@ -242,6 +242,16 @@ connectors:
     change_capture: continuous
 ```
 
+With the Helm chart, set `connectors.kubernetes.changeCapture` to `continuous`
+or `demand` in your values; the chart writes it to `change_capture`:
+
+```yaml
+connectors:
+  kubernetes:
+    enabled: true
+    changeCapture: demand
+```
+
 With `multiple: true`, only `multiple` and `clusters` belong directly under
 `kubernetes`. Each cluster entry owns its `change_capture`; there is no inherited
 top-level setting. See the [per-cluster example](/agent/kubernetes/multi-cluster#setup)

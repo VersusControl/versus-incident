@@ -431,6 +431,10 @@ func matchResource(query Query, resource model.Resource) bool {
 	if resource.Type == model.HealthEventType && !query.PolicyEntries {
 		return false
 	}
+	// An access setting is read beside its resource, like a policy entry.
+	if resource.Type == model.SettingType && !query.PolicyEntries {
+		return false
+	}
 	if query.Region != "" && resource.Region != query.Region {
 		return false
 	}

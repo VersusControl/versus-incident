@@ -247,8 +247,20 @@ func (store conflictingIssues) AWSIssueBaselines(ctx context.Context, scope tena
 	return store.inner().AWSIssueBaselines(ctx, scope, account)
 }
 
+func (store conflictingIssues) AWSIssueEpisodes(ctx context.Context, scope tenancy.OrgScope, account string) ([]storage.AWSIssueEpisode, error) {
+	return store.inner().AWSIssueEpisodes(ctx, scope, account)
+}
+
+// The wrapper must stay a whole issue store: without a method the store
+// gained, the actions find no issue store and answer 503.
+var _ storage.AWSIssueStore = conflictingIssues{}
+
 func (store conflictingIssues) WriteAWSIssues(context.Context, tenancy.OrgScope, storage.AWSIssueBatch) error {
 	return storage.ErrAWSIssueConflict
+}
+
+func (store conflictingIssues) AWSIssuePending(ctx context.Context, scope tenancy.OrgScope, account string) ([]storage.AWSIssuePending, error) {
+	return store.inner().AWSIssuePending(ctx, scope, account)
 }
 
 func (store conflictingIssues) PruneAWSIssues(ctx context.Context, scope tenancy.OrgScope, before time.Time) (int64, error) {

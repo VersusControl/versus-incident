@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"sort"
 	"time"
@@ -44,9 +45,13 @@ const (
 // Counts merge by maximum: a later read of the same minute sees at least
 // the events an earlier read saw, so re-reads never double-count.
 type AWSChangeCount struct {
-	Kind         string    `json:"kind"`
-	EventName    string    `json:"event_name"`
-	Actor        string    `json:"actor,omitempty"`
+	Kind      string `json:"kind"`
+	EventName string `json:"event_name"`
+	Actor     string `json:"actor,omitempty"`
+	// ActorKey is the caller's keyed hash when Actor is masked (one masked
+	// ARN stands for every email-named user), so each such caller has its
+	// own count; it is empty for any other principal.
+	ActorKey     string    `json:"actor_key,omitempty"`
 	SessionClass string    `json:"session_class,omitempty"`
 	ErrorCode    string    `json:"error_code,omitempty"`
 	Minute       time.Time `json:"minute"`
@@ -59,7 +64,7 @@ type AWSChangeCount struct {
 }
 
 func (count AWSChangeCount) key() string {
-	return count.Account + "\x00" + count.Region + "\x00" + count.Kind + "\x00" + count.EventName + "\x00" + count.Actor + "\x00" +
+	return count.Account + "\x00" + count.Region + "\x00" + count.Kind + "\x00" + count.EventName + "\x00" + count.Actor + "\x00" + count.ActorKey + "\x00" +
 		count.SessionClass + "\x00" + count.ErrorCode + "\x00" + tableTime(count.Minute).Format(time.RFC3339)
 }
 
@@ -87,6 +92,20 @@ type AWSChangePairState struct {
 	Dropped      int64         `json:"dropped"`
 	NotChanges   int64         `json:"not_changes"`
 	ClockSkew    time.Duration `json:"clock_skew"`
+	// Reading is how the pair's polls read a Region whose write rate is
+	// more than its share of the daily call target can read: zero reads
+	// on the normal cadence.
+	Reading AWSChangeReading `json:"reading,omitzero"`
+}
+
+// AWSChangeReading is a pair's reduced reading, as its latest poll left
+// it. Every is the poll interval while the Region is read more slowly,
+// zero on the normal cadence. Run counts the polls in a row that filled
+// their page budget (above zero) or used at most half of it (below zero),
+// which decide when the interval widens or narrows next.
+type AWSChangeReading struct {
+	Every time.Duration `json:"every,omitzero"`
+	Run   int           `json:"run,omitzero"`
 }
 
 // mergeChangePairs folds the states every read organization keeps for one
@@ -120,7 +139,8 @@ func mergeChangePairs(write string, states []AWSChangePairState) []AWSChangePair
 			merged.HistoryFrom = state.HistoryFrom
 		}
 		if state.LastPollAt.After(merged.LastPollAt) {
-			merged.LastPollAt, merged.ClockSkew = state.LastPollAt, state.ClockSkew
+			// The latest poll decides the pair's reading too.
+			merged.LastPollAt, merged.ClockSkew, merged.Reading = state.LastPollAt, state.ClockSkew, state.Reading
 		}
 		merged.LateArrivals = max(merged.LateArrivals, state.LateArrivals)
 		merged.Dropped = max(merged.Dropped, state.Dropped)
@@ -158,13 +178,21 @@ type AWSChangePoll struct {
 	// Read are the stretches read without error, including the unsettled
 	// tail that is not yet claimed. They clear older gap labels.
 	Read []AWSInterval
-	Gaps []AWSChangeGapReason
+	// Uncovered are stretches an earlier poll claimed before CloudTrail's
+	// late deliveries were in, that this poll was to read again and could
+	// not: they leave the coverage before Covered is added, and Gaps label
+	// why.
+	Uncovered []AWSInterval
+	Gaps      []AWSChangeGapReason
 	// Dropped counts events the caller already dropped as malformed.
 	Dropped int64
 	// NotChanges counts events the caller left out because they change
 	// nothing (sign-ins, tokens, reads).
 	NotChanges int64
 	ClockSkew  time.Duration
+	// Reading, when set, replaces the pair's reduced reading; nil leaves it
+	// as it is (a poll that could not start).
+	Reading *AWSChangeReading
 	// Zero bounds take the defaults above.
 	FailureKeep int
 	IntervalCap int
@@ -426,7 +454,7 @@ func cleanChangePoll(poll AWSChangePoll) (AWSChangePoll, int64, error) {
 	for _, count := range poll.Counts {
 		count.Account, count.Region, count.Minute = poll.Account, poll.Region, tableTime(count.Minute).Truncate(time.Minute)
 		if count.Minute.IsZero() || count.Events <= 0 || (count.Kind != AWSChangeCountRoutine && count.Kind != AWSChangeCountFailure) ||
-			!validTableKey(count.EventName) || !validTableStrings(count.Actor, count.SessionClass, count.ErrorCode, count.Service, count.EventSource, count.ActorClass) {
+			!validTableKey(count.EventName) || !validTableStrings(count.Actor, count.ActorKey, count.SessionClass, count.ErrorCode, count.Service, count.EventSource, count.ActorClass) {
 			dropped++
 			continue
 		}
@@ -456,7 +484,22 @@ func cleanChangePoll(poll AWSChangePoll) (AWSChangePoll, int64, error) {
 }
 
 func failureKey(row AWSChange) string {
-	return row.EventName + "\x00" + row.Actor + "\x00" + row.SessionClass + "\x00" + row.ErrorCode + "\x00" + row.EventTime.Truncate(time.Hour).Format(time.RFC3339)
+	return row.EventName + "\x00" + row.Actor + "\x00" + row.ActorKey + "\x00" + row.SessionClass + "\x00" + row.ErrorCode + "\x00" +
+		row.EventTime.Truncate(time.Hour).Format(time.RFC3339)
+}
+
+// detailActorKey is the caller's keyed hash a stored row's detail holds,
+// or "" when it holds none.
+func detailActorKey(detail json.RawMessage) string {
+	var holder struct {
+		Actor struct {
+			Key string `json:"key"`
+		} `json:"actor"`
+	}
+	if json.Unmarshal(detail, &holder) != nil {
+		return ""
+	}
+	return holder.Actor.Key
 }
 
 // recordChangePoll runs one cleaned poll through ops.
@@ -565,6 +608,31 @@ func recordChangePoll(ops changePollOps, poll AWSChangePoll, dropped int64) (AWS
 		return result, err
 	}
 
+	// A stretch the poll gives up leaves the coverage first: only the
+	// intervals it touches are rewritten, cut around it.
+	for _, cut := range poll.Uncovered {
+		if !cut.To.After(cut.From) {
+			continue
+		}
+		touching, err := ops.coverageTouching(cut.From, cut.To)
+		if err != nil {
+			return result, err
+		}
+		var kept []AWSInterval
+		for _, interval := range touching {
+			if interval.From.Before(cut.From) {
+				kept = append(kept, AWSInterval{From: interval.From, To: minTableTime(interval.To, cut.From)})
+			}
+			if interval.To.After(cut.To) {
+				kept = append(kept, AWSInterval{From: maxTableTime(interval.From, cut.To), To: interval.To})
+			}
+		}
+		if len(touching) > 0 {
+			if err := ops.replaceCoverage(touching, kept); err != nil {
+				return result, err
+			}
+		}
+	}
 	// Coverage: only the intervals the new ones touch are rewritten, so a
 	// poll's write cost does not grow with the pair's history.
 	covered := poll.Covered
@@ -688,4 +756,18 @@ func minuteOf(text string) (time.Time, bool) {
 	}
 	at, err := time.ParseInLocation("2006-01-02T15:04", text[:16], time.UTC)
 	return at, err == nil
+}
+
+func minTableTime(left, right time.Time) time.Time {
+	if left.Before(right) {
+		return left
+	}
+	return right
+}
+
+func maxTableTime(left, right time.Time) time.Time {
+	if left.After(right) {
+		return left
+	}
+	return right
 }

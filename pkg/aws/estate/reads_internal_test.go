@@ -128,3 +128,33 @@ func TestFocusLastChangeNotKnownWithoutAFeed(t *testing.T) {
 		}
 	}
 }
+
+// hostileBucket is a bucket name holding a link, "//" and ":", which the
+// where line must quote whole.
+const hostileBucket = "logs [label](https://evil.example) a:b"
+
+// The where line names the cluster an EKS insight is on, not the insight's
+// ID, and a service quota by its code, not as the resource its usage
+// counts; a bucket keeps its whole name, the stored name first.
+func TestWhereNamesTheClusterOfAnInsightAndTheQuota(t *testing.T) {
+	cluster := "arn:aws:eks:" + readsRegion + ":" + readsAccount + ":cluster/estate-wkl"
+	cases := []struct {
+		owner string
+		read  estateRead
+		want  string
+	}{
+		{cluster + "/insight/0a0a0a0a-0000-4000-8000-0000000000b1", estateRead{}, "cluster estate-wkl"},
+		{cluster + "/insight/0a0a0a0a-0000-4000-8000-0000000000b1",
+			estateRead{nodeIndex: map[string]graph.Node{cluster: {Type: "eks-cluster", Name: "estate-wkl"}}}, "eks cluster estate-wkl"},
+		{"arn:aws:servicequotas:" + readsRegion + ":" + readsAccount + ":vpc/L-F678F1CE", estateRead{}, "quota L-F678F1CE"},
+		{"arn:aws:s3:::logs", estateRead{}, "bucket logs"},
+		{"arn:aws:s3:::" + hostileBucket, estateRead{}, "bucket " + hostileBucket},
+		{"arn:aws:s3:::" + hostileBucket, estateRead{nodeIndex: map[string]graph.Node{"arn:aws:s3:::" + hostileBucket: {Type: "bucket", Name: "stored-name"}}},
+			"bucket stored-name"},
+	}
+	for _, c := range cases {
+		if got := c.read.where(issues.Issue{Account: readsAccount, Region: readsRegion, Owner: c.owner}); got != c.want {
+			t.Errorf("where(%s) = %q, want %q", c.owner, got, c.want)
+		}
+	}
+}

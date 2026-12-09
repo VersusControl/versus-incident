@@ -498,7 +498,7 @@ test.describe("Kubernetes explorer flow and first-sync experience", () => {
           const elements = [
             row.querySelector<HTMLElement>(`button[aria-label*="app-00000"]`)!, // chevron
             ...Array.from(row.querySelectorAll<HTMLElement>(".pill")),
-            row.querySelector<HTMLElement>(`button[aria-label="Open resource app-00000"]`)!,
+            row.querySelector<HTMLElement>(`button[data-issue-subject][aria-label$="app-00000"]`)!,
             ...Array.from(row.children[2]?.querySelectorAll<HTMLElement>(":scope > span") ?? []),
             timelineBtn,
             investigateBtn,

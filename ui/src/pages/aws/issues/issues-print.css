@@ -1,0 +1,99 @@
+/* AWS issues report: light only, A4 and Letter. The sheet is one flowing
+   page that breaks across paper pages; each issue stays whole. */
+
+/* On screen the route is its own scroll container over the whole window,
+   as the FinOps report: the app root clips overflow. */
+.issues-report {
+  position: fixed;
+  inset: 0;
+  overflow: auto;
+  background: rgb(var(--surface-sunken));
+  padding: 24px 0;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+}
+
+.issues-page {
+  box-sizing: border-box;
+  width: 210mm;
+  min-height: 279mm;
+  margin: 0 auto 24px;
+  padding: 14mm 14mm 12mm;
+  background: #fff;
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.12);
+  display: flex;
+  flex-direction: column;
+}
+
+.issues-page-footer {
+  margin-top: auto;
+}
+
+.issues-block {
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+/* A command keeps its own characters: it wraps anywhere, with no hyphen added. */
+.issues-command {
+  white-space: pre-wrap;
+  word-break: break-all;
+  hyphens: none;
+}
+
+.issues-section-title {
+  break-after: avoid;
+  page-break-after: avoid;
+}
+
+@media screen and (max-width: 840px) {
+  .issues-report {
+    padding: 12px 0;
+  }
+
+  .issues-page {
+    width: auto;
+    min-height: 0;
+    margin: 0 12px 16px;
+    padding: 16px;
+  }
+}
+
+@page {
+  margin: 10mm;
+}
+
+@media print {
+  html,
+  body {
+    background: #fff !important;
+  }
+
+  /* The app shell fixes html, body and #root to the window and clips #root.
+     While the report is the page, let them grow so every page prints. */
+  html:has(.issues-report),
+  html:has(.issues-report) body,
+  html:has(.issues-report) #root {
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  .issues-report {
+    position: static;
+    overflow: visible;
+    padding: 0;
+    background: #fff;
+  }
+
+  .issues-page {
+    width: auto;
+    min-height: 0;
+    margin: 0;
+    padding: 0;
+    box-shadow: none;
+  }
+
+  .issues-no-print {
+    display: none !important;
+  }
+}

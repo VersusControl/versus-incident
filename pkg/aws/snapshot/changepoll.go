@@ -15,9 +15,13 @@ import (
 type ChangeGapReason string
 
 const (
-	GapCloudTrailDenied    ChangeGapReason = "cloudtrail_denied"
-	GapChangesThrottled    ChangeGapReason = "throttled"
-	GapTooBusy             ChangeGapReason = storage.AWSChangeGapTooBusy
+	GapCloudTrailDenied ChangeGapReason = "cloudtrail_denied"
+	GapChangesThrottled ChangeGapReason = "throttled"
+	GapTooBusy          ChangeGapReason = storage.AWSChangeGapTooBusy
+	// GapDailyCallBudget is a stretch left unread because the daily call
+	// budget held the poll to its floor of pages, not because the Region's
+	// own writes flood it.
+	GapDailyCallBudget     ChangeGapReason = "daily_call_budget"
 	GapCollectorDown       ChangeGapReason = "collector_down"
 	GapChangesNotChecked   ChangeGapReason = "not_checked"
 	GapBeforeConnect       ChangeGapReason = "before_connect"
@@ -79,6 +83,10 @@ type ChangePoll struct {
 	// Read are the stretches read without error, including the unsettled
 	// tail; they clear the labels of earlier failed reads there.
 	Read []changes.Interval
+	// Uncovered are stretches an earlier poll claimed before late
+	// deliveries were in, that this poll gives up: they leave the coverage
+	// before Covered is added.
+	Uncovered []changes.Interval
 	// Gaps label the stretches this poll tried and could not read.
 	Gaps []ChangeGapLabel
 	// HistoryFrom is where the poll's oldest window started.
@@ -91,6 +99,9 @@ type ChangePoll struct {
 	NotChanges  int64
 	ClockSkew   time.Duration
 	FailureKeep int
+	// Reading, when set, is the pair's reduced reading after this poll;
+	// nil leaves the stored one as it is.
+	Reading *storage.AWSChangeReading
 }
 
 // RecordChangePoll is Store.RecordChangePoll, refused after a purge.
@@ -123,7 +134,7 @@ func (store *Store) recordChangePoll(account, region string, poll ChangePoll, gu
 	}
 	now := store.clock()
 	record := storage.AWSChangePoll{Account: account, Region: region, At: now, HistoryFrom: poll.HistoryFrom, Counts: poll.Counts,
-		Dropped: poll.Dropped, NotChanges: poll.NotChanges, ClockSkew: poll.ClockSkew, FailureKeep: poll.FailureKeep}
+		Dropped: poll.Dropped, NotChanges: poll.NotChanges, ClockSkew: poll.ClockSkew, FailureKeep: poll.FailureKeep, Reading: poll.Reading}
 	for _, change := range poll.Found {
 		if change.ID == "" || change.Account != account || change.Time.IsZero() {
 			record.Dropped++
@@ -136,6 +147,9 @@ func (store *Store) recordChangePoll(account, region string, poll ChangePoll, gu
 	}
 	for _, interval := range poll.Read {
 		record.Read = append(record.Read, storage.AWSInterval{From: interval.From, To: interval.To})
+	}
+	for _, interval := range poll.Uncovered {
+		record.Uncovered = append(record.Uncovered, storage.AWSInterval{From: interval.From, To: interval.To})
 	}
 	for _, gap := range poll.Gaps {
 		record.Gaps = append(record.Gaps, storage.AWSChangeGapReason{From: gap.From, To: gap.To, Reason: string(gap.Reason), Detail: gap.Detail})
@@ -172,6 +186,13 @@ func (store *Store) changeLockKey(account, region string) int64 {
 	return int64(hash.Sum64() & 0x7fffffffffffffff)
 }
 
+// ChangeLockKey is the session lock key of one pair's poller, for a reader
+// that must find the session holding it (an operator ending a stuck
+// poller, a test ending one replica's session).
+func (store *Store) ChangeLockKey(account, region string) int64 {
+	return store.changeLockKey(account, region)
+}
+
 // LockChangePair takes the pair's poller lock across replicas. A backend
 // that serves one process has no such lock and always grants it. When
 // acquired is false another replica is polling the pair: the caller reads
@@ -195,18 +216,32 @@ const globalStreamHome = "us-east-1"
 // ChangePairPolledAt is when any replica last recorded a poll of the pair,
 // read from the shared store; zero when it was never polled.
 func (store *Store) ChangePairPolledAt(ctx context.Context, account, region string) (time.Time, error) {
+	pair, err := store.ChangePair(ctx, account, region)
+	return pair.PolledAt, err
+}
+
+// ChangePair is what the shared store holds of one pair's polls: when any
+// replica last recorded one, and the reduced reading it left.
+type ChangePair struct {
+	PolledAt time.Time
+	Reading  storage.AWSChangeReading
+}
+
+// ChangePair reads the pair's poll state from the shared store; the zero
+// value when it was never polled.
+func (store *Store) ChangePair(ctx context.Context, account, region string) (ChangePair, error) {
 	if !store.ready() {
-		return time.Time{}, ErrNoStorage
+		return ChangePair{}, ErrNoStorage
 	}
 	feeds, ok := store.inventory.(storage.AWSChangeFeedStore)
 	if !ok {
-		return time.Time{}, ErrNoStorage
+		return ChangePair{}, ErrNoStorage
 	}
 	state, found, err := feeds.AWSChangePairState(ctx, store.scope, account, region)
 	if err != nil || !found {
-		return time.Time{}, err
+		return ChangePair{}, err
 	}
-	return state.LastPollAt, nil
+	return ChangePair{PolledAt: state.LastPollAt, Reading: state.Reading}, nil
 }
 
 // ChangePairLockHeld reports whether this process still holds the pair's

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -119,8 +121,9 @@ func awsNotificationFinished(notifyStatus string) bool {
 	}
 }
 
-// CreateIncidentFromAWSIssueDigest sends high issues as one message: more
-// than three opened within an hour.
+// CreateIncidentFromAWSIssueDigest sends issues as one message that pages
+// once: high issues when more than three opened within an hour, or the
+// critical issues of one evaluation over its page cap.
 func CreateIncidentFromAWSIssueDigest(ctx context.Context, org string, alerts []issues.Alert) error {
 	org = storage.NormalizeOrgID(org)
 	if err := ctx.Err(); err != nil {
@@ -144,11 +147,146 @@ func CreateIncidentFromAWSIssueDigest(ctx context.Context, org string, alerts []
 		condition = group
 	}
 	content := awsIssueDigestContent(alerts, awsAlertPublicHost())
+	severity := content["Severity"].(string)
 	emission := &core.DetectionEmissionResult{}
 	err := emitDetectionQuiet(awsIssueQuietPeriod, content, storage.DetectionIdentity{
-		AgentKind: "aws", Source: awsIssueSource, Service: "digest", SignalKind: "high_digest", ConditionKey: condition,
-	}, "high", severeDetectionOnCallParams(ctx), org, 1, emission, storage.DefaultDetectionNotificationLease, ctx)
+		AgentKind: "aws", Source: awsIssueSource, Service: "digest", SignalKind: severity + "_digest", ConditionKey: condition,
+	}, severity, severeDetectionOnCallParams(ctx), org, 1, emission, storage.DefaultDetectionNotificationLease, ctx)
 	return awsDeliveryError(emission, err)
+}
+
+// awsFirstReadOnCall are the on-call parameters of a first-read summary:
+// it pages nobody, whatever it holds.
+var awsFirstReadOnCall = map[string]string{"oncall_enable": "false"}
+
+// CreateIncidentFromAWSIssueFirstRead sends one first-read summary for
+// every account read for the first time in one evaluation: "N issues found
+// on first read", the counts per account and a link to the issues. It goes
+// to the channels and pages nobody; alerts and pages start with the next
+// evaluation.
+func CreateIncidentFromAWSIssueFirstRead(ctx context.Context, org string, alerts []issues.Alert) error {
+	org = storage.NormalizeOrgID(org)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(alerts) == 0 {
+		return errors.New("empty AWS first-read summary")
+	}
+	keys := make([]string, 0, len(alerts))
+	for _, alert := range alerts {
+		if alert.Issue.ID == "" || alert.Key == "" || alert.Issue.Account == "" {
+			return errors.New("invalid AWS issue in a first-read summary")
+		}
+		keys = append(keys, alert.Issue.ID+":"+alert.Key)
+	}
+	sum := sha256.Sum256([]byte(strings.Join(keys, "\n")))
+	condition := hex.EncodeToString(sum[:])
+	if group := alerts[0].Group; group != "" {
+		condition = group
+	}
+	params := make(map[string]string, len(awsFirstReadOnCall))
+	for key, value := range awsFirstReadOnCall {
+		params[key] = value
+	}
+	content := awsIssueFirstReadContent(alerts, awsAlertPublicHost())
+	emission := &core.DetectionEmissionResult{}
+	err := emitDetectionQuiet(awsIssueQuietPeriod, content, storage.DetectionIdentity{
+		AgentKind: "aws", Source: awsIssueSource, Service: "first-read", SignalKind: "first_read", ConditionKey: condition,
+	}, "medium", params, org, 1, emission, storage.DefaultDetectionNotificationLease, ctx)
+	return awsDeliveryError(emission, err)
+}
+
+// awsIssueFirstReadContent is the first-read summary: how many issues the
+// first read found, the counts of each severity per account, the most
+// severe issues by title, and a link to the issues (of the one account
+// when there is one).
+func awsIssueFirstReadContent(alerts []issues.Alert, publicHost string) map[string]interface{} {
+	sorted := append([]issues.Alert(nil), alerts...)
+	sort.SliceStable(sorted, func(left, right int) bool {
+		return sorted[left].Issue.Severity.Rank() > sorted[right].Issue.Severity.Rank()
+	})
+	type account struct {
+		name   string
+		counts map[issues.Severity]int
+	}
+	byAccount := map[string]*account{}
+	var order []string
+	for _, alert := range sorted {
+		id := alert.Issue.Account
+		if byAccount[id] == nil {
+			byAccount[id] = &account{name: cmpOrString(alert.AccountName, id), counts: map[issues.Severity]int{}}
+			order = append(order, id)
+		}
+		byAccount[id].counts[alert.Issue.Severity]++
+	}
+	sort.Slice(order, func(left, right int) bool { return byAccount[order[left]].name < byAccount[order[right]].name })
+	lines := []string{"Nobody was paged; alerts start with the next evaluation"}
+	// A capped read that has not read every item once yet says so: the
+	// first read is partial, and what it finds later comes the same way.
+	seen := map[string]bool{}
+	for _, alert := range sorted {
+		for _, line := range alert.Partial {
+			if !seen[line] {
+				seen[line] = true
+				lines = append(lines, cmpOrString(alert.AccountName, alert.Issue.Account)+": "+line)
+			}
+		}
+	}
+	for index, id := range order {
+		if index == awsAlertDigestMax {
+			lines = append(lines, fmt.Sprintf("and %d more accounts", len(order)-awsAlertDigestMax))
+			break
+		}
+		var parts []string
+		for _, severity := range []issues.Severity{issues.SeverityCritical, issues.SeverityHigh, issues.SeverityMedium, issues.SeverityLow} {
+			if count := byAccount[id].counts[severity]; count > 0 {
+				parts = append(parts, fmt.Sprintf("%d %s", count, severity))
+			}
+		}
+		lines = append(lines, byAccount[id].name+": "+strings.Join(parts, ", "))
+	}
+	for index, alert := range sorted {
+		if index == awsAlertDigestMax {
+			lines = append(lines, fmt.Sprintf("and %d more issues", len(sorted)-awsAlertDigestMax))
+			break
+		}
+		lines = append(lines, string(alert.Issue.Severity)+": "+alert.Issue.Title)
+	}
+	content := map[string]interface{}{
+		"AlertKind": awsIssueAlertKind, "IssueAlert": string(issues.AlertFirstRead), "Severity": "medium",
+		"AlertName":   awsScrub(firstReadTitle(len(sorted))),
+		"ServiceName": "aws", "Service": "aws", "Source": awsIssueSource, "PatternID": "aws:first_read", "Status": "firing",
+	}
+	utils.MarkInternalAlert(content)
+	content["Lines"] = scrubLines(lines, 2*awsAlertDigestMax+3+len(seen))
+	content["Notes"] = content["Lines"]
+	content["Description"] = strings.Join(content["Lines"].([]string), "\n")
+	if origin := awsAlertOrigin(publicHost); origin != "" {
+		link := origin + "/aws/issues"
+		if len(order) == 1 {
+			link += "?account=" + url.QueryEscape(order[0])
+		}
+		content["IssueURL"] = link
+		content["Links"] = []map[string]string{{"id": "issues", "label": "Open issues", "url": link}}
+	}
+	return content
+}
+
+// firstReadTitle counts the issues a first read found.
+func firstReadTitle(count int) string {
+	if count == 1 {
+		return "1 issue found on first read"
+	}
+	return fmt.Sprintf("%d issues found on first read", count)
+}
+
+func cmpOrString(values ...string) string {
+	for _, value := range values {
+		if value != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 // awsScrub redacts one line: pasted secrets and AWS keys first, then the
@@ -159,6 +297,30 @@ func CreateIncidentFromAWSIssueDigest(ctx context.Context, org string, alerts []
 func awsScrub(text string) string {
 	text = strings.Join(strings.Fields(reportScrubber().Scrub(utils.RedactSecrets(text))), " ")
 	return cutRunes(text, awsAlertTextMax)
+}
+
+// awsAlertStep is one step as an alert shows it: its text, and its command
+// exactly as the rule built it. A command the alert can't show unchanged
+// (over the line budget, with a control character, holding something the
+// redactor would change, or that a channel would mark up) is dropped whole
+// and the text points to the issue page; a command is never cut or
+// rewritten, since a changed command runs something else. A step with no
+// command names its console path.
+func awsAlertStep(step issues.Step) (text, command string) {
+	text, command = step.Text, step.Command
+	if command == "" {
+		if step.Console != "" {
+			// The rule left the command out (a value it could not quote
+			// safely): the console path says where to do it.
+			text += " (in the console: " + step.Console + ")"
+		}
+		return text, ""
+	}
+	if !issues.CommandShowable(command, awsAlertTextMax) || !utils.CommandShownExactly(command) ||
+		reportScrubber().Scrub(utils.RedactSecrets(command)) != command {
+		return text + " (command on the issue page)", ""
+	}
+	return text, command
 }
 
 // cutRunes bounds text to at most limit bytes without splitting a rune.
@@ -187,6 +349,9 @@ func awsIssueContent(alert issues.Alert, publicHost string) map[string]interface
 	}
 	utils.MarkInternalAlert(content)
 	var lines []string
+	// commands are the lines that are a step's command: they pass as they
+	// are, never folded or cut.
+	commands := map[string]bool{}
 	if alert.Kind == issues.AlertCoverage {
 		content["Severity"] = "medium"
 		title, body := coverageLines(alert)
@@ -220,12 +385,14 @@ func awsIssueContent(alert issues.Alert, publicHost string) map[string]interface
 		var steps []string
 		shown := []map[string]string{}
 		for _, step := range issue.Steps {
-			steps = append(steps, step.Text)
-			if step.Command != "" {
-				steps = append(steps, step.Command)
+			text, command := awsAlertStep(step)
+			steps = append(steps, text)
+			if command != "" {
+				steps = append(steps, command)
+				commands[command] = true
 			}
 			if len(shown) < awsAlertLinesMax {
-				shown = append(shown, map[string]string{"text": awsScrub(step.Text), "command": awsScrub(step.Command)})
+				shown = append(shown, map[string]string{"text": awsScrub(text), "command": command})
 			}
 		}
 		if len(shown) > 0 {
@@ -234,7 +401,7 @@ func awsIssueContent(alert issues.Alert, publicHost string) map[string]interface
 		lines = append(lines, steps[:min(len(steps), awsAlertLinesMax)]...)
 	}
 	content["AlertName"] = awsScrub(content["AlertName"].(string))
-	content["Lines"] = scrubLines(lines, 2*awsAlertLinesMax+3)
+	content["Lines"] = scrubAlertLines(lines, 2*awsAlertLinesMax+3, commands)
 	content["Description"] = strings.Join(content["Lines"].([]string), "\n")
 	if origin := awsAlertOrigin(publicHost); origin != "" {
 		label, link := "Open issue", origin+"/aws/issues/"+url.PathEscape(issue.ID)
@@ -260,9 +427,15 @@ func coverageLines(alert issues.Alert) (string, []string) {
 	var lines []string
 	if len(alert.Unread) > 0 {
 		first := alert.Unread[0]
-		title = "Versus can no longer read " + first.Source + ": " + issues.ReasonWords(first.Reason)
+		cause, _ := issues.UnreadWords(first)
+		title = "Versus can no longer read " + first.Source + ": " + cause
 	}
+	var fixes []string
 	for _, unread := range alert.Unread {
+		cause, fix := issues.UnreadWords(unread)
+		if fix != "" && !slices.Contains(fixes, fix) {
+			fixes = append(fixes, fix)
+		}
 		where := account
 		if !unread.LastGoodAt.IsZero() {
 			where += " · last good read " + unread.LastGoodAt.UTC().Format("2006-01-02 15:04 UTC")
@@ -271,18 +444,13 @@ func coverageLines(alert issues.Alert) (string, []string) {
 		if unread.Operation != "" {
 			source += " " + unread.Operation
 		}
-		lines = append(lines, "Not read: "+source+" ("+issues.ReasonWords(unread.Reason)+") · "+where)
+		lines = append(lines, "Not read: "+source+" ("+cause+") · "+where)
 	}
 	if len(alert.Unread) == 0 {
 		lines = append(lines, account)
 	}
 	lines = append(lines, "1 open issue can't be confirmed and stays open: "+issue.Title)
-	for _, unread := range alert.Unread {
-		if len(unread.Fix) > 0 {
-			lines = append(lines, "Add "+strings.Join(unread.Fix, ", ")+" back to the Versus read role")
-		}
-	}
-	return title, lines
+	return title, append(lines, fixes...)
 }
 
 // awsIssueDigestContent lists high issues in one message.
@@ -295,10 +463,16 @@ func awsIssueDigestContent(alerts []issues.Alert, publicHost string) map[string]
 		}
 		lines = append(lines, alert.Issue.Title+" · "+issues.AlertWhere(alert))
 	}
+	severity := issues.SeverityHigh
+	for _, alert := range alerts {
+		if alert.Issue.Severity == issues.SeverityCritical {
+			severity = issues.SeverityCritical
+		}
+	}
 	content := map[string]interface{}{
-		"AlertKind": awsIssueAlertKind, "IssueAlert": "digest", "Severity": "high",
-		"AlertName":   awsScrub(digestTitle(len(alerts))),
-		"ServiceName": "aws", "Service": "aws", "Source": awsIssueSource, "PatternID": "aws:high_digest", "Status": "firing",
+		"AlertKind": awsIssueAlertKind, "IssueAlert": "digest", "Severity": string(severity),
+		"AlertName":   awsScrub(digestTitle(len(alerts), severity)),
+		"ServiceName": "aws", "Service": "aws", "Source": awsIssueSource, "PatternID": "aws:" + string(severity) + "_digest", "Status": "firing",
 	}
 	utils.MarkInternalAlert(content)
 	content["Lines"] = scrubLines(lines, awsAlertDigestMax+1)
@@ -313,12 +487,27 @@ func awsIssueDigestContent(alerts []issues.Alert, publicHost string) map[string]
 }
 
 // digestTitle counts the issues the digest holds: the ones that opened
-// since the last alert, not every high issue of the hour.
-func digestTitle(count int) string {
+// since the last alert, not every high issue of the hour; or the critical
+// issues over the page cap.
+func digestTitle(count int, severity issues.Severity) string {
 	if count == 1 {
-		return "1 high issue opened"
+		return "1 " + string(severity) + " issue opened"
 	}
-	return fmt.Sprintf("%d high issues opened", count)
+	return fmt.Sprintf("%d %s issues opened", count, severity)
+}
+
+// scrubAlertLines is scrubLines that passes the given command lines as
+// they are: awsAlertStep already checked them whole.
+func scrubAlertLines(lines []string, limit int, commands map[string]bool) []string {
+	out := []string{}
+	for _, line := range lines[:min(len(lines), limit)] {
+		if commands[line] {
+			out = append(out, line)
+			continue
+		}
+		out = append(out, awsScrub(line))
+	}
+	return out
 }
 
 func scrubLines(lines []string, limit int) []string {

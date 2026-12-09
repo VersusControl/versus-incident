@@ -91,7 +91,7 @@ func (op *sqlChangePoll) coverageTouching(from, to time.Time) ([]AWSInterval, er
 }
 
 func (op *sqlChangePoll) failureRows(row AWSChange, from, to time.Time) ([]changeIDTime, error) {
-	rows, err := op.tx.QueryContext(op.ctx, op.t.q(`SELECT event_id, event_time FROM aws_changes WHERE org_id = ? AND account = ? AND region = ?
+	rows, err := op.tx.QueryContext(op.ctx, op.t.q(`SELECT event_id, event_time, detail FROM aws_changes WHERE org_id = ? AND account = ? AND region = ?
  AND event_name = ? AND error_code = ? AND actor = ? AND session_class = ? AND event_time >= ? AND event_time < ?`),
 		append(op.pair(), row.EventName, row.ErrorCode, row.Actor, row.SessionClass, op.t.at(from), op.t.at(to))...)
 	if err != nil {
@@ -102,8 +102,14 @@ func (op *sqlChangePoll) failureRows(row AWSChange, from, to time.Time) ([]chang
 	for rows.Next() {
 		var item changeIDTime
 		var at tableTimeValue
-		if err := rows.Scan(&item.id, &at); err != nil {
+		var detail []byte
+		if err := rows.Scan(&item.id, &at, &detail); err != nil {
 			return nil, err
+		}
+		// A masked caller keeps its own rows: another caller behind the
+		// same masked ARN is another group.
+		if row.ActorMasked && detailActorKey(detail) != row.ActorKey {
+			continue
 		}
 		item.at = at.Time
 		out = append(out, item)
@@ -142,19 +148,19 @@ func (op *sqlChangePoll) upsertChanges(changes []AWSChange, at time.Time) error 
 	return op.t.insertRows(op.ctx, op.tx, "aws_changes", awsChangeColumns, rows, awsChangeUpsert)
 }
 
-var awsChangeCountColumns = []string{"org_id", "account", "region", "kind", "event_name", "actor", "session_class", "error_code", "minute", "service", "event_source", "actor_class", "events"}
+var awsChangeCountColumns = []string{"org_id", "account", "region", "kind", "event_name", "actor", "actor_key", "session_class", "error_code", "minute", "service", "event_source", "actor_class", "events"}
 
 func (op *sqlChangePoll) upsertCounts(counts []AWSChangeCount) error {
 	rows := make([][]any, 0, len(counts))
 	for _, count := range counts {
-		rows = append(rows, []any{op.org, op.account, op.region, count.Kind, count.EventName, count.Actor, count.SessionClass, count.ErrorCode, op.t.at(count.Minute),
+		rows = append(rows, []any{op.org, op.account, op.region, count.Kind, count.EventName, count.Actor, count.ActorKey, count.SessionClass, count.ErrorCode, op.t.at(count.Minute),
 			count.Service, count.EventSource, count.ActorClass, count.Events})
 	}
 	larger := "MAX"
 	if op.t.postgres {
 		larger = "GREATEST"
 	}
-	suffix := ` ON CONFLICT (org_id, account, region, kind, event_name, actor, session_class, error_code, minute) DO UPDATE SET
+	suffix := ` ON CONFLICT (org_id, account, region, kind, event_name, actor, actor_key, session_class, error_code, minute) DO UPDATE SET
  events = ` + larger + `(aws_change_counts.events, excluded.events), service = excluded.service, event_source = excluded.event_source, actor_class = excluded.actor_class`
 	return op.t.insertRows(op.ctx, op.tx, "aws_change_counts", awsChangeCountColumns, rows, suffix)
 }
@@ -219,12 +225,19 @@ func (op *sqlChangePoll) upsertPair(poll AWSChangePoll, late, dropped int64) err
 	if history.IsZero() {
 		history = poll.At
 	}
-	_, err := op.tx.ExecContext(op.ctx, op.t.q(`INSERT INTO aws_change_pairs (org_id, account, region, connected_at, history_from, last_poll_at, late_arrivals, dropped, not_changes, clock_skew_ms)
- VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (org_id, account, region) DO UPDATE SET
+	// A poll that could not start leaves the pair's reading as it is.
+	set, every, run := poll.Reading != nil, int64(0), 0
+	if set {
+		every, run = poll.Reading.Every.Milliseconds(), poll.Reading.Run
+	}
+	_, err := op.tx.ExecContext(op.ctx, op.t.q(`INSERT INTO aws_change_pairs (org_id, account, region, connected_at, history_from, last_poll_at, late_arrivals, dropped, not_changes, clock_skew_ms, read_every_ms, read_run)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (org_id, account, region) DO UPDATE SET
  history_from = CASE WHEN excluded.history_from < aws_change_pairs.history_from THEN excluded.history_from ELSE aws_change_pairs.history_from END,
  last_poll_at = excluded.last_poll_at, late_arrivals = aws_change_pairs.late_arrivals + excluded.late_arrivals,
- dropped = aws_change_pairs.dropped + excluded.dropped, not_changes = aws_change_pairs.not_changes + excluded.not_changes, clock_skew_ms = excluded.clock_skew_ms`),
-		op.org, op.account, op.region, op.t.at(poll.At), op.t.at(history), op.t.at(poll.At), late, dropped, poll.NotChanges, poll.ClockSkew.Milliseconds())
+ dropped = aws_change_pairs.dropped + excluded.dropped, not_changes = aws_change_pairs.not_changes + excluded.not_changes, clock_skew_ms = excluded.clock_skew_ms,
+ read_every_ms = CASE WHEN ? THEN excluded.read_every_ms ELSE aws_change_pairs.read_every_ms END,
+ read_run = CASE WHEN ? THEN excluded.read_run ELSE aws_change_pairs.read_run END`),
+		op.org, op.account, op.region, op.t.at(poll.At), op.t.at(history), op.t.at(poll.At), late, dropped, poll.NotChanges, poll.ClockSkew.Milliseconds(), every, run, set, set)
 	return err
 }
 
@@ -317,7 +330,7 @@ func largestCount(orgs []string, alias, write string, limit *AWSInheritedLimit) 
 	}
 	args = append(append(args, guardArgs...), rowArgs...)
 	match := make([]string, 0, 8)
-	for _, column := range []string{"account", "region", "kind", "event_name", "actor", "session_class", "error_code", "minute"} {
+	for _, column := range []string{"account", "region", "kind", "event_name", "actor", "actor_key", "session_class", "error_code", "minute"} {
 		match = append(match, "d."+column+" = "+alias+"."+column)
 	}
 	return alias + ".org_id IN (" + placeholders(len(orgs)) + ") AND NOT EXISTS (SELECT 1 FROM aws_change_counts d WHERE d.org_id IN (" + placeholders(len(orgs)) + ")" + guardLimit +
@@ -544,7 +557,7 @@ func (t *sqlTables) feedPairs(ctx context.Context, q tablesQuerier, scope tenanc
 	where.equal("p.account", query.Account)
 	where.equal("p.region", query.Region)
 	rank, rankArgs := orgRank(scope.Read, "p.org_id")
-	rows, err := q.QueryContext(ctx, t.q(`SELECT p.org_id, p.account, p.region, p.connected_at, p.history_from, p.last_poll_at, p.late_arrivals, p.dropped, p.not_changes, p.clock_skew_ms
+	rows, err := q.QueryContext(ctx, t.q(`SELECT p.org_id, p.account, p.region, p.connected_at, p.history_from, p.last_poll_at, p.late_arrivals, p.dropped, p.not_changes, p.clock_skew_ms, p.read_every_ms, p.read_run
  FROM aws_change_pairs p WHERE `+where.String()+` ORDER BY p.account, p.region, `+rank), append(where.args, rankArgs...)...)
 	if err != nil {
 		return nil, err
@@ -554,11 +567,13 @@ func (t *sqlTables) feedPairs(ctx context.Context, q tablesQuerier, scope tenanc
 	for rows.Next() {
 		var pair AWSChangePairState
 		var connected, history, polled tableTimeValue
-		var skew int64
-		if err := rows.Scan(&pair.Org, &pair.Account, &pair.Region, &connected, &history, &polled, &pair.LateArrivals, &pair.Dropped, &pair.NotChanges, &skew); err != nil {
+		var skew, every int64
+		if err := rows.Scan(&pair.Org, &pair.Account, &pair.Region, &connected, &history, &polled, &pair.LateArrivals, &pair.Dropped, &pair.NotChanges, &skew,
+			&every, &pair.Reading.Run); err != nil {
 			return nil, err
 		}
 		pair.ConnectedAt, pair.HistoryFrom, pair.LastPollAt, pair.ClockSkew = connected.Time, history.Time, polled.Time, time.Duration(skew)*time.Millisecond
+		pair.Reading.Every = time.Duration(every) * time.Millisecond
 		out = append(out, pair)
 	}
 	if err := rows.Err(); err != nil {
@@ -603,8 +618,8 @@ func (t *sqlTables) feedCounts(ctx context.Context, q tablesQuerier, scope tenan
 		pattern := likePattern(asciiLower(query.Text))
 		where.add(`(lower(n.event_name) LIKE ? ESCAPE '\' OR lower(`+t.apiNameColumn("n.event_source", "n.event_name")+`) LIKE ? ESCAPE '\')`, pattern, pattern)
 	}
-	rows, err := q.QueryContext(ctx, t.q(`SELECT n.account, n.region, n.kind, n.event_name, n.actor, n.session_class, n.error_code, n.minute, n.service, n.event_source, n.actor_class, n.events
- FROM aws_change_counts n WHERE `+where.String()+` ORDER BY n.minute, n.account, n.region, n.kind, n.event_name, n.actor, n.session_class, n.error_code`), where.args...)
+	rows, err := q.QueryContext(ctx, t.q(`SELECT n.account, n.region, n.kind, n.event_name, n.actor, n.actor_key, n.session_class, n.error_code, n.minute, n.service, n.event_source, n.actor_class, n.events
+ FROM aws_change_counts n WHERE `+where.String()+` ORDER BY n.minute, n.account, n.region, n.kind, n.event_name, n.actor, n.actor_key, n.session_class, n.error_code`), where.args...)
 	if err != nil {
 		return nil, err
 	}
@@ -613,7 +628,7 @@ func (t *sqlTables) feedCounts(ctx context.Context, q tablesQuerier, scope tenan
 	for rows.Next() {
 		var count AWSChangeCount
 		var minute tableTimeValue
-		if err := rows.Scan(&count.Account, &count.Region, &count.Kind, &count.EventName, &count.Actor, &count.SessionClass, &count.ErrorCode, &minute,
+		if err := rows.Scan(&count.Account, &count.Region, &count.Kind, &count.EventName, &count.Actor, &count.ActorKey, &count.SessionClass, &count.ErrorCode, &minute,
 			&count.Service, &count.EventSource, &count.ActorClass, &count.Events); err != nil {
 			return nil, err
 		}

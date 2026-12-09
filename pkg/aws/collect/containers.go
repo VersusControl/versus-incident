@@ -4,6 +4,7 @@ import (
 	"context"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ecs"
@@ -142,6 +143,9 @@ func (c *call) ecsService(cluster string, service ecstypes.Service, out *result)
 		}
 		label := taskDefinitionLabel(deref(deployment.TaskDefinition))
 		resource.Attributes[model.AttrRollout] = strings.ToLower(string(deployment.RolloutState))
+		if created := derefTime(deployment.CreatedAt); !created.IsZero() {
+			resource.Attributes[model.AttrRolloutStarted] = created.UTC().Format(time.RFC3339)
+		}
 		since := derefTime(deployment.UpdatedAt)
 		if since.IsZero() {
 			since = derefTime(deployment.CreatedAt)
@@ -230,7 +234,10 @@ func collectEKS(ctx context.Context, c *call) (result, error) {
 				for _, group := range vpc.SecurityGroupIds {
 					resource.Relations = append(resource.Relations, model.Relation{Type: model.RelationSecurityGroup, Target: c.ec2ARN("security-group", group)})
 				}
+				resource.Attributes[model.AttrEndpointPublic] = "no"
 				if vpc.EndpointPublicAccess {
+					resource.Attributes[model.AttrEndpointPublic] = "yes"
+					resource.Attributes[model.AttrPublicCIDRs] = strings.Join(vpc.PublicAccessCidrs, ",")
 					for _, cidr := range vpc.PublicAccessCidrs {
 						if cidr == "0.0.0.0/0" {
 							out.flags = append(out.flags, c.flag(arn, model.FlagPublicExposure, "Cluster API endpoint is reachable from the internet"))

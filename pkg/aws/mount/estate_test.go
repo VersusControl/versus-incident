@@ -174,8 +174,10 @@ type overviewAnswer struct {
 		NotRead int `json:"not_read"`
 	} `json:"warning"`
 	NeedsAttention []struct {
-		ID   string `json:"id"`
-		Tier string `json:"tier"`
+		ID          string `json:"id"`
+		Tier        string `json:"tier"`
+		Where       string `json:"where"`
+		AccountName string `json:"account_name"`
 	} `json:"needs_attention"`
 	Accounts []struct {
 		ID              string `json:"id"`
@@ -312,6 +314,26 @@ func TestOverviewAnswersEveryField(t *testing.T) {
 			if len(overview.NeedsAttention) != estate.MaxNeedsAttention || overview.NeedsAttention[0].Tier != string(issues.TierActNow) ||
 				overview.NeedsAttention[1].Tier != string(issues.TierActNow) || overview.NeedsAttention[2].Tier != string(issues.TierWorthALook) {
 				t.Fatalf("needs attention = %+v; want five, Act now first", overview.NeedsAttention)
+			}
+			// The Issues list places each issue with Overview's words.
+			var listed struct {
+				Items []struct {
+					ID          string `json:"id"`
+					Where       string `json:"where"`
+					AccountName string `json:"account_name"`
+				} `json:"items"`
+			}
+			if status := getJSON(t, app, "/api/admin/aws/issues?limit=200", &listed); status != 200 {
+				t.Fatalf("issues = %d", status)
+			}
+			places := map[string][2]string{}
+			for _, item := range listed.Items {
+				places[item.ID] = [2]string{item.Where, item.AccountName}
+			}
+			for _, row := range overview.NeedsAttention {
+				if got, want := places[row.ID], [2]string{row.Where, row.AccountName}; got != want || want[0] == "" {
+					t.Fatalf("issue %s placed %q on the Issues list, %q on Overview", row.ID, got, want)
+				}
 			}
 			rows := map[string]int{}
 			for index, row := range overview.Accounts {

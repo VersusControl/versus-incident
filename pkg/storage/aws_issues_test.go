@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"regexp"
 	"strings"
@@ -319,4 +320,227 @@ func TestCleanAWSIssueReasonRedactsPastedSecrets(t *testing.T) {
 			t.Fatalf("CleanAWSIssueReason(%q) = %q, %v; want it kept as typed", prose, got, err)
 		}
 	}
+}
+
+// Confirmation marks and the list cursor behave the same on every backend:
+// a mark keeps its first sighting, is read from the write organization
+// only, is dropped by Unpend in the same transaction as the writes, and is
+// pruned with old resolved issues; a cursor read returns exactly the issues
+// the queue lists after it, ties on the opening time broken by ID.
+func TestTablesParityAWSIssuePendingAndCursor(t *testing.T) {
+	runTablesParity(t, func(t *testing.T, backend tablesBackend, orgs tablesOrgs, record tablesRecorder) {
+		store, _ := AWSIssuesOf(backend.provider)
+		ctx := context.Background()
+		archive := tenancy.OrgScope{Write: orgs.def}
+		licensed := tenancy.OrgScope{Write: orgs.ent, Read: []string{orgs.ent, orgs.def}}
+		at := time.Date(2026, 11, 25, 9, 0, 0, 0, time.UTC)
+		mark := AWSIssuePending{AccountID: issueAccount, IssueID: issueID("arn:aws:elasticloadbalancing:tg/checkout"), Rule: "test-rule",
+			Region: "eu-west-1", FirstAt: at, FirstRead: true}
+		mustDo(t, store.WriteAWSIssues(ctx, archive, AWSIssueBatch{AccountID: issueAccount, Pending: []AWSIssuePending{mark}}))
+		later := mark
+		later.FirstAt, later.FirstRead = at.Add(time.Hour), false
+		mustDo(t, store.WriteAWSIssues(ctx, archive, AWSIssueBatch{AccountID: issueAccount, Pending: []AWSIssuePending{later}}))
+		held := must(store.AWSIssuePending(ctx, archive, issueAccount))
+		if len(held) != 1 || !held[0].FirstAt.Equal(at) || !held[0].FirstRead {
+			t.Fatalf("pending = %+v; want the first sighting kept", held)
+		}
+		record("pending", held)
+		// A licence applied after the sighting reads it: the sighting
+		// confirms under the licence as it would have without. A mark the
+		// licensed organization drops is shadowed by a stale one there,
+		// never deleted from the organization it inherits from.
+		if inherited := must(store.AWSIssuePending(ctx, licensed, issueAccount)); len(inherited) != 1 || !inherited[0].FirstAt.Equal(at) ||
+			!inherited[0].FirstRead {
+			t.Fatalf("the licensed read of a community sighting = %+v; want it", inherited)
+		}
+		mustDo(t, store.WriteAWSIssues(ctx, licensed, AWSIssueBatch{AccountID: issueAccount, Unpend: []string{mark.IssueID}}))
+		if shadowed := must(store.AWSIssuePending(ctx, licensed, issueAccount)); len(shadowed) != 1 || !shadowed[0].FirstAt.Equal(PendingShadowAt) ||
+			shadowed[0].FirstRead {
+			t.Fatalf("after the licensed drop the licensed read = %+v; want a stale shadow", shadowed)
+		}
+		record("licensed pending", must(store.AWSIssuePending(ctx, licensed, issueAccount)))
+		if kept := must(store.AWSIssuePending(ctx, archive, issueAccount)); len(kept) != 1 || !kept[0].FirstAt.Equal(at) {
+			t.Fatalf("the community read after the licensed drop = %+v; want its own sighting", kept)
+		}
+		if bad := store.WriteAWSIssues(ctx, archive, AWSIssueBatch{AccountID: issueAccount, Pending: []AWSIssuePending{{AccountID: issueAccount, IssueID: "short", Rule: "test-rule", FirstAt: at}}}); !errors.Is(bad, ErrInvalidAWSIssue) {
+			t.Fatalf("a malformed mark = %v; want refused", bad)
+		}
+		opened := issueRecord("arn:aws:elasticloadbalancing:tg/checkout", "open", 1, at.Add(10*time.Minute))
+		mustDo(t, store.WriteAWSIssues(ctx, archive, AWSIssueBatch{AccountID: issueAccount, Unpend: []string{mark.IssueID},
+			Writes: []AWSIssueWrite{{Issue: opened}}}))
+		if left := must(store.AWSIssuePending(ctx, archive, "")); len(left) != 0 {
+			t.Fatalf("pending after the opening = %+v; want none", left)
+		}
+		mustDo(t, store.WriteAWSIssues(ctx, archive, AWSIssueBatch{AccountID: issueAccount, Pending: []AWSIssuePending{later}}))
+		must(store.PruneAWSIssues(ctx, archive, at.Add(2*time.Hour)))
+		if left := must(store.AWSIssuePending(ctx, archive, "")); len(left) != 0 {
+			t.Fatalf("pending after the retention sweep = %+v; want none", left)
+		}
+
+		// Twelve issues, three per opening time, across two severities.
+		var writes []AWSIssueWrite
+		for index := range 12 {
+			issue := issueRecord(fmt.Sprintf("arn:aws:s3:::page-%02d", index), "open", 1, at.Add(-time.Duration(index/3)*time.Minute))
+			if index%2 == 0 {
+				issue.Severity = "critical"
+			}
+			writes = append(writes, AWSIssueWrite{Issue: issue})
+		}
+		mustDo(t, store.WriteAWSIssues(ctx, licensed, AWSIssueBatch{AccountID: issueAccount, Writes: writes}))
+		all := must(store.AWSIssues(ctx, licensed, AWSIssueQuery{QueueOrder: true, States: []string{"open"}}))
+		var paged []string
+		query := AWSIssueQuery{QueueOrder: true, States: []string{"open"}, Limit: 5}
+		for range len(all) {
+			page := must(store.AWSIssues(ctx, licensed, query))
+			for _, issue := range page {
+				paged = append(paged, issue.ID)
+			}
+			if len(page) < query.Limit {
+				break
+			}
+			last := page[len(page)-1]
+			query.After = &AWSIssueCursor{Severity: last.Severity, OpenedAt: last.OpenedAt, ID: last.ID}
+		}
+		if len(paged) != len(all) {
+			t.Fatalf("paged %d issues; want %d", len(paged), len(all))
+		}
+		for index := range all {
+			if paged[index] != all[index].ID {
+				t.Fatalf("paged issue %d = %s; want %s", index, paged[index], all[index].ID)
+			}
+		}
+		record("paged", paged)
+		if counts := must(store.AWSIssueCounts(ctx, licensed, query)); len(counts) == 0 {
+			t.Fatal("a cursor narrowed the counts")
+		}
+		if _, err := store.AWSIssues(ctx, licensed, AWSIssueQuery{After: query.After}); !errors.Is(err, ErrInvalidAWSIssue) {
+			t.Fatalf("a cursor without queue order = %v; want refused", err)
+		}
+	})
+}
+
+// A search matches the title or the owner ignoring case, or an account
+// named by the caller; LIKE wildcards in it match only themselves; the
+// same on every backend.
+func TestTablesParityAWSIssueSearch(t *testing.T) {
+	runTablesParity(t, func(t *testing.T, backend tablesBackend, orgs tablesOrgs, record tablesRecorder) {
+		store, _ := AWSIssuesOf(backend.provider)
+		ctx := context.Background()
+		scope := tenancy.OrgScope{Write: orgs.ent}
+		at := time.Date(2026, 11, 25, 9, 0, 0, 0, time.UTC)
+		var writes []AWSIssueWrite
+		for _, owner := range []string{"arn:aws:s3:::Checkout-Logs", "arn:aws:s3:::billing_100%", "arn:aws:s3:::billingx100y"} {
+			issue := issueRecord(owner, "open", 1, at)
+			issue.Title = "Bucket " + owner[len("arn:aws:s3:::"):] + " is public"
+			writes = append(writes, AWSIssueWrite{Issue: issue})
+		}
+		other := issueRecord("arn:aws:s3:::payroll", "open", 1, at)
+		other.AccountID, other.ID = "123400000077", issueID("payroll-other")
+		mustDo(t, store.WriteAWSIssues(ctx, scope, AWSIssueBatch{AccountID: issueAccount, Writes: writes}))
+		mustDo(t, store.WriteAWSIssues(ctx, scope, AWSIssueBatch{AccountID: other.AccountID, Writes: []AWSIssueWrite{{Issue: other}}}))
+		owners := func(query AWSIssueQuery) []string {
+			var out []string
+			for _, issue := range must(store.AWSIssues(ctx, scope, query)) {
+				out = append(out, issue.Owner)
+			}
+			return out
+		}
+		for search, want := range ordered(map[string]int{"checkout-logs": 1, "CHECKOUT": 1, "_100%": 1, "100": 2, "is public": 4, "nothing": 0}) {
+			got := owners(AWSIssueQuery{Search: search})
+			if len(got) != want {
+				t.Errorf("search %q = %v; want %d", search, got, want)
+			}
+			record("search "+search, got)
+		}
+		if got := owners(AWSIssueQuery{Search: "finance", SearchAccounts: []string{"123400000077"}}); len(got) != 1 || got[0] != other.Owner {
+			t.Errorf("an account matched by name = %v; want its issue", got)
+		}
+		if _, err := store.AWSIssues(ctx, scope, AWSIssueQuery{Search: strings.Repeat("a", MaxAWSIssueSearch+1)}); !errors.Is(err, ErrInvalidAWSIssue) {
+			t.Errorf("an over-long search = %v; want refused", err)
+		}
+		counts := must(store.AWSIssueCounts(ctx, scope, AWSIssueQuery{Search: "checkout"}))
+		if len(counts) != 1 || counts[0].Count != 1 {
+			t.Errorf("counts of a search = %+v; want one issue", counts)
+		}
+	})
+}
+
+// First-read episodes behave the same on every backend. An episode begun
+// under the default organization is read under the licensed scope as the
+// same episode; marking it sent under the licensed organization marks the
+// merged episode sent and never unmarks it. A baseline keeps the episode
+// it was taken in, and the migration carries no data statement.
+func TestTablesParityAWSIssueEpisodes(t *testing.T) {
+	text, err := os.ReadFile("migrations/058_aws_issue_episodes.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if regexp.MustCompile(`(?i)\b(INSERT|UPDATE|DELETE)\b`).Match(stripSQLComments(string(text))) {
+		t.Fatalf("migration carries a data statement:\n%s", text)
+	}
+	runTablesParity(t, func(t *testing.T, backend tablesBackend, orgs tablesOrgs, record tablesRecorder) {
+		store, ok := AWSIssuesOf(backend.provider)
+		if !ok {
+			t.Fatalf("%s provider has no issue store", backend.name)
+		}
+		ctx := context.Background()
+		archive := tenancy.OrgScope{Write: orgs.def}
+		licensed := tenancy.OrgScope{Write: orgs.ent, Read: []string{orgs.ent, orgs.def}}
+		begun := time.Date(2026, 12, 1, 9, 0, 0, 123456789, time.UTC)
+		episode := AWSIssueEpisode{AccountID: issueAccount, StartedAt: begun, Kind: AWSIssueEpisodeInitial}
+		mustDo(t, store.WriteAWSIssues(ctx, archive, AWSIssueBatch{AccountID: issueAccount, Episodes: []AWSIssueEpisode{episode},
+			Baselines: []AWSIssueBaseline{
+				{AccountID: issueAccount, Rule: "test-rule", Region: "eu-west-1", FirstAssessedAt: begun, Episode: begun},
+				{AccountID: issueAccount, Rule: "old-rule", Region: "eu-west-1", FirstAssessedAt: begun},
+			}}))
+		read := must(store.AWSIssueEpisodes(ctx, licensed, issueAccount))
+		if len(read) != 1 || !read[0].StartedAt.Equal(tableTime(begun)) || read[0].Kind != AWSIssueEpisodeInitial || !read[0].SummarySentAt.IsZero() {
+			t.Fatalf("episode read under the licensed scope = %+v; want the default organization's, open", read)
+		}
+		record("open episode", read)
+		baselines := must(store.AWSIssueBaselines(ctx, licensed, issueAccount))
+		for _, baseline := range baselines {
+			want := time.Time{}
+			if baseline.Rule == "test-rule" {
+				want = tableTime(begun)
+			}
+			if !baseline.Episode.Equal(want) {
+				t.Fatalf("baseline %s carries episode %v; want %v", baseline.Rule, baseline.Episode, want)
+			}
+		}
+		record("baselines", baselines)
+
+		sent := begun.Add(20 * time.Minute)
+		episode.SummarySentAt = sent
+		mustDo(t, store.WriteAWSIssues(ctx, licensed, AWSIssueBatch{AccountID: issueAccount, Episodes: []AWSIssueEpisode{episode}}))
+		episode.SummarySentAt = time.Time{}
+		mustDo(t, store.WriteAWSIssues(ctx, licensed, AWSIssueBatch{AccountID: issueAccount, Episodes: []AWSIssueEpisode{episode}}))
+		read = must(store.AWSIssueEpisodes(ctx, licensed, ""))
+		if len(read) != 1 || !read[0].SummarySentAt.Equal(tableTime(sent)) {
+			t.Fatalf("episode after it was sent under the licensed organization = %+v; want one, sent at %v", read, sent)
+		}
+		if archived := must(store.AWSIssueEpisodes(ctx, archive, issueAccount)); len(archived) != 1 || !archived[0].SummarySentAt.IsZero() {
+			t.Fatalf("the default organization's own row = %+v; want it unchanged", archived)
+		}
+		record("sent episode", read)
+
+		// Retention keeps the licensed row while the default organization
+		// holds the episode unsent: deleting it would reopen the episode.
+		// An episode only the write organization holds goes once sent
+		// before the cutoff, and an open one stays.
+		later := AWSIssueEpisode{AccountID: issueAccount, StartedAt: begun.Add(time.Hour), Kind: AWSIssueEpisodeLater, SummarySentAt: begun.Add(2 * time.Hour)}
+		open := AWSIssueEpisode{AccountID: issueAccount, StartedAt: begun.Add(3 * time.Hour), Kind: AWSIssueEpisodeLater}
+		mustDo(t, store.WriteAWSIssues(ctx, licensed, AWSIssueBatch{AccountID: issueAccount, Episodes: []AWSIssueEpisode{later, open}}))
+		must(store.PruneAWSIssues(ctx, licensed, begun.Add(240*time.Hour)))
+		read = must(store.AWSIssueEpisodes(ctx, licensed, issueAccount))
+		if len(read) != 2 || !read[0].StartedAt.Equal(tableTime(begun)) || read[0].SummarySentAt.IsZero() ||
+			!read[1].StartedAt.Equal(tableTime(open.StartedAt)) || !read[1].SummarySentAt.IsZero() {
+			t.Fatalf("episodes after retention = %+v; want the inherited one still sent and the open one", read)
+		}
+		record("episodes after retention", read)
+		if err := store.WriteAWSIssues(ctx, licensed, AWSIssueBatch{AccountID: issueAccount,
+			Episodes: []AWSIssueEpisode{{AccountID: issueAccount, StartedAt: begun, Kind: "sometime"}}}); !errors.Is(err, ErrInvalidAWSIssue) {
+			t.Fatalf("an episode of an unknown kind was written: %v", err)
+		}
+	})
 }

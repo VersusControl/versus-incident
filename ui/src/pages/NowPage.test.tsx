@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
-import { act, render, screen, cleanup, within } from "@testing-library/react";
+import { act, render, screen, cleanup, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { format } from "date-fns";
@@ -257,7 +257,16 @@ describe("NowPage Agent pulse", () => {
     renderPageAt();
 
     const pulse = screen.getByRole("region", { name: "Agent pulse" });
-    expect(await within(pulse).findByRole("link", { name: "Enterprise license" })).toBeTruthy();
+    const license = await within(pulse).findByRole("link", { name: "Enterprise license" });
+    // The link sits inside a sentence of grey text, so colour alone does not
+    // set it apart; it stays underlined.
+    expect(license.className.split(/\s+/)).toContain("underline");
+    // The decision tiles sit on a raised wash, where faint ink-400 falls under
+    // 4.5:1 in the dark theme; their small words use ink-300.
+    for (const name of [/^Shadow/, /^Detect/]) {
+      const unit = within(pulse).getByRole("link", { name }).querySelector("[data-pulse-unit]")!;
+      expect(unit.className.split(/\s+/)).toContain("text-ink-300");
+    }
     expect(within(pulse).getByRole("link", { name: /Logs 12 patterns/ })).toBeTruthy();
     expect(within(pulse).queryByRole("link", { name: /Metrics 0 signals/ })).toBeNull();
     expect(within(pulse).queryByRole("link", { name: /Traces 0 signals/ })).toBeNull();
@@ -559,5 +568,19 @@ describe("NowPage count availability", () => {
     expect(screen.getByText("AI: 1 · Webhook: 2")).toBeTruthy();
     expect(screen.queryByText("Count unavailable")).toBeNull();
     expect(screen.queryByTitle(/Counted at/)).toBeNull();
+  });
+});
+
+describe("NowPage agent tile", () => {
+  it("says the agent is off when it is turned off, never a skeleton", async () => {
+    setup([]);
+    vi.mocked(api.getAgentConfig).mockResolvedValue({ enable: false } as Awaited<ReturnType<typeof api.getAgentConfig>>);
+    vi.mocked(api.status).mockClear();
+    renderPageAt();
+    const tile = (await screen.findByText("Agent")).closest(".card, [class*='card'], a") as HTMLElement;
+    await waitFor(() => expect(within(tile).getByText("off")).toBeTruthy());
+    expect(tile.querySelector(".sk")).toBeNull();
+    // The status route does not exist while the agent is off: it is never asked.
+    expect(api.status).not.toHaveBeenCalled();
   });
 });

@@ -77,11 +77,11 @@ func TestSuspectGoldensFromRealShapedEvents(t *testing.T) {
 			name: "route table",
 			inventory: []model.Resource{
 				goldenResource(natARN, "vpc", "nat-gateway", "nat-1a", map[string]string{model.AttrID: "nat-1a"}),
-				goldenResource(goldenARN("ec2", "route-table/rtb-0abc"), "vpc", "route-table", "private", nil,
+				goldenResource(goldenARN("ec2", "route-table/rtb-0abc0abc"), "vpc", "route-table", "private", nil,
 					model.Relation{Type: model.RelationRoutesTo, Target: natARN}),
 			},
 			event: goldenEvent(t, "evt-route", "ec2.amazonaws.com", "ReplaceRoute", dayStart.Add(3*time.Hour),
-				map[string]any{"routeTableId": "rtb-0abc", "destinationCidrBlock": "0.0.0.0/0", "natGatewayId": "nat-1a"}, "rtb-0abc"),
+				map[string]any{"routeTableId": "rtb-0abc0abc", "destinationCidrBlock": "0.0.0.0/0", "natGatewayId": "nat-1a"}, "rtb-0abc0abc"),
 			line: finops.Detected{Key: finops.LineKey{Account: goldenAccount, Service: "network.nat", UsageType: "USE1-NatGateway-Bytes", RecordType: "usage"},
 				ServiceName: "EC2 - Other", StartedOn: startDay},
 			confidence: "likely",

@@ -27,6 +27,7 @@ import { useServiceHealthQuery } from "@/lib/useServiceHealth";
 import { SERVICE_HEALTH_STATE_COPY } from "@/lib/serviceHealthPresentation";
 import { ServiceHealthExplorer } from "@/components/ServiceHealthExplorer";
 import { ServiceTopologyStrip } from "@/components/ServiceTopologyStrip";
+import { busyButtonProps } from "@/lib/busyButton";
 
 const STATE_PRESENTATION: Record<
   ServiceHealthState,
@@ -322,7 +323,7 @@ export function ServiceHealthSection() {
           <span className="inline-flex items-center gap-1.5"><Clock3 size={13} aria-hidden />Last {Math.round(snapshot.window_seconds / 60)} min</span>
           {meaningfulTimestamp(snapshot.generated_at) && <span title={fmtAbs(snapshot.generated_at)}>Updated {fmtRel(snapshot.generated_at)}</span>}
           <div className="flex items-center gap-1">
-            <button type="button" className="btn h-8 w-8 justify-center p-0" aria-label="Refresh service health" title="Refresh service health" disabled={query.isFetching} onClick={() => query.refetch()}><RefreshCw size={14} className={query.isFetching ? "animate-spin" : ""} aria-hidden /></button>
+            <button type="button" className="btn h-8 w-8 justify-center p-0" aria-label="Refresh service health" title="Refresh service health" {...busyButtonProps(query.isFetching, () => void query.refetch())}><RefreshCw size={14} className={query.isFetching ? "animate-spin" : ""} aria-hidden /></button>
             <Link className="btn h-8 w-8 justify-center p-0" to="/settings?section=service-health" aria-label="Service Health Timing settings" title="Service Health Timing settings"><Settings2 size={14} aria-hidden /></Link>
           </div>
         </div>

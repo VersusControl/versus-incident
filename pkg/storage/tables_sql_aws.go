@@ -87,17 +87,28 @@ func (t *sqlTables) lockAccount(ctx context.Context, tx *sql.Tx, org, account st
 	if guard == nil && !exclusive {
 		return nil
 	}
-	if _, err := tx.ExecContext(ctx, t.q(`INSERT INTO aws_account_epochs (org_id, account, epoch) VALUES (?, ?, 0) ON CONFLICT (org_id, account) DO NOTHING`), org, account); err != nil {
+	epoch, err := t.holdAccountEpoch(ctx, tx, org, account, exclusive)
+	if err != nil {
 		return err
 	}
-	var epoch int64
-	if err := tx.QueryRowContext(ctx, t.q(`SELECT epoch FROM aws_account_epochs WHERE org_id = ? AND account = ?`+t.lockClause(exclusive)), org, account).Scan(&epoch); err != nil {
-		return err
-	}
-	if guard != nil && uint64(epoch) != *guard {
+	if guard != nil && epoch != *guard {
 		return ErrAWSInventoryFenced
 	}
 	return nil
+}
+
+// holdAccountEpoch locks the account epoch row until tx ends, creating it at
+// epoch 0 first so a purge that has not written it yet still has a row to
+// wait on, and returns the epoch it holds.
+func (t *sqlTables) holdAccountEpoch(ctx context.Context, tx *sql.Tx, org, account string, exclusive bool) (uint64, error) {
+	if _, err := tx.ExecContext(ctx, t.q(`INSERT INTO aws_account_epochs (org_id, account, epoch) VALUES (?, ?, 0) ON CONFLICT (org_id, account) DO NOTHING`), org, account); err != nil {
+		return 0, err
+	}
+	var epoch int64
+	if err := tx.QueryRowContext(ctx, t.q(`SELECT epoch FROM aws_account_epochs WHERE org_id = ? AND account = ?`+t.lockClause(exclusive)), org, account).Scan(&epoch); err != nil {
+		return 0, err
+	}
+	return uint64(epoch), nil
 }
 
 func (t *sqlTables) AWSAccountEpoch(ctx context.Context, scope tenancy.OrgScope, account string) (uint64, error) {
@@ -155,6 +166,9 @@ func (t *sqlTables) CommitAWSUnit(ctx context.Context, scope tenancy.OrgScope, u
 		} else if err != nil {
 			return err
 		}
+		if candidate.ExpectSeq != 0 && (!found || current.Seq != candidate.ExpectSeq) {
+			return ErrAWSGenerationMoved
+		}
 		// The candidate's time was read before this transaction took the row
 		// lock, so a slower clock or a concurrent commit can place it before
 		// the current generation began. Clamp it here, under the lock, so a
@@ -165,9 +179,9 @@ func (t *sqlTables) CommitAWSUnit(ctx context.Context, scope tenancy.OrgScope, u
 		}
 		at = t.at(atTime)
 		syncArgs := func(seq uint64) []any {
-			return []any{AWSSyncOK, at, at, at, jsonParam(rows.gaps), int64(seq), org, unit.Account, unit.Region, unit.Service}
+			return []any{AWSSyncOK, at, at, at, jsonParam(rows.gaps), int64(rows.notSet), int64(seq), org, unit.Account, unit.Region, unit.Service}
 		}
-		const syncUpdate = `UPDATE aws_sync_units SET state = ?, last_good_at = ?, attempted_at = ?, verified_at = ?, error_code = '', gaps = ?, generation = ? WHERE ` + unitMatch
+		const syncUpdate = `UPDATE aws_sync_units SET state = ?, last_good_at = ?, attempted_at = ?, verified_at = ?, error_code = '', gaps = ?, not_set = ?, generation = ? WHERE ` + unitMatch
 		if found && current.Digest == candidate.Digest {
 			if _, err := tx.ExecContext(ctx, t.q(`UPDATE aws_unit_generations SET verified_at = ? WHERE `+unitMatch+` AND seq = ?`), append([]any{at}, append(unitArgs(org, unit), int64(current.Seq))...)...); err != nil {
 				return err
@@ -300,20 +314,26 @@ func (t *sqlTables) UpdateAWSSync(ctx context.Context, scope tenancy.OrgScope, u
 		var generation int64
 		var lastGood, attempted, verified tableTimeValue
 		var gaps []byte
-		if err := tx.QueryRowContext(ctx, t.q(`SELECT generation, state, last_good_at, attempted_at, verified_at, error_code, gaps FROM aws_sync_units WHERE `+unitMatch+t.lockClause(true)), unitArgs(org, unit)...).
-			Scan(&generation, &state.State, &lastGood, &attempted, &verified, &state.ErrorCode, &gaps); err != nil {
+		var notSet sql.NullInt64
+		if err := tx.QueryRowContext(ctx, t.q(`SELECT generation, state, last_good_at, attempted_at, verified_at, error_code, gaps, not_set FROM aws_sync_units WHERE `+unitMatch+t.lockClause(true)), unitArgs(org, unit)...).
+			Scan(&generation, &state.State, &lastGood, &attempted, &verified, &state.ErrorCode, &gaps, &notSet); err != nil {
 			return err
 		}
 		state.Generation = uint64(generation)
 		state.LastGoodAt, state.AttemptedAt, state.VerifiedAt, state.Gaps = lastGood.Time, attempted.Time, verified.Time, scannedJSON(gaps)
+		state.NotSet = nullableCount(notSet)
 		if !update(&state, created == 0) {
 			return errSkipWrite
 		}
-		if !validTableStrings(state.State, state.ErrorCode) || !validTableJSON(state.Gaps) {
+		if !validTableStrings(state.State, state.ErrorCode) || !validTableJSON(state.Gaps) || state.NotSet != nil && *state.NotSet < 0 {
 			return ErrInvalidAWSInventory
 		}
-		_, err = tx.ExecContext(ctx, t.q(`UPDATE aws_sync_units SET state = ?, last_good_at = ?, attempted_at = ?, verified_at = ?, error_code = ?, gaps = ? WHERE `+unitMatch),
-			state.State, t.at(state.LastGoodAt), t.at(state.AttemptedAt), t.at(state.VerifiedAt), state.ErrorCode, jsonParam(state.Gaps), org, unit.Account, unit.Region, unit.Service)
+		var notSetParam any
+		if state.NotSet != nil {
+			notSetParam = int64(*state.NotSet)
+		}
+		_, err = tx.ExecContext(ctx, t.q(`UPDATE aws_sync_units SET state = ?, last_good_at = ?, attempted_at = ?, verified_at = ?, error_code = ?, gaps = ?, not_set = ? WHERE `+unitMatch),
+			state.State, t.at(state.LastGoodAt), t.at(state.AttemptedAt), t.at(state.VerifiedAt), state.ErrorCode, jsonParam(state.Gaps), notSetParam, org, unit.Account, unit.Region, unit.Service)
 		return err
 	})
 	if errors.Is(err, errSkipWrite) {
@@ -325,6 +345,15 @@ func (t *sqlTables) UpdateAWSSync(ctx context.Context, scope tenancy.OrgScope, u
 func (t *sqlTables) AppendAWSChanges(ctx context.Context, scope tenancy.OrgScope, account, region string, changes []AWSChange, covered []AWSInterval, guard *uint64) error {
 	_, err := t.RecordAWSChangePoll(ctx, scope, AWSChangePoll{Account: account, Region: region, At: time.Now(), Changes: changes, Covered: covered, strict: true}, guard)
 	return err
+}
+
+// nullableCount is a stored count that may be unknown.
+func nullableCount(value sql.NullInt64) *int {
+	if !value.Valid {
+		return nil
+	}
+	count := int(value.Int64)
+	return &count
 }
 
 func sortedKeysOf[T any](values map[string]T) []string {
@@ -354,7 +383,7 @@ func (t *sqlTables) pairCoverage(ctx context.Context, tx *sql.Tx, org, account, 
 }
 
 var awsAccountTables = []string{"aws_resources", "aws_health", "aws_security_flags", "aws_unit_generations", "aws_sync_units", "aws_changes", "aws_change_coverage",
-	"aws_change_counts", "aws_change_gaps", "aws_change_pairs"}
+	"aws_change_counts", "aws_change_gaps", "aws_change_pairs", "aws_unit_claims"}
 
 func (t *sqlTables) PurgeAWSAccount(ctx context.Context, scope tenancy.OrgScope, account, region string) error {
 	if !validTableKey(account) || region != "" && !validTableKey(region) {
@@ -378,7 +407,10 @@ func (t *sqlTables) PurgeAWSAccount(ctx context.Context, scope tenancy.OrgScope,
 				return err
 			}
 		}
-		return nil
+		// The replicas' health is the account's, not a Region's: a purge of
+		// either starts it afresh.
+		_, err := tx.ExecContext(ctx, t.q(`DELETE FROM aws_claim_holders WHERE org_id = ? AND account = ?`), org, account)
+		return err
 	})
 }
 
@@ -842,7 +874,7 @@ func (t *sqlTables) awsUnits(ctx context.Context, q tablesQuerier, scope tenancy
 	where.equal("u.region", query.Region)
 	where.equal("u.service", query.Service)
 	args = append(args, where.args...)
-	rows, err := q.QueryContext(ctx, t.q(`SELECT u.org_id, u.account, u.region, u.service, u.generation, u.state, u.last_good_at, u.attempted_at, u.verified_at, u.error_code, u.gaps,
+	rows, err := q.QueryContext(ctx, t.q(`SELECT u.org_id, u.account, u.region, u.service, u.generation, u.state, u.last_good_at, u.attempted_at, u.verified_at, u.error_code, u.gaps, u.not_set,
  g.seq, g.digest, g.valid_from, g.verified_at, g.resource_count, g.gaps
  FROM aws_sync_units u LEFT JOIN aws_unit_generations g
  ON g.org_id = u.org_id AND g.account = u.account AND g.region = u.region AND g.service = u.service AND `+temporal+`
@@ -857,13 +889,14 @@ func (t *sqlTables) awsUnits(ctx context.Context, q tablesQuerier, scope tenancy
 		var generation int64
 		var lastGood, attempted, verified, committed, genVerified tableTimeValue
 		var gaps, genGaps []byte
-		var seq, count sql.NullInt64
+		var seq, count, notSet sql.NullInt64
 		var digest sql.NullString
 		if err := rows.Scan(&status.Org, &status.Unit.Account, &status.Unit.Region, &status.Unit.Service, &generation, &status.Sync.State, &lastGood, &attempted, &verified,
-			&status.Sync.ErrorCode, &gaps, &seq, &digest, &committed, &genVerified, &count, &genGaps); err != nil {
+			&status.Sync.ErrorCode, &gaps, &notSet, &seq, &digest, &committed, &genVerified, &count, &genGaps); err != nil {
 			return nil, err
 		}
 		status.Sync.Generation = uint64(generation)
+		status.Sync.NotSet = nullableCount(notSet)
 		status.Sync.LastGoodAt, status.Sync.AttemptedAt, status.Sync.VerifiedAt, status.Sync.Gaps = lastGood.Time, attempted.Time, verified.Time, scannedJSON(gaps)
 		if seq.Valid {
 			status.Generation = &AWSGeneration{Seq: uint64(seq.Int64), Digest: digest.String, CommittedAt: committed.Time, VerifiedAt: genVerified.Time, Count: int(count.Int64), Gaps: scannedJSON(genGaps)}

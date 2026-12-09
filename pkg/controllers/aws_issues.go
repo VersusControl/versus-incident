@@ -37,7 +37,32 @@ type AWSIssuesController struct {
 	actions     *issues.Actions
 	coverage    AWSIssuesCoverage
 	notAssessed AWSIssuesNotAssessed
+	places      AWSIssuesPlaces
 	now         func() time.Time
+}
+
+// AWSIssuesPlaces names where each issue is, by issue ID, in the words
+// Overview uses.
+type AWSIssuesPlaces func(ctx context.Context, list []issues.Issue) (map[string]issues.Place, error)
+
+// WithPlaces sets how issues are placed. Without it, or when it fails, an
+// issue's where is empty and its account has no name.
+func (c *AWSIssuesController) WithPlaces(places AWSIssuesPlaces) *AWSIssuesController {
+	c.places = places
+	return c
+}
+
+// placeAll places issues; a failed read places none, since a missing name
+// never changes what an issue is.
+func (c *AWSIssuesController) placeAll(ctx *fiber.Ctx, list []issues.Issue) map[string]issues.Place {
+	if c.places == nil || len(list) == 0 {
+		return map[string]issues.Place{}
+	}
+	placed, err := c.places(ctx.UserContext(), list)
+	if err != nil || placed == nil {
+		return map[string]issues.Place{}
+	}
+	return placed
 }
 
 // NewAWSIssuesController builds the controller. Nil actions answer reads
@@ -103,7 +128,21 @@ func requireAWSIssuesWrite(ctx *fiber.Ctx) error {
 type awsIssuesPage struct {
 	Enabled bool `json:"enabled"`
 	issues.Page
+	// Items shadows the page's items with each issue placed.
+	Items       []awsIssueItem              `json:"items"`
 	NotAssessed []issues.AccountNotAssessed `json:"not_assessed"`
+}
+
+// awsIssueItem is one issue with where it is.
+type awsIssueItem struct {
+	issues.Issue
+	Where       string `json:"where"`
+	AccountName string `json:"account_name,omitempty"`
+}
+
+func placed(issue issues.Issue, places map[string]issues.Place) awsIssueItem {
+	place := places[issue.ID]
+	return awsIssueItem{Issue: issue, Where: place.Where, AccountName: place.AccountName}
 }
 
 // awsIssueImpact names where the issue sits on the topology.
@@ -115,7 +154,7 @@ type awsIssueImpact struct {
 }
 
 type awsIssueDetail struct {
-	Issue  issues.Issue   `json:"issue"`
+	Issue  awsIssueItem   `json:"issue"`
 	Events []issues.Event `json:"events"`
 	Impact awsIssueImpact `json:"impact"`
 }
@@ -155,7 +194,11 @@ func awsIssueError(ctx *fiber.Ctx, err error) error {
 	message := "aws issues could not be read or written"
 	switch {
 	case errors.Is(err, issues.ErrInvalidFilter):
-		status, code, message = fiber.StatusBadRequest, "invalid_filter", "kind, severity, account, state and group must be values the queue knows"
+		status, code, message = fiber.StatusBadRequest, "invalid_filter", "kind, severity, account, state, group, region, tier and q must be values the queue knows"
+	case errors.Is(err, issues.ErrInvalidLimit):
+		status, code, message = fiber.StatusBadRequest, "invalid_limit", "limit must be a number from 1 to 200"
+	case errors.Is(err, issues.ErrInvalidCursor):
+		status, code, message = fiber.StatusBadRequest, "invalid_cursor", "cursor must be a next_cursor this list returned"
 	case errors.Is(err, issues.ErrInvalidReason):
 		status, code, message = fiber.StatusBadRequest, "invalid_reason", issues.ErrInvalidReason.Error()
 	case errors.Is(err, issues.ErrInvalidReviewDate):
@@ -182,7 +225,8 @@ func issueFilter(ctx *fiber.Ctx) issues.Filter {
 	return issues.Filter{
 		Kind: strings.Clone(ctx.Query("kind")), Severity: strings.Clone(ctx.Query("severity")),
 		Account: strings.Clone(ctx.Query("account")), State: strings.Clone(ctx.Query("state")),
-		Group: strings.Clone(ctx.Query("group")),
+		Group: strings.Clone(ctx.Query("group")), Region: strings.Clone(ctx.Query("region")),
+		Tier: strings.Clone(ctx.Query("tier")), Query: strings.Clone(ctx.Query("q")),
 	}
 }
 
@@ -199,6 +243,20 @@ func (c *AWSIssuesController) coverageOf(ctx *fiber.Ctx, filter issues.Filter) (
 	return read, nil
 }
 
+// issuePaging reads the list's limit and cursor. An absent limit is the
+// default page size; one that is not a whole number is refused.
+func issuePaging(ctx *fiber.Ctx, filter issues.Filter) (issues.Paging, error) {
+	paging := issues.Paging{Cursor: strings.Clone(ctx.Query("cursor"))}
+	if raw := ctx.Query("limit"); raw != "" {
+		limit, err := strconv.Atoi(raw)
+		if err != nil || limit < 1 {
+			return issues.Paging{}, issues.ErrInvalidLimit
+		}
+		paging.Limit = limit
+	}
+	return paging, issues.ValidPaging(filter, paging)
+}
+
 func (c *AWSIssuesController) list(ctx *fiber.Ctx) error {
 	if c.actions == nil {
 		return awsIssuesDisabled(ctx)
@@ -207,15 +265,23 @@ func (c *AWSIssuesController) list(ctx *fiber.Ctx) error {
 	if err := issues.ValidFilter(filter); err != nil {
 		return awsIssueError(ctx, err)
 	}
+	paging, err := issuePaging(ctx, filter)
+	if err != nil {
+		return awsIssueError(ctx, err)
+	}
 	coverage, err := c.coverageOf(ctx, filter)
 	if err != nil {
 		return awsIssueError(ctx, err)
 	}
-	read, err := c.actions.Page(ctx.UserContext(), filter, coverage)
+	read, err := c.actions.Page(ctx.UserContext(), filter, coverage, paging)
 	if err != nil {
 		return awsIssueError(ctx, err)
 	}
-	page := awsIssuesPage{Enabled: true, Page: read, NotAssessed: []issues.AccountNotAssessed{}}
+	page := awsIssuesPage{Enabled: true, Page: read, Items: make([]awsIssueItem, 0, len(read.Items)), NotAssessed: []issues.AccountNotAssessed{}}
+	places := c.placeAll(ctx, read.Items)
+	for _, issue := range read.Items {
+		page.Items = append(page.Items, placed(issue, places))
+	}
 	if c.notAssessed != nil {
 		var accounts []string
 		if filter.Account != "" {
@@ -246,6 +312,20 @@ func (c *AWSIssuesController) report(ctx *fiber.Ctx) error {
 	if err != nil {
 		return awsIssueError(ctx, err)
 	}
+	sections := [][]issues.ReportRow{report.Sections.ActNow, report.Sections.WorthALook, report.Sections.Rejected}
+	var list []issues.Issue
+	for _, rows := range sections {
+		for _, row := range rows {
+			list = append(list, issues.Issue{ID: row.ID, Account: row.Account, Region: row.Region, Owner: row.Owner})
+		}
+	}
+	places := c.placeAll(ctx, list)
+	for _, rows := range sections {
+		for index := range rows {
+			place := places[rows[index].ID]
+			rows[index].Where, rows[index].AccountName = place.Where, place.AccountName
+		}
+	}
 	return ctx.JSON(report)
 }
 
@@ -260,7 +340,7 @@ func (c *AWSIssuesController) detail(ctx *fiber.Ctx) error {
 	if events == nil {
 		events = []issues.Event{}
 	}
-	return ctx.JSON(awsIssueDetail{Issue: issue, Events: events,
+	return ctx.JSON(awsIssueDetail{Issue: placed(issue, c.placeAll(ctx, []issues.Issue{issue})), Events: events,
 		Impact: awsIssueImpact{Account: issue.Account, Region: issue.Region, Owner: issue.Owner, GroupID: issue.GroupID}})
 }
 

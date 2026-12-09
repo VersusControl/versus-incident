@@ -23,7 +23,7 @@ func ServiceNotInRegion(err error) bool {
 	if !errors.As(err, &apiError) {
 		return false
 	}
-	switch apiError.ErrorCode() {
+	switch KnownCode(apiError.ErrorCode()) {
 	case "UnsupportedAPIEndpointException", "RegionNotSupportedException":
 		return true
 	case "UnsupportedOperation", "InvalidAction":

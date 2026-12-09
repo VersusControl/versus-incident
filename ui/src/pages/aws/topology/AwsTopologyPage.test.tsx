@@ -1,13 +1,15 @@
 // @vitest-environment jsdom
+import "./flowTestEnv";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { api, ApiError } from "@/lib/api";
 import { AwsTopologyPage } from "./AwsTopologyPage";
 import { renderAwsPage } from "../shared/renderAwsPage";
 import { awsAccount, awsSettings } from "../awsFixtures";
 import { accountsTopology, correction, DATA, focusTopology, groupsTopology, NETWORK, PLATFORM, PROD, TG, ungroupedTopology, UNKNOWN } from "../shared/estateFixtures";
 import type { TopologyQuery } from "@/lib/awsEstate";
-import { fitView, layoutFocus, MIN_SCALE } from "./layout";
+import userEvent from "@testing-library/user-event";
+import { ACCOUNTS_READABLE_ZOOM, canvasHeight, DRAWER_WIDTH, FIT_PAD, freeCorner, layoutAccounts, layoutFocus, openingViewport, ORG_FRAME, pickLayout, READABLE_ZOOM } from "./layout";
 import { mapHeight } from "./useMapView";
 
 vi.mock("@/lib/api", async (importActual) => {
@@ -95,19 +97,44 @@ describe("AWS Topology, Accounts level", () => {
     expect(trust.getAttribute("data-sides")).toBe("one");
     expect(trust.getAttribute("class")).toContain("text-sev-warn");
     expect(trust.querySelector("path")?.getAttribute("stroke-dasharray")).toBe("6 4");
-    expect(trust.querySelector("title")?.textContent).toContain("Role trust 2");
+    expect(trust.querySelector("title")?.textContent).toContain("Role trust · 2");
     const both = [...document.querySelectorAll("[data-link]")].find((e) =>
       [`account:${PLATFORM}>account:${PROD}`, `account:${PROD}>account:${PLATFORM}`].includes(e.getAttribute("data-link") ?? ""),
     ) as SVGGElement;
     expect(both.getAttribute("data-sides")).toBe("both");
     expect(both.querySelector("path")?.getAttribute("stroke-dasharray")).toBeNull();
-    expect(both.querySelector("title")?.textContent).toContain("DNS 12");
+    expect(both.querySelector("title")?.textContent).toContain("DNS · 12");
     const policy = [...document.querySelectorAll("[data-link]")].find((e) =>
       [`account:${PROD}>account:${DATA}`, `account:${DATA}>account:${PROD}`].includes(e.getAttribute("data-link") ?? ""),
     ) as SVGGElement;
     expect(policy.getAttribute("data-kind")).toBe("may_access");
     expect(policy.querySelector("path")?.getAttribute("stroke-dasharray")).toBe("2 4");
     expect(document.querySelector(`[data-account-card="${NETWORK}"]`)?.textContent).toContain("Hub");
+  });
+
+  it("gives every card a handle on each side, so every line in the layout is drawn", async () => {
+    const v = accountsTopology();
+    vi.mocked(api.awsTopology).mockResolvedValue(v);
+    page();
+    await screen.findByText("Organization");
+    // A measured card reads its handles from the page: one missing and no line can attach to it.
+    const cards = [...document.querySelectorAll(".react-flow__node-card")];
+    expect(cards.length).toBeGreaterThan(0);
+    for (const c of cards) {
+      const id = c.getAttribute("data-id");
+      expect(c.querySelectorAll(".react-flow__handle.target"), `${id} target`).toHaveLength(1);
+      expect(c.querySelectorAll(".react-flow__handle.source"), `${id} source`).toHaveLength(1);
+    }
+    for (const f of document.querySelectorAll(".react-flow__node-frame")) expect(f.querySelectorAll(".react-flow__handle.target")).toHaveLength(1);
+    // Every line of the layout is on the page, and each references ends that exist.
+    const plan = layoutAccounts(v.nodes, v.links);
+    const drawn = [...document.querySelectorAll("[data-link]")].map((e) => e.getAttribute("data-link"));
+    expect(drawn.sort()).toEqual(plan.edges.map((e) => `${e.from}>${e.to}`).sort());
+    const ids = new Set([...document.querySelectorAll(".react-flow__node")].map((n) => n.getAttribute("data-id")));
+    for (const e of plan.edges) {
+      expect(ids.has(e.from), e.from).toBe(true);
+      expect(ids.has(e.to), e.to).toBe(true);
+    }
   });
 
   it("shows other accounts, the far end and the same-organization account apart from the connected ones", async () => {
@@ -166,14 +193,47 @@ describe("AWS Topology, Accounts level", () => {
     expect(card.textContent).not.toContain("0 resources");
   });
 
-  it("reads a capped or partial account count as more than N, not all read", async () => {
+  it("reads a capped or partial account count as N+", async () => {
     const v = accountsTopology();
     v.nodes = v.nodes.map((n) => (n.account === PROD ? { ...n, resources_capped: true } : n.account === DATA ? { ...n, read: "partial" } : n));
     vi.mocked(api.awsTopology).mockResolvedValue(v);
     page();
     await screen.findByText("Organization");
-    expect(document.querySelector(`[data-account-card="${PROD}"]`)?.textContent).toContain("more than 1,200 resources, not all read");
-    expect(document.querySelector(`[data-account-card="${DATA}"]`)?.textContent).toContain("more than 900 resources, not all read");
+    expect(document.querySelector(`[data-account-card="${PROD}"]`)?.textContent).toContain("1,200+ resources");
+    expect(document.querySelector(`[data-account-card="${DATA}"]`)?.textContent).toContain("900+ resources");
+  });
+
+  it("lists a partly read account's resources and open issues as N+, as the map does", async () => {
+    const v = accountsTopology();
+    v.nodes = v.nodes.map((n) => (n.account === DATA ? { ...n, read: "partial", open_issues: 3 } : n));
+    vi.mocked(api.awsTopology).mockResolvedValue(v);
+    page("/aws/topology?level=accounts&view=list");
+    await waitFor(() => expect(document.querySelectorAll("tbody tr").length).toBeGreaterThan(0));
+    const rows = Array.from(document.querySelectorAll("tbody tr")).map((tr) => Array.from(tr.querySelectorAll("td")).map((td) => td.textContent ?? ""));
+    const cells = rows.find((r) => r[0].startsWith("data")) ?? [];
+    expect(cells).toContain("900+");
+    expect(cells).toContain("3+");
+  });
+
+  it("names a partly read account's problem dot as a lower bound, matching its 3+", async () => {
+    const v = accountsTopology();
+    v.nodes = v.nodes.map((n) => (n.account === DATA ? { ...n, read: "partial", open_issues: 3, act_now: 0 } : n));
+    vi.mocked(api.awsTopology).mockResolvedValue(v);
+    page();
+    await screen.findByText("Organization");
+    const dot = document.querySelector(`[data-account-card="${DATA}"] [data-problem]`) as HTMLElement;
+    expect(dot.getAttribute("aria-label")).toBe("at least 3 open issues");
+  });
+
+  it("reads a partly read account's open issues as N+, never an exact count", async () => {
+    const v = accountsTopology();
+    v.nodes = v.nodes.map((n) => (n.account === DATA ? { ...n, read: "partial", open_issues: 3 } : n));
+    vi.mocked(api.awsTopology).mockResolvedValue(v);
+    page();
+    await screen.findByText("Organization");
+    const card = document.querySelector(`[data-account-card="${DATA}"]`)?.textContent ?? "";
+    expect(card).toContain("3+ open issues");
+    expect(card).not.toMatch(/(^|[^\d])3 open issue/);
   });
 
   it("keeps 40 accounts with long names in their cards", async () => {
@@ -186,7 +246,9 @@ describe("AWS Topology, Accounts level", () => {
     page();
     await screen.findByText("Connected accounts");
     expect(document.querySelectorAll("[data-account-card]")).toHaveLength(40);
-    expect(screen.getByText(long).className).toContain("truncate");
+    // A long name wraps to two lines before it is cut, and keeps its whole text in the hover title.
+    expect(screen.getByText(long).className).toContain("line-clamp-2");
+    expect(screen.getByText(long).getAttribute("title")).toContain(long);
   });
 });
 
@@ -369,7 +431,7 @@ describe("AWS Topology, Groups level", () => {
 describe("AWS Topology, Focus level", () => {
   it("draws the resource in the middle with its hops and the far end", async () => {
     vi.mocked(api.awsTopology).mockResolvedValue(focusTopology());
-    page(`/aws/topology?level=focus&ref=${encodeURIComponent(TG)}`);
+    page(`/aws/topology?level=focus&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`);
     await screen.findByText("checkout:42");
     expect(document.querySelector("[data-root]")?.textContent).toContain("checkout-web");
     expect(document.querySelector("[data-dangling]")?.className).toContain("border-dashed");
@@ -383,7 +445,7 @@ describe("AWS Topology, Focus level", () => {
 
   it("asks for more hops from the server", async () => {
     vi.mocked(api.awsTopology).mockResolvedValue(focusTopology());
-    page(`/aws/topology?level=focus&ref=${encodeURIComponent(TG)}`);
+    page(`/aws/topology?level=focus&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`);
     await screen.findByText("checkout:42");
     fireEvent.click(within(screen.getByRole("group", { name: "Hops" })).getByRole("button", { name: "3" }));
     await waitFor(() => expect(api.awsTopology).toHaveBeenLastCalledWith(expect.objectContaining({ level: "focus", hops: 3, ref: TG })));
@@ -391,7 +453,7 @@ describe("AWS Topology, Focus level", () => {
 
   it("marks a resource whose policy was not read, never as clear", async () => {
     vi.mocked(api.awsTopology).mockResolvedValue(focusTopology());
-    page(`/aws/topology?level=focus&ref=${encodeURIComponent(TG)}`);
+    page(`/aws/topology?level=focus&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`);
     await screen.findByText("checkout:42");
     const ecr = document.querySelector('[data-node="ecr"]') as HTMLElement;
     expect(ecr.className).toContain("border-dashed");
@@ -411,7 +473,7 @@ describe("AWS Topology, Focus level", () => {
 
   it("names a resource that is gone from the stored reads", async () => {
     vi.mocked(api.awsTopology).mockRejectedValue(new ApiError(404, "not in the stored reads", { code: "not_found" }));
-    page(`/aws/topology?level=focus&ref=${encodeURIComponent(TG)}`);
+    page(`/aws/topology?level=focus&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`);
     expect(await screen.findByText(/Not in the stored reads/)).toBeTruthy();
   });
 });
@@ -435,7 +497,7 @@ describe("AWS Topology states", () => {
 
   it("offers the largest hop count that fits a focus view", async () => {
     vi.mocked(api.awsTopology).mockResolvedValue({ ...focusTopology(), hops: 3, nodes: [], links: [], too_many: true, node_count: 300, hint: { text: "Fewer hops fit.", level: "focus", hops: 1 } });
-    page(`/aws/topology?level=focus&ref=${encodeURIComponent(TG)}&hops=3`);
+    page(`/aws/topology?level=focus&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}&hops=3`);
     const box = await found("[data-too-many]");
     expect(document.querySelector("[data-canvas]")).toBeNull();
     fireEvent.click(within(box).getByRole("button", { name: "Show 1 hop" }));
@@ -470,7 +532,7 @@ describe("AWS Topology, wired fields", () => {
     expect(document.querySelector(`[data-account-card="${NETWORK}"]`)?.textContent).toContain("transit gateway");
   });
 
-  it("colours group cards by tier and reads a capped tier as more than N", async () => {
+  it("colours group cards by tier and reads a capped tier as N+", async () => {
     const v = groupsTopology();
     v.nodes = v.nodes.map((n) => (n.group === "tag:service=payments" ? { ...n, act_now: 0, worth_a_look: 3, worth_a_look_capped: true } : n));
     vi.mocked(api.awsTopology).mockImplementation(groupsAnswer(v));
@@ -482,7 +544,7 @@ describe("AWS Topology, wired fields", () => {
     const worth = document.querySelector('[data-group="eks:prod-eks"] [data-tier]') as HTMLElement;
     expect(worth.textContent).toBe("1 worth a look");
     expect(worth.className).toContain("text-ink-300");
-    expect(document.querySelector('[data-group="tag:service=payments"] [data-tier]')?.textContent).toBe("more than 3, not all read worth a look");
+    expect(document.querySelector('[data-group="tag:service=payments"] [data-tier]')?.textContent).toBe("3+ worth a look");
   });
 
   it("shows the health states, never green, with not read dashed", async () => {
@@ -497,7 +559,7 @@ describe("AWS Topology, wired fields", () => {
       const v = focusTopology();
       v.nodes = v.nodes.map((n) => (n.id === TG ? { ...n, health: { state, summary: `health ${state}` } } : n));
       vi.mocked(api.awsTopology).mockResolvedValue(v);
-      page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}`);
+      page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`);
       const health = await found(`[data-health="${state}"]`);
       expect(health.querySelector("span")?.className, state).toBe(tone);
       expect(health.innerHTML, state).not.toMatch(/sev-ok|green/);
@@ -506,7 +568,7 @@ describe("AWS Topology, wired fields", () => {
     const v = focusTopology();
     v.nodes = v.nodes.map((n) => (n.id === TG ? { ...n, health: { state: "not_read", summary: "access denied" } } : n));
     vi.mocked(api.awsTopology).mockResolvedValue(v);
-    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}`);
+    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`);
     const panel = await found("[data-focus-panel]");
     expect(panel.querySelector("[data-health]")).toBeNull();
     const dashed = panel.querySelector("[data-not-read]") as HTMLElement;
@@ -518,14 +580,14 @@ describe("AWS Topology, wired fields", () => {
     const v = focusTopology();
     v.nodes = v.nodes.map((n) => (n.id === TG ? { ...n, health: { state: "none" }, top_issue: undefined, open_issues: 0 } : n));
     vi.mocked(api.awsTopology).mockResolvedValue(v);
-    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}`);
+    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`);
     expect((await found('[data-health="none"]')).textContent).toBe("Nothing to check");
     expect(document.querySelector("[data-open-issues]")?.textContent).toBe("0");
   });
 
   it("shows the top issue and its likely cause", async () => {
     vi.mocked(api.awsTopology).mockResolvedValue(focusTopology());
-    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}`);
+    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`);
     const panel = await found("[data-focus-panel]");
     expect(panel.querySelector("[data-top-issue]")?.textContent).toBe("checkout-web target group has no healthy targets");
     expect(panel.textContent).toContain("High, act now");
@@ -569,7 +631,7 @@ describe("AWS Topology scope", () => {
 
   it("opens Focus with the resource's own account when the link has none", async () => {
     vi.mocked(api.awsTopology).mockResolvedValue(focusTopology());
-    page(`/aws/topology?level=focus&ref=${encodeURIComponent(TG)}`);
+    page(`/aws/topology?level=focus&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`);
     await screen.findByText("checkout:42");
     expect(api.awsTopology).toHaveBeenCalledWith(expect.objectContaining({ level: "focus", account: PROD, ref: TG }));
   });
@@ -622,7 +684,7 @@ describe("AWS resource search", () => {
 describe("AWS Topology Focus details", () => {
   it("marks the node the likely cause changed, and shows the last change", async () => {
     vi.mocked(api.awsTopology).mockResolvedValue(focusTopology());
-    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}`);
+    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`);
     await screen.findByText("checkout:42");
     const cause = document.querySelectorAll("[data-likely-cause]");
     const marked = [...cause].filter((e) => e.hasAttribute("data-node"));
@@ -637,7 +699,7 @@ describe("AWS Topology Focus details", () => {
     const v = focusTopology();
     v.nodes = v.nodes.map((n) => (n.id === TG ? { ...n, last_change: undefined, last_change_known: true } : n));
     vi.mocked(api.awsTopology).mockResolvedValue(v);
-    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}`);
+    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`);
     expect((await found('[data-last-change="none"]')).textContent).toBe("No change in the last day");
   });
 
@@ -645,7 +707,7 @@ describe("AWS Topology Focus details", () => {
     const v = focusTopology();
     v.nodes = v.nodes.map((n) => (n.id === TG ? { ...n, last_change: undefined, last_change_known: false } : n));
     vi.mocked(api.awsTopology).mockResolvedValue(v);
-    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}`);
+    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`);
     const panel = await found("[data-focus-panel]");
     expect([...panel.querySelectorAll("[data-not-read]")].map((e) => e.textContent)).toContain("Last change not read");
     expect(panel.textContent).not.toContain("No change");
@@ -654,16 +716,16 @@ describe("AWS Topology Focus details", () => {
 
   it("names the accounts a link was seen from", async () => {
     vi.mocked(api.awsTopology).mockResolvedValue(focusTopology());
-    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}`);
+    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`);
     expect((await found("[data-seen-from]")).textContent).toBe("prod, platform, both sides read");
   });
 
   it("labels Focus links in the mock-up words", async () => {
     vi.mocked(api.awsTopology).mockResolvedValue(focusTopology());
-    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}`);
+    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`);
     await screen.findByText("checkout:42");
     const label = (from: string, to: string) =>
-      [...document.querySelectorAll("[data-link]")].find((e) => e.getAttribute("data-link") === `${from}>${to}`)?.querySelector("text")?.textContent;
+      [...document.querySelectorAll("[data-link]")].find((e) => e.getAttribute("data-link") === `${from}>${to}`)?.getAttribute("data-label");
     expect(label("dns", TG)).toBe("Alias record");
     expect(label("lb", TG)).toBe("Listener rule");
     expect(label("cdn", "lb")).toBe("Origin hostname matches");
@@ -713,7 +775,7 @@ describe("AWS Topology, Ungrouped moves and causes not drawn", () => {
       n.id === TG && n.top_issue ? { ...n, top_issue: { ...n.top_issue, cause_ref: "arn:aws:ecs:eu-west-1:333344445555:task-definition/other:7" } } : n,
     );
     vi.mocked(api.awsTopology).mockResolvedValue(v);
-    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}`);
+    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`);
     await screen.findByText("checkout:42");
     expect([...document.querySelectorAll("[data-node][data-likely-cause]")]).toHaveLength(0);
     expect(document.querySelector("[data-focus-panel] [data-likely-cause]")?.textContent).toContain("task definition :42");
@@ -723,7 +785,7 @@ describe("AWS Topology, Ungrouped moves and causes not drawn", () => {
     const v = focusTopology();
     v.nodes = v.nodes.map((n) => (n.id === TG && n.top_issue ? { ...n, top_issue: { ...n.top_issue, cause_ref: undefined } } : n));
     vi.mocked(api.awsTopology).mockResolvedValue(v);
-    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}`);
+    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`);
     await screen.findByText("checkout:42");
     expect([...document.querySelectorAll("[data-node][data-likely-cause]")]).toHaveLength(0);
   });
@@ -743,52 +805,160 @@ describe("AWS Topology group link words", () => {
     const link = [...document.querySelectorAll("[data-link]")].find(
       (e) => e.getAttribute("data-link") === `group:${PROD}/tag:app=checkout>group:${PROD}/stack:baseline`,
     ) as Element;
-    expect(link.querySelector("text")?.textContent).toBe("KMS key 2, ECR repository 1");
+    expect(link.getAttribute("data-label")).toBe("KMS key 2, ECR repository 1");
   });
 });
 
+/** The map's pan and zoom, read from React Flow's viewport transform. */
+function viewport(): { x: number; y: number; zoom: number } {
+  const t = (document.querySelector(".react-flow__viewport") as HTMLElement).style.transform;
+  const [x, y, zoom] = (t.match(/-?\d+(\.\d+)?/g) ?? []).map(Number);
+  return { x, y, zoom };
+}
+
+/** The Focus layout the page draws in a view `width` wide (0: jsdom's unmeasured width): left to right or top to bottom, whichever opens larger. */
+function focusPlan(v: ReturnType<typeof focusTopology>, width: number) {
+  return pickLayout([layoutFocus(v.nodes, v.links, TG), layoutFocus(v.nodes, v.links, TG, "TB")], { width: width || 960, height: mapHeight() });
+}
+
+/** Pretends every element is `w` px wide for the duration of `run`. */
+async function atWidth(w: number, run: () => Promise<void>) {
+  const width = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+  Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => w });
+  try {
+    await run();
+  } finally {
+    // jsdom defines clientWidth on Element, so the stand-in on HTMLElement is removed, not restored.
+    if (width) Object.defineProperty(HTMLElement.prototype, "clientWidth", width);
+    else delete (HTMLElement.prototype as { clientWidth?: number }).clientWidth;
+  }
+}
+
 describe("AWS Topology view placement", () => {
-  it("opens a Focus map too wide for its view centred on the resource, and again after a hops change", async () => {
+  it("opens a Focus map too big to read whole at the readable zoom on its resource, and Fit all shows every card", async () => {
     const v = focusTopology();
-    const plan = layoutFocus(v.nodes, v.links, TG);
-    // A view narrower than the map can show at the smallest readable scale.
-    const viewWidth = Math.round(plan.width * MIN_SCALE * 0.5);
-    const width = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
-    Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => viewWidth });
-    try {
+    const plan = focusPlan(v, 520);
+    await atWidth(520, async () => {
       vi.mocked(api.awsTopology).mockResolvedValue(v);
       page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}`);
       await screen.findByText("checkout:42");
-      const at = fitView(plan, { width: viewWidth, height: mapHeight() });
-      expect(at.target.id).toBe(TG);
-      const canvas = document.querySelector("[data-canvas]") as HTMLElement;
-      expect(canvas.dataset.fit).toBe(TG);
-      expect(canvas.scrollLeft).toBe(at.left);
-      expect(at.left).toBeGreaterThan(0);
-      // The resource sits fully in view with the margin: never cut at the left edge.
+      // The drawer is closed when the map opens.
+      expect(document.querySelector("[data-focus-panel]")).toBeNull();
+      const size = { width: 520, height: canvasHeight(plan, 520, mapHeight(), READABLE_ZOOM) };
+      const at = openingViewport(plan, size, { readable: READABLE_ZOOM });
+      expect(at.zoom).toBe(READABLE_ZOOM);
+      await waitFor(() => expect(viewport()).toEqual(at));
+      // The resource is in view, and the minimap shows the rest.
       const root = plan.boxes.get(TG)!;
-      expect(root.x * at.scale - canvas.scrollLeft).toBeGreaterThanOrEqual(0);
-      canvas.scrollLeft = 0;
+      expect(root.x * at.zoom + at.x).toBeGreaterThanOrEqual(0);
+      expect((root.x + root.w) * at.zoom + at.x).toBeLessThanOrEqual(size.width - FIT_PAD.right);
+      // The minimap shows only where it covers no card at this view.
+      const corner = freeCorner(plan, at, size, { w: 168, h: 112 });
+      expect(Boolean(document.querySelector(".react-flow__minimap"))).toBe(corner !== null);
+      if (corner) expect(document.querySelector(".react-flow__minimap")?.className).toContain(corner.replace("-", " "));
+      // Fit all shows every card, whatever the zoom.
+      fireEvent.click(within(screen.getByRole("group", { name: "Zoom" })).getByRole("button", { name: "Fit all cards in view" }));
+      const all = openingViewport(plan, size);
+      await waitFor(() => expect(viewport()).toEqual(all));
+      for (const b of plan.boxes.values()) {
+        expect(b.x * all.zoom + all.x, b.id).toBeGreaterThanOrEqual(0);
+        expect((b.x + b.w) * all.zoom + all.x, b.id).toBeLessThanOrEqual(size.width - FIT_PAD.right + 1);
+      }
       vi.mocked(api.awsTopology).mockResolvedValue({ ...v, hops: 3 });
       fireEvent.click(within(screen.getByRole("group", { name: "Hops" })).getByRole("button", { name: "3" }));
       await waitFor(() => expect(api.awsTopology).toHaveBeenLastCalledWith(expect.objectContaining({ hops: 3 })));
-      await waitFor(() => expect((document.querySelector("[data-canvas]") as HTMLElement).scrollLeft).toBe(at.left));
-    } finally {
-      if (width) Object.defineProperty(HTMLElement.prototype, "clientWidth", width);
-    }
+    });
   });
 
-  it("zooms by hand and fits again from the Fit button", async () => {
+  it("opens the details drawer for a chosen card: named, focused, the card panned clear of it, and focus back on close", async () => {
     vi.mocked(api.awsTopology).mockResolvedValue(focusTopology());
     page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}`);
     await screen.findByText("checkout:42");
+    expect(document.querySelector("[data-drawer]")).toBeNull();
+    // Zoomed in by hand, so the chosen card would sit under the drawer.
+    const zoomGroup = screen.getByRole("group", { name: "Zoom" });
+    for (let i = 0; i < 3; i++) fireEvent.click(within(zoomGroup).getByRole("button", { name: "Zoom in" }));
+    await waitFor(() => expect(viewport().zoom).toBeGreaterThan(1.1));
+    const card = document.querySelector('[data-node="svc"]') as HTMLButtonElement;
+    card.focus();
+    fireEvent.click(card);
+    const dialog = await screen.findByRole("dialog", { name: "checkout, ECS service" });
+    expect(dialog.querySelector('[data-focus-panel="svc"]')).not.toBeNull();
+    // Focus moves into the drawer, and the minimap folds away while it is open.
+    await waitFor(() => expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: "Close details" })));
+    expect(document.querySelector(".react-flow__minimap")).toBeNull();
+    // The chosen card is panned (not zoomed) into the part of the map the drawer leaves visible.
+    const plan = focusPlan(focusTopology(), 0);
+    const b = plan.boxes.get("svc")!;
+    await waitFor(() => {
+      const v = viewport();
+      expect(b.x * v.zoom + v.x).toBeGreaterThanOrEqual(0);
+      expect((b.x + b.w) * v.zoom + v.x).toBeLessThanOrEqual(960 - DRAWER_WIDTH);
+    });
+    // The × closes it and focus returns to the card.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close details" }));
+    await waitFor(() => expect(document.querySelector("[data-drawer]")).toBeNull());
+    expect(location()).not.toContain("sel=");
+    expect(document.activeElement).toBe(document.querySelector('[data-node="svc"]'));
+    // Escape closes it as well, focus back on the card.
+    (document.querySelector('[data-node="svc"]') as HTMLButtonElement).focus();
+    fireEvent.click(document.querySelector('[data-node="svc"]') as HTMLElement);
+    await found("[data-drawer]");
+    fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+    await waitFor(() => expect(document.querySelector("[data-drawer]")).toBeNull());
+    expect(document.activeElement).toBe(document.querySelector('[data-node="svc"]'));
+  });
+
+  it("zooms by hand and fits the whole map from the Fit button", async () => {
+    const v = focusTopology();
+    vi.mocked(api.awsTopology).mockResolvedValue(v);
+    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`);
+    await screen.findByText("checkout:42");
     const canvas = () => document.querySelector("[data-canvas]") as HTMLElement;
     const zoom = screen.getByRole("group", { name: "Zoom" });
+    await waitFor(() => expect(Number(canvas().dataset.scale)).toBeGreaterThan(0));
     const before = Number(canvas().dataset.scale);
     fireEvent.click(within(zoom).getByRole("button", { name: "Zoom out" }));
-    await waitFor(() => expect(Number(canvas().dataset.scale)).toBeCloseTo(before - 0.1, 5));
-    fireEvent.click(within(zoom).getByRole("button", { name: "Fit the map to the view" }));
-    await waitFor(() => expect(Number(canvas().dataset.scale)).toBe(before));
+    await waitFor(() => expect(Number(canvas().dataset.scale)).toBeLessThan(before));
+    fireEvent.click(within(zoom).getByRole("button", { name: "Zoom in" }));
+    fireEvent.click(within(zoom).getByRole("button", { name: "Zoom in" }));
+    await waitFor(() => expect(Number(canvas().dataset.scale)).toBeGreaterThan(before));
+    fireEvent.click(within(zoom).getByRole("button", { name: "Fit all cards in view" }));
+    // Fit shows the whole map, not only the resource: the fallback view is 960 px wide.
+    const plan = focusPlan(v, 0);
+    const whole = openingViewport({ ...plan, center: undefined }, { width: 960, height: canvasHeight(plan, 0, mapHeight()) }, { minZoom: 0.01 });
+    await waitFor(() => expect(viewport()).toEqual(whole));
+  });
+
+  it("opens a card's details with Enter from the keyboard", async () => {
+    vi.mocked(api.awsTopology).mockResolvedValue(focusTopology());
+    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`);
+    await screen.findByText("checkout:42");
+    const svc = document.querySelector('[data-node="svc"]') as HTMLButtonElement;
+    expect(svc.tagName).toBe("BUTTON");
+    svc.focus();
+    await userEvent.keyboard("{Enter}");
+    await waitFor(() => expect(location()).toContain("sel=svc"));
+    expect(await found('[data-focus-panel="svc"]')).toBeTruthy();
+  });
+
+  it("shows a line's words on hover only, and its count when it bundles links", async () => {
+    vi.mocked(api.awsTopology).mockResolvedValue(accountsTopology());
+    page();
+    await screen.findByText("Organization");
+    expect(document.querySelector("[data-edge-label]")).toBeNull();
+    // React Flow marks a line with no click handler inactive, and the browser then never hovers it.
+    expect(document.querySelectorAll(".react-flow__edge.inactive")).toHaveLength(0);
+    const line = document.querySelector("[data-link]") as SVGGElement;
+    fireEvent.mouseEnter(line.closest(".react-flow__edge") as Element);
+    const words = await found("[data-edge-label]");
+    expect(words.textContent).toBe(line.getAttribute("data-label"));
+    fireEvent.mouseLeave(line.closest(".react-flow__edge") as Element);
+    await waitFor(() => expect(document.querySelector("[data-edge-label]")).toBeNull());
+    for (const l of document.querySelectorAll("[data-link]")) {
+      const count = Number(l.getAttribute("data-count"));
+      expect(Boolean(l.querySelector("[data-count-badge]")), l.getAttribute("data-link") ?? "").toBe(count > 1);
+    }
   });
 
   it("opens in the List view at phone width unless the Map is asked for", async () => {
@@ -838,7 +1008,7 @@ describe("AWS Topology first read", () => {
     page("/aws/topology?level=accounts");
     await screen.findByText("Organization");
     const card = document.querySelector(`[data-account-card="${DATA}"]`) as HTMLElement;
-    expect(card.textContent).toContain("more than 900 resources, not all read");
+    expect(card.textContent).toContain("900+ resources");
     expect(card.textContent).toContain("First read in progress");
     expect(screen.getByRole("button", { name: "Regions" }).textContent).toContain("2 regions");
   });
@@ -874,41 +1044,149 @@ describe("AWS Topology opening scroll and zoom control", () => {
 
   it.each(["dark", "light"])("opens the settled estate at 342 px (%s) with the Organization heading in view", async (theme) => {
     document.documentElement.dataset.theme = theme;
-    const width = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
     const innerHeight = window.innerHeight;
-    Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 342 });
     Object.defineProperty(window, "innerHeight", { configurable: true, value: 800 });
     try {
-      vi.mocked(api.awsTopology).mockResolvedValue(settledAnswer());
-      page("/aws/topology?level=accounts&view=map");
-      const heading = await found('[data-heading="organization"]');
-      const canvas = document.querySelector("[data-canvas]") as HTMLElement;
-      await waitFor(() => expect(canvas.dataset.scale).toBeDefined());
-      const scale = Number(canvas.dataset.scale);
-      const left = parseFloat(heading.style.left) * scale - canvas.scrollLeft;
-      const top = parseFloat(heading.style.top) * scale - canvas.scrollTop;
-      expect(left).toBeGreaterThanOrEqual(0);
-      expect(top).toBeGreaterThanOrEqual(0);
-      expect(left + 120 * scale).toBeLessThanOrEqual(342);
-      expect(top + 12 * scale).toBeLessThanOrEqual(600);
+      await atWidth(342, async () => {
+        const answer = settledAnswer();
+        vi.mocked(api.awsTopology).mockResolvedValue(answer);
+        page("/aws/topology?level=accounts&view=map");
+        expect((await found('[data-heading="organization"]')).textContent).toBe("Organization");
+        const plan = layoutAccounts(answer.nodes, answer.links);
+        // Too big to read whole at phone width: it opens at the readable zoom from its top-left.
+        // Accounts opens whole down to 0.55; too big even then at phone width, it opens at 0.55 from its top-left.
+        const at = openingViewport(plan, { width: 342, height: canvasHeight(plan, 342, mapHeight(), ACCOUNTS_READABLE_ZOOM) }, { readable: ACCOUNTS_READABLE_ZOOM });
+        expect(at.zoom).toBe(ACCOUNTS_READABLE_ZOOM);
+        await waitFor(() => expect(viewport()).toEqual(at));
+        // The frame's top-left corner, where its heading sits, is in view.
+        const frame = plan.frames.find((f) => f.id === ORG_FRAME)!;
+        const left = frame.x * at.zoom + at.x;
+        const top = frame.y * at.zoom + at.y;
+        expect(left).toBeGreaterThanOrEqual(0);
+        expect(top).toBeGreaterThanOrEqual(0);
+        expect(left + 140 * at.zoom).toBeLessThanOrEqual(342);
+      });
     } finally {
-      if (width) Object.defineProperty(HTMLElement.prototype, "clientWidth", width);
       Object.defineProperty(window, "innerHeight", { configurable: true, value: innerHeight });
       delete document.documentElement.dataset.theme;
     }
   });
 
-  it("keeps the zoom control out of the drawing area, so no card sits under it", async () => {
+  it("puts the map's controls in a bar above the map, outside the pane, so none covers a card", async () => {
     vi.mocked(api.awsTopology).mockResolvedValue(focusTopology());
     page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}`);
     await screen.findByText("checkout:42");
     const zoom = screen.getByRole("group", { name: "Zoom" });
     const canvas = document.querySelector("[data-canvas]") as HTMLElement;
-    expect(canvas.contains(zoom)).toBe(false);
-    // The control's row comes before the map and is laid out in the flow, not over it.
-    const row = zoom.closest("[data-zoom-row]") as HTMLElement;
-    expect(row.compareDocumentPosition(canvas) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(row.className).not.toMatch(/\babsolute\b/);
-    expect(zoom.className).not.toMatch(/\babsolute\b/);
+    const pane = canvas.querySelector("[data-map-pane]") as HTMLElement;
+    expect(canvas.contains(zoom)).toBe(true);
+    expect(pane.contains(zoom)).toBe(false);
+    expect(zoom.closest("[data-map-toolbar]")).not.toBeNull();
+    // The hops sit in the same bar.
+    expect(within(canvas.querySelector("[data-map-toolbar]") as HTMLElement).getByRole("group", { name: "Hops" })).toBeTruthy();
+    expect(within(zoom).getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual(["Zoom in", "Zoom out", "Fit all cards in view"]);
+    expect(screen.getByRole("button", { name: "Overview map" })).toBeTruthy();
+  });
+
+  it("downloads the map as an SVG of the whole map", async () => {
+    const created: Blob[] = [];
+    const create = vi.fn((b: Blob) => {
+      created.push(b);
+      return "blob:map";
+    });
+    Object.defineProperty(URL, "createObjectURL", { configurable: true, value: create });
+    Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: vi.fn() });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    try {
+      vi.mocked(api.awsTopology).mockResolvedValue(focusTopology());
+      page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`);
+      await screen.findByText("checkout:42");
+      const button = screen.getByRole("button", { name: "Download the map" });
+      fireEvent.click(button);
+      expect(button.getAttribute("aria-expanded")).toBe("true");
+      const choices = screen.getByRole("group", { name: "Download as" });
+      // Opening moves focus to the first choice; the arrows move between them.
+      await waitFor(() => expect(document.activeElement?.textContent).toBe("PNG image"));
+      fireEvent.keyDown(document.activeElement as Element, { key: "ArrowDown" });
+      expect(document.activeElement?.textContent).toBe("SVG image");
+      fireEvent.click(within(choices).getByRole("button", { name: "SVG image" }));
+      await waitFor(() => expect(click).toHaveBeenCalled());
+      expect(created[0].type).toContain("image/svg+xml");
+      const svg = await new Promise<string>((resolve) => {
+        const r = new FileReader();
+        r.onload = () => resolve(String(r.result));
+        r.readAsText(created[0]);
+      });
+      expect(svg).toContain("checkout:42");
+      expect(svg.match(/<path /g)).toHaveLength(layoutFocus(focusTopology().nodes, focusTopology().links, TG).edges.length);
+      expect(screen.queryByRole("group", { name: "Download as" })).toBeNull();
+      expect(document.activeElement).toBe(button);
+    } finally {
+      click.mockRestore();
+    }
+  });
+
+  it("says so when the PNG cannot be drawn, never failing silently", async () => {
+    Object.defineProperty(URL, "createObjectURL", { configurable: true, value: vi.fn(() => "blob:map") });
+    Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: vi.fn() });
+    // An image that fails to load, as a browser does past its canvas limits.
+    class BrokenImage {
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      set src(_: string) {
+        queueMicrotask(() => this.onerror?.());
+      }
+    }
+    vi.stubGlobal("Image", BrokenImage);
+    try {
+      vi.mocked(api.awsTopology).mockResolvedValue(focusTopology());
+      page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`);
+      await screen.findByText("checkout:42");
+      fireEvent.click(screen.getByRole("button", { name: "Download the map" }));
+      fireEvent.click(within(screen.getByRole("group", { name: "Download as" })).getByRole("button", { name: "PNG image" }));
+      expect(await screen.findByText("Couldn't download the map")).toBeTruthy();
+      expect(screen.getByText(/Download the SVG instead/)).toBeTruthy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("brings a card reached by Tab into view when it is outside it, but never moves one pressed with the pointer", async () => {
+    vi.mocked(api.awsTopology).mockResolvedValue(focusTopology());
+    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`);
+    await screen.findByText("checkout:42");
+    const plan = focusPlan(focusTopology(), 0);
+    const size = { width: 960, height: canvasHeight(plan, 0, mapHeight(), READABLE_ZOOM) };
+    await waitFor(() => expect(viewport()).toEqual(openingViewport(plan, size, { readable: READABLE_ZOOM })));
+    // Zoomed in by hand, the left-most resource card is out of view.
+    const zoomGroup = screen.getByRole("group", { name: "Zoom" });
+    for (let i = 0; i < 10; i++) fireEvent.click(within(zoomGroup).getByRole("button", { name: "Zoom in" }));
+    await waitFor(() => expect(viewport().zoom).toBeGreaterThan(1.5));
+    const before = viewport();
+    const outside = (b: { x: number; y: number; w: number; h: number }) => {
+      const left = b.x * before.zoom + before.x;
+      const top = b.y * before.zoom + before.y;
+      return left < 0 || top < 0 || left + b.w * before.zoom > size.width || top + b.h * before.zoom > size.height;
+    };
+    const far = [...plan.boxes.values()].find((b) => b.id !== "far-lb" && outside(b))!;
+    expect(far, "a resource card out of view").toBeDefined();
+    const card = document.querySelector(`[data-node="${far.id}"]`) as HTMLButtonElement;
+    expect(card.tagName).toBe("BUTTON");
+    // Pressed with the pointer: focus lands but the map stays where it is, so the click lands on the card.
+    // (The press is sent to the page: the map listens for it on the document, and jsdom's mouse events lack the view d3 reads.)
+    fireEvent.pointerDown(document.body);
+    fireEvent.mouseDown(document.body);
+    card.focus();
+    await act(async () => {});
+    expect(viewport()).toEqual(before);
+    card.blur();
+    // Reached from the keyboard: the map brings it into view.
+    fireEvent.keyDown(document.body, { key: "Tab" });
+    card.focus();
+    await waitFor(() => {
+      const v = viewport();
+      expect(v.zoom).toBe(before.zoom);
+      expect(Math.abs((far.x + far.w / 2) * v.zoom + v.x - size.width / 2)).toBeLessThanOrEqual(1);
+    });
   });
 });

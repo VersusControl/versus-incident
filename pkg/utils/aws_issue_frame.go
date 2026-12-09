@@ -7,8 +7,9 @@ import (
 
 // An AWS issue alert's frame (Slack's colour bar, Lark's card header,
 // Teams' accent) follows what the alert is, as its body does: a critical
-// issue is red, a high issue and a digest of high issues are orange, and a
-// coverage notice, which is not an incident, is grey.
+// issue and a digest of critical issues are red, a high issue and a digest
+// of high issues are orange, and a coverage notice or a first-read summary,
+// which page nobody, are grey.
 
 // awsIssueTone is what an AWS issue alert's frame shows.
 type awsIssueTone int
@@ -21,9 +22,9 @@ const (
 
 func awsIssueToneOf(content map[string]interface{}) awsIssueTone {
 	switch {
-	case content["IssueAlert"] == "coverage":
+	case content["IssueAlert"] == "coverage", content["IssueAlert"] == "first_read":
 		return awsToneNotice
-	case content["IssueAlert"] == "digest", content["Severity"] != "critical":
+	case content["Severity"] != "critical":
 		return awsToneHigh
 	}
 	return awsToneCritical
@@ -45,6 +46,9 @@ func AWSIssueSlackColor(content map[string]interface{}) string {
 func AWSIssueLarkHeader(content map[string]interface{}) (string, string) {
 	switch awsIssueToneOf(content) {
 	case awsToneNotice:
+		if content["IssueAlert"] == "first_read" {
+			return "🔵 First read", "grey"
+		}
 		return "⚪ Coverage notice", "grey"
 	case awsToneHigh:
 		if content["IssueAlert"] == "digest" {
@@ -52,6 +56,10 @@ func AWSIssueLarkHeader(content map[string]interface{}) (string, string) {
 			return "🟠 " + strings.TrimSuffix(cmpString(title, "High issues"), " opened"), "orange"
 		}
 		return "🟠 High AWS issue", "orange"
+	}
+	if content["IssueAlert"] == "digest" {
+		title, _ := content["AlertName"].(string)
+		return "🔴 " + strings.TrimSuffix(cmpString(title, "Critical issues"), " opened"), "red"
 	}
 	return "🔴 Critical AWS issue", "red"
 }

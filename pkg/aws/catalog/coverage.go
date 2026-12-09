@@ -18,6 +18,38 @@ const (
 	// unitTrails reads the account's trails and their event selectors, to
 	// learn how many copies of each call the account's trails keep.
 	unitTrails = "trails"
+	// The check units read what the reliability rules compare inventory
+	// against: certificates, cluster insights, quota values and the
+	// support dates of engine versions.
+	unitCertificates = "acm"
+	unitInsights     = "eks-insights"
+	unitQuotas       = "service-quotas"
+	unitSupportDates = "support-dates"
+	// unitDatabaseEvents reads RDS events hourly, for the database rule.
+	unitDatabaseEvents = "rds-events"
+	// The exposure units read what the exposure rules follow from the
+	// internet to a resource: network ACLs, the listeners of
+	// internet-facing load balancers, function URLs, API route
+	// authorization, and snapshots and images shared with everyone.
+	unitNetworkACLs  = "network-acls"
+	unitListeners    = "elb-listeners"
+	unitFunctionURLs = "lambda-urls"
+	unitAPIAuth      = "api-gateway-auth"
+	unitPublicImages = "public-images"
+	unitDBSnapshots  = "rds-snapshots"
+	// The identity and leftover units read the account's IAM credential
+	// report, the last use and administrator policy of the roles other
+	// accounts may assume, and the EBS volumes attached to nothing.
+	unitCredentialReport = "credential-report"
+	unitRoleUse          = "role-use"
+	unitVolumes          = "ebs-volumes"
+	// The imported findings units read what AWS's detection services
+	// found: GuardDuty, Inspector and IAM Access Analyzer in the default
+	// policy, Security Hub as optional data.
+	unitGuardDuty      = "guardduty"
+	unitInspector      = "inspector"
+	unitAccessAnalyzer = "access-analyzer"
+	unitSecurityHub    = "security-hub"
 )
 
 // linkUnits are the unit services that read cross-account links through
@@ -26,10 +58,45 @@ const (
 var linkUnits = map[string][]string{
 	unitRAM:           {"ram:ListResources", "ram:GetResourceShareAssociations"},
 	unitOrganizations: {"organizations:DescribeOrganization"},
-	unitKMS:           {"kms:ListKeys", "kms:GetKeyPolicy"},
+	unitKMS:           {"kms:ListKeys", "kms:GetKeyPolicy", "kms:DescribeKey"},
 	unitECR:           {"ecr:Describe*", "ecr:GetRepositoryPolicy"},
 	unitS3Policy:      {"s3:ListAllMyBuckets", "s3:GetBucketPolicy"},
-	unitTrails:        {"cloudtrail:DescribeTrails", "cloudtrail:GetEventSelectors"},
+	unitTrails:        {"cloudtrail:DescribeTrails", "cloudtrail:GetEventSelectors", "cloudtrail:GetTrailStatus"},
+	unitCertificates:  {"acm:ListCertificates", "acm:DescribeCertificate"},
+	unitQuotas:        {"servicequotas:GetServiceQuota"},
+	// Insights and support dates read through the EKS and RDS describe
+	// and list actions those rows already grant.
+	unitInsights:       {"eks:List*", "eks:Describe*"},
+	unitSupportDates:   {"rds:Describe*", "eks:Describe*"},
+	unitDatabaseEvents: {"rds:Describe*"},
+	// The exposure units read through the describe, list and GET actions
+	// the EC2, ELB, Lambda, API Gateway and RDS rows already grant.
+	unitNetworkACLs: {"ec2:Describe*"},
+	// The network unit also reads the entries of the customer-managed
+	// prefix lists its security groups name.
+	unitVPC:          {"ec2:Describe*", "ec2:GetManagedPrefixListEntries"},
+	unitListeners:    {"elasticloadbalancing:Describe*"},
+	unitFunctionURLs: {"lambda:List*"},
+	unitAPIAuth:      {"apigateway:GET"},
+	unitPublicImages: {"ec2:Describe*"},
+	unitDBSnapshots:  {"rds:Describe*"},
+	// The credential report is read with GetCredentialReport. Generating
+	// a new one is optional and named only when its denial leaves no
+	// report to read (operationFixes).
+	unitCredentialReport: {"iam:GetCredentialReport"},
+	// Role use reads through the role list's actions, GetRole, the
+	// attached and inline policy lists (iam:List*), and the customer
+	// managed and inline policies themselves, to judge an administrator.
+	// It also reads the inline policy a person put on a user or role, after
+	// the event, for its verdict only.
+	unitRoleUse: {"iam:List*", "iam:GetRole", "iam:GetPolicy", "iam:GetPolicyVersion", "iam:GetRolePolicy", "iam:GetUserPolicy"},
+	unitVolumes: {"ec2:Describe*"},
+	// Reading findings is free and never turns a service on.
+	unitGuardDuty:      {"guardduty:ListDetectors", "guardduty:GetDetector", "guardduty:ListFindings", "guardduty:GetFindings"},
+	unitInspector:      {"inspector2:BatchGetAccountStatus", "inspector2:ListFindings"},
+	unitAccessAnalyzer: {"access-analyzer:ListAnalyzers", "access-analyzer:ListFindings"},
+	// Optional: granted only by the optional data policy.
+	unitSecurityHub: {"securityhub:ListFindingAggregators", "securityhub:GetFindings"},
 }
 
 // FixActionsFor returns the least-privilege IAM actions that clear a denial
@@ -57,7 +124,9 @@ func FixActionsFor(unitService string) []string {
 // unit service and operation. A coverage row's fix is pasted into the
 // reader policy, so it names the action the denied call needs, which is
 // not always the operation's own name (GetPublicAccessBlock needs
-// s3:GetBucketPublicAccessBlock).
+// s3:GetBucketPublicAccessBlock). A list call whose denial stops the unit
+// before its describe runs also names the describe, so a user who follows
+// the fix is not refused again on the next read.
 var operationFixes = map[string][]string{
 	"appregistry/ListAssociatedResources":               {"servicecatalog:ListAssociatedResources"},
 	"ecr/GetRepositoryPolicy":                           {"ecr:GetRepositoryPolicy"},
@@ -68,6 +137,14 @@ var operationFixes = map[string][]string{
 	"s3-policy/GetBucketPolicy":                         {"s3:GetBucketPolicy"},
 	"transit-gateway/DescribeTransitGatewayAttachments": {"ec2:DescribeTransitGatewayAttachments"},
 	"trails/GetEventSelectors":                          {"cloudtrail:GetEventSelectors"},
+	"trails/GetTrailStatus":                             {"cloudtrail:GetTrailStatus"},
+	"kms/DescribeKey":                                   {"kms:DescribeKey"},
+	"acm/DescribeCertificate":                           {"acm:DescribeCertificate"},
+	"eks-insights/ListInsights":                         {"eks:ListInsights", "eks:DescribeInsight"},
+	"eks-insights/DescribeInsight":                      {"eks:DescribeInsight"},
+	"service-quotas/GetServiceQuota":                    {"servicequotas:GetServiceQuota"},
+	"support-dates/DescribeDBMajorEngineVersions":       {"rds:DescribeDBMajorEngineVersions"},
+	"support-dates/DescribeClusterVersions":             {"eks:DescribeClusterVersions"},
 	"aws-health/DescribeAffectedEntities":               {"health:DescribeAffectedEntities"},
 	"cloudformation/ListStackResources":                 {"cloudformation:ListStackResources"},
 	"ec2/DescribeInstanceStatus":                        {"ec2:DescribeInstanceStatus"},
@@ -79,12 +156,49 @@ var operationFixes = map[string][]string{
 	"eventbridge/ListTargetsByRule":                     {"events:ListTargetsByRule"},
 	"lambda/ListEventSourceMappings":                    {"lambda:ListEventSourceMappings"},
 	"rds/DescribeDBClusters":                            {"rds:DescribeDBClusters"},
-	"rds/DescribeEvents":                                {"rds:DescribeEvents"},
+	"rds-events/DescribeEvents":                         {"rds:DescribeEvents"},
 	"s3/GetBucketEncryption":                            {"s3:GetEncryptionConfiguration"},
 	"s3/GetBucketPolicyStatus":                          {"s3:GetBucketPolicyStatus"},
 	"s3/GetPublicAccessBlock":                           {"s3:GetBucketPublicAccessBlock"},
-	"sns/ListSubscriptions":                             {"sns:ListSubscriptions"},
-	"sqs/GetQueueAttributes":                            {"sqs:GetQueueAttributes"},
+	// The account's block, the ACL and the website are read together to
+	// judge a bucket public: a policy without one is refused the next.
+	"s3/GetAccountPublicAccessBlock":                    {"s3:GetAccountPublicAccessBlock", "s3:GetBucketAcl", "s3:GetBucketWebsite"},
+	"s3/GetBucketAcl":                                   {"s3:GetBucketAcl", "s3:GetBucketWebsite"},
+	"s3/GetBucketWebsite":                               {"s3:GetBucketWebsite"},
+	"network-acls/DescribeNetworkAcls":                  {"ec2:DescribeNetworkAcls"},
+	"elb-listeners/DescribeListeners":                   {"elasticloadbalancing:DescribeListeners"},
+	"lambda-urls/ListFunctionUrlConfigs":                {"lambda:ListFunctionUrlConfigs"},
+	"api-gateway-auth/GetResources":                     {"apigateway:GET"},
+	"api-gateway-auth/GetApis":                          {"apigateway:GET"},
+	"api-gateway-auth/GetRoutes":                        {"apigateway:GET"},
+	"rds-snapshots/DescribeDBSnapshotAttributes":        {"rds:DescribeDBSnapshotAttributes"},
+	"rds-snapshots/DescribeDBClusterSnapshotAttributes": {"rds:DescribeDBClusterSnapshotAttributes"},
+	"credential-report/GetCredentialReport":             {"iam:GetCredentialReport"},
+	// Optional: allowed only where the reader policy's optional data is
+	// on. Asked for when no report exists to read.
+	"credential-report/GenerateCredentialReport": {"iam:GenerateCredentialReport"},
+	"role-use/GetRole":                           {"iam:GetRole"},
+	"role-use/ListAttachedRolePolicies":          {"iam:ListAttachedRolePolicies"},
+	"role-use/GetPolicy":                         {"iam:GetPolicy", "iam:GetPolicyVersion"},
+	"role-use/GetPolicyVersion":                  {"iam:GetPolicyVersion"},
+	"role-use/ListRolePolicies":                  {"iam:ListRolePolicies", "iam:GetRolePolicy"},
+	"role-use/GetRolePolicy":                     {"iam:GetRolePolicy"},
+	"role-use/GetUserPolicy":                     {"iam:GetUserPolicy"},
+	"kms/DescribeVolumes":                        {"ec2:DescribeVolumes"},
+	"inspector/BatchGetAccountStatus":            {"inspector2:BatchGetAccountStatus"},
+	// The prefix lists security groups let traffic in from.
+	"vpc/DescribeManagedPrefixLists":  {"ec2:DescribeManagedPrefixLists", "ec2:GetManagedPrefixListEntries"},
+	"vpc/GetManagedPrefixListEntries": {"ec2:GetManagedPrefixListEntries"},
+	"ebs-volumes/DescribeVolumes":     {"ec2:DescribeVolumes"},
+	"sns/ListSubscriptions":           {"sns:ListSubscriptions"},
+	"sqs/GetQueueAttributes":          {"sqs:GetQueueAttributes"},
+	"guardduty/GetDetector":           {"guardduty:GetDetector"},
+	"guardduty/ListFindings":          {"guardduty:ListFindings", "guardduty:GetFindings"},
+	"guardduty/GetFindings":           {"guardduty:GetFindings"},
+	"inspector/ListFindings":          {"inspector2:ListFindings"},
+	"access-analyzer/ListFindings":    {"access-analyzer:ListFindings"},
+	// Optional: granted only by the optional data policy.
+	"security-hub/GetFindings": {"securityhub:GetFindings"},
 }
 
 // FixFor returns the IAM actions that clear a denial of one read: the
@@ -139,7 +253,12 @@ func UnitFixActions() []string {
 	for _, service := range services {
 		add(service.FixActions)
 	}
-	for _, unit := range []string{unitVPC, unitTagging, unitAppRegistry, unitTransitGateway, unitRAM, unitOrganizations, unitKMS, unitECR, unitS3Policy, unitTrails} {
+	for _, unit := range []string{unitVPC, unitTagging, unitAppRegistry, unitTransitGateway, unitRAM, unitOrganizations, unitKMS, unitECR, unitS3Policy, unitTrails,
+		unitCertificates, unitInsights, unitQuotas, unitSupportDates, unitDatabaseEvents, unitNetworkACLs, unitListeners, unitFunctionURLs,
+		unitAPIAuth, unitPublicImages, unitDBSnapshots, unitCredentialReport, unitRoleUse, unitVolumes,
+		// Security Hub is optional data: its actions are in the optional
+		// policy, not here.
+		unitGuardDuty, unitInspector, unitAccessAnalyzer} {
 		add(FixActionsFor(unit))
 	}
 	sort.Strings(out)
@@ -166,6 +285,7 @@ var impacts = map[string]Impact{
 	"cloudfront":       {Hides: "distributions and their origins"},
 	"cloudtrail":       {Hides: "who changed what, and the likely cause of a problem"},
 	"cloudwatch":       {Hides: "alarms and what is alarming now"},
+	"config":           {Hides: "whether AWS Config is recording", CantRun: "the detection-off check for Config"},
 	"dynamodb":         {Hides: "tables and their settings"},
 	"ec2":              {Hides: "instances and their status checks"},
 	"ecs":              {Hides: "clusters, services and rollouts"},
@@ -176,7 +296,7 @@ var impacts = map[string]Impact{
 	"iam":              {Hides: "roles and who can assume them"},
 	"kinesis":          {Hides: "streams"},
 	"lambda":           {Hides: "functions and what triggers them"},
-	"rds":              {Hides: "databases and their events"},
+	"rds":              {Hides: "databases and their status"},
 	"route53":          {Hides: "health checks and which names point at load balancers"},
 	"s3":               {Hides: "buckets and whether they are public"},
 	"sns":              {Hides: "topics and their subscribers"},
@@ -193,11 +313,42 @@ var impacts = map[string]Impact{
 	unitECR:            {Hides: "image repositories and which accounts may pull from them"},
 	unitS3Policy:       {Hides: "which accounts bucket policies let in"},
 	unitTrails:         {Hides: "how many of your trails record our calls, so what extra trail copies cost"},
+	unitCertificates:   {Hides: "certificates and when they expire", CantRun: "the expiring certificate check"},
+	unitInsights:       {Hides: "EKS cluster insights in error", CantRun: "the cluster insight check"},
+	unitQuotas:         {Hides: "how close VPC quotas are to their limits", CantRun: "the quota check"},
+	unitSupportDates:   {Hides: "when database and Kubernetes versions leave support", CantRun: "the end-of-support check for engines"},
+	unitDatabaseEvents: {Hides: "database failovers, restarts and low-storage events", CantRun: "the database event check"},
+	unitNetworkACLs:    {Hides: "network ACLs", CantRun: "the internet path check"},
+	unitListeners:      {Hides: "which ports internet-facing load balancers listen on", CantRun: "the internet path check for load balancers"},
+	unitFunctionURLs:   {Hides: "function URLs and how they authenticate", CantRun: "the function URL check"},
+	unitAPIAuth:        {Hides: "which API routes take calls with no authentication", CantRun: "the API authentication check"},
+	unitPublicImages:   {Hides: "snapshots and images shared with everyone", CantRun: "the public snapshot and image check"},
+	unitDBSnapshots:    {Hides: "database snapshots shared with everyone", CantRun: "the public snapshot and image check"},
+	unitCredentialReport: {Hides: "access key ages and use, console passwords, MFA and root use",
+		CantRun: "the access key, root and MFA checks"},
+	unitRoleUse: {Hides: "when roles other accounts may assume were last used, and whether they are administrators",
+		CantRun: "the unknown-account trust check"},
+	unitVolumes:   {Hides: "EBS volumes attached to nothing", CantRun: "the detached volume check"},
+	unitGuardDuty: {Hides: "GuardDuty's threat findings", CantRun: "the GuardDuty finding check"},
+	unitInspector: {Hides: "vulnerabilities with a known exploit that Inspector found",
+		CantRun: "the known-exploited vulnerability check"},
+	unitAccessAnalyzer: {Hides: "resources IAM Access Analyzer finds shared outside the account",
+		CantRun: "the external access check"},
+	unitSecurityHub:                {Hides: "Security Hub's failed controls", CantRun: "the Security Hub control count"},
+	"guardduty/GetDetector":        {Hides: "whether GuardDuty is on, and so its threat findings"},
+	"guardduty/GetFindings":        {Hides: "the details of those GuardDuty findings"},
+	"guardduty/ListFindings":       {Hides: "some GuardDuty findings"},
+	"inspector/ListFindings":       {Hides: "some Inspector findings"},
+	"access-analyzer/ListFindings": {Hides: "some external access findings"},
+	"security-hub/GetFindings":     {Hides: "some failed Security Hub controls"},
 
 	"elbv2/DescribeTargetHealth":                        {Hides: "which targets are unhealthy"},
 	"s3/GetPublicAccessBlock":                           {Hides: "whether those buckets are public"},
 	"s3/GetBucketPolicyStatus":                          {Hides: "whether those bucket policies make them public"},
 	"s3/GetBucketEncryption":                            {Hides: "whether those buckets are encrypted"},
+	"s3/GetAccountPublicAccessBlock":                    {Hides: "whether the account blocks public buckets"},
+	"s3/GetBucketAcl":                                   {Hides: "whether those bucket ACLs make them public"},
+	"s3/GetBucketWebsite":                               {Hides: "whether those public buckets host a website"},
 	"cloudformation/ListStackResources":                 {Hides: "which resources those stacks own"},
 	"aws-health/DescribeAffectedEntities":               {Hides: "which resources those AWS events affect"},
 	"appregistry/ListAssociatedResources":               {Hides: "which resources belong to those applications"},
@@ -208,7 +359,7 @@ var impacts = map[string]Impact{
 	"sns/ListSubscriptions":                             {Hides: "who receives those topics"},
 	"lambda/ListEventSourceMappings":                    {Hides: "which queues and streams trigger functions"},
 	"ec2/DescribeInstanceStatus":                        {Hides: "instance status checks"},
-	"rds/DescribeEvents":                                {Hides: "recent database events"},
+	"rds-events/DescribeEvents":                         {Hides: "recent database events"},
 	"rds/DescribeDBClusters":                            {Hides: "database clusters"},
 	"eks/DescribeCluster":                               {Hides: "cluster settings and network exposure"},
 	"eks/ListNodegroups":                                {Hides: "node groups"},
@@ -220,6 +371,61 @@ var impacts = map[string]Impact{
 	"ecr/GetRepositoryPolicy":                           {Hides: "which accounts may pull from those repositories"},
 	"s3-policy/GetBucketPolicy":                         {Hides: "which accounts those bucket policies let in"},
 	"trails/GetEventSelectors":                          {Hides: "whether those trails record read events"},
+	"trails/GetTrailStatus":                             {Hides: "whether those trails are logging"},
+	"kms/DescribeKey":                                   {Hides: "whether those keys are scheduled for deletion"},
+	"acm/DescribeCertificate":                           {Hides: "what those certificates are attached to and how their renewal is going"},
+	"eks-insights/DescribeInsight":                      {Hides: "which Kubernetes resources those insights name"},
+	"support-dates/DescribeDBMajorEngineVersions":       {Hides: "when database versions leave support"},
+	"support-dates/DescribeClusterVersions":             {Hides: "when Kubernetes versions leave support"},
+	"credential-report/GenerateCredentialReport": {Hides: "access key ages and use, console passwords, MFA and root use: no report has been generated; " +
+		credentialReportFix},
+	"role-use/GetRole":                  {Hides: "when those roles were last used"},
+	"role-use/ListAttachedRolePolicies": {Hides: "whether those roles are administrators"},
+	"role-use/GetPolicy":                {Hides: "whether those roles are administrators through their customer managed policies"},
+	"role-use/GetPolicyVersion":         {Hides: "whether those roles are administrators through their customer managed policies"},
+	"role-use/ListRolePolicies":         {Hides: "whether those roles are administrators through their inline policies"},
+	"role-use/GetRolePolicy":            {Hides: "whether those roles are administrators through their inline policies"},
+	"role-use/GetUserPolicy":            {Hides: "whether an inline policy a person put on a user makes it an administrator"},
+	"kms/DescribeVolumes":               {Hides: "which volumes use a key pending deletion"},
+	"inspector/BatchGetAccountStatus":   {Hides: "whether Inspector scans in this account"},
+	"vpc/DescribeManagedPrefixLists":    {Hides: "who manages the prefix lists security groups let traffic in from"},
+	"vpc/GetManagedPrefixListEntries":   {Hides: "whether those prefix lists let in the whole internet"},
+}
+
+// credentialReportFix is how a user gets a credential report to read when
+// Versus may not ask IAM for one.
+const credentialReportFix = "turn on optional data credential report (it needs iam:GenerateCredentialReport from the optional policy), " +
+	"or run aws iam generate-credential-report"
+
+// securityHubFix is how a user has Security Hub's controls read.
+const securityHubFix = "turn on optional data security hub (it needs securityhub:GetFindings and securityhub:ListFindingAggregators " +
+	"from the optional policy)"
+
+// OptionalRead is a read Versus makes only when an optional data setting
+// is on and the reader's optional policy grants it. Its denial (or the
+// setting off) never means a permission was removed.
+type OptionalRead struct {
+	// Cause says in plain words why nothing could be read.
+	Cause string
+	// Fix is what the user does to have it read.
+	Fix string
+}
+
+// optionalReads are the optional reads, by unit service and operation.
+var optionalReads = map[string]OptionalRead{
+	"security-hub/GetFindings": {Cause: "Security Hub's failed controls are optional data",
+		Fix: securityHubFix},
+	"security-hub/ListFindingAggregators": {Cause: "Security Hub's failed controls are optional data",
+		Fix: securityHubFix},
+	"credential-report/GenerateCredentialReport": {Cause: "the IAM credential report is missing or expired, and Versus may not generate one",
+		Fix: credentialReportFix},
+}
+
+// OptionalReadFor returns the optional read of one detail call, and
+// whether the call is one.
+func OptionalReadFor(unitService, operation string) (OptionalRead, bool) {
+	read, ok := optionalReads[unitService+"/"+operation]
+	return read, ok
 }
 
 // ImpactFor returns what a source that is not read leaves out, preferring

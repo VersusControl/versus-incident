@@ -34,6 +34,17 @@ func (store *Store) Writer(account string) *Writer {
 	return writer
 }
 
+// WriterAt opens a writer bound to epoch, the account's purge epoch as a
+// caller read it earlier: its writes are refused once the account was
+// purged since.
+func (store *Store) WriterAt(account string, epoch uint64) *Writer {
+	writer := &Writer{store: store, account: account, epoch: epoch}
+	if !store.ready() {
+		writer.err = ErrNoStorage
+	}
+	return writer
+}
+
 // Stale reports whether the account was purged after the writer was opened.
 func (writer *Writer) Stale() bool {
 	if writer.err != nil {

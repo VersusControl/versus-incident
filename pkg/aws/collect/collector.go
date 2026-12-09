@@ -1,11 +1,13 @@
 package collect
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -13,6 +15,7 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/aws/catalog"
 	"github.com/VersusControl/versus-incident/pkg/aws/limit"
 	"github.com/VersusControl/versus-incident/pkg/aws/model"
+	"github.com/VersusControl/versus-incident/pkg/aws/optin"
 	"github.com/VersusControl/versus-incident/pkg/aws/snapshot"
 	"github.com/VersusControl/versus-incident/pkg/awsauth"
 	"github.com/VersusControl/versus-incident/pkg/storage"
@@ -32,6 +35,13 @@ const (
 	// defaultRetries is how many times a throttled call is retried after
 	// waiting out the shared limiter's backoff.
 	defaultRetries = 2
+	// defaultUnitWorkers is how many units of one account run at once. A
+	// unit spends most of its time waiting on AWS round trips, not on the
+	// request budget, so one at a time leaves the budget unused: an account
+	// of about 700 units took close to an hour. Plan order puts the Regions
+	// of one service next to each other, so the workers mostly read
+	// different Regions, each with its own share of the budget.
+	defaultUnitWorkers = 8
 )
 
 // Target is one connected account: its ID, the regions to read and the
@@ -40,6 +50,62 @@ type Target struct {
 	AccountID   string
 	Regions     []string
 	Credentials aws.CredentialsProvider
+	// ReaderRole is the role Versus reads the account through, when it
+	// assumes one: its own calls in the change feed are not an actor's.
+	ReaderRole string
+	// healthStretch is how many times the health interval the daily target
+	// lets the healthy target groups go unread (StretchPlan.Healthy).
+	healthStretch int
+	// named holds, by unit key, the resources a re-read after changes
+	// fetches alone; a unit not in it is read whole.
+	named map[string][]string
+	// driven holds, by unit key, the IDs of the changes that drove a
+	// re-read.
+	driven map[string][]string
+	// rereads holds the unit keys due only because changes made them
+	// stale: their runs go on the unit's re-read ledger row.
+	rereads map[string]bool
+	// changeShare is the daily share of the call target, in pages, of each
+	// Region whose change feed is read more slowly; zero without a daily
+	// target. changesOver is set while no plan of the account fits the
+	// target.
+	changeShare int
+	changesOver bool
+	// changePageShare is the daily pages each Region read more slowly may
+	// read, after the exposure fallback is paid for; changeFallback is the
+	// interval that fallback runs at, zero for none.
+	changePageShare int
+	changeFallback  time.Duration
+	// changeSqueeze is the Region whose change reading the plan widens while
+	// the account is over its target with the inventory at its widest
+	// stretch, empty for none; changeRelease the Region it lets narrow one
+	// step; changeHeadroom is how many calls a day the projected day leaves
+	// under the target's release mark.
+	changeSqueeze  string
+	changeRelease  string
+	changeHeadroom float64
+	// changeBusy holds the busy Regions (sharesBusyPages): read more slowly
+	// after their polls were cut short.
+	changeBusy map[string]bool
+	// changePaced is set while the pacing governor holds every slowed
+	// change feed to its part of the busy Regions' pages; changeSqueezeAll
+	// while it widens every change reading that has a wider step, each at
+	// its next poll.
+	changePaced, changeSqueezeAll bool
+	// changeGoverned is set while the governor holds any step.
+	changeGoverned bool
+	// changeBudget is what a capped feed's cause adds while the backstop
+	// holds the account's reads (backstopCause); changeHeld is set while
+	// the backstop holds every change poll to one page.
+	changeBudget string
+	changeHeld   bool
+	// changeFloods holds each Region's flood state from its polls: a
+	// stretch a flooded Region leaves unread is too busy, never the
+	// budget's.
+	changeFloods map[string]floodState
+	// changeCosts are, by Region, what its change polls cost at their
+	// interval in force.
+	changeCosts map[string]changeCost
 }
 
 // Options are the live collection settings read at the start of each sync.
@@ -47,11 +113,24 @@ type Options struct {
 	// TagAllowlist names the tag keys whose values are kept. Every other
 	// value is replaced before anything is stored.
 	TagAllowlist []string
+	// GenerateCredentialReport lets the credential report read ask IAM
+	// for a new report when none is recent (optional data; the reader
+	// needs iam:GenerateCredentialReport). Off, it never asks.
+	GenerateCredentialReport bool
+	// SecurityHub lets the Security Hub unit read failed controls
+	// (optional data; the reader needs securityhub:GetFindings and
+	// securityhub:ListFindingAggregators). Off, it reads nothing.
+	SecurityHub bool
 	// AppTagKeys are the tag keys the tag application source reads.
 	AppTagKeys []string
 	// ChangeLookback and ChangeOverlap shape the CloudTrail windows.
 	ChangeLookback time.Duration
 	ChangeOverlap  time.Duration
+	// HealthInterval is the normal health cadence (zero takes
+	// DefaultHealthInterval): a health run on the fast cadence re-reads
+	// every item at most this often, and only what is unhealthy or changed
+	// in between.
+	HealthInterval time.Duration
 	// ChangesInterval is the poll interval; the automatic page budget is
 	// sized from it. ChangePageBudget, when positive, overrides it.
 	ChangesInterval  time.Duration
@@ -80,8 +159,12 @@ type Collector struct {
 	now        func() time.Time
 	sleep      func(context.Context, time.Duration) error
 	retries    int
-	options    func() Options
-	logf       func(format string, args ...any)
+	// workers is how many units of one account run at once.
+	workers int
+	// callDeadline bounds one AWS call; nil gives callTimeout.
+	callDeadline func(context.Context) (context.Context, context.CancelFunc)
+	options      func() Options
+	logf         func(format string, args ...any)
 	// accountHealth reads the account's identity check; unknown when nil.
 	accountHealth func(account string) AccountHealth
 	// ledger receives the unit runs' request counts; nil keeps none. held
@@ -91,14 +174,70 @@ type Collector struct {
 	ledgerMu       sync.Mutex
 	held           map[storage.AWSCallCountKey]storage.AWSCallCount
 	ledgerFailedAt time.Time
+	// heldFlushes counts the writes of held counts: they land in past
+	// hours, which the pacing governor must read again.
+	heldFlushes atomic.Int64
 	// rotations are where each unit's per-item detail reads start on its
 	// next run, so a budget that cannot cover every item still reads each
 	// one within a few runs.
 	rotationMu sync.Mutex
 	rotations  map[string]map[string]rotation
+	// fullReads holds, by unit key, when this process last read every item
+	// of a health unit that reads only part of them on its fast cadence.
+	fullReads sync.Map
+	// readOnce holds, by unit key, the units known to have a stored
+	// generation: a later run is not the unit's first read.
+	readOnce sync.Map
+	// generationKnown replaces the store's answer to whether a unit has a
+	// stored generation; nil asks the store.
+	generationKnown func(model.Unit) (bool, error)
 
 	mu      sync.Mutex
 	running map[string]bool
+	// failing holds, for each unit whose failure (or missing service) was
+	// logged and has not cleared, the code that was logged: a failure that
+	// persists (a denied read, a refused credential, a feature not on the
+	// plan, a service with no endpoint in the Region) stays until someone
+	// changes something, so it is logged when it starts and when its code
+	// changes, not on every run.
+	failingMu sync.Mutex
+	failing   map[string]string
+	// optIn are each account's attempts to read its Regions' opt-in
+	// status; regions holds the status itself, which alone decides that an
+	// ambiguous refusal is a Region that is off. It is shared with the
+	// settings health check, so the account is read once for both.
+	optInMu sync.Mutex
+	optIn   map[string]*regionOptIn
+	regions *optin.Resolver
+	// pairTurns hold, per account and CloudTrail lock Region, the turn of
+	// the one change poll in this process that may take the pair's lock.
+	// pairWaiting, when set, is told each time a poll waits for its turn.
+	pairTurns   sync.Map
+	pairWaiting func()
+	// newestEvents holds, by account pair ("account/region"), the newest
+	// event time its last poll in this process read, and readEnds where
+	// that poll's read ended, in AWS time: a steady poll reads from a few
+	// minutes before the later of the two.
+	newestEvents sync.Map
+	readEnds     sync.Map
+	// causes holds, by account and Region, the last cause a capped change
+	// poll could name, with its advice: a poll held to the governor's page
+	// floor reads too little to name one and keeps it.
+	causes sync.Map
+	// clockAheads holds, by account, how far the local clock may run ahead
+	// of AWS, as the account's last change poll measured it.
+	clockAheads sync.Map
+}
+
+// clockAhead is how far the local clock may run ahead of AWS for the
+// account, as its last change poll measured it; zero when none did.
+func (collector *Collector) clockAhead(account string) time.Duration {
+	if collector == nil {
+		return 0
+	}
+	value, _ := collector.clockAheads.Load(account)
+	ahead, _ := value.(time.Duration)
+	return ahead
 }
 
 // Option adjusts a Collector.
@@ -141,6 +280,14 @@ func WithRetries(retries int) Option {
 	}
 }
 
+// WithUnitWorkers sets how many units of one account run at once; values
+// below one run them one at a time.
+func WithUnitWorkers(workers int) Option {
+	return func(collector *Collector) {
+		collector.workers = max(workers, 1)
+	}
+}
+
 // WithOptions wires the live collection settings.
 func WithOptions(read func() Options) Option {
 	return func(collector *Collector) {
@@ -151,8 +298,8 @@ func WithOptions(read func() Options) Option {
 }
 
 // WithAccountHealth reads an account's last identity check, which decides
-// whether a per-region UnrecognizedClientException means unknown
-// credentials or a region that is not enabled.
+// whether a per-region UnrecognizedClientException is the account's
+// credential failure or one refused call.
 func WithAccountHealth(read func(account string) AccountHealth) Option {
 	return func(collector *Collector) {
 		if read != nil {
@@ -179,6 +326,7 @@ func New(store *snapshot.Store, limiter *limit.Manager, options ...Option) *Coll
 		httpClient: awsauth.NewHTTPClient(),
 		now:        time.Now,
 		retries:    defaultRetries,
+		workers:    defaultUnitWorkers,
 		options:    func() Options { return Options{} },
 		logf:       func(string, ...any) {},
 		running:    make(map[string]bool),
@@ -186,7 +334,20 @@ func New(store *snapshot.Store, limiter *limit.Manager, options ...Option) *Coll
 	for _, option := range options {
 		option(collector)
 	}
+	if collector.regions == nil {
+		collector.regions = optin.NewResolver()
+	}
 	return collector
+}
+
+// WithRegionStatus shares the accounts' Region opt-in status with the
+// settings health check: a status either of them read serves both.
+func WithRegionStatus(resolver *optin.Resolver) Option {
+	return func(collector *Collector) {
+		if resolver != nil {
+			collector.regions = resolver
+		}
+	}
 }
 
 // Limiter returns the limiter every collector call waits on.
@@ -221,6 +382,74 @@ type UnitReport struct {
 	Unhealthy bool `json:"unhealthy,omitempty"`
 	// Calls is how many AWS requests the run made.
 	Calls int `json:"calls"`
+	// RecheckAt, on a committed run, is when the unit reads again because
+	// AWS was still preparing part of its answer; zero follows the
+	// cadence.
+	RecheckAt time.Time `json:"recheck_at,omitzero"`
+	// Busy, on a skipped run, says another replica held the unit's lock:
+	// nothing was read, and the unit is still due.
+	Busy bool `json:"busy,omitempty"`
+	// Partial, on a committed health run, says it read only the items that
+	// made it fast (the unhealthy or changed target groups): the daily
+	// projection prices the fast cadence by these runs. PartialCalls, on a
+	// full run of such a unit, is what one would cost now, which prices it
+	// until one has run.
+	Partial      bool `json:"partial,omitempty"`
+	PartialCalls int  `json:"partial_calls,omitempty"`
+	// NeverRead, on a run that did not commit, says the unit has never
+	// read: its account's first read is still waiting on it.
+	NeverRead bool `json:"never_read,omitempty"`
+	// Deferred, on a re-read of named resources, says nothing was written
+	// because other replicas kept committing the unit while it merged: the
+	// resources stay stale for the next poll.
+	Deferred bool `json:"deferred,omitempty"`
+	// Held, on a re-read of named resources that merged into another
+	// replica's newer generation, are the named resources it left as that
+	// generation holds them: they stay stale for the next poll.
+	Held []string `json:"held,omitempty"`
+	// Named, on a re-read after changes, is how many named resources it
+	// read alone, merged into the stored generation; 0 for a whole read.
+	Named int `json:"named,omitempty"`
+	// FirstRead, on a committed run, says it stored the unit's first
+	// generation: its calls are on the first-read ledger row.
+	FirstRead bool `json:"first_read,omitempty"`
+	// CatchUp, on a change poll, is how many of its calls read history a
+	// steady poll does not (the first day's back-fill, a gap after an
+	// outage): calls that will not repeat, so the daily projection leaves
+	// them out.
+	CatchUp int `json:"catch_up,omitempty"`
+	// Backlog, on a change poll, says it caught up on history (CatchUp):
+	// the day before the account was connected, or an outage's backlog.
+	Backlog bool `json:"backlog,omitempty"`
+	// Workload, on a committed run, says the unit found something in its
+	// Region that someone put there or turned on: a resource beyond what
+	// AWS gives every Region, or a detection service that is on. A Region
+	// where no unit finds any is read on the quiet cadence.
+	Workload bool `json:"workload,omitempty"`
+	// ReadEvery, on a change poll, is the widened interval its Region's
+	// change feed is read at, zero on the normal cadence. Waiting, on a
+	// skipped poll, says the Region read more slowly was polled, by any
+	// replica or an earlier process, at PolledAt, less than that interval
+	// ago.
+	ReadEvery time.Duration `json:"read_every,omitempty"`
+	Waiting   bool          `json:"waiting,omitempty"`
+	PolledAt  time.Time     `json:"polled_at,omitzero"`
+	// PolledEvery, on a change poll that read, is the interval it read at;
+	// Cut says a stretch it was to read was cut short and left marked
+	// incomplete.
+	PolledEvery time.Duration `json:"polled_every,omitempty"`
+	Cut         bool          `json:"cut,omitempty"`
+	// Paced, on a change poll, says it read under the pacing governor's
+	// page floor.
+	Paced bool `json:"paced,omitempty"`
+	// Events and ReadMinutes, on a change poll, are the write events it
+	// read in its Region and the minutes it read in full.
+	Events      int     `json:"events,omitempty"`
+	ReadMinutes float64 `json:"read_minutes,omitempty"`
+	// CutRate, on a change poll its page budget cut short, is the write
+	// events a minute its pages held: what fills its Region's polls, read
+	// even from a page that covers less than a minute.
+	CutRate float64 `json:"cut_rate,omitempty"`
 }
 
 // Report lists every unit a sync attempted.
@@ -404,18 +633,12 @@ func (collector *Collector) sync(ctx context.Context, target Target, kinds []Kin
 		allowlist[key] = true
 	}
 
-	report := Report{Units: make([]UnitReport, 0, len(planned))}
 	identity := AccountHealthUnknown
 	if collector.accountHealth != nil {
 		identity = collector.accountHealth(target.AccountID)
 	}
-	for _, item := range planned {
-		if err := ctx.Err(); err != nil {
-			return report, err
-		}
-		if writer.Stale() {
-			return report, snapshot.ErrPurged
-		}
+	run := func(item plannedUnit) UnitReport {
+		previous := collector.rotationsOf(item.unit)
 		environment := env{
 			identity:    identity,
 			account:     target.AccountID,
@@ -425,30 +648,154 @@ func (collector *Collector) sync(ctx context.Context, target Target, kinds []Kin
 			limiter:     collector.limiter,
 			retries:     collector.retries,
 			sleep:       collector.sleep,
-			meter:       newMeter(unitBudget(options, item.unit.Service), collector.rotationsOf(item.unit)),
+			deadline:    collector.callDeadline,
+			meter:       newMeter(unitBudget(options, item.unit.Service), previous),
 		}
+		environment.regionOff = func() bool { return collector.regionOff(ctx, environment, item.unit.Region) }
 		c := &call{
-			env:            environment,
-			unit:           item.unit,
-			partition:      model.PartitionForRegion(item.endpointRegion),
-			endpointRegion: item.endpointRegion,
-			allowlist:      allowlist,
-			appTagKeys:     options.AppTagKeys,
-			now:            collector.now().UTC(),
-			writer:         writer,
+			env:              environment,
+			unit:             item.unit,
+			partition:        model.PartitionForRegion(item.endpointRegion),
+			endpointRegion:   item.endpointRegion,
+			allowlist:        allowlist,
+			appTagKeys:       options.AppTagKeys,
+			now:              collector.now().UTC(),
+			writer:           writer,
+			changes:          collector.store.Changes,
+			inventory:        collector.store.Resources,
+			storedHealth:     collector.store.Health,
+			generateReports:  options.GenerateCredentialReport,
+			healthInterval:   cmp.Or(options.HealthInterval, DefaultHealthInterval) * time.Duration(min(max(target.healthStretch, 1), MaxHealthyStretch)),
+			securityHub:      options.SecurityHub,
+			readerRole:       target.ReaderRole,
+			regions:          target.Regions,
+			logf:             collector.logf,
+			changeShare:      target.changeShare,
+			changesOver:      target.changesOver,
+			changeCost:       target.changeCosts[item.unit.Region],
+			changePageShare:  target.changePageShare,
+			changeFallback:   target.changeFallback,
+			changeSqueeze:    target.changeSqueeze,
+			changeRelease:    target.changeRelease == item.unit.Region,
+			changeHeadroom:   target.changeHeadroom,
+			changeBusy:       target.changeBusy[item.unit.Region],
+			changePaced:      target.changePaced,
+			changeSqueezeAll: target.changeSqueezeAll,
+			changeGoverned:   target.changeGoverned,
+			changeBudget:     target.changeBudget,
+			changeHeld:       target.changeHeld,
+			flood:            target.changeFloods[item.unit.Region],
+		}
+		if at, ok := collector.fullReads.Load(item.unit.Key()); ok {
+			c.fullReadAt = at.(time.Time)
+		}
+		c.changeDriven = target.rereads[item.unit.Key()]
+		if ids := target.driven[item.unit.Key()]; len(ids) > 0 {
+			c.driven = askedSet(ids)
 		}
 		var unitReport UnitReport
 		if item.unit.Service == snapshot.ChangeService {
 			unitReport = collector.pollChanges(ctx, c, options)
 		} else {
-			unitReport = collector.runUnit(ctx, c, item.spec)
+			first := !collector.hasRead(item.unit)
+			unitReport = collector.runUnit(ctx, c, collector.namedRun(item.spec, target.named[item.unit.Key()]))
+			unitReport.Named = c.namedRead
+			if unitReport.Outcome == OutcomeCommitted {
+				unitReport.Held = c.heldNamed
+				collector.readOnce.Store(item.unit.Key(), true)
+				c.firstRead = first && c.namedRead == 0
+				unitReport.FirstRead = c.firstRead
+			}
 		}
 		unitReport.Calls, _, _, _ = c.env.meter.counts()
-		collector.keepRotations(item.unit, c.env.meter.nextRotations())
+		if unitReport.Outcome == OutcomeCommitted && item.unit.Service == "elbv2" {
+			if c.fullRead {
+				collector.fullReads.Store(item.unit.Key(), c.now)
+				unitReport.PartialCalls = c.partialCalls
+			} else {
+				unitReport.Partial = true
+			}
+		}
+		if unitReport.Outcome == OutcomeKept && item.unit.Service != snapshot.ChangeService && transientCode(unitReport.ErrorCode) {
+			unitReport.NeverRead = !collector.store.HasGeneration(item.unit)
+		}
+		next := c.env.meter.nextRotations()
+		if unitReport.Outcome != OutcomeCommitted {
+			// Nothing this run read was stored: the per-item windows,
+			// how far changes were matched and the changed items carried
+			// over stay where the last committed run left them.
+			next = keepWindows(next, previous)
+		}
+		collector.keepRotations(item.unit, next)
 		collector.recordCalls(ctx, c)
-		report.Units = append(report.Units, unitReport)
+		return unitReport
 	}
-	return report, nil
+	return collector.runPlanned(ctx, writer, planned, run)
+}
+
+// runPlanned runs the planned units on up to unitWorkers at once, in plan
+// order: each worker takes the next unit not yet started, so a slow unit
+// or Region holds only its own worker. Every call still waits on the shared
+// limiter, so the account's request budget per Region is the same as with
+// one unit at a time. The report lists the units that ran, in plan order.
+// A cancelled context or a purge stops new units from starting; the units
+// already running finish.
+func (collector *Collector) runPlanned(ctx context.Context, writer *snapshot.Writer, planned []plannedUnit, run func(plannedUnit) UnitReport) (Report, error) {
+	workers := collector.workers
+	if workers < 1 {
+		workers = 1
+	}
+	if workers > len(planned) {
+		workers = len(planned)
+	}
+	results := make([]UnitReport, len(planned))
+	ran := make([]bool, len(planned))
+	var (
+		mu      sync.Mutex
+		next    int
+		stopErr error
+		group   sync.WaitGroup
+	)
+	take := func() (int, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		if stopErr != nil || next >= len(planned) {
+			return 0, false
+		}
+		if err := ctx.Err(); err != nil {
+			stopErr = err
+			return 0, false
+		}
+		if writer.Stale() {
+			stopErr = snapshot.ErrPurged
+			return 0, false
+		}
+		index := next
+		next++
+		return index, true
+	}
+	for range workers {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			for {
+				index, ok := take()
+				if !ok {
+					return
+				}
+				results[index] = run(planned[index])
+				ran[index] = true
+			}
+		}()
+	}
+	group.Wait()
+	report := Report{Units: make([]UnitReport, 0, len(planned))}
+	for index, done := range ran {
+		if done {
+			report.Units = append(report.Units, results[index])
+		}
+	}
+	return report, stopErr
 }
 
 // runUnit runs one inventory or health unit and commits or keeps it.
@@ -485,7 +832,7 @@ func (collector *Collector) runUnit(ctx context.Context, c *call, entry spec) Un
 			// the stored data must not look fresh.
 			report.ErrorCode = awsauth.ErrNetwork.Error()
 		}
-		collector.fail(ctx, c, report.ErrorCode, nil)
+		collector.failWith(ctx, c, report.ErrorCode, failureCause(err), nil)
 		return report
 	}
 
@@ -513,19 +860,34 @@ func (collector *Collector) runUnit(ctx context.Context, c *call, entry spec) Un
 		return report
 	}
 
-	resources := make([]model.Resource, 0, len(out.resources))
-	for _, resource := range out.resources {
-		if resource.ARN == "" {
-			continue
+	candidate := func(out result, on uint64) snapshot.Candidate {
+		resources := make([]model.Resource, 0, len(out.resources))
+		for _, resource := range out.resources {
+			if resource.ARN == "" {
+				continue
+			}
+			resources = append(resources, resource)
 		}
-		resources = append(resources, resource)
+		return snapshot.Candidate{Resources: resources, Health: out.health, Flags: out.flags, DetailGaps: out.gaps, NotSet: c.notSetCount, ExpectSeq: on}
 	}
-	generation, err := c.writer.Commit(c.unit, snapshot.Candidate{
-		Resources:  resources,
-		Health:     out.health,
-		Flags:      out.flags,
-		DetailGaps: out.gaps,
-	})
+	generation, err := c.writer.Commit(c.unit, candidate(out, c.mergedOn))
+	// A merge of named records lands only on the generation it was built
+	// on. Another replica committed in between: the same records are
+	// merged into its generation instead.
+	for attempt := 0; errors.Is(err, snapshot.ErrGenerationMoved) && c.remerge != nil && attempt < remergeAttempts; attempt++ {
+		merged, seq, ok := c.remerge(ctx)
+		if !ok {
+			break
+		}
+		merged.gaps = c.mergeDetailGaps(merged.gaps)
+		generation, err = c.writer.Commit(c.unit, candidate(merged, seq))
+	}
+	if errors.Is(err, snapshot.ErrGenerationMoved) {
+		// Still moving: nothing is written and the named resources stay
+		// stale for the next poll.
+		report.Outcome, report.Deferred = OutcomeSkipped, true
+		return report
+	}
 	if errors.Is(err, snapshot.ErrPurged) {
 		return report
 	}
@@ -538,17 +900,53 @@ func (collector *Collector) runUnit(ctx context.Context, c *call, entry spec) Un
 		return report
 	}
 	report.Outcome = OutcomeCommitted
+	if c.recheck > 0 {
+		report.RecheckAt = c.now.Add(c.recheck)
+	}
+	collector.cleared(c.unit)
 	for _, item := range generation.Health {
 		if item.Status == model.HealthWarning || item.Status == model.HealthCritical {
 			report.Unhealthy = true
 		}
 	}
 	for _, resource := range generation.Resources {
-		if resource.Type != model.ResourcePolicyType && resource.Type != model.TrailType && resource.Type != model.HealthEventType {
+		if resource.Type != model.ResourcePolicyType && resource.Type != model.TrailType && resource.Type != model.HealthEventType &&
+			resource.Type != model.SettingType {
 			report.Resources++
 		}
+		report.Workload = report.Workload || workload(c.unit.Service, resource)
 	}
 	return report
+}
+
+// remergeAttempts is how many times a re-read of named resources merges its
+// records again into a generation another replica committed meanwhile.
+const remergeAttempts = 3
+
+// regionBaseline are the units whose resources AWS gives every Region (the
+// default VPC with its subnets, route table, gateway, security group and
+// network ACL) or that only describe other units' resources (their tags):
+// they never make a Region hold a workload.
+var regionBaseline = map[string]bool{"vpc": true, serviceNetworkACLs: true, snapshot.TagService: true}
+
+// workload reports whether a resource a unit read is one someone put in
+// the Region or turned on there: anything but the Region's baseline, an
+// AWS managed key, a trail or a setting, and a detection service whose
+// status reads on, or a Config recorder that records.
+func workload(service string, resource model.Resource) bool {
+	switch {
+	case regionBaseline[service]:
+		return false
+	case resource.Type == model.SettingType:
+		return resource.Attributes[model.AttrKind] == findingKindStatus && resource.State == findingsOn
+	case resource.Type == "configuration-recorder":
+		return resource.State == recorderRecording
+	case resource.Type == model.ResourcePolicyType, resource.Type == model.TrailType, resource.Type == model.HealthEventType:
+		return false
+	case service == serviceKMS && resource.Attributes[model.AttrKeyManager] == "AWS":
+		return false
+	}
+	return true
 }
 
 // notInRegion records a unit whose service has no endpoint in its region,
@@ -556,7 +954,9 @@ func (collector *Collector) runUnit(ctx context.Context, c *call, entry spec) Un
 // is nothing to read there, so it is neither a failure nor an empty answer.
 func (collector *Collector) notInRegion(c *call, report UnitReport) UnitReport {
 	unit := c.unit
-	collector.logf("aws collect: account=%s region=%s service=%s not available in region", unit.Account, unit.Region, unit.Service)
+	if collector.firstInStreak(unit, CodeNotInRegion) {
+		collector.logf("aws collect: account=%s region=%s service=%s not available in region", unit.Account, unit.Region, unit.Service)
+	}
 	gap := model.Gap{Account: unit.Account, Region: unit.Region, Service: unit.Service, Reason: model.GapNotInRegion}
 	if err := c.writer.RecordSuccess(unit, []model.Gap{gap}); err != nil {
 		if !errors.Is(err, snapshot.ErrPurged) {
@@ -572,16 +972,45 @@ func (collector *Collector) notInRegion(c *call, report UnitReport) UnitReport {
 // nothing: the unit did not fail, the process stopped, and its last state
 // is still the truth.
 func (collector *Collector) fail(ctx context.Context, c *call, code string, gaps []model.Gap) {
+	collector.failWith(ctx, c, code, "", gaps)
+}
+
+// failWith is fail with the failed call and AWS's error code appended to
+// the log line (failureCause), so a failure names what AWS answered.
+func (collector *Collector) failWith(ctx context.Context, c *call, code, cause string, gaps []model.Gap) {
 	if ctx.Err() != nil {
 		return
 	}
 	unit := c.unit
-	if code != CodeCapped {
-		collector.logf("aws collect: account=%s region=%s service=%s failed code=%s", unit.Account, unit.Region, unit.Service, code)
+	if code != CodeCapped && collector.firstInStreak(unit, code) {
+		collector.logf("aws collect: account=%s region=%s service=%s failed code=%s%s", unit.Account, unit.Region, unit.Service, code, cause)
 	}
 	if err := c.writer.RecordFailure(unit, code, gaps...); err != nil && !errors.Is(err, snapshot.ErrPurged) {
 		collector.logf("aws collect: account=%s region=%s service=%s state not saved", unit.Account, unit.Region, unit.Service)
 	}
+}
+
+// firstInStreak reports whether a failure should be logged: the first
+// failure of a unit in a row, and the first after its code changes. The
+// coverage page keeps showing the failure for as long as it lasts.
+func (collector *Collector) firstInStreak(unit model.Unit, code string) bool {
+	collector.failingMu.Lock()
+	defer collector.failingMu.Unlock()
+	if logged, ok := collector.failing[unit.Key()]; ok && logged == code {
+		return false
+	}
+	if collector.failing == nil {
+		collector.failing = map[string]string{}
+	}
+	collector.failing[unit.Key()] = code
+	return true
+}
+
+// cleared forgets a unit's logged failure once it commits.
+func (collector *Collector) cleared(unit model.Unit) {
+	collector.failingMu.Lock()
+	defer collector.failingMu.Unlock()
+	delete(collector.failing, unit.Key())
 }
 
 func (collector *Collector) purgeDroppedRegions(target Target) error {
@@ -606,4 +1035,40 @@ func (collector *Collector) purgeDroppedRegions(target Target) error {
 		collector.logf("aws collect: account=%s region=%s purged after leaving the selection", target.AccountID, region)
 	}
 	return nil
+}
+
+// hasRead reports whether the unit has a stored generation. Once it has
+// one it is remembered, so the store is asked at most until then.
+// A store that cannot answer is not taken for "never read": the run counts
+// as steady.
+func (collector *Collector) hasRead(unit model.Unit) bool {
+	if _, ok := collector.readOnce.Load(unit.Key()); ok {
+		return true
+	}
+	known := collector.generationKnown
+	if known == nil {
+		known = collector.store.GenerationKnown
+	}
+	read, err := known(unit)
+	if err != nil {
+		return true
+	}
+	if read {
+		collector.readOnce.Store(unit.Key(), true)
+	}
+	return read
+}
+
+// forgetReads drops what this process knows of an account's stored
+// generations: a purged account read again starts with first reads.
+func (collector *Collector) forgetReads(account string) {
+	if collector == nil {
+		return
+	}
+	collector.readOnce.Range(func(key, _ any) bool {
+		if name, ok := key.(string); ok && strings.HasPrefix(name, account+"/") {
+			collector.readOnce.Delete(key)
+		}
+		return true
+	})
 }

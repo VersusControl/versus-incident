@@ -9,7 +9,7 @@ import {
   type AwsOptionalDataKey,
   type AwsSettings,
 } from "@/lib/api";
-import { OPTIONAL_DATA_KEYS, OPTIONAL_DATA_LABELS } from "@/lib/awsSettings";
+import { credentialReportState, OPTIONAL_DATA_KEYS, OPTIONAL_DATA_LABELS } from "@/lib/awsSettings";
 
 // The limiter reports fractional usage; keep one decimal only when needed so
 // the line never reads "1.5000000001".
@@ -31,6 +31,7 @@ export function AwsAdvanced({
 }) {
   const queryClient = useQueryClient();
   const toast = useToast();
+  const credentialReport = credentialReportState(settings.optional_data);
   const budget = settings.budget;
   const budgetFromConfig = budget?.source === "config";
   const allowlistFromConfig =
@@ -182,6 +183,18 @@ export function AwsAdvanced({
                 </li>
               );
             })}
+            {credentialReport && (
+              // Set from configuration only: shown here with no control.
+              <li className="flex flex-wrap items-center gap-2" data-optional="credential_report">
+                <span className="text-ink-100">{OPTIONAL_DATA_LABELS.credential_report}</span>
+                {credentialReport.fromConfig && <Pill>From config</Pill>}
+                <span className="text-2xs text-ink-300">
+                  {credentialReport.on > 0
+                    ? `on in ${credentialReport.on} ${credentialReport.on === 1 ? "account" : "accounts"}`
+                    : `off: ${credentialReport.hint}`}
+                </span>
+              </li>
+            )}
           </ul>
         </div>
 

@@ -2,7 +2,7 @@
 // about what was read, at every width and theme, and keeps telling it while a
 // user leaves it open.
 //
-// Layout (A11 §9, task C12): a summary card under the scope bar holds one row
+// Layout: a summary card under the scope bar holds one row
 // of plain numbers (Changes, By people, Pipeline, AWS service, Failed calls,
 // Accounts n/m), the likely-cause row with Show ›, the top actors on their
 // own line, and, only when data in the window is really missing, one warning
@@ -11,7 +11,7 @@
 // and "Show more" are gone; the list loads more with "Load more" inside its
 // own scroll, beside Compare at the same height.
 //
-// The stack is plans/harness-run/tests/aws/aws-changes.sh browser-up: the real
+// The stack is the harness's aws-changes.sh browser-up: the real
 // server binary (harness_awsendpoint build, file storage, the quickstart
 // config and the documented multi-account connectors) reading CloudTrail from
 // tests/fakeaws through lib/fakeaws-front.mjs. Nothing reaches AWS, and no
@@ -28,7 +28,7 @@
 // AWS_CHANGES_SURFACE renames the surface (e.g. a task prefix);
 // AWS_CHANGES_VIEWPORTS=desktop or mobile narrows the widths.
 //
-// Run: plans/harness-run/tests/aws/aws-changes.sh browser-specs (sets
+// Run: the harness's aws-changes.sh browser-specs (sets
 // E2E_AWS_CHANGES=1). AWS_CHANGES_WATCH_MIN sets the watch length.
 import { expect, test, type Browser, type BrowserContext, type Page, type Route } from "@playwright/test";
 import * as fs from "node:fs";
@@ -77,7 +77,7 @@ const RAW_CODES = [
   ...(process.env.AWS_CHANGES_FORBID ?? "").split(",").map((v) => v.trim()).filter(Boolean),
 ];
 
-// §9.6: words the redesign removed. None may appear on the page, in an open
+// Words the redesign removed. None may appear on the page, in an open
 // popover or in a dropdown list.
 const BANNED: Array<[string, RegExp]> = [
   ["Partial", /\bpartial\b/i],
@@ -87,7 +87,7 @@ const BANNED: Array<[string, RegExp]> = [
   ["still arriving", /still arriving/i],
   ["Suspect", /\bsuspect/i],
   ["Read HH:MM", /\bRead \d{1,2}:\d{2}\b/],
-  // Amendment 10 (QA-509): the pipeline class reads "Automation".
+  // The pipeline class reads "Automation".
   ["Pipeline", /\bPipeline\b/],
 ];
 
@@ -126,7 +126,7 @@ async function open(
   await context.addInitScript((value) => localStorage.setItem("versus.theme", value), theme);
   const page = await context.newPage();
   page.on("console", (m) => {
-    // The shell's SSO deployment probe 404s on every OSS load (QA-447); not this page's.
+    // The shell's SSO deployment probe 404s on every OSS load; not this page's.
     if (m.type() === "error" && !(m.location()?.url ?? "").includes("/enterprise/api/sso/deployment")) watch.console.push(m.text().slice(0, 200));
   });
   page.on("response", (r) => {
@@ -261,7 +261,7 @@ async function readPage(page: Page) {
       arrivingOutline: document.querySelectorAll("[data-arriving-outline]").length,
       items: document.querySelectorAll("[data-item]").length,
       likelyTags: Array.from(document.querySelectorAll<HTMLElement>("[data-likely-tag]")).map((e) => `${e.getAttribute("data-likely-tag")}:${t(e)}`),
-      // Removed by C12; each must be absent.
+      // Removed in the redesign; each must be absent.
       removed: {
         answerLine: document.querySelectorAll("[data-answer-line]").length,
         regionRows: document.querySelectorAll("[data-region-row]").length,
@@ -313,7 +313,76 @@ async function audit(page: Page): Promise<string[]> {
   return out;
 }
 
-type Gap = { account: string; region: string; from: string; to: string; reason: string; missing_permission?: string | null };
+/**
+ * Text in the scope bar (window switch with the locked 7d, Services count
+ * badge, chosen-service chips) and the summary card below WCAG AA: 4.5:1, or
+ * 3:1 for large text. The background composites every translucent layer up
+ * to the page, so a tinted chip is measured on what it really sits on.
+ */
+async function scopeContrast(page: Page): Promise<string[]> {
+  return page.evaluate(() => {
+    const parse = (c: string): number[] | null => {
+      const m = c.match(/rgba?\(([^)]+)\)/);
+      if (!m) return null;
+      const p = m[1].split(/[ ,/]+/).filter(Boolean).map(Number);
+      return [p[0], p[1], p[2], p.length > 3 ? p[3] : 1];
+    };
+    const over = (top: number[], bottom: number[]) => {
+      const a = top[3];
+      return [top[0] * a + bottom[0] * (1 - a), top[1] * a + bottom[1] * (1 - a), top[2] * a + bottom[2] * (1 - a), 1];
+    };
+    const lum = (c: number[]) => {
+      const f = (v: number) => {
+        const s = v / 255;
+        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+      };
+      return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2]);
+    };
+    const bgOf = (el: Element): number[] => {
+      const chain: Element[] = [];
+      for (let e: Element | null = el; e; e = e.parentElement) chain.push(e);
+      let bg = [255, 255, 255, 1];
+      for (const e of chain.reverse()) {
+        const p = parse(getComputedStyle(e).backgroundColor);
+        if (p && p[3] > 0) bg = over(p, bg);
+      }
+      return bg;
+    };
+    const roots = Array.from(
+      document.querySelectorAll('main [data-summary-card], main [data-services-filter], main [aria-label="Applied filters"], main [role="group"][aria-label="Window"]'),
+    );
+    const out: string[] = [];
+    const seen = new Set<Element>();
+    for (const root of roots) {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+        const text = (n.textContent ?? "").trim();
+        const el = n.parentElement;
+        if (!text || !el || seen.has(el)) continue;
+        seen.add(el);
+        const st = getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        if (st.visibility === "hidden" || st.display === "none" || r.width === 0 || r.height === 0) continue;
+        if (el.closest("[aria-hidden='true'], button:disabled, svg")) continue;
+        let opacity = 1;
+        for (let e: Element | null = el; e; e = e.parentElement) opacity *= Number(getComputedStyle(e).opacity || "1");
+        const fg0 = parse(st.color);
+        if (!fg0) continue;
+        const bg = bgOf(el);
+        const fg = over([fg0[0], fg0[1], fg0[2], fg0[3] * opacity], bg);
+        const l1 = lum(fg);
+        const l2 = lum(bg);
+        const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        const size = parseFloat(st.fontSize);
+        const large = size >= 24 || (Number(st.fontWeight) >= 700 && size >= 18.66);
+        if (ratio < (large ? 3 : 4.5)) out.push(`contrast ${ratio.toFixed(2)}:1 "${text.slice(0, 40)}" ${st.color} on rgb(${bg.slice(0, 3).map(Math.round).join(",")}) ${size}px`);
+      }
+    }
+    return out;
+  });
+}
+
+type Gap ={ account: string; region: string; from: string; to: string; reason: string; missing_permission?: string | null };
 type Account = { account: string; name?: string; complete: boolean; reason: string | null; as_of?: string | null; disconnected_at?: string | null };
 type Changes = {
   complete: boolean;
@@ -358,7 +427,7 @@ function wantsWarning(wire: Changes): boolean {
   );
 }
 
-/** The page's nothingRead rule on the wire: the first read is pending (QA-512), or every bucket is a gap. */
+/** The page's nothingRead rule on the wire: the first read is pending, or every bucket is a gap. */
 function nothingReadWire(wire: Changes): boolean {
   if (wire.sync?.first_read_pending) return true;
   const b = wire.buckets ?? [];
@@ -366,7 +435,7 @@ function nothingReadWire(wire: Changes): boolean {
 }
 
 // AWS_CHANGES_EXPECT_WARNING: the exact warning sentence the served scenario
-// must produce (e.g. QA-506 on changes-cloudtrail-denied); unset, not checked.
+// must produce (e.g. the denied-trail sentence on changes-cloudtrail-denied); unset, not checked.
 const EXPECT_WARNING = process.env.AWS_CHANGES_EXPECT_WARNING ?? "";
 
 const NUMBER_ORDER = ["changes", "people", "pipeline", "aws_service", "unknown", "errors", "accounts"];
@@ -395,7 +464,7 @@ function cardCheck(view: View, wire: Changes): string[] {
     if (!view.warning) out.push("nothing read, but no warning line says why");
     if (view.noChanges) out.push(`nothing read, but the card says "${view.noChanges}"`);
     for (const r of view.rowTotals) if (r.total !== "—") out.push(`nothing read, but grid row "${r.row}" totals "${r.total}", want "—"`);
-    // QA-515: an account that cannot be read is not "Reading": the line names the disconnect.
+    // An account that cannot be read is not "Reading": the line names the disconnect.
     // The fix covers every cannot-read reason, not only the disconnect.
     const cut = (wire.accounts ?? []).filter((a) => ["account_disconnected", "credentials_invalid", "assume_role_failed", "account_mismatch"].includes(a.reason ?? ""));
     if (cut.length > 0 && /^Reading /.test(view.warning)) out.push(`${cut.length} account(s) cannot be read (${cut.map((a) => a.reason).join(", ")}), but the card says "${view.warning}"`);
@@ -417,7 +486,7 @@ function cardCheck(view: View, wire: Changes): string[] {
   // Numbers agree with the API.
   const pairs: Array<[string, number | undefined]> = [
     ["changes", wire.summary.total],
-    // QA-505 (Option A): "By people" counts changes by people, as the grid's Person row does.
+    // "By people" counts changes by people, as the grid's Person row does.
     ["people", wire.summary.by_actor_class.person ?? 0],
     ["pipeline", wire.summary.by_actor_class.pipeline],
     ["aws_service", wire.summary.by_actor_class.aws_service],
@@ -473,7 +542,7 @@ function cardCheck(view: View, wire: Changes): string[] {
 /** Activity: name + number row labels, one alarms chip, hatched gaps with a reason, no notes under the grid. */
 function activityCheck(view: View, wire: Changes): string[] {
   const out: string[] = [];
-  // QA-512: while nothing is read the row totals read "—".
+  // While nothing is read the row totals read "—".
   const blank = nothingReadWire(wire);
   for (const l of view.rowLabels) if (!(blank ? /^(Automation|Person|AWS service|Unknown|Errors) (—|[\d,]+)$/ : /^(Automation|Person|AWS service|Unknown|Errors) [\d,]+$/).test(l)) out.push(`row label "${l}" is not name + number`);
   const alarms = wire.alarms ?? [];
@@ -504,7 +573,7 @@ async function localClock(page: Page, iso: string, ref: string, withDay: boolean
   );
 }
 
-/** A popover row's span by the QA-501 rule: "S–now" to the window end, else "S–E". */
+/** A popover row's span by the one-reference-day rule: "S–now" to the window end, else "S–E". */
 async function stretchSpan(page: Page, from: string, to: string, until: string): Promise<string> {
   const start = await localClock(page, from, until, true);
   if (Date.parse(to) >= Date.parse(until)) return `${start}–now`;
@@ -606,7 +675,7 @@ for (const viewport of VIEWPORTS) {
       await page.waitForTimeout(500);
       const view = await readPage(page);
       const wire = seen ?? (await api(page)).json;
-      const problems = [...cardCheck(view, wire), ...activityCheck(view, wire), ...(await audit(page))];
+      const problems = [...cardCheck(view, wire), ...activityCheck(view, wire), ...(await audit(page)), ...(await scopeContrast(page))];
       if (EXPECT_WARNING && view.warning !== EXPECT_WARNING) problems.push(`warning line "${view.warning}", want "${EXPECT_WARNING}"`);
       const file = await shot(page, viewport, theme, STATE);
       const capture = (s: string) => shotView(page, viewport, theme, `${STATE}-${s}`);
@@ -632,7 +701,7 @@ for (const viewport of VIEWPORTS) {
       hover.alarmLine = await underPointer("[data-alarm-line]");
       for (const [k, v] of Object.entries(hover)) if (v === "") problems.push(`no hover text over the ${k}`);
       if (hover.gapCell && !/: /.test(hover.gapCell)) problems.push(`hatched cell hover "${hover.gapCell}" names no reason`);
-      // QA-512: during the first read a hatched cell names what is not checked yet.
+      // During the first read a hatched cell names what is not checked yet.
       if (wire.sync?.first_read_pending && (wire.gaps ?? []).some((g) => g.reason === "not_checked") && hover.gapCell && !/not checked yet/.test(hover.gapCell)) problems.push(`first read: hatched cell hover "${hover.gapCell}" does not say "not checked yet"`);
       await page.mouse.move(2, 2);
       const warning = await warningPopover(page, wire, problems, capture);
@@ -645,7 +714,7 @@ for (const viewport of VIEWPORTS) {
         regionOptions = (await page.getByRole("listbox", { name: "Regions" }).getByRole("option").allInnerTexts()).map(norm);
         problems.push(...banned("Regions list", regionOptions.join("\n")));
         for (const o of regionOptions.slice(1)) if (!/ — (complete|partly unknown|not enabled)$/.test(o)) problems.push(`Regions option "${o}" names no state`);
-        // The Region's state lives only here now (§9.1 #1): it must be readable, not cut by an ellipsis.
+        // The Region's state lives only here now: it must be readable, not cut by an ellipsis.
         const clipped = await page.getByRole("listbox", { name: "Regions" }).getByRole("option").evaluateAll((els) =>
           els
             .filter((e) => Array.from(e.querySelectorAll<HTMLElement>("*")).concat(e as HTMLElement).some((c) => c.scrollWidth - c.clientWidth > 1 && !c.getAttribute("title")))
@@ -703,9 +772,9 @@ for (const viewport of VIEWPORTS) {
 }
 
 // ---------------------------------------------------------------------------
-// The warning line over a gap (A11 C9, C12): at 1h and 24h, the numbers stay
+// The warning line over a gap: at 1h and 24h, the numbers stay
 // plain, the warning line is there whenever data is missing, and every span it
-// or its popover names follows QA-501's one-reference-day rule: the start
+// or its popover names follows the one-reference-day rule: the start
 // reads HH:mm on window.until's local day and "MMM d HH:mm" otherwise; the end
 // carries its date when its local day differs from the start's.
 // AWS_CHANGES_VIEW_TZ sets the browser zone.
@@ -763,7 +832,7 @@ for (const viewport of VIEWPORTS) {
 }
 
 // ---------------------------------------------------------------------------
-// QA-503: every Dropdown on the page by keyboard only. Open with Enter, focus
+// Every Dropdown on the page by keyboard only. Open with Enter, focus
 // moves into the list, ArrowDown/ArrowUp move the highlighted option, Enter
 // chooses and returns focus to the button, Escape closes without choosing and
 // returns focus to the button (after a keyboard or a mouse open).
@@ -868,7 +937,7 @@ async function keyboardDropdown(page: Page, name: string, capture?: (state: stri
   return { name, options, before, after, steps, problems };
 }
 
-test("QA-503: Accounts, Regions and Compare from/to by keyboard", async ({ browser }) => {
+test("dropdowns by keyboard: Accounts, Regions and Compare from/to", async ({ browser }) => {
   test.setTimeout(120_000);
   const viewport = DESKTOP;
   const watch: Watch = { console: [], http: [] };
@@ -881,12 +950,12 @@ test("QA-503: Accounts, Regions and Compare from/to by keyboard", async ({ brows
   }
   const problems = results.flatMap((r) => r.problems);
   for (const r of results) if (r.skipped) problems.push(`${r.name}: not on the page`);
-  record("QA-503 keyboard", { results, problems, console: watch.console, http: watch.http });
+  record("dropdowns by keyboard", { results, problems, console: watch.console, http: watch.http });
   expect(problems).toEqual([]);
 });
 
 // ---------------------------------------------------------------------------
-// QA-504: an account, then a Region. Both pickers stay after each choice and
+// An account, then a Region. Both pickers stay after each choice and
 // keep listing every configured account and Region; "All N" and "N regions"
 // each clear only their own filter; focus returns to the picker's button.
 // By mouse and by keyboard, light and dark. A frame sampler records whether
@@ -924,7 +993,7 @@ async function choose(page: Page, name: string, mode: "mouse" | "keyboard", inde
 
 for (const theme of THEMES) {
   for (const mode of ["mouse", "keyboard"] as const) {
-    test(`QA-504: account then Region, pickers stay, All clears (${mode}, ${theme})`, async ({ browser }) => {
+    test(`account then Region: pickers stay, All clears (${mode}, ${theme})`, async ({ browser }) => {
       test.setTimeout(120_000);
       const viewport = DESKTOP;
       const watch: Watch = { console: [], http: [] };
@@ -1004,9 +1073,9 @@ for (const theme of THEMES) {
       await choose(page, "Regions", mode, regIndex);
       await check("then Region chosen", { account: true, region: true }, "Regions");
       // The filtered page with both pickers, and the Regions list open over it.
-      const file = await shot(page, viewport, theme, `${STATE}-qa504-${mode}-both-chosen`);
+      const file = await shot(page, viewport, theme, `${STATE}-account-region-${mode}-both-chosen`);
       await page.getByRole("button", { name: "Regions", exact: true }).click();
-      const listFile = await shotView(page, viewport, theme, `${STATE}-qa504-${mode}-both-chosen-regions-open`);
+      const listFile = await shotView(page, viewport, theme, `${STATE}-account-region-${mode}-both-chosen-regions-open`);
       await page.keyboard.press("Escape");
       await page.waitForTimeout(150);
       await choose(page, "Accounts", mode, 0);
@@ -1031,7 +1100,7 @@ for (const theme of THEMES) {
       // Each picker's label goes start → chosen → start once; anything more is a visible flicker.
       if (flicker.accBounces > 1) problems.push(`Accounts label bounces: ${flicker.accLabels.join(" → ")}`);
       if (flicker.regBounces > 1) problems.push(`Regions label bounces: ${flicker.regLabels.join(" → ")}`);
-      record(`QA-504 ${mode} ${theme}`, { file, listFile, accAll, regAll, steps, flicker, frames: frames.slice(0, 80), reads, problems, console: watch.console, http: watch.http });
+      record(`account then Region ${mode} ${theme}`, { file, listFile, accAll, regAll, steps, flicker, frames: frames.slice(0, 80), reads, problems, console: watch.console, http: watch.http });
       expect.soft(watch.console, "no console errors").toEqual([]);
       expect(problems).toEqual([]);
     });
@@ -1156,7 +1225,7 @@ test("user path: nav, keyboard, 7d lock, search, regions, expand, load more", as
   const problems = cardCheck(miss, missWire.json);
   record("user path", { notes, problems, console: watch.console, http: watch.http });
   expect.soft(problems).toEqual([]);
-  // The SSO deployment probe on every OSS load is the shell's (QA-447), not this page's.
+  // The SSO deployment probe on every OSS load is the shell's, not this page's.
   expect(watch.http.filter((h) => !h.includes("window=7d") && !h.includes("/enterprise/api/sso/deployment")), "no unexplained 4xx/5xx").toEqual([]);
 });
 
@@ -1358,7 +1427,7 @@ test("compare panel: from, to, groups not compared", async ({ browser }) => {
       if (await pop.count()) local.push("Escape does not close the groups not compared popover");
     } else notes.notCompared = "no group left out in any from choice";
     local.push(...banned("Compare card", await panel.innerText()));
-    // QA-514: every partial entry has a reason; a service not offered in a
+    // Every partial entry has a reason; a service not offered in a
     // Region or off the support plan is excluded with that reason.
     const partials = new Map<string, { account: string; region: string; service: string; reason: string; excluded: boolean }>();
     for (const c of compares) {
@@ -1379,7 +1448,7 @@ test("compare panel: from, to, groups not compared", async ({ browser }) => {
       const since = want.searchParams.get("since");
       const until = want.searchParams.get("until");
       const chipBefore = await page.locator("[data-span]").innerText().catch(() => "");
-      // QA-513: hold the span's own live answer 3 s (delayed, not replaced) so
+      // Hold the span's own live answer 3 s (delayed, not replaced) so
       // the frame between the click and the answer can be read.
       let held = 0;
       const match = (u: URL) => u.pathname === "/api/admin/aws/changes" && u.searchParams.get("since") === since && !u.searchParams.get("cursor");
@@ -1422,7 +1491,7 @@ test("compare panel: from, to, groups not compared", async ({ browser }) => {
 });
 
 // ---------------------------------------------------------------------------
-// Compare on a phone (A11 C9, QA-501/QA-502): the "Changes between …" time
+// Compare on a phone: the "Changes between …" time
 // column fits a date and no row runs into its summary. Mobile only.
 
 const COMPARE_TZ = process.env.AWS_CHANGES_COMPARE_TZ || undefined;
@@ -1737,7 +1806,7 @@ test("settings page states", async ({ browser }) => {
       const full = await page.locator("main").innerText();
       const text = full.slice(0, 6000);
       const file = await shot(page, viewport, theme, `${STATE}-settings`);
-      // QA-514: no service reads "Not enabled" (a Region left off is named
+      // No service reads "Not enabled" (a Region left off is named
       // once, at the Region); AWS Health and AppRegistry name their real reason.
       const local: string[] = [];
       const lines = full.split("\n").map((l) => l.trim()).filter(Boolean);
@@ -1874,7 +1943,7 @@ for (const viewport of VIEWPORTS) {
 }
 
 // ---------------------------------------------------------------------------
-// A disconnected account (A11 C9 QA-499 / QA-501, C12): after
+// A disconnected account: after
 // role-session-expired and two Recheck presses, Changes and Settings tell one
 // story, in the viewer's local time with no "UTC". The card's warning line
 // reads "Data not complete after <as_of>: <name> was disconnected at

@@ -2,6 +2,9 @@ package collect
 
 import (
 	"context"
+	"fmt"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -182,8 +185,105 @@ func TestLookbackNeverPassesRetention(t *testing.T) {
 			t.Fatal("an event older than retention was fetched")
 		}
 	}
-	// One page for the region and one for the account's global stream.
-	if h.fake.OperationCount("cloudtrail:LookupEvents") != 2 {
-		t.Fatalf("lookup pages = %d, want 2", h.fake.OperationCount("cloudtrail:LookupEvents"))
+	// One page, read once for us-east-1 and the account's global stream.
+	if h.fake.OperationCount("cloudtrail:LookupEvents") != 1 {
+		t.Fatalf("lookup pages = %d, want 1", h.fake.OperationCount("cloudtrail:LookupEvents"))
 	}
+}
+
+// failureLog collects the collector's "failed" lines.
+type failureLog struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *failureLog) logf(format string, args ...any) {
+	line := fmt.Sprintf(format, args...)
+	if !strings.Contains(line, " failed code=") {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, line)
+}
+
+func (l *failureLog) count() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.lines)
+}
+
+// A change poll that fails, then succeeds, then fails again logs both
+// failures: the success ends the first streak.
+func TestChangePollFailureLoggedAgainAfterSuccess(t *testing.T) {
+	logs := &failureLog{}
+	h := newHarness(t, fakeaws.ScenarioBadDeploy, WithLogger(logs.logf))
+	lane := h.limiter.Lane(limit.CloudTrailLane, limit.CloudTrailMaxRPS)
+
+	// One poll reads us-east-1 for the Region and the account's global
+	// stream: one line per failing read.
+	h.fake.SetThrottle(1)
+	report := mustSync(t, h, target(productionAccount), KindChanges)
+	streams := len(readingUnits(report))
+	for _, unit := range readingUnits(report) {
+		if unit.ErrorCode != codeThrottledWord {
+			t.Fatalf("first poll = %+v", report.Units)
+		}
+	}
+	if got := logs.count(); got != streams {
+		t.Fatalf("first failure logged %d lines, want %d: %v", got, streams, logs.lines)
+	}
+
+	h.fake.SetThrottle(0)
+	lane.Succeeded(productionAccount, testRegion)
+	for _, unit := range readingUnits(mustSync(t, h, target(productionAccount), KindChanges)) {
+		if unit.Outcome != OutcomeCommitted {
+			t.Fatalf("recovered poll = %+v", unit)
+		}
+	}
+
+	h.fake.SetThrottle(1)
+	for _, unit := range readingUnits(mustSync(t, h, target(productionAccount), KindChanges)) {
+		if unit.ErrorCode != codeThrottledWord {
+			t.Fatalf("second failing poll = %+v", unit)
+		}
+	}
+	if got := logs.count(); got != 2*streams {
+		t.Fatalf("fail, succeed, fail logged %d failure lines, want %d: %v", got, 2*streams, logs.lines)
+	}
+}
+
+// A change poll that cannot start (no credentials for the region) logs
+// once, not on every cycle it keeps failing.
+func TestChangePollThatCannotStartLogsOnce(t *testing.T) {
+	logs := &failureLog{}
+	h := newHarness(t, fakeaws.ScenarioBadDeploy, WithLogger(logs.logf))
+	tgt := target(productionAccount)
+	tgt.Credentials = nil
+	streams := 0
+	for cycle := 0; cycle < 3; cycle++ {
+		report := mustSync(t, h, tgt, KindChanges)
+		streams = len(readingUnits(report))
+		for _, unit := range readingUnits(report) {
+			if unit.Outcome == OutcomeCommitted || unit.ErrorCode == "" {
+				t.Fatalf("cycle %d poll = %+v", cycle, report.Units)
+			}
+		}
+	}
+	if streams == 0 || logs.count() != streams {
+		t.Fatalf("three failed polls of %d streams that could not start logged %d lines, want one per stream: %v", streams, logs.count(), logs.lines)
+	}
+}
+
+// readingUnits are the change units of a report that read CloudTrail
+// themselves: not the global stream, which the us-east-1 poll reads.
+func readingUnits(report Report) []UnitReport {
+	var out []UnitReport
+	for _, unit := range report.Units {
+		if unit.Outcome == OutcomeSkipped && !unit.Busy && unit.Calls == 0 {
+			continue
+		}
+		out = append(out, unit)
+	}
+	return out
 }

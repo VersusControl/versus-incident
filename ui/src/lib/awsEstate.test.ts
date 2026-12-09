@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  cappedLine,
   countText,
   countWords,
   coverageWarningText,
   correctionMoved,
+  fmtEvery,
   linkLabel,
   linkSides,
   notGapsText,
@@ -15,11 +17,29 @@ import {
 describe("AWS estate wording", () => {
   it("never prints a capped or unread count as exact", () => {
     expect(countWords(3000, "read")).toEqual({ value: "3,000", state: "read" });
-    expect(countText(3000, "capped")).toBe("more than 3,000, not all read");
-    expect(countWords(0, "capped").value).toBe("Not all read");
+    expect(countText(3000, "capped")).toBe("3,000+");
     expect(countWords(5, "not_read").value).toBe("—");
     expect(countWords(null, "read").state).toBe("not_read");
     expect(countWords(Number.NaN, "read").value).toBe("—");
+  });
+
+  it("draws a lower bound as N+ and keeps its meaning for screen readers", () => {
+    expect(countWords(14, "read")).toEqual({ value: "14", state: "read" });
+    expect(countWords(14, "capped")).toEqual({ value: "14+", label: "at least 14", state: "capped" });
+    expect(countWords(0, "capped")).toEqual({ value: "0+", label: "at least 0", state: "capped" });
+    // Unknown stays not read, never a zero, capped or not.
+    expect(countWords(null, "capped")).toEqual({ value: "—", state: "not_read" });
+    expect(countWords(undefined, "read")).toEqual({ value: "—", state: "not_read" });
+    expect(countText(null, "capped")).toBe("not read");
+  });
+
+  it("reads a capped coverage row as N+ read, and Not all read only when no count was sent", () => {
+    const row = (seen: number | undefined, detail?: string) => ({ seen, detail }) as unknown as Parameters<typeof cappedLine>[0];
+    expect(cappedLine(row(3000))).toBe("3,000+ read");
+    expect(cappedLine(row(3000, "known exploited ones first"))).toBe("3,000+ read, known exploited ones first");
+    expect(cappedLine(row(0))).toBe("0+ read");
+    expect(cappedLine(row(undefined))).toBe("Not all read");
+    expect(cappedLine(row(Number.NaN))).toBe("Not all read");
   });
 
   it("writes the warning line only when a source was not read", () => {
@@ -44,7 +64,7 @@ describe("AWS estate wording", () => {
     expect(linkSides({ seen_from: "one" })).toBe("one");
     // Inside one account a link has no sides: it is read whole.
     expect(linkSides({ seen_from: "" })).toBe("both");
-    expect(linkLabel({ type: "alias_of", count: 58, count_capped: true })).toBe("DNS, more than 58");
+    expect(linkLabel({ type: "alias_of", count: 58, count_capped: true })).toBe("DNS 58+");
     expect(linkLabel({ type: "alias_of", count: 58 })).toBe("DNS 58");
     expect(linkLabel({ type: "attached_to_transit", count: 1 })).toBe("Transit gateway");
   });
@@ -63,6 +83,10 @@ describe("AWS estate wording", () => {
     expect(notReadLine(row, ["network", "prod"], 2)).toBe("28 of 35 read, denied in all 2 accounts");
     expect(notReadLine(row, ["network", "prod"], 4)).toBe("28 of 35 read, denied in network and prod");
     expect(notGapsText({ services_not_offered: 7, regions_not_enabled: 0 })).toEqual({ text: "7 services not offered", parts: 1 });
+    // Not set has three states: unknown is said, a known zero is left out, a count is shown.
+    expect(notGapsText({ not_set: null, services_not_offered: 0, regions_not_enabled: 0 })).toEqual({ text: "Not set: unknown", parts: 1 });
+    expect(notGapsText({ not_set: 0, services_not_offered: 0, regions_not_enabled: 0 })).toEqual({ text: "", parts: 0 });
+    expect(notGapsText({ not_set: 121, services_not_offered: 0, regions_not_enabled: 1 })).toEqual({ text: "121 settings not set, 1 Region not turned on", parts: 2 });
   });
 
   it("names links with the mock-up words, by the call that read them, then their type", () => {
@@ -82,8 +106,17 @@ describe("AWS estate wording", () => {
   it("names each call a summed link was read by, with its count", () => {
     const link = { type: "may_access", kind: "may_access" as const, count: 3, sources: { "kms:GetKeyPolicy": 2, "ecr:GetRepositoryPolicy": 1 } };
     expect(linkLabel(link)).toBe("KMS key 2, ECR repository 1");
-    expect(linkLabel({ ...link, count_capped: true })).toBe("KMS key 2, ECR repository 1, not all read");
+    expect(linkLabel({ ...link, count_capped: true })).toBe("KMS key 2+, ECR repository 1+");
     expect(linkLabel({ type: "may_access", count: 2, sources: { "kms:GetKeyPolicy": 2 } })).toBe("KMS key 2");
     expect(linkLabel({ type: "may_access", count: 2 })).toBe("May access 2");
+  });
+});
+
+describe("slower read intervals", () => {
+  it("reads seconds in human units", () => {
+    expect(fmtEvery(1200)).toBe("20 min");
+    expect(fmtEvery(86400)).toBe("24 h");
+    expect(fmtEvery(5400)).toBe("1 h 30 min");
+    expect(fmtEvery(45)).toBe("45 s");
   });
 });

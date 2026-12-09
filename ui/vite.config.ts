@@ -27,5 +27,8 @@ export default defineConfig({
     include: ["src/**/*.test.ts", "src/**/*.test.tsx"],
     // DOM-heavy suites retain full assertions without oversubscribing the runner.
     maxWorkers: Math.min(4, availableParallelism()),
+    // Load-scaled hang guards for each test and for Testing Library waits
+    // (findBy*, waitFor), in place of vitest's 5 s and Testing Library's 1 s.
+    setupFiles: ["./vitest.setup.ts"],
   },
 });

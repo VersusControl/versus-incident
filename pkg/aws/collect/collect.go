@@ -51,21 +51,32 @@ const (
 	maxNodegroups        = 100
 )
 
-// spec describes one unit service.
 // KindOf names the collection kind of a unit service: health units run on
 // the health interval, the change poller on its own, the rest are inventory.
 func KindOf(service string) Kind {
 	if service == snapshot.ChangeService {
 		return KindChanges
 	}
-	for _, entry := range specs {
-		if entry.service == service {
-			return entry.kind
-		}
+	if kind, ok := specKinds[service]; ok {
+		return kind
 	}
 	return KindInventory
 }
 
+// specKinds is each unit service's kind, from specs. The scheduler asks
+// for a unit's kind for every unit and stretch level it prices on every
+// tick, so the answer is a map lookup rather than a walk of specs.
+var specKinds = func() map[string]Kind {
+	kinds := make(map[string]Kind, len(specs))
+	for _, entry := range specs {
+		if _, ok := kinds[entry.service]; !ok {
+			kinds[entry.service] = entry.kind
+		}
+	}
+	return kinds
+}()
+
+// spec describes one unit service.
 type spec struct {
 	service string
 	global  bool
@@ -101,10 +112,29 @@ var specs = []spec{
 	{service: "cloudfront", global: true, kind: KindInventory, run: collectCloudFront},
 	{service: "route53", global: true, kind: KindInventory, run: collectRoute53},
 	{service: "iam", global: true, kind: KindInventory, run: collectIAM},
+	{service: serviceCredentialReport, global: true, kind: KindInventory, run: collectCredentialReport},
+	{service: serviceRoleUse, global: true, kind: KindInventory, run: collectRoleUse},
 	{service: serviceTransitGateway, kind: KindInventory, run: collectTransitGateways},
 	{service: serviceRAM, kind: KindInventory, run: collectRAM},
 	{service: serviceOrganizations, global: true, kind: KindInventory, run: collectOrganization},
 	{service: serviceTrails, kind: KindInventory, run: collectTrails},
+	{service: serviceCertificates, kind: KindInventory, run: collectCertificates},
+	{service: serviceInsights, kind: KindInventory, run: collectInsights},
+	{service: serviceQuotas, kind: KindInventory, run: collectQuotas},
+	{service: serviceSupportDates, kind: KindInventory, run: collectSupportDates},
+	{service: serviceDatabaseEvents, kind: KindInventory, run: collectDatabaseEvents},
+	{service: serviceNetworkACLs, kind: KindInventory, run: collectNetworkACLs},
+	{service: serviceListeners, kind: KindInventory, run: collectListeners},
+	{service: serviceFunctionURLs, kind: KindInventory, run: collectFunctionURLs},
+	{service: serviceAPIAuth, kind: KindInventory, run: collectAPIAuth},
+	{service: servicePublicImages, kind: KindInventory, run: collectPublicImages},
+	{service: serviceDBSnapshots, kind: KindInventory, run: collectDBSnapshots},
+	{service: serviceVolumes, kind: KindInventory, run: collectVolumes},
+	{service: serviceGuardDuty, kind: KindInventory, run: collectGuardDuty},
+	{service: serviceInspector, kind: KindInventory, run: collectInspector},
+	{service: serviceAccessAnalyzer, kind: KindInventory, run: collectAccessAnalyzer},
+	{service: serviceSecurityHub, kind: KindInventory, run: collectSecurityHub},
+	{service: serviceConfig, kind: KindInventory, run: collectConfig},
 	{service: serviceECR, kind: KindPolicy, run: collectECR},
 	{service: serviceKMS, kind: KindPolicy, run: collectKMS},
 	{service: serviceS3Policy, global: true, kind: KindPolicy, run: collectBucketPolicies},
@@ -152,6 +182,110 @@ type call struct {
 	// per bucket, target group, cluster), so the failures of one operation
 	// can be named once with how many items were read.
 	tries map[string]int
+	// changes reads the CloudTrail changes already stored for the account;
+	// nil when there is no store.
+	changes func(ctx context.Context, query snapshot.Query, since, until time.Time) (snapshot.ChangesResult, error)
+	// inventory reads the resources already stored for the account; nil
+	// when there is no store.
+	inventory func(ctx context.Context, query snapshot.Query) (snapshot.ResourcesResult, error)
+	// storedHealth reads the health items already stored for the account;
+	// nil when there is no store.
+	storedHealth func(ctx context.Context, query snapshot.Query) (snapshot.HealthResult, error)
+	// generateReports lets the credential report read ask IAM for a new
+	// report (Options.GenerateCredentialReport).
+	generateReports bool
+	// securityHub lets the Security Hub unit read failed controls
+	// (Options.SecurityHub).
+	securityHub bool
+	// readerRole is the role Versus reads the account through
+	// (Target.ReaderRole), or "".
+	readerRole string
+	// regions are the Regions the sync reads.
+	regions []string
+	// logf writes a default-level line the user can act on.
+	logf func(format string, args ...any)
+	// changeShare and changesOver are the target's (Target.changeShare,
+	// Target.changesOver), for a change poll.
+	changeShare int
+	changesOver bool
+	// changeCost is what the Region's change polls cost at their interval
+	// in force (Target.changeCosts).
+	changeCost changeCost
+	// changePageShare, changeFallback, changeSqueeze and changeHeadroom are
+	// the target's.
+	changePageShare  int
+	changeFallback   time.Duration
+	changeSqueeze    string
+	changeRelease    bool
+	changeHeadroom   float64
+	changeBusy       bool
+	changePaced      bool
+	changeSqueezeAll bool
+	changeGoverned   bool
+	// changeBudget is what a capped feed's cause adds while the backstop
+	// holds the account's reads; changeHeld is set while it holds every
+	// poll to one page.
+	changeBudget string
+	changeHeld   bool
+	// flood is the Region's flood state from its polls before this one:
+	// with this poll's own reading added, it says whether a stretch a
+	// page budget under the normal one leaves unread is the Region's own
+	// writes' (too busy) or the daily call budget's.
+	flood floodState
+	// recheck, set by a unit run, reads the unit again this long after it
+	// commits, sooner than its cadence: AWS was still preparing part of
+	// the answer.
+	recheck time.Duration
+	// notSetCount counts the settings AWS answered as not set in this run.
+	notSetCount int
+	// fullReadAt is when this process last read every item of the unit's
+	// health (every target group's targets), zero when it never has;
+	// healthInterval is the normal health cadence. A run sooner than that,
+	// on the fast cadence, reads only what made it fast. fullRead is set
+	// by a run that read every item.
+	fullReadAt     time.Time
+	healthInterval time.Duration
+	fullRead       bool
+	// catchUp, set by a change poll, is how many of its pages read back
+	// over history a steady poll does not read.
+	catchUp int
+	// firstRead is set on the run that committed the unit's first
+	// generation: its calls go on the first-read ledger row.
+	firstRead bool
+	// changeDriven is set on a run due only because changes made the unit
+	// stale: its calls go on the unit's re-read ledger row.
+	changeDriven bool
+	// partialCalls, set by a full read, is what a run reading only what is
+	// unhealthy would cost now: its lists and the unhealthy items.
+	partialCalls int
+	// namedRead, set by a re-read of named resources, is how many it read.
+	namedRead int
+	// mergedOn, set by a re-read of named resources, is the stored
+	// generation its records were merged into: the commit lands only while
+	// it is still the current one. remerge merges the same records into
+	// the generation current now, with its sequence; ok is false when
+	// none can be read.
+	mergedOn uint64
+	remerge  func(ctx context.Context) (merged result, seq uint64, ok bool)
+	// heldNamed, set by remerge, are the named resources it left as the
+	// other replica's generation holds them: they are read again on the
+	// next poll.
+	heldNamed []string
+	// driven are the IDs of the changes that drove this run: a rotating
+	// read reads the items they touched now, before they settle.
+	driven map[string]bool
+}
+
+// notSet reports whether err is AWS saying a setting is not set (no bucket
+// policy, no public access block, ...), and counts each such answer: the
+// unit's commit records how many it found, so the coverage page can say
+// how many settings are not set rather than leave it blank.
+func (c *call) notSet(err error) bool {
+	if !notSetAnswer(err) {
+		return false
+	}
+	c.notSetCount++
+	return true
 }
 
 // listed counts one call of a list that is read per item but always runs
@@ -383,8 +517,3 @@ func lastSegment(value, separator string) string {
 // A zero time keeps two identical syncs byte-identical, so an unchanged
 // account does not grow a new generation on every pass.
 var unknownSince time.Time
-
-// databaseEventWindow is how far back database events count as current.
-const databaseEventWindow = time.Hour
-
-func (c *call) eventWindow() time.Duration { return databaseEventWindow }

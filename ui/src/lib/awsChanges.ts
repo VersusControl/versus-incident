@@ -24,6 +24,7 @@ export type GapReason =
   | "cloudtrail_denied"
   | "throttled"
   | "too_busy"
+  | "daily_call_budget"
   | "collector_down"
   | "not_checked"
   | "before_connect"
@@ -440,6 +441,7 @@ const REASON_TEXT: Record<GapReason, string> = {
   cloudtrail_denied: "CloudTrail not readable",
   throttled: "CloudTrail throttled the collector",
   too_busy: "too many events to fetch in time",
+  daily_call_budget: "daily call budget reached",
   collector_down: "the collector was not running",
   not_checked: "not checked yet",
   before_connect: "before the account was connected",
@@ -502,10 +504,16 @@ export function fmtDayClock(iso: string | null | undefined): string {
 /** The detail a gap carries beyond its reason, e.g. the event rate of a `too_busy` stretch. */
 export function gapDetail(g: Pick<ChangesGap, "reason" | "events_per_hour">): string | null {
   if (g.reason === "too_busy" && typeof g.events_per_hour === "number" && g.events_per_hour > 0) {
-    return `~${fmtCount(Math.round(g.events_per_hour))} events/hour, above the collector's budget`;
+    return `~${fmtCount(Math.round(g.events_per_hour))} events/hour`;
   }
   return null;
 }
+
+/**
+ * What a `too_busy` stretch ran into: the pages of change history a cycle
+ * reads (Settings, Budget per cycle, Changes), not the daily call budget.
+ */
+export const TOO_BUSY_LIMIT = "more than the Changes budget per cycle reads";
 
 /** "N late events caught; …", or null when none were. */
 export function lateArrivalsText(n: number | null | undefined): string | null {
@@ -748,7 +756,7 @@ export function fmtCellCount(n: number): string {
   return `${Math.round(n / 1e9)}B`;
 }
 
-/** Server-side masking (H31) is the rule; this is a second guard for an email-shaped actor. */
+/** Server-side masking is the rule; this is a second guard for an email-shaped actor. */
 export function maskActor(actor: string): string {
   return actor.replace(/([A-Za-z0-9._%+-])[A-Za-z0-9._%+-]*@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/g, "$1…@$2");
 }
@@ -917,9 +925,13 @@ function whenText(view: Pick<ChangesView, "window">, from: string, to: string): 
   return ` from ${fmtSpanOrDay(from, to, view.window.until, " to ")}`;
 }
 
+/** The pseudo-Region the server files global changes (IAM, Route 53, …) under. */
+const GLOBAL_REGION = "global";
+
+/** " in eu-west-1 and us-east-1", " in 3 Regions"; global changes are not a Region and never counted as one. */
 function regionPhrase(regions: string[]): string {
-  const named = regions.filter(Boolean);
-  if (named.length === 0) return "";
+  const named = regions.filter((r) => r && r !== GLOBAL_REGION);
+  if (named.length === 0) return regions.includes(GLOBAL_REGION) ? " for global changes" : "";
   if (named.length <= 2) return ` in ${named.join(" and ")}`;
   return ` in ${named.length} Regions`;
 }
@@ -942,6 +954,8 @@ function causeClause(reason: string, name: string, regions: string[]): string {
       return `AWS throttled ${name}${where}`;
     case "too_busy":
       return `${name}${where} had too many events to fetch in time`;
+    case "daily_call_budget":
+      return `${name}${where} reached the daily call budget`;
     case "collector_down":
       return `the collector was not running for ${name}${where}`;
     case "before_connect":
@@ -975,6 +989,8 @@ function failedBeforeFirstRead(a: ChangesAccount): boolean {
 export interface WarningLine {
   text: string;
   reconnect: boolean;
+  /** Some missing stretch is the daily call budget's: raising calls per day fixes it. */
+  raiseCalls: boolean;
   reading: boolean;
 }
 
@@ -995,7 +1011,7 @@ export function warningLine(view: ChangesView, window: ChangesWindow, custom = f
       const text = custom
         ? `Reading changes between ${fmtSpanOrDay(view.window.since, view.window.until, view.window.until, " and ")}…`
         : `Reading the last ${WINDOW_LABEL[window]}…`;
-      return { text, reconnect: false, reading: true };
+      return { text, reconnect: false, raiseCalls: false, reading: true };
     }
     inScope = (account) => failed.has(account);
   }
@@ -1051,6 +1067,7 @@ export function warningLine(view: ChangesView, window: ChangesWindow, custom = f
   return {
     text: `Data not complete${first.when}: ${first.clause}${more > 0 ? `, and ${fmtCount(more)} more` : ""}.`,
     reconnect: first.reconnect,
+    raiseCalls: stretches.some((g) => g.reason === "daily_call_budget"),
     reading: false,
   };
 }
@@ -1181,7 +1198,7 @@ export function cellStep(n: number): 0 | 1 | 2 | 3 {
   return 3;
 }
 
-/** Merge items from a later page without repeating a row (keyset paging, H13). */
+/** Merge items from a later page without repeating a row (keyset paging). */
 export function appendUnique(pages: ChangeItem[][]): ChangeItem[] {
   const seen = new Set<string>();
   const out: ChangeItem[] = [];

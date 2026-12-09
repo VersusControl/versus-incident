@@ -1619,12 +1619,20 @@ func TestRefusedReviewOfARenewalIsRetried(t *testing.T) {
 }
 
 // A definite rejection retires the epoch once and makes the source drop the
-// token, so the next epoch mints and proves a fresh one.
+// token, so the next epoch mints and proves a fresh one. Whichever caller sees
+// the rejection first, the read whose response lands after the proof or a
+// later check, every caller of the retired epoch reports the rejection.
 func TestRejectedCandidateIsDroppedAndTheNextEpochRecovers(t *testing.T) {
 	isolateProblems(t, 10*time.Minute, newFakeClock().Now)
 	fixture := newProofFixture(t)
 	if err := fixture.read(); err != nil {
 		t.Fatal(err)
+	}
+	// Only a proven epoch takes a renewal as a candidate; an epoch whose boot
+	// review got no answer is byte-bound and retires on any new token,
+	// rejected or not.
+	if !fixture.service.identity.known {
+		t.Fatal("the boot review did not prove the first token, so the renewal is not a candidate")
 	}
 	var reviews atomic.Int32
 	fixture.cluster.setReview(func(string) (int, string) {
@@ -1639,6 +1647,9 @@ func TestRejectedCandidateIsDroppedAndTheNextEpochRecovers(t *testing.T) {
 	rejected := fmt.Sprintf("Bearer token-value-%04d", fixture.issued.Load())
 	if err := fixture.service.validateCredential(t.Context()); !errors.Is(err, ErrUnauthorized) || fixture.alive() {
 		t.Fatalf("the rejected candidate did not retire the epoch: %v", err)
+	}
+	if err := fixture.service.validateCredential(t.Context()); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("a later caller of the retired epoch answered %v, want the rejection that retired it", err)
 	}
 	successor := newService(t.Context(), fixture.service.client, fixture.service.Scope(), time.Minute)
 	if successor.identity.ctx.Err() != nil || !successor.identity.known || successor.identity.servingHeader == rejected {

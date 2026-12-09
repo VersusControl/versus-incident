@@ -23,6 +23,16 @@ var (
 	// account was purged after the writer read its epoch. Nothing was
 	// written, so a purged account cannot come back from an in-flight sync.
 	ErrAWSInventoryFenced = errors.New("storage: aws account purged since the writer started")
+	// ErrAWSAccountNotStored reports a unit claim refused because the
+	// account was purged and holds no data since: a claim row the purge of
+	// the account could no longer see is never written. A scheduler that
+	// reads the account (it was connected again) stores its units as
+	// pending first.
+	ErrAWSAccountNotStored = errors.New("storage: aws account purged and not stored since")
+	// ErrAWSGenerationMoved reports a commit refused because the unit's
+	// current generation is no longer the one the candidate was built on
+	// (AWSCandidate.ExpectSeq). Nothing was written.
+	ErrAWSGenerationMoved = errors.New("storage: aws unit generation changed since it was read")
 )
 
 // AWSInventoryStore keeps AWS collector output in indexed tables. It is
@@ -107,6 +117,9 @@ type AWSInventoryStore interface {
 
 // AWSSyncOK is the sync state a commit gives its unit.
 const AWSSyncOK = "ok"
+
+// AWSSyncFailed is the sync state of a unit whose latest read failed.
+const AWSSyncFailed = "failed"
 
 // AWSSyncPending is the state RegisterAWSPending gives a unit the first time
 // a sync names it.
@@ -203,6 +216,9 @@ type AWSSyncState struct {
 	VerifiedAt  time.Time       `json:"verified_at,omitzero"`
 	ErrorCode   string          `json:"error_code,omitempty"`
 	Gaps        json.RawMessage `json:"gaps,omitempty"`
+	// NotSet is how many settings the unit's last committed read found not
+	// set; nil when not known.
+	NotSet *int `json:"not_set,omitempty"`
 }
 
 // AWSGeneration is one committed snapshot of a unit.
@@ -319,6 +335,15 @@ type AWSChange struct {
 	// RecordedAt is when the row was first stored. Rows stored before the
 	// column existed read zero.
 	RecordedAt time.Time `json:"recorded_at,omitzero"`
+	// ActorKey is the caller's keyed hash, set only when Actor is masked
+	// (one masked ARN stands for every email-named user). It is not a
+	// column: the detail holds it, and the feed thins a masked caller's
+	// failed attempts by it, so one caller never uses up another's keep.
+	ActorKey string `json:"-"`
+	// ActorMasked is set when Actor is masked. Such a caller is kept
+	// apart by ActorKey even when it is empty: a row with no hash shares
+	// its keep only with the other rows that have none.
+	ActorMasked bool `json:"-"`
 }
 
 // AWSInterval is a half-open time interval [From, To).
@@ -339,12 +364,18 @@ type AWSPairCoverage struct {
 // time; Digest identifies the content so an identical sync only refreshes
 // the verification time.
 type AWSCandidate struct {
-	At        time.Time
-	Digest    string
-	Gaps      json.RawMessage
+	At     time.Time
+	Digest string
+	Gaps   json.RawMessage
+	// NotSet is how many settings the read found not set.
+	NotSet    int
 	Resources []AWSResource
 	Health    []AWSHealth
 	Flags     []AWSSecurityFlag
+	// ExpectSeq, when set, commits only while the unit's current generation
+	// is this one: a candidate built on top of a stored generation never
+	// replaces a newer one another writer committed in between.
+	ExpectSeq uint64
 }
 
 // AWSCommit reports a commit. Unchanged is true when the candidate matched
@@ -565,6 +596,7 @@ func cloneTableJSON(document json.RawMessage) json.RawMessage {
 type awsCommitRows struct {
 	at        time.Time
 	gaps      json.RawMessage
+	notSet    int
 	resources []AWSResource
 	health    []AWSHealth
 	flags     []AWSSecurityFlag
@@ -572,10 +604,11 @@ type awsCommitRows struct {
 }
 
 func prepareAWSCommit(unit AWSUnit, candidate AWSCandidate) (awsCommitRows, error) {
-	if !validAWSUnit(unit) || candidate.At.IsZero() || candidate.Digest == "" || !validTableKey(candidate.Digest) || !validTableJSON(candidate.Gaps) {
+	if !validAWSUnit(unit) || candidate.At.IsZero() || candidate.Digest == "" || !validTableKey(candidate.Digest) || !validTableJSON(candidate.Gaps) ||
+		candidate.NotSet < 0 {
 		return awsCommitRows{}, ErrInvalidAWSInventory
 	}
-	out := awsCommitRows{at: tableTime(candidate.At), gaps: cloneTableJSON(candidate.Gaps)}
+	out := awsCommitRows{at: tableTime(candidate.At), gaps: cloneTableJSON(candidate.Gaps), notSet: candidate.NotSet}
 	seen := make(map[string]bool, len(candidate.Resources))
 	for _, row := range candidate.Resources {
 		cleaned, err := cleanAWSResource(unit, row)

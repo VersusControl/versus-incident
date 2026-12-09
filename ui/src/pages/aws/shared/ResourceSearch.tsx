@@ -35,10 +35,10 @@ export function ResourceSearch({ account, region, accountName }: { account?: str
   };
   const items = search.data?.items ?? [];
   return (
-    <div className="relative" data-resource-search>
+    <div className="relative min-w-[12rem] max-w-xs flex-1" data-resource-search>
       <form
         role="search"
-        className="inline-flex items-center gap-1.5"
+        className="flex items-center gap-1.5"
         onSubmit={(e) => {
           e.preventDefault();
           const q = text.trim();
@@ -50,7 +50,7 @@ export function ResourceSearch({ account, region, accountName }: { account?: str
         <Search size={12} aria-hidden="true" className="text-ink-300" />
         <input
           type="search"
-          className="input h-7 w-56 text-xs"
+          className="input h-7 w-full min-w-0 text-xs"
           aria-label="Search resources"
           placeholder="Search resources"
           maxLength={SEARCH_MAX}

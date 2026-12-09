@@ -66,6 +66,49 @@ type AWSConnectorConfig struct {
 	Collect             AWSCollectConfig      `mapstructure:"collect"`
 	Applications        AWSApplicationsConfig `mapstructure:"applications"`
 	FinOps              AWSFinOpsConfig       `mapstructure:"finops"`
+	Issues              AWSIssuesConfig       `mapstructure:"issues"`
+}
+
+// AWSIssuesConfig shapes the AWS issue alerts.
+type AWSIssuesConfig struct {
+	// CriticalPageCap is how many critical issue alerts one evaluation
+	// sends on their own, each paging on-call; the rest go out in one
+	// critical digest that pages once. Zero uses the default.
+	CriticalPageCap int `mapstructure:"critical_page_cap"`
+}
+
+// AWS issue alert defaults and bounds.
+const (
+	DefaultAWSIssueCriticalPageCap = 5
+	maxAWSIssueCriticalPageCap     = 100
+	awsIssuesCriticalPageCapEnv    = "VERSUS_CONNECTORS_AWS_ISSUES_CRITICAL_PAGE_CAP"
+)
+
+// CriticalPages is the critical page cap in force.
+func (issues AWSIssuesConfig) CriticalPages() int {
+	if issues.CriticalPageCap <= 0 {
+		return DefaultAWSIssueCriticalPageCap
+	}
+	return issues.CriticalPageCap
+}
+
+func validateAWSIssues(issues AWSIssuesConfig) error {
+	if issues.CriticalPageCap < 0 || issues.CriticalPageCap > maxAWSIssueCriticalPageCap {
+		return fmt.Errorf("connectors.aws.issues.critical_page_cap must be between 0 (default %d) and %d", DefaultAWSIssueCriticalPageCap, maxAWSIssueCriticalPageCap)
+	}
+	return nil
+}
+
+// applyAWSIssuesEnvironment reads the issue alert overrides.
+func applyAWSIssuesEnvironment(connector *AWSConnectorConfig) error {
+	if value := strings.TrimSpace(os.Getenv(awsIssuesCriticalPageCapEnv)); value != "" {
+		parsed, err := strconv.Atoi(value)
+		if err != nil {
+			return fmt.Errorf("%s must be an integer", awsIssuesCriticalPageCapEnv)
+		}
+		connector.Issues.CriticalPageCap = parsed
+	}
+	return validateAWSIssues(connector.Issues)
 }
 
 // AWSCollectConfig controls the background collectors that keep the
@@ -502,6 +545,11 @@ type AWSOptionalDataConfig struct {
 	SecurityHub    bool `mapstructure:"security_hub"`
 	Config         bool `mapstructure:"config"`
 	TrustedAdvisor bool `mapstructure:"trusted_advisor"`
+	// CredentialReport lets the collectors ask IAM to generate the
+	// account's credential report when none is recent. It requires
+	// iam:GenerateCredentialReport from the reader's optional policy; off,
+	// the collectors only read a report someone else generated.
+	CredentialReport bool `mapstructure:"credential_report"`
 }
 
 type KubernetesToolConfig struct {
@@ -1192,6 +1240,9 @@ func validateAWSConnector(connector AWSConnectorConfig) error {
 		}
 	}
 	if err := validateAWSFinOps(connector.FinOps); err != nil {
+		return err
+	}
+	if err := validateAWSIssues(connector.Issues); err != nil {
 		return err
 	}
 	return validateAWSCollect(connector.Collect, connector.Applications)

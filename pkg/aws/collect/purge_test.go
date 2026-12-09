@@ -114,7 +114,12 @@ func TestShutdownRecordsNoFailures(t *testing.T) {
 
 func TestSchedulerPurgesRemovedAccounts(t *testing.T) {
 	var logged []string
-	h := newHarness(t, fakeaws.ScenarioBadDeploy, WithLogger(func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) }))
+	var logMu sync.Mutex
+	h := newHarness(t, fakeaws.ScenarioBadDeploy, WithLogger(func(format string, args ...any) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		logged = append(logged, fmt.Sprintf(format, args...))
+	}))
 	mustSync(t, h, target(productionAccount), KindHealth)
 	mustSync(t, h, target(stagingAccount, "eu-west-1"), KindHealth)
 	known := []string{productionAccount, stagingAccount}

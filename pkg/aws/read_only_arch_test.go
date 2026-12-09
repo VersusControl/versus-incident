@@ -1,15 +1,24 @@
 package aws
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"go/ast"
+	"go/importer"
 	"go/parser"
 	"go/token"
+	"go/types"
+	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
-	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -23,6 +32,10 @@ const (
 	sdkServicePath = sdkModulePath + "/service/"
 )
 
+// awsProductionRoots are the module-relative directories whose production
+// code may talk to AWS. Every package under them is type-checked.
+var awsProductionRoots = []string{"pkg/aws", "pkg/awsauth"}
+
 // allowedOperationPrefixes is the complete read-only operation surface.
 var allowedOperationPrefixes = []string{
 	"Describe",
@@ -32,6 +45,26 @@ var allowedOperationPrefixes = []string{
 	"Search",
 	"AssumeRole",
 	"GetCallerIdentity",
+	// Inspector's account status: a batch read of whether scanning is on.
+	// Only that call: any other batch call is outside the surface.
+	"BatchGetAccountStatus",
+}
+
+// writeLevelExceptions are the only operations outside the read-only surface,
+// each allowed in exactly one file, named by its path from the module root.
+// GenerateCredentialReport only asks IAM to build the account's credential
+// report; it changes no identity, key or policy, and it is called only when
+// the optional setting is on.
+var writeLevelExceptions = map[string]string{
+	"GenerateCredentialReport": "pkg/aws/collect/identity.go",
+}
+
+// allowedWrite reports whether the file, by its slash path from the module
+// root, may call the write-level operation. The path must match exactly: a
+// file of the same name in any other folder may not.
+func allowedWrite(file, operation string) bool {
+	only, ok := writeLevelExceptions[operation]
+	return ok && filepath.ToSlash(filepath.Clean(file)) == only
 }
 
 // nonOperationMethods are exported client methods that only read local
@@ -40,412 +73,175 @@ var nonOperationMethods = map[string]bool{
 	"Options": true,
 }
 
-func TestAWSProductionSurfaceIsReadOnly(t *testing.T) {
-	roots := []string{".", filepath.Join("..", "awsauth")}
-	var files []string
-	for _, root := range roots {
-		err := filepath.WalkDir(root, func(name string, entry fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if entry.IsDir() || !strings.HasSuffix(name, ".go") {
-				return nil
-			}
-			files = append(files, name)
-			return nil
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
+// sdkOperation is one reference to an AWS operation in type-checked code:
+// a call, a method value or a method expression on an SDK client, whatever
+// shape the client has.
+type sdkOperation struct {
+	// file is the slash path from the module root.
+	file      string
+	line      int
+	operation string
+	via       string
+}
+
+func (op sdkOperation) String() string {
+	return fmt.Sprintf("%s:%d: %s through %s", op.file, op.line, op.operation, op.via)
+}
+
+// scannedPackage is what the scan found in one package.
+type scannedPackage struct {
+	path       string
+	dir        string
+	operations []sdkOperation
+	// unknown are references to SDK service package functions the scan
+	// cannot name an operation for: a waiter, or a function that is not a
+	// constructor. Each is a failure.
+	unknown []string
+	// importsClient is set when a file imports an SDK client package.
+	importsClient bool
+}
+
+// isClientPackage reports an SDK service client package, not one of its
+// types or document subpackages.
+func isClientPackage(path string) bool {
+	name, ok := strings.CutPrefix(path, sdkServicePath)
+	return ok && name != "" && !strings.Contains(name, "/") && name != "internal"
+}
+
+// namedOf returns the named type of t, through one pointer.
+func namedOf(t types.Type) *types.Named {
+	if pointer, ok := types.Unalias(t).(*types.Pointer); ok {
+		t = pointer.Elem()
 	}
-	if len(files) == 0 {
-		t.Fatal("no AWS production files found")
-	}
-	sort.Strings(files)
-
-	operations := 0
-	for _, name := range files {
-		positions, parsed := parseAWSFile(t, name)
-		violations, found := scanReadOnlySurface(positions, parsed)
-		operations += found
-		for _, violation := range violations {
-			t.Errorf("%s: %s", name, violation)
-		}
-	}
-	if operations == 0 {
-		t.Fatal("no AWS SDK operations found to check")
-	}
+	named, _ := types.Unalias(t).(*types.Named)
+	return named
 }
 
-// TestReadOnlySurfaceScannerSeesEveryClientShape proves the scan itself: a
-// struct-field client, a constructor-assigned client, an inline chain and a
-// package-qualified call are all caught, while read-only calls pass.
-func TestReadOnlySurfaceScannerSeesEveryClientShape(t *testing.T) {
-	const writes = `package scratch
-
-import (
-	"context"
-
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/ec2"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
-)
-
-type holder struct {
-	ec2Client *ec2.Client
-}
-
-func (h holder) fieldWrite(ctx context.Context) {
-	_, _ = h.ec2Client.TerminateInstances(ctx, &ec2.TerminateInstancesInput{})
-}
-
-func localWrite(ctx context.Context) {
-	store := s3.NewFromConfig(aws.Config{})
-	_, _ = store.PutObject(ctx, &s3.PutObjectInput{})
-}
-
-func chainedWrite(ctx context.Context) {
-	_, _ = s3.NewFromConfig(aws.Config{}).DeleteObject(ctx, &s3.DeleteObjectInput{})
-}
-
-func packageWrite(ctx context.Context) {
-	_, _ = s3.PutObject(ctx, &s3.PutObjectInput{})
-}
-`
-	positions, parsed := parseTestSource(t, writes)
-	violations, operations := scanReadOnlySurface(positions, parsed)
-	if operations != 4 {
-		t.Fatalf("operations = %d, want 4 (violations: %v)", operations, violations)
-	}
-	for _, operation := range []string{"TerminateInstances", "PutObject", "DeleteObject"} {
-		if !containsViolation(violations, operation) {
-			t.Fatalf("scan missed %s: %v", operation, violations)
-		}
-	}
-
-	const reads = `package scratch
-
-import (
-	"context"
-
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/ec2"
-	"github.com/aws/aws-sdk-go-v2/service/s3"
-)
-
-type reader struct {
-	ec2Client *ec2.Client
-}
-
-func (r reader) read(ctx context.Context) {
-	_, _ = r.ec2Client.DescribeInstances(ctx, &ec2.DescribeInstancesInput{})
-	buckets := s3.NewFromConfig(aws.Config{})
-	_, _ = buckets.ListBuckets(ctx, &s3.ListBucketsInput{})
-	_, _ = s3.NewFromConfig(aws.Config{}).GetObject(ctx, &s3.GetObjectInput{})
-	_ = aws.String("read-only helper")
-}
-`
-	positions, parsed = parseTestSource(t, reads)
-	violations, operations = scanReadOnlySurface(positions, parsed)
-	if len(violations) != 0 {
-		t.Fatalf("read-only source reported %v", violations)
-	}
-	if operations != 3 {
-		t.Fatalf("read-only operations = %d, want 3", operations)
-	}
-}
-
-func parseAWSFile(t *testing.T, name string) (*token.FileSet, *ast.File) {
-	t.Helper()
-	content, err := os.ReadFile(name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	positions := token.NewFileSet()
-	parsed, err := parser.ParseFile(positions, name, content, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return positions, parsed
-}
-
-func parseTestSource(t *testing.T, source string) (*token.FileSet, *ast.File) {
-	t.Helper()
-	positions := token.NewFileSet()
-	parsed, err := parser.ParseFile(positions, "scratch.go", source, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return positions, parsed
-}
-
-func containsViolation(violations []string, operation string) bool {
-	for _, violation := range violations {
-		if strings.Contains(violation, `"`+operation+`"`) {
-			return true
-		}
-	}
-	return false
-}
-
-// scanReadOnlySurface reports every SDK operation outside the read-only
-// surface and counts the operations it inspected. Receivers are resolved from
-// declared client types, constructor assignments and struct-field names, so a
-// client is checked whatever it is called. Names are resolved per function, so
-// a variable that happens to be called "client" but is not an SDK client does
-// not create a false positive.
-func scanReadOnlySurface(positions *token.FileSet, file *ast.File) ([]string, int) {
-	violations, operations, _ := scanSurface(positions, file)
-	return violations, operations
-}
-
-// scanSurface is scanReadOnlySurface plus the name of every SDK operation
-// called, counted.
-func scanSurface(positions *token.FileSet, file *ast.File) ([]string, int, map[string]int) {
-	packages := map[string]bool{}
-	for _, imported := range file.Imports {
-		path := strings.Trim(imported.Path.Value, `"`)
-		if !strings.HasPrefix(path, sdkServicePath) {
+// inputOperation names the operation a signature carries when one of its
+// parameters is an SDK operation input (*svc.XInput gives X).
+func inputOperation(signature *types.Signature) (string, bool) {
+	params := signature.Params()
+	for index := range params.Len() {
+		named := namedOf(params.At(index).Type())
+		if named == nil || named.Obj().Pkg() == nil || !isClientPackage(named.Obj().Pkg().Path()) {
 			continue
 		}
-		alias := path[strings.LastIndex(path, "/")+1:]
-		if imported.Name != nil {
-			alias = imported.Name.Name
-		}
-		packages[alias] = true
-	}
-
-	fields := map[string]bool{}
-	ast.Inspect(file, func(node ast.Node) bool {
-		structure, ok := node.(*ast.StructType)
-		if !ok {
-			return true
-		}
-		for _, field := range structure.Fields.List {
-			if isSDKClientType(field.Type, packages) {
-				for _, name := range field.Names {
-					fields[name.Name] = true
-				}
-			}
-		}
-		return true
-	})
-
-	// Functions in the file that build and return a client count as
-	// constructors, so a client obtained through a local helper is checked.
-	helpers := map[string]bool{}
-	for _, declaration := range file.Decls {
-		function, ok := declaration.(*ast.FuncDecl)
-		if !ok || function.Type.Results == nil {
-			continue
-		}
-		for _, result := range function.Type.Results.List {
-			if isSDKClientType(result.Type, packages) {
-				helpers[function.Name.Name] = true
-			}
-		}
-	}
-
-	scanner := surfaceScanner{positions: positions, packages: packages, fields: fields, helpers: helpers, names: map[string]int{}}
-	packageClients := map[string]bool{}
-	for _, declaration := range file.Decls {
-		if general, ok := declaration.(*ast.GenDecl); ok {
-			collectDeclaredClients(general, packages, helpers, packageClients)
-		}
-	}
-
-	violations := make([]string, 0)
-	operations := 0
-	for _, declaration := range file.Decls {
-		switch typed := declaration.(type) {
-		case *ast.FuncDecl:
-			clients := copyNames(packageClients)
-			addClientFields(typed.Recv, packages, clients)
-			addClientFields(typed.Type.Params, packages, clients)
-			addClientFields(typed.Type.Results, packages, clients)
-			if typed.Body == nil {
-				continue
-			}
-			collectDeclaredClients(typed.Body, packages, helpers, clients)
-			found, count := scanner.scanCalls(typed.Body, clients)
-			violations = append(violations, found...)
-			operations += count
-		case *ast.GenDecl:
-			found, count := scanner.scanCalls(typed, packageClients)
-			violations = append(violations, found...)
-			operations += count
-		}
-	}
-	return violations, operations, scanner.names
-}
-
-type surfaceScanner struct {
-	positions *token.FileSet
-	packages  map[string]bool
-	fields    map[string]bool
-	helpers   map[string]bool
-	names     map[string]int
-}
-
-func (scanner surfaceScanner) scanCalls(root ast.Node, clients map[string]bool) ([]string, int) {
-	violations := make([]string, 0)
-	operations := 0
-	ast.Inspect(root, func(node ast.Node) bool {
-		call, ok := node.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		selector, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok {
-			return true
-		}
-		line := scanner.positions.Position(call.Pos()).Line
-		if receiver, ok := clientReceiver(selector.X, clients, scanner.fields, scanner.packages, scanner.helpers); ok {
-			if nonOperationMethods[selector.Sel.Name] {
-				return true
-			}
-			operations++
-			scanner.names[selector.Sel.Name]++
-			if !hasAllowedPrefix(selector.Sel.Name) {
-				violations = append(violations, "line "+strconv.Itoa(line)+" calls SDK operation \""+selector.Sel.Name+"\" on "+receiver+" outside the read-only surface")
-			}
-			return true
-		}
-		if identifier, ok := selector.X.(*ast.Ident); ok && scanner.packages[identifier.Name] {
-			if strings.HasPrefix(selector.Sel.Name, "New") {
-				return true
-			}
-			operations++
-			violations = append(violations, "line "+strconv.Itoa(line)+" calls \""+identifier.Name+"."+selector.Sel.Name+"\" through an SDK client package")
-		}
-		return true
-	})
-	return violations, operations
-}
-
-func collectDeclaredClients(root ast.Node, packages, helpers, clients map[string]bool) {
-	ast.Inspect(root, func(node ast.Node) bool {
-		switch typed := node.(type) {
-		case *ast.ValueSpec:
-			if isSDKClientType(typed.Type, packages) {
-				for _, name := range typed.Names {
-					clients[name.Name] = true
-				}
-			}
-			for index, name := range typed.Names {
-				if index < len(typed.Values) && isClientSource(typed.Values[index], packages, helpers) {
-					clients[name.Name] = true
-				}
-			}
-		case *ast.AssignStmt:
-			// "api, err := helper(...)" binds the client to the first name.
-			if len(typed.Rhs) == 1 && len(typed.Lhs) > 1 && isClientSource(typed.Rhs[0], packages, helpers) {
-				if name, ok := typed.Lhs[0].(*ast.Ident); ok {
-					clients[name.Name] = true
-				}
-				return true
-			}
-			if len(typed.Lhs) != len(typed.Rhs) {
-				return true
-			}
-			for index, value := range typed.Rhs {
-				if !isClientSource(value, packages, helpers) {
-					continue
-				}
-				if name, ok := typed.Lhs[index].(*ast.Ident); ok {
-					clients[name.Name] = true
-				}
-			}
-		}
-		return true
-	})
-}
-
-func addClientFields(list *ast.FieldList, packages, clients map[string]bool) {
-	if list == nil {
-		return
-	}
-	for _, field := range list.List {
-		if !isSDKClientType(field.Type, packages) {
-			continue
-		}
-		for _, name := range field.Names {
-			clients[name.Name] = true
-		}
-	}
-}
-
-func copyNames(source map[string]bool) map[string]bool {
-	clone := make(map[string]bool, len(source))
-	for name := range source {
-		clone[name] = true
-	}
-	return clone
-}
-
-func clientReceiver(expr ast.Expr, clients, fields, packages, helpers map[string]bool) (string, bool) {
-	switch typed := expr.(type) {
-	case *ast.Ident:
-		if clients[typed.Name] {
-			return typed.Name, true
-		}
-	case *ast.ParenExpr:
-		return clientReceiver(typed.X, clients, fields, packages, helpers)
-	case *ast.SelectorExpr:
-		if fields[typed.Sel.Name] {
-			return typed.Sel.Name, true
-		}
-	case *ast.CallExpr:
-		if isClientSource(typed, packages, helpers) {
-			return "a freshly built client", true
+		if operation, ok := strings.CutSuffix(named.Obj().Name(), "Input"); ok && operation != "" {
+			return operation, true
 		}
 	}
 	return "", false
 }
 
-// isClientSource reports an SDK constructor or a call to a local helper that
-// returns a client.
-func isClientSource(expr ast.Expr, packages, helpers map[string]bool) bool {
-	if isSDKConstructor(expr, packages) {
-		return true
-	}
-	call, ok := expr.(*ast.CallExpr)
+// operationOf decides whether a referenced function is an AWS operation, and
+// which. The decision reads types, not names in the source, so a client is
+// recognised however it was obtained or stored:
+//   - a method of a type in an SDK client package whose name ends in
+//     "Client" (the client, its API interfaces) is the operation it names,
+//     including when promoted through an embedded field;
+//   - a method of any interface whose parameters include an SDK operation
+//     input is that input's operation, so a client behind an interface of
+//     our own is still checked;
+//   - a function of an SDK client package is a constructor (New...), a
+//     paginator constructor (the operation it pages), or unknown.
+func operationOf(fn *types.Func) (operation, via string, known, isOperation bool) {
+	signature, ok := fn.Type().(*types.Signature)
 	if !ok {
-		return false
+		return "", "", true, false
 	}
-	identifier, ok := call.Fun.(*ast.Ident)
-	return ok && helpers[identifier.Name]
+	pkg := fn.Pkg()
+	receiver := signature.Recv()
+	if receiver == nil {
+		if pkg == nil || !isClientPackage(pkg.Path()) {
+			return "", "", true, false
+		}
+		name := fn.Name()
+		switch {
+		case strings.HasPrefix(name, "New") && strings.HasSuffix(name, "Paginator"):
+			return strings.TrimSuffix(strings.TrimPrefix(name, "New"), "Paginator"), pkg.Name() + "." + name, true, true
+		case strings.HasPrefix(name, "New") && !strings.HasSuffix(name, "Waiter"):
+			return "", "", true, false
+		}
+		return "", pkg.Name() + "." + name, false, false
+	}
+	receiverType := receiver.Type()
+	described := types.TypeString(receiverType, func(p *types.Package) string { return p.Name() })
+	if named := namedOf(receiverType); named != nil && named.Obj().Pkg() != nil && isClientPackage(named.Obj().Pkg().Path()) {
+		name := named.Obj().Name()
+		switch {
+		case strings.HasSuffix(name, "Client"):
+			if nonOperationMethods[fn.Name()] {
+				return "", "", true, false
+			}
+			return fn.Name(), described, true, true
+		case strings.HasSuffix(name, "Paginator"):
+			// Its operation is counted at the paginator's constructor.
+			return "", "", true, false
+		case strings.HasSuffix(name, "Waiter"):
+			return "", described + "." + fn.Name(), false, false
+		}
+		return "", "", true, false
+	}
+	if types.IsInterface(receiverType) {
+		if operation, ok := inputOperation(signature); ok {
+			return operation, described, true, true
+		}
+	}
+	return "", "", true, false
 }
 
-func isSDKClientType(expr ast.Expr, packages map[string]bool) bool {
-	switch typed := expr.(type) {
-	case *ast.StarExpr:
-		return isSDKClientType(typed.X, packages)
-	case *ast.SelectorExpr:
-		identifier, ok := typed.X.(*ast.Ident)
-		return ok && packages[identifier.Name] && strings.HasSuffix(typed.Sel.Name, "Client")
+// scanTypedFiles finds every reference to an AWS operation in type-checked
+// files. Every identifier the type checker resolved is looked at, so calls,
+// method values (f := api.DeleteUser), method expressions and promoted
+// methods all count.
+func scanTypedFiles(positions *token.FileSet, files []*ast.File, info *types.Info, relative func(string) string, into *scannedPackage) {
+	for _, file := range files {
+		for _, imported := range file.Imports {
+			if isClientPackage(strings.Trim(imported.Path.Value, `"`)) {
+				into.importsClient = true
+			}
+		}
+		ast.Inspect(file, func(node ast.Node) bool {
+			identifier, ok := node.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			fn, ok := info.Uses[identifier].(*types.Func)
+			if !ok {
+				return true
+			}
+			position := positions.Position(identifier.Pos())
+			operation, via, known, isOperation := operationOf(fn)
+			if !known {
+				into.unknown = append(into.unknown, fmt.Sprintf("%s:%d: %s is not a known read", relative(position.Filename), position.Line, via))
+			}
+			if isOperation {
+				into.operations = append(into.operations, sdkOperation{file: relative(position.Filename), line: position.Line, operation: operation, via: via})
+			}
+			return true
+		})
 	}
-	return false
 }
 
-func isSDKConstructor(expr ast.Expr, packages map[string]bool) bool {
-	call, ok := expr.(*ast.CallExpr)
-	if !ok {
-		return false
+// violations are the operations outside the read-only surface, less the
+// write-level exceptions in the one file each may be called from.
+func (scanned scannedPackage) violations() []string {
+	out := append([]string(nil), scanned.unknown...)
+	for _, op := range scanned.operations {
+		if hasAllowedPrefix(op.operation) || allowedWrite(op.file, op.operation) {
+			continue
+		}
+		out = append(out, op.String()+" is outside the read-only surface")
 	}
-	selector, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok {
-		return false
+	return out
+}
+
+func (scanned scannedPackage) counts() map[string]int {
+	out := map[string]int{}
+	for _, op := range scanned.operations {
+		out[op.operation]++
 	}
-	identifier, ok := selector.X.(*ast.Ident)
-	if !ok || !packages[identifier.Name] {
-		return false
-	}
-	switch selector.Sel.Name {
-	case "NewFromConfig", "NewFromClient", "NewFromOptions", "New":
-		return true
-	}
-	return false
+	return out
 }
 
 func hasAllowedPrefix(operation string) bool {
@@ -457,31 +253,389 @@ func hasAllowedPrefix(operation string) bool {
 	return false
 }
 
-// TestReadOnlySurfaceScannerSeesHelperBuiltClients covers clients returned
-// by a local helper, the shape every collector uses.
-func TestReadOnlySurfaceScannerSeesHelperBuiltClients(t *testing.T) {
-	const source = `package scratch
-
-import (
-	"context"
-
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/ec2"
-)
-
-func ec2Client() (*ec2.Client, error) {
-	return ec2.NewFromConfig(aws.Config{}), nil
+// listedPackage is one package as go list reports it.
+type listedPackage struct {
+	ImportPath     string
+	Dir            string
+	Export         string
+	GoFiles        []string
+	IgnoredGoFiles []string
 }
 
+// typedSurface is the AWS production code, type-checked.
+type typedSurface struct {
+	root     string
+	exports  map[string]string
+	packages []scannedPackage
+	// unchecked are production files left out by build constraints that
+	// import an SDK client package, so the scan never saw them.
+	unchecked []string
+}
+
+var (
+	surfaceOnce   sync.Once
+	surfaceLoaded *typedSurface
+	surfaceErr    error
+)
+
+// goTool finds the go command of the toolchain running the test.
+func goTool() string {
+	if path, err := exec.LookPath("go"); err == nil {
+		return path
+	}
+	return filepath.Join(runtime.GOROOT(), "bin", "go")
+}
+
+// loadTypedSurface type-checks every AWS production package once per test
+// binary. Imports are read from the compiler's export data, which go list
+// builds or takes from the build cache; the packages scanned are parsed from
+// source and checked with the standard library's type checker.
+func loadTypedSurface(t *testing.T) *typedSurface {
+	t.Helper()
+	surfaceOnce.Do(func() { surfaceLoaded, surfaceErr = typeCheckSurface() })
+	if surfaceErr != nil {
+		t.Fatal(surfaceErr)
+	}
+	return surfaceLoaded
+}
+
+func typeCheckSurface() (*typedSurface, error) {
+	root, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		return nil, err
+	}
+	args := []string{"list", "-export", "-deps", "-json=ImportPath,Dir,Export,GoFiles,IgnoredGoFiles"}
+	for _, dir := range awsProductionRoots {
+		args = append(args, "./"+dir+"/...")
+	}
+	command := exec.Command(goTool(), args...)
+	command.Dir = root
+	var stderr bytes.Buffer
+	command.Stderr = &stderr
+	output, err := command.Output()
+	if err != nil {
+		return nil, fmt.Errorf("go list: %v: %s", err, stderr.String())
+	}
+	surface := &typedSurface{root: root, exports: map[string]string{}}
+	var targets []listedPackage
+	decoder := json.NewDecoder(bytes.NewReader(output))
+	for {
+		var listed listedPackage
+		if err := decoder.Decode(&listed); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			return nil, err
+		}
+		surface.exports[listed.ImportPath] = listed.Export
+		if surface.isTarget(listed.Dir) {
+			targets = append(targets, listed)
+		}
+	}
+	sort.Slice(targets, func(left, right int) bool { return targets[left].ImportPath < targets[right].ImportPath })
+	positions := token.NewFileSet()
+	imports := surface.importer(positions)
+	for _, listed := range targets {
+		var files []*ast.File
+		for _, name := range listed.GoFiles {
+			parsed, err := parser.ParseFile(positions, filepath.Join(listed.Dir, name), nil, 0)
+			if err != nil {
+				return nil, err
+			}
+			files = append(files, parsed)
+		}
+		for _, name := range listed.IgnoredGoFiles {
+			if strings.HasSuffix(name, "_test.go") {
+				continue
+			}
+			parsed, err := parser.ParseFile(positions, filepath.Join(listed.Dir, name), nil, parser.ImportsOnly)
+			if err != nil {
+				return nil, err
+			}
+			for _, imported := range parsed.Imports {
+				if isClientPackage(strings.Trim(imported.Path.Value, `"`)) {
+					surface.unchecked = append(surface.unchecked, surface.relative(filepath.Join(listed.Dir, name)))
+					break
+				}
+			}
+		}
+		scanned := scannedPackage{path: listed.ImportPath, dir: surface.relative(listed.Dir)}
+		if err := checkAndScan(positions, imports, listed.ImportPath, files, surface.relative, &scanned); err != nil {
+			return nil, err
+		}
+		surface.packages = append(surface.packages, scanned)
+	}
+	if len(surface.packages) == 0 {
+		return nil, errors.New("no AWS production packages found")
+	}
+	return surface, nil
+}
+
+func (surface *typedSurface) isTarget(dir string) bool {
+	relative := surface.relative(dir)
+	for _, root := range awsProductionRoots {
+		if relative == root || strings.HasPrefix(relative, root+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func (surface *typedSurface) relative(path string) string {
+	relative, err := filepath.Rel(surface.root, path)
+	if err != nil || strings.HasPrefix(relative, "..") {
+		return filepath.ToSlash(path)
+	}
+	return filepath.ToSlash(relative)
+}
+
+func (surface *typedSurface) importer(positions *token.FileSet) types.Importer {
+	return importer.ForCompiler(positions, "gc", func(path string) (io.ReadCloser, error) {
+		export := surface.exports[path]
+		if export == "" {
+			return nil, fmt.Errorf("no export data for %s", path)
+		}
+		return os.Open(export)
+	})
+}
+
+// checkAndScan type-checks one package and scans it. Any type error fails:
+// an expression the checker could not type is one the scan could not judge.
+func checkAndScan(positions *token.FileSet, imports types.Importer, path string, files []*ast.File, relative func(string) string, into *scannedPackage) error {
+	var typeErrors []string
+	config := types.Config{Importer: imports, Error: func(err error) { typeErrors = append(typeErrors, err.Error()) }}
+	info := &types.Info{Uses: map[*ast.Ident]types.Object{}}
+	_, _ = config.Check(path, positions, files, info)
+	if len(typeErrors) > 0 {
+		return fmt.Errorf("%s does not type-check, so it can't be scanned: %s", path, strings.Join(typeErrors, "; "))
+	}
+	scanTypedFiles(positions, files, info, relative, into)
+	return nil
+}
+
+// scanSource type-checks an in-memory package of the given files against
+// the same export data, for the scanner's own tests.
+func scanSource(t *testing.T, sources map[string]string) scannedPackage {
+	t.Helper()
+	surface := loadTypedSurface(t)
+	positions := token.NewFileSet()
+	names := make([]string, 0, len(sources))
+	for name := range sources {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var files []*ast.File
+	for _, name := range names {
+		parsed, err := parser.ParseFile(positions, name, sources[name], 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, parsed)
+	}
+	scanned := scannedPackage{path: "scratch"}
+	if err := checkAndScan(positions, surface.importer(positions), "scratch", files, func(name string) string { return name }, &scanned); err != nil {
+		t.Fatal(err)
+	}
+	return scanned
+}
+
+func TestAWSProductionSurfaceIsReadOnly(t *testing.T) {
+	surface := loadTypedSurface(t)
+	for _, file := range surface.unchecked {
+		t.Errorf("%s imports an SDK client but is left out by its build constraints, so it is never type-checked", file)
+	}
+	total := 0
+	for _, scanned := range surface.packages {
+		for _, violation := range scanned.violations() {
+			t.Error(violation)
+		}
+		if scanned.importsClient && len(scanned.operations) == 0 {
+			t.Errorf("%s imports an SDK client and the scan found no operation in it; the scan is blind there", scanned.dir)
+		}
+		if len(scanned.operations) > 0 {
+			t.Logf("%s: %d operation references, %d distinct operations", scanned.dir, len(scanned.operations), len(scanned.counts()))
+		}
+		total += len(scanned.operations)
+	}
+	// Every package known to call AWS must be among those seen calling it.
+	seen := map[string]bool{}
+	for _, scanned := range surface.packages {
+		if len(scanned.operations) > 0 {
+			seen[scanned.dir] = true
+		}
+	}
+	for _, dir := range []string{"pkg/aws/collect", "pkg/aws/cost", "pkg/aws/probe", "pkg/aws/settings", "pkg/awsauth"} {
+		if !seen[dir] {
+			t.Errorf("the scan saw no AWS operation in %s", dir)
+		}
+	}
+	if total == 0 {
+		t.Fatal("no AWS SDK operations found to check")
+	}
+}
+
+// writeShapes are the ways a client can reach a write operation. Each must
+// be caught.
+var writeShapes = map[string]map[string]string{
+	"a client from a helper declared in another file": {
+		"helper.go": `package scratch
+import ("github.com/aws/aws-sdk-go-v2/aws"; "github.com/aws/aws-sdk-go-v2/service/ec2")
+func ec2Client() (*ec2.Client, error) { return ec2.NewFromConfig(aws.Config{}), nil }
+`,
+		"write.go": `package scratch
+import ("context"; "github.com/aws/aws-sdk-go-v2/service/ec2")
 func write(ctx context.Context) {
 	api, _ := ec2Client()
 	_, _ = api.TerminateInstances(ctx, &ec2.TerminateInstancesInput{})
 }
-`
-	positions, parsed := parseTestSource(t, source)
-	violations, operations := scanReadOnlySurface(positions, parsed)
-	if operations != 1 || !containsViolation(violations, "TerminateInstances") {
-		t.Fatalf("helper-built client missed: %d operations, %v", operations, violations)
+`,
+	},
+	"an interface-typed client": {
+		"write.go": `package scratch
+import ("context"; "github.com/aws/aws-sdk-go-v2/service/iam")
+type reporter interface {
+	GenerateCredentialReport(context.Context, *iam.GenerateCredentialReportInput, ...func(*iam.Options)) (*iam.GenerateCredentialReportOutput, error)
+	Remove(context.Context, *iam.DeleteUserInput, ...func(*iam.Options)) (*iam.DeleteUserOutput, error)
+}
+func write(ctx context.Context, r reporter) {
+	_, _ = r.Remove(ctx, &iam.DeleteUserInput{})
+}
+`,
+	},
+	"a method value": {
+		"write.go": `package scratch
+import ("context"; "github.com/aws/aws-sdk-go-v2/aws"; "github.com/aws/aws-sdk-go-v2/service/iam")
+func write(ctx context.Context) {
+	api := iam.NewFromConfig(aws.Config{})
+	remove := api.DeleteUser
+	_, _ = remove(ctx, &iam.DeleteUserInput{})
+}
+`,
+	},
+	"an embedded client": {
+		"write.go": `package scratch
+import ("context"; "github.com/aws/aws-sdk-go-v2/service/iam")
+type wrapped struct{ *iam.Client }
+func write(ctx context.Context, w wrapped) {
+	_, _ = w.DeleteUser(ctx, &iam.DeleteUserInput{})
+}
+`,
+	},
+	"a client in a map": {
+		"write.go": `package scratch
+import ("context"; "github.com/aws/aws-sdk-go-v2/service/iam")
+func write(ctx context.Context, clients map[string]*iam.Client) {
+	_, _ = clients["x"].DeleteUser(ctx, &iam.DeleteUserInput{})
+}
+`,
+	},
+	"a client copied from a struct field": {
+		"write.go": `package scratch
+import ("context"; "github.com/aws/aws-sdk-go-v2/service/iam")
+type holder struct{ iamAPI *iam.Client }
+func write(ctx context.Context, h holder) {
+	api := h.iamAPI
+	_, _ = api.DeleteUser(ctx, &iam.DeleteUserInput{})
+}
+`,
+	},
+	"a renamed import of the service package": {
+		"write.go": `package scratch
+import ("context"; "github.com/aws/aws-sdk-go-v2/aws"; svc "github.com/aws/aws-sdk-go-v2/service/iam")
+func write(ctx context.Context) {
+	_, _ = svc.NewFromConfig(aws.Config{}).DeleteUser(ctx, &svc.DeleteUserInput{})
+}
+`,
+	},
+	"a method expression": {
+		"write.go": `package scratch
+import ("context"; "github.com/aws/aws-sdk-go-v2/aws"; "github.com/aws/aws-sdk-go-v2/service/iam")
+func write(ctx context.Context) {
+	_, _ = (*iam.Client).DeleteUser(iam.NewFromConfig(aws.Config{}), ctx, &iam.DeleteUserInput{})
+}
+`,
+	},
+	"the SDK's own API interface": {
+		"write.go": `package scratch
+import ("context"; "github.com/aws/aws-sdk-go-v2/service/ec2")
+type terminator interface {
+	TerminateInstances(context.Context, *ec2.TerminateInstancesInput, ...func(*ec2.Options)) (*ec2.TerminateInstancesOutput, error)
+}
+func write(ctx context.Context, api terminator) {
+	_, _ = api.TerminateInstances(ctx, &ec2.TerminateInstancesInput{})
+}
+`,
+	},
+	"a type parameter constrained to the operation": {
+		"write.go": `package scratch
+import ("context"; "github.com/aws/aws-sdk-go-v2/service/iam")
+func write[C interface {
+	DeleteUser(context.Context, *iam.DeleteUserInput, ...func(*iam.Options)) (*iam.DeleteUserOutput, error)
+}](ctx context.Context, api C) {
+	_, _ = api.DeleteUser(ctx, &iam.DeleteUserInput{})
+}
+`,
+	},
+}
+
+// TestReadOnlySurfaceScannerSeesEveryClientShape proves the scan itself:
+// each shape of client reaching a write operation is a violation, and the
+// same shapes with reads pass.
+func TestReadOnlySurfaceScannerSeesEveryClientShape(t *testing.T) {
+	names := make([]string, 0, len(writeShapes))
+	for name := range writeShapes {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			scanned := scanSource(t, writeShapes[name])
+			violations := scanned.violations()
+			if len(violations) == 0 {
+				t.Fatalf("no violation; operations seen: %v", scanned.operations)
+			}
+			for _, violation := range violations {
+				if !strings.Contains(violation, "DeleteUser") && !strings.Contains(violation, "TerminateInstances") {
+					t.Errorf("unexpected violation %s", violation)
+				}
+			}
+		})
+	}
+
+	reads := scanSource(t, map[string]string{
+		"helper.go": `package scratch
+import ("github.com/aws/aws-sdk-go-v2/aws"; "github.com/aws/aws-sdk-go-v2/service/ec2"; "github.com/aws/aws-sdk-go-v2/service/s3")
+func ec2Client() *ec2.Client { return ec2.NewFromConfig(aws.Config{}) }
+func s3Client() *s3.Client { return s3.NewFromConfig(aws.Config{}) }
+`,
+		"read.go": `package scratch
+import ("context"; "github.com/aws/aws-sdk-go-v2/aws"; "github.com/aws/aws-sdk-go-v2/service/ec2"; "github.com/aws/aws-sdk-go-v2/service/s3")
+type lister interface {
+	ListBuckets(context.Context, *s3.ListBucketsInput, ...func(*s3.Options)) (*s3.ListBucketsOutput, error)
+}
+type holder struct{ api *ec2.Client }
+func read(ctx context.Context, h holder, l lister) {
+	_, _ = h.api.DescribeInstances(ctx, &ec2.DescribeInstancesInput{})
+	_, _ = ec2Client().DescribeVolumes(ctx, &ec2.DescribeVolumesInput{})
+	describe := ec2Client().DescribeImages
+	_, _ = describe(ctx, &ec2.DescribeImagesInput{})
+	_, _ = l.ListBuckets(ctx, &s3.ListBucketsInput{})
+	_ = s3Client().Options()
+	_ = aws.String("read-only helper")
+}
+`,
+	})
+	if violations := reads.violations(); len(violations) != 0 {
+		t.Fatalf("read-only source reported %v", violations)
+	}
+	got := reads.counts()
+	want := map[string]int{"DescribeInstances": 1, "DescribeVolumes": 1, "DescribeImages": 1, "ListBuckets": 1}
+	if len(got) != len(want) {
+		t.Fatalf("read operations = %v, want %v", got, want)
+	}
+	for operation, count := range want {
+		if got[operation] != count {
+			t.Fatalf("read operations = %v, want %v", got, want)
+		}
 	}
 }
 
@@ -501,28 +655,70 @@ var collectorMetadataGets = map[string]bool{
 	"GetBucketPolicy":              true,
 	"GetKeyPolicy":                 true,
 	"GetRepositoryPolicy":          true,
+	// Returns a quota's applied value only.
+	"GetServiceQuota": true,
+	// Returns a bucket's ACL grantees and permissions, never objects.
+	"GetBucketAcl": true,
+	// Returns whether a bucket hosts a website (index and routing settings).
+	"GetBucketWebsite": true,
+	// Returns API Gateway HTTP and WebSocket APIs: id, name, protocol.
+	"GetApis": true,
+	// Returns an API's route keys and their authorization type.
+	"GetRoutes": true,
+	// Returns the account's IAM credential report: per user, key ages and
+	// last use, password last use and MFA state. Never secrets.
+	"GetCredentialReport": true,
+	// Returns one role; the collector keeps only RoleLastUsed (time and
+	// Region) and reduces the trust policy in memory like ListRoles does.
+	"GetRole": true,
+	// Returns a trail's event selectors: which management and data events
+	// it records. Configuration only, never the events themselves.
+	"GetEventSelectors": true,
+	// Return the CIDR entries of a customer-managed prefix list a security
+	// group names; the collector keeps only whether they hold 0.0.0.0/0 or
+	// ::/0.
+	"GetManagedPrefixListEntries": true,
+	// Return a customer managed policy's default version and that version's
+	// document, and a role's inline policy document. The collector reduces
+	// each in memory to whether it allows every action on every resource;
+	// the document is never stored. Read only for roles another account
+	// may assume.
+	"GetPolicy":        true,
+	"GetPolicyVersion": true,
+	"GetRolePolicy":    true,
+	// GuardDuty and Security Hub findings: what the service already found,
+	// reduced to the type, severity, resource, times and finding ID; every
+	// other field of a finding is left out before anything is stored.
+	"GetFindings": true,
+	// Inspector's account status: whether it scans instances, images or
+	// functions in a Region.
+	"BatchGetAccountStatus": true,
+	// Whether a trail is logging: its status, never its events.
+	"GetTrailStatus": true,
+	// Whether a GuardDuty detector is enabled.
+	"GetDetector": true,
+	// Who Versus reads as, when it assumes no role: its own calls are
+	// then left out of the probing check.
+	"GetCallerIdentity": true,
+	// The inline policy a person put on a user, read after the event and
+	// reduced in memory to whether it allows everything.
+	"GetUserPolicy": true,
 }
 
 // TestCollectorsCallOnlyMetadataReads narrows the read-only surface for the
 // collectors: Describe and List calls, LookupEvents, and a closed list of
 // metadata Gets.
 func TestCollectorsCallOnlyMetadataReads(t *testing.T) {
-	files, err := filepath.Glob(filepath.Join("collect", "*.go"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	surface := loadTypedSurface(t)
 	called := map[string]int{}
-	for _, name := range files {
-		if strings.HasSuffix(name, "_test.go") {
+	for _, scanned := range surface.packages {
+		if scanned.dir != "pkg/aws/collect" {
 			continue
 		}
-		positions, parsed := parseAWSFile(t, name)
-		violations, _, names := scanSurface(positions, parsed)
-		for _, violation := range violations {
-			t.Errorf("%s: %s", name, violation)
-		}
-		for operation, count := range names {
-			called[operation] += count
+		for _, op := range scanned.operations {
+			if !allowedWrite(op.file, op.operation) {
+				called[op.operation]++
+			}
 		}
 	}
 	for operation := range called {
@@ -533,7 +729,8 @@ func TestCollectorsCallOnlyMetadataReads(t *testing.T) {
 			t.Errorf("collectors call %s, outside Describe, List, LookupEvents and the metadata Gets", operation)
 		}
 	}
-	for _, expected := range []string{"DescribeInstances", "DescribeTargetHealth", "GetBucketEncryption", "GetQueueAttributes", "LookupEvents", "DescribeAlarms"} {
+	for _, expected := range []string{"DescribeInstances", "DescribeTargetHealth", "GetBucketEncryption", "GetQueueAttributes", "LookupEvents", "DescribeAlarms",
+		"DescribeNetworkAcls", "DescribeImages", "DescribeSnapshots", "DescribeVolumes", "ListHostedZones", "DescribeTransitGateways", "GetEventSelectors"} {
 		if called[expected] == 0 {
 			t.Errorf("scan did not see %s; collectors are not being checked", expected)
 		}
@@ -551,7 +748,10 @@ func TestAWSPackagesKeepTheirLayering(t *testing.T) {
 		if err != nil || entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 			return err
 		}
-		_, parsed := parseAWSFile(t, name)
+		parsed, err := parser.ParseFile(token.NewFileSet(), name, nil, parser.ImportsOnly)
+		if err != nil {
+			return err
+		}
 		directory := filepath.ToSlash(filepath.Dir(name))
 		for _, imported := range parsed.Imports {
 			path := strings.Trim(imported.Path.Value, `"`)
@@ -573,5 +773,39 @@ func TestAWSPackagesKeepTheirLayering(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestWriteLevelExceptionIsScopedToOneFile keeps each write-level exception
+// to the one file allowed to make it, by its exact path from the module
+// root: the same call from any other file, including one of the same name
+// in a look-alike folder, is still a violation.
+func TestWriteLevelExceptionIsScopedToOneFile(t *testing.T) {
+	cases := []struct {
+		file string
+		want bool
+	}{
+		{"pkg/aws/collect/identity.go", true},
+		{"pkg/aws/collect/volumes.go", false},
+		{"pkg/aws/cost/identity.go", false},
+		{"pkg/awsauth/identity.go", false},
+		{"pkg/aws/recollect/identity.go", false},
+		{"pkg/aws/cost/collect/identity.go", false},
+		{"pkg/awsauth/collect/identity.go", false},
+		{"pkg/aws/collect/sub/identity.go", false},
+		{"collect/identity.go", false},
+	}
+	for _, c := range cases {
+		if got := allowedWrite(c.file, "GenerateCredentialReport"); got != c.want {
+			t.Errorf("allowedWrite(%s) = %v, want %v", c.file, got, c.want)
+		}
+		scanned := scannedPackage{operations: []sdkOperation{{file: c.file, line: 9, operation: "GenerateCredentialReport", via: "*iam.Client"}}}
+		if got := len(scanned.violations()) == 0; got != c.want {
+			t.Errorf("GenerateCredentialReport from %s passes = %v, want %v", c.file, got, c.want)
+		}
+	}
+	scanned := scannedPackage{operations: []sdkOperation{{file: "pkg/aws/collect/identity.go", line: 9, operation: "DeleteUser", via: "*iam.Client"}}}
+	if len(scanned.violations()) == 0 {
+		t.Error("a write that is not an exception passed in the excepted file")
 	}
 }

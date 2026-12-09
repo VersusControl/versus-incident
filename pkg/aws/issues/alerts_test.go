@@ -65,11 +65,12 @@ func (source *fakeSource) setMaterial(account, principals string) {
 // recordingSink keeps every alert it was asked to send. A sink with dies
 // set panics instead, as a process that stopped before it sent.
 type recordingSink struct {
-	mu      sync.Mutex
-	sent    []Alert
-	digests [][]Alert
-	dies    bool
-	err     error
+	mu         sync.Mutex
+	sent       []Alert
+	digests    [][]Alert
+	firstReads [][]Alert
+	dies       bool
+	err        error
 }
 
 func (sink *recordingSink) Send(_ context.Context, alert Alert) error {
@@ -90,6 +91,23 @@ func (sink *recordingSink) SendDigest(_ context.Context, alerts []Alert) error {
 	}
 	sink.digests = append(sink.digests, append([]Alert(nil), alerts...))
 	return sink.err
+}
+
+func (sink *recordingSink) SendFirstRead(_ context.Context, alerts []Alert) error {
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	if sink.dies {
+		panic("process stopped before it sent")
+	}
+	sink.firstReads = append(sink.firstReads, append([]Alert(nil), alerts...))
+	return sink.err
+}
+
+// summaries returns the first-read summaries sent.
+func (sink *recordingSink) summaries() [][]Alert {
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	return append([][]Alert(nil), sink.firstReads...)
 }
 
 func (sink *recordingSink) alerts() ([]Alert, [][]Alert) {
@@ -117,6 +135,7 @@ type alerting struct {
 
 func newAlerting(t *testing.T, provider storage.Provider, scope tenancy.OrgScope, source Source, rules *Registry, now *clock, options ...AlerterOption) *alerting {
 	t.Helper()
+	assessedBefore(t, provider, scope, rules, testAccount)
 	sink := &recordingSink{}
 	alerter, err := NewAlerter(provider, scope, sink, append([]AlerterOption{WithAlertClock(now.Now), WithUnreadFinder(NewUnreadFinder(source, rules))}, options...)...)
 	if err != nil {
@@ -498,6 +517,10 @@ func (sink *flakySink) SendDigest(_ context.Context, alerts []Alert) error {
 	return sink.try(alerts...)
 }
 
+func (sink *flakySink) SendFirstRead(_ context.Context, alerts []Alert) error {
+	return sink.try(alerts...)
+}
+
 func (sink *flakySink) counts() (int, map[string]int) {
 	sink.mu.Lock()
 	defer sink.mu.Unlock()
@@ -511,6 +534,7 @@ func (sink *flakySink) counts() (int, map[string]int) {
 // flakyReplica is one replica whose alerts go to sink.
 func flakyReplica(t *testing.T, provider storage.Provider, source Source, now *clock, sink AlertSink, options ...AlerterOption) *Evaluator {
 	t.Helper()
+	assessedBefore(t, provider, tenancy.DefaultOrgScope(), severityRules(), testAccount)
 	alerter, err := NewAlerter(provider, tenancy.DefaultOrgScope(), sink, append([]AlerterOption{WithAlertClock(now.Now)}, options...)...)
 	if err != nil {
 		t.Fatal(err)
@@ -750,6 +774,7 @@ func TestReconnectDoesNotAlertAgain(t *testing.T) {
 			now := &clock{now: start}
 			connected := []string{testAccount}
 			sink := &recordingSink{}
+			assessedBefore(t, provider, scope, severityRules(), testAccount)
 			alerter, _ := NewAlerter(provider, scope, sink, WithAlertClock(now.Now))
 			evaluator, _ := NewEvaluator(provider, scope, source, WithRules(severityRules()), WithClock(now.Now),
 				WithConnectedAccounts(func(context.Context) ([]ConnectedAccount, error) { return connectedOnly(connected), nil }),
@@ -850,8 +875,16 @@ func (store *countingEvents) AWSIssueBaselines(ctx context.Context, scope tenanc
 	return store.issues().AWSIssueBaselines(ctx, scope, account)
 }
 
+func (store *countingEvents) AWSIssueEpisodes(ctx context.Context, scope tenancy.OrgScope, account string) ([]storage.AWSIssueEpisode, error) {
+	return store.issues().AWSIssueEpisodes(ctx, scope, account)
+}
+
 func (store *countingEvents) WriteAWSIssues(ctx context.Context, scope tenancy.OrgScope, batch storage.AWSIssueBatch) error {
 	return store.issues().WriteAWSIssues(ctx, scope, batch)
+}
+
+func (store *countingEvents) AWSIssuePending(ctx context.Context, scope tenancy.OrgScope, account string) ([]storage.AWSIssuePending, error) {
+	return store.issues().AWSIssuePending(ctx, scope, account)
 }
 
 func (store *countingEvents) PruneAWSIssues(ctx context.Context, scope tenancy.OrgScope, before time.Time) (int64, error) {
@@ -884,6 +917,7 @@ func TestReplicasAndARestartSendOneAlert(t *testing.T) {
 
 			// The first process wrote the issue and stopped before its
 			// alert pump ran.
+			assessedBefore(t, set.a, scope, severityRules(), testAccount)
 			dying, _ := NewEvaluator(set.a, scope, source, WithRules(severityRules()), WithClock(now.Now))
 			if _, err := dying.Evaluate(context.Background()); err != nil {
 				t.Fatal(err)
@@ -951,6 +985,11 @@ func (sink *blockingSink) SendDigest(context.Context, []Alert) error {
 	return nil
 }
 
+func (sink *blockingSink) SendFirstRead(context.Context, []Alert) error {
+	sink.sends.Add(1)
+	return nil
+}
+
 // Two pumps over one store that both see the same pending alert send it
 // once: the first claims it before it sends, and the second, running
 // while the first is still sending, finds nothing due.
@@ -982,5 +1021,24 @@ func TestTwoPumpsSendAPendingAlertOnce(t *testing.T) {
 	}
 	if sent := held.sends.Load() + other.sends.Load(); sent != 1 {
 		t.Fatalf("the pending alert was sent %d times; want once", sent)
+	}
+}
+
+// An alert's where line names the cluster an EKS insight is on, a service
+// quota by its code and a bucket by its whole name, beside the account and
+// Region.
+func TestAlertWhereNamesTheClusterOfAnInsightAndTheQuota(t *testing.T) {
+	cluster := "arn:aws:eks:eu-south-2:123400000301:cluster/estate-wkl"
+	cases := map[string]string{
+		cluster + "/insight/0a0a0a0a-0000-4000-8000-0000000000b1":      "prod · eu-south-2 · cluster estate-wkl · existed when first read",
+		"arn:aws:servicequotas:eu-south-2:123400000301:vpc/L-F678F1CE": "prod · eu-south-2 · quota L-F678F1CE · existed when first read",
+		"arn:aws:s3:::logs": "prod · eu-south-2 · bucket logs · existed when first read",
+		"arn:aws:s3:::logs [label](https://evil.example) a:b": "prod · eu-south-2 · bucket logs [label](https://evil.example) a:b · existed when first read",
+	}
+	for owner, want := range cases {
+		alert := Alert{AccountName: "prod", Issue: Issue{Account: "123400000301", Region: "eu-south-2", Owner: owner}}
+		if got := AlertWhere(alert); got != want {
+			t.Errorf("AlertWhere(%s) = %q, want %q", owner, got, want)
+		}
 	}
 }

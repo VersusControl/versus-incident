@@ -50,10 +50,19 @@ type Inputs struct {
 	// Stretched returns the stretch each account's reads run at now, as
 	// the scheduler holds it; nil works it out from the last 24 hours.
 	Stretched func() map[string]int
+	// Plans returns, per account, the plan the scheduler holds, the
+	// projected day it chose it from and why; nil lists none.
+	Plans func() map[string]collect.PlanView
 	// LedgerFailedSince reports whether a ledger write failed since a
 	// time, so the calls may be short; nil is never.
 	LedgerFailedSince func(since time.Time) bool
-	Now               time.Time
+	// DailyBudgets returns, per account, the calls of the 24 hours to now
+	// the daily call cap counts and whether the backstop holds the
+	// account, as the scheduler sees them; ok is false when it keeps no
+	// cap. nil, or not ok, counts the ledger's repeating calls and holds
+	// no account.
+	DailyBudgets func(ctx context.Context, accounts []string, now time.Time) (map[string]collect.DailyBudget, bool, error)
+	Now          time.Time
 }
 
 // Estimate is a month at the last 24 hours' rate. A nil amount is not
@@ -81,6 +90,8 @@ type Estimate struct {
 }
 
 // Stretched is one source the daily target slowed down for one account.
+// Calls24h is the account's calls of the last 24 hours the daily cap
+// counts, the figure Target is weighed against.
 type Stretched struct {
 	Account  string `json:"account"`
 	Source   string `json:"source"`
@@ -97,23 +108,60 @@ type AccountSource struct {
 	Metered int64  `json:"metered"`
 }
 
+// AccountRead is one account's calls in the last 24 hours of one read the
+// cost card names on its own (collect.NamedReads): certificates, EKS
+// insights, service quotas, support dates, RDS events. Source is the
+// budget source its calls also count under in ByAccountSource.
+type AccountRead struct {
+	Account string `json:"account"`
+	Read    string `json:"read"`
+	Source  string `json:"source"`
+	Calls   int64  `json:"calls"`
+}
+
 // Budget is one budget and the most of it used. For a source it is the
 // per-run budget and the largest run of the last 24 hours (pages for
-// findings); for the daily target it is the target of every connected
-// account and the calls of the last 24 hours.
-//
-// Reached is set when the budget stopped a read: the largest run used all
-// of it, or a stored read names a capped gap of this source.
+// findings). Reached is set when the budget stopped a read: the largest
+// run used all of it, or a stored read names a capped gap of this source.
 // CoverageSources are then the coverage page's sources (the unit
 // services) of those capped reads, so a row there can be matched to its
 // budget.
+//
+// The daily call budget is per account: Limit is one account's target,
+// and Accounts holds each connected account against it. Used, Reached and
+// Limits are those of the account nearest its line (a held account first,
+// then one whose reads the budget slows), and NotCounted is every
+// account's calls the cap leaves out.
 type Budget struct {
-	Source          string   `json:"source"`
-	Limit           int64    `json:"limit"`
-	Used            int64    `json:"used"`
-	Unit            string   `json:"unit"`
-	Reached         bool     `json:"reached"`
-	CoverageSources []string `json:"coverage_sources"`
+	Source          string         `json:"source"`
+	Limit           int64          `json:"limit"`
+	Used            int64          `json:"used"`
+	Unit            string         `json:"unit"`
+	Reached         bool           `json:"reached"`
+	CoverageSources []string       `json:"coverage_sources"`
+	NotCounted      *int64         `json:"not_counted,omitempty"`
+	Limits          *bool          `json:"limits,omitempty"`
+	Accounts        []DailyAccount `json:"accounts,omitempty"`
+}
+
+// DailyAccount is one account against the daily call budget. Used is its
+// calls of the last 24 hours the cap counts, the count the backstop
+// weighs; NotCounted its calls the cap leaves out (its first read and its
+// first day's catch-up). Reached is set while the backstop holds the
+// account, and Budget then names the hold in the Coverage page's budget
+// codes (daily_call_budget, or daily_call_budget_floors when the reads it
+// never holds alone run over the budget), so the two pages agree. Limits is
+// set while the budget slows the account's reads (the pacing governor's
+// page floor, or the backstop's hold): a capped change feed's Coverage row
+// then names the daily call budget too.
+type DailyAccount struct {
+	Account    string `json:"account"`
+	Limit      int64  `json:"limit"`
+	Used       int64  `json:"used"`
+	NotCounted int64  `json:"not_counted"`
+	Reached    bool   `json:"reached"`
+	Limits     bool   `json:"limits"`
+	Budget     string `json:"budget,omitempty"`
 }
 
 // Optional is a billed feature Versus reads only once it is on, with AWS's
@@ -137,12 +185,19 @@ type View struct {
 	// slowed down.
 	StretchedAccounts int             `json:"stretched_accounts"`
 	ByAccountSource   []AccountSource `json:"by_account_source"`
-	Budgets           []Budget        `json:"budgets"`
-	OptionalOff       []Optional      `json:"optional_off"`
+	// Reads are the named reads' lines, by account, in collect.NamedReads
+	// order; a read that made no call in the last 24 hours has none.
+	Reads       []AccountRead `json:"reads"`
+	Budgets     []Budget      `json:"budgets"`
+	OptionalOff []Optional    `json:"optional_off"`
 	// LedgerIncomplete is set when a ledger write failed in the last 24
 	// hours: the counts it kept are added on a later write, so the calls
 	// may read short until then.
 	LedgerIncomplete bool `json:"ledger_incomplete"`
+	// Plans are, per connected account, the plan its reads run at, the
+	// projected day the scheduler chose it from and why. On an account's
+	// first day the projected day, not Calls24h, explains a stretch.
+	Plans []collect.PlanView `json:"plans"`
 }
 
 // WindowStart is where the last 24 hours start. The scheduler's daily
@@ -153,10 +208,23 @@ func WindowStart(now time.Time) time.Time { return now.UTC().Add(-24 * time.Hour
 // ledger keeps whole hours, so the hour the window starts in counts only
 // for its part inside the window, and the window is a true 24 hours.
 func windowRows(ctx context.Context, ledger storage.AWSCallCountStore, scope tenancy.OrgScope, now time.Time) ([]storage.AWSCallCount, error) {
-	start := WindowStart(now)
-	rows, err := ledger.AWSCallCounts(ctx, scope, storage.AWSCallCountQuery{Since: start.Truncate(time.Hour)})
+	return rowsBetween(ctx, ledger, scope, WindowStart(now), now)
+}
+
+// rowsBetween reads the ledger hours that overlap [start, now): the hour
+// the window starts in counts only for its part inside it.
+func rowsBetween(ctx context.Context, ledger storage.AWSCallCountStore, scope tenancy.OrgScope, start, now time.Time) ([]storage.AWSCallCount, error) {
+	found, err := ledger.AWSCallCounts(ctx, scope, storage.AWSCallCountQuery{Since: start.Truncate(time.Hour)})
 	if err != nil {
 		return nil, err
+	}
+	// An hour from now on is past the window: a window that ends in the
+	// past leaves out the hours recorded after it.
+	rows := found[:0]
+	for _, row := range found {
+		if row.Hour.Before(now) {
+			rows = append(rows, row)
+		}
 	}
 	for index := range rows {
 		row := &rows[index]
@@ -183,9 +251,109 @@ func Totals(ctx context.Context, ledger storage.AWSCallCountStore, scope tenancy
 	return out, nil
 }
 
+// SteadyTotals is Totals without the rows of calls that do not repeat
+// (collect.OneTimeSource): the change polls' catch-up and each unit's first
+// read after its account is connected. What is left is the calls a day of
+// the account's reads repeats, which the daily target is held to. Every
+// replica's rows count, so a restart or a second replica sees the same.
+func SteadyTotals(ctx context.Context, ledger storage.AWSCallCountStore, scope tenancy.OrgScope, now time.Time) (map[string]int64, error) {
+	rows, err := windowRows(ctx, ledger, scope, now)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]int64{}
+	for _, row := range rows {
+		if !collect.OneTimeSource(row.Source) {
+			out[row.AccountID] += row.Calls
+		}
+	}
+	return out, nil
+}
+
+// SteadyBetween is SteadyTotals over [from, to): each account's calls that
+// repeat in that window, every replica's rows counted. The scheduler's
+// pacing reads the window since the account settled.
+func SteadyBetween(ctx context.Context, ledger storage.AWSCallCountStore, scope tenancy.OrgScope, from, to time.Time) (map[string]int64, error) {
+	rows, err := rowsBetween(ctx, ledger, scope, from.UTC(), to.UTC())
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]int64{}
+	for _, row := range rows {
+		if !collect.OneTimeSource(row.Source) {
+			out[row.AccountID] += row.Calls
+		}
+	}
+	return out, nil
+}
+
+// CallsBetween is each account's calls of every kind in [from, to), first
+// reads and catch-up included, every replica's rows counted: what the
+// daily call cap holds, which the scheduler's pacing governor reads.
+func CallsBetween(ctx context.Context, ledger storage.AWSCallCountStore, scope tenancy.OrgScope, from, to time.Time) (map[string]int64, error) {
+	rows, err := rowsBetween(ctx, ledger, scope, from.UTC(), to.UTC())
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]int64{}
+	for _, row := range rows {
+		out[row.AccountID] += row.Calls
+	}
+	return out, nil
+}
+
+// FirstRecord is where the account's call ledger starts, its connect
+// time: the hour of its oldest row with calls, read through the ledger's
+// (org_id, account_id, hour) index. The ledger keeps
+// storage.DefaultAWSCallCountRetention, so a first row within a day of the
+// retention edge may be one whose older rows aged out: such an account is
+// long past its first day, and its first record is put a day before the
+// edge. found is false for an account with no row.
+func FirstRecord(ctx context.Context, ledger storage.AWSCallCountStore, scope tenancy.OrgScope, account string, now time.Time) (time.Time, bool, error) {
+	var first time.Time
+	found := false
+	if store, ok := ledger.(storage.AWSCallCountFirstStore); ok {
+		hour, ok, err := store.AWSCallCountFirstHour(ctx, scope, account)
+		if err != nil {
+			return time.Time{}, false, err
+		}
+		first, found = hour, ok
+	} else {
+		rows, err := ledger.AWSCallCounts(ctx, scope, storage.AWSCallCountQuery{AccountID: account})
+		if err != nil {
+			return time.Time{}, false, err
+		}
+		for _, row := range rows {
+			if row.Calls > 0 && (!found || row.Hour.Before(first)) {
+				first, found = row.Hour, true
+			}
+		}
+	}
+	if !found {
+		return time.Time{}, false, nil
+	}
+	if edge := now.UTC().Add(-storage.DefaultAWSCallCountRetention); first.Before(edge.Add(24 * time.Hour)) {
+		return edge.Add(-24 * time.Hour), true, nil
+	}
+	return first, true, nil
+}
+
+// History is, per account, what the ledger holds of its last 24 hours:
+// where its record starts and its re-reads of named resources by unit.
+// Every replica's rows count, so a restarted process, or another replica,
+// prices the account's re-reads by all of them.
+func History(ctx context.Context, ledger storage.AWSCallCountStore, scope tenancy.OrgScope, now time.Time) (map[string]collect.CallHistory, error) {
+	rows, err := windowRows(ctx, ledger, scope, now)
+	if err != nil {
+		return nil, err
+	}
+	return collect.HistoryOf(rows, WindowStart(now)), nil
+}
+
 // Read builds the answer from the ledger and the snapshot store.
 func Read(ctx context.Context, in Inputs) (View, error) {
-	view := View{Stretched: []Stretched{}, ByAccountSource: []AccountSource{}, Budgets: []Budget{}, OptionalOff: []Optional{}}
+	view := View{Stretched: []Stretched{}, ByAccountSource: []AccountSource{}, Reads: []AccountRead{}, Budgets: []Budget{}, OptionalOff: []Optional{},
+		Plans: []collect.PlanView{}}
 	var rows []storage.AWSCallCount
 	if in.Ledger != nil {
 		var err error
@@ -206,7 +374,8 @@ func Read(ctx context.Context, in Inputs) (View, error) {
 
 	type sourceKey struct{ account, source string }
 	bySource := map[sourceKey]*AccountSource{}
-	perAccount := map[string]int64{}
+	byRow := map[sourceKey]int64{}
+	perAccount, perSteady := map[string]int64{}, map[string]int64{}
 	perRegion := map[[2]string]int64{}
 	peak := map[string]int64{}
 	var directUSD float64
@@ -218,14 +387,20 @@ func Read(ctx context.Context, in Inputs) (View, error) {
 		view.Calls24h += row.Calls
 		view.Metered24h += row.Metered
 		perAccount[row.AccountID] += row.Calls
+		if !collect.OneTimeSource(row.Source) {
+			perSteady[row.AccountID] += row.Calls
+		}
 		perRegion[[2]string{row.AccountID, row.Region}] += row.Calls
-		directUSD += float64(row.Metered) * catalog.MeteredPriceUSD(row.Source)
+		// A one-time or re-read row is priced and shown as its unit's.
+		unitRow := collect.UnitOfRow(row.Source)
+		directUSD += float64(row.Metered) * catalog.MeteredPriceUSD(unitRow)
 		key := sourceKey{row.AccountID, source}
 		if bySource[key] == nil {
 			bySource[key] = &AccountSource{Account: row.AccountID, Source: source}
 		}
 		bySource[key].Calls += row.Calls
 		bySource[key].Metered += row.Metered
+		byRow[sourceKey{row.AccountID, unitRow}] += row.Calls
 		peak[source] = max(peak[source], row.Peak)
 	}
 	// Every call is one management event.
@@ -240,6 +415,18 @@ func Read(ctx context.Context, in Inputs) (View, error) {
 		}
 		return a.Source < b.Source
 	})
+	ordered := make([]string, 0, len(accounts))
+	for account := range accounts {
+		ordered = append(ordered, account)
+	}
+	sort.Strings(ordered)
+	for _, account := range ordered {
+		for _, read := range collect.NamedReads() {
+			if calls := byRow[sourceKey{account, read.Row}]; calls > 0 {
+				view.Reads = append(view.Reads, AccountRead{Account: account, Read: read.Key, Source: collect.SourceOf(read.Row), Calls: calls})
+			}
+		}
+	}
 
 	monthEvents := float64(view.Events24h * monthDays)
 	view.EstimateMonth.DirectUSD = roundCents(directUSD * monthDays)
@@ -288,14 +475,33 @@ func Read(ctx context.Context, in Inputs) (View, error) {
 		}
 	}
 
+	if in.Plans != nil {
+		plans := in.Plans()
+		for _, account := range ids {
+			if plan, ok := plans[account]; ok {
+				view.Plans = append(view.Plans, plan)
+			}
+		}
+	}
+
+	daily, err := dailyBudget(ctx, in, ids, perAccount, perSteady)
+	if err != nil {
+		return View{}, err
+	}
+	counted := map[string]int64{}
+	for _, entry := range daily.Accounts {
+		counted[entry.Account] = entry.Used
+	}
+	for index := range view.Stretched {
+		// A stretch is weighed against the target: the calls the cap counts.
+		view.Stretched[index].Calls24h = counted[view.Stretched[index].Account]
+	}
 	stretchedAccounts := map[string]bool{}
 	for _, entry := range view.Stretched {
 		stretchedAccounts[entry.Account] = true
 	}
 	view.StretchedAccounts = len(stretchedAccounts)
-	daily := int64(target) * int64(len(accounts))
-	view.Budgets = append(view.Budgets, Budget{Source: callsPerDaySource, Limit: daily, Used: view.Calls24h, Unit: "calls",
-		Reached: daily > 0 && view.Calls24h >= daily, CoverageSources: []string{}})
+	view.Budgets = append(view.Budgets, daily)
 	cappedBy := cappedSources(statuses, accounts)
 	for _, source := range collect.Sources() {
 		unit := "calls"
@@ -312,6 +518,59 @@ func Read(ctx context.Context, in Inputs) (View, error) {
 	}
 	view.OptionalOff = optionalOff(statuses, accounts)
 	return view, nil
+}
+
+// dailyBudget is the daily call budget's row: each account against its
+// own target, with the calls the cap counts and whether the backstop holds
+// it, as the scheduler sees them. Without the scheduler's count it is the
+// account's repeating calls (first reads and catch-up left out), and no
+// account is held.
+func dailyBudget(ctx context.Context, in Inputs, accounts []string, all, steady map[string]int64) (Budget, error) {
+	limit := int64(max(in.CallsPerDay, 0))
+	row := Budget{Source: callsPerDaySource, Limit: limit, Unit: "calls", CoverageSources: []string{}, Accounts: []DailyAccount{}}
+	var held map[string]collect.DailyBudget
+	known := false
+	if in.DailyBudgets != nil {
+		var err error
+		held, known, err = in.DailyBudgets(ctx, accounts, in.Now)
+		if err != nil {
+			return Budget{}, err
+		}
+	}
+	var notCounted int64
+	var chosen DailyAccount
+	for _, account := range accounts {
+		entry := DailyAccount{Account: account, Limit: limit, Used: steady[account]}
+		if known {
+			budget := held[account]
+			entry.Used, entry.Budget, entry.Reached, entry.Limits = budget.Counted, budget.Budget, budget.Budget != "", budget.Limits
+		}
+		entry.NotCounted = max(all[account]-entry.Used, 0)
+		notCounted += entry.NotCounted
+		row.Accounts = append(row.Accounts, entry)
+		// The row's own figures are the account nearest its line: a held
+		// account before any other, then one the budget slows, then the
+		// most calls counted.
+		if nearer(entry, chosen) {
+			chosen = entry
+		}
+	}
+	row.Used, row.Reached = chosen.Used, chosen.Reached
+	row.Limits = &chosen.Limits
+	row.NotCounted = &notCounted
+	return row, nil
+}
+
+// nearer reports whether an account is nearer its daily line than
+// another: held, then slowed by the budget, then more calls counted.
+func nearer(entry, than DailyAccount) bool {
+	switch {
+	case entry.Reached != than.Reached:
+		return entry.Reached
+	case entry.Limits != than.Limits:
+		return entry.Limits
+	}
+	return entry.Used > than.Used
 }
 
 func roundCents(value float64) float64 { return math.Round(value*100) / 100 }

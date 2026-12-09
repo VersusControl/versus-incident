@@ -2,6 +2,8 @@ import { ChevronLeft, ChevronRight } from "lucide-react";
 import { useState } from "react";
 import clsx from "clsx";
 import type { CursorPaginationState, PaginationState } from "@/lib/pagination";
+import { busyButtonProps } from "@/lib/busyButton";
+import { usePagerFocus } from "@/lib/pagerFocus";
 
 // Pagination — the single client-side pager wired into every agent admin
 // table. Page size is fixed at 100 (PAGE_SIZE): the founder hit a 2000+ row
@@ -20,6 +22,7 @@ export function Pagination({
   className?: string;
 }) {
   const { page, pageCount, total, start, end, setPage } = state;
+  const focus = usePagerFocus(page <= 1, page >= pageCount);
   if (pageCount <= 1) return null;
 
   const fmt = (n: number) => n.toLocaleString();
@@ -38,11 +41,13 @@ export function Pagination({
       </span>
       <div className="flex items-center gap-1">
         <button
+          ref={focus.previous}
           type="button"
           className="btn px-2 py-1"
           disabled={page <= 1}
+          {...focus.track("previous")}
           onClick={() => setPage(page - 1)}
-          aria-label="Previous page"
+          aria-label="Prev page"
         >
           <ChevronLeft size={12} aria-hidden /> Prev
         </button>
@@ -50,9 +55,11 @@ export function Pagination({
           Page {fmt(page)} / {fmt(pageCount)}
         </span>
         <button
+          ref={focus.next}
           type="button"
           className="btn px-2 py-1"
           disabled={page >= pageCount}
+          {...focus.track("next")}
           onClick={() => setPage(page + 1)}
           aria-label="Next page"
         >
@@ -104,6 +111,12 @@ export function CursorPagination({ state, next, className, busy = false, total, 
     updated[state.page - 1] = count;
     setShownPerPage(updated);
   }
+  // While a page loads the buttons stay enabled and only ignore presses, so
+  // a focused one keeps focus. The shown page may still be the one before,
+  // so the last page is only known once the answer lands.
+  const atFirst = !state.canPrevious;
+  const atLast = !busy && (!next || next === state.cursor);
+  const focus = usePagerFocus(atFirst, atLast);
   // A list with one page has nowhere to go: "Page 1" beside two disabled
   // buttons is a control that cannot act, so the pager only appears once
   // another page exists in either direction.
@@ -130,7 +143,7 @@ export function CursorPagination({ state, next, className, busy = false, total, 
         </span>
       ) : <span className="tabular-nums">Page {fmt(state.page)}</span>}
       <div className="flex items-center gap-1">
-        <button type="button" className="btn px-2 py-1" disabled={busy || !state.canPrevious} onClick={state.previousPage} aria-label="Previous page">
+        <button ref={focus.previous} type="button" className="btn px-2 py-1" disabled={atFirst} {...focus.track("previous")} {...busyButtonProps(busy, state.previousPage)} aria-label="Prev page">
           <ChevronLeft size={12} aria-hidden /> Prev
         </button>
         {known && size ? (
@@ -138,7 +151,7 @@ export function CursorPagination({ state, next, className, busy = false, total, 
             Page {fmt(state.page)} / {fmt(pageCount)}{plus}
           </span>
         ) : null}
-        <button type="button" className="btn px-2 py-1" disabled={busy || !next || next === state.cursor} onClick={() => state.nextPage(next)} aria-label="Next page">
+        <button ref={focus.next} type="button" className="btn px-2 py-1" disabled={atLast} {...focus.track("next")} {...busyButtonProps(busy, () => state.nextPage(next))} aria-label="Next page">
           Next <ChevronRight size={12} aria-hidden />
         </button>
       </div>

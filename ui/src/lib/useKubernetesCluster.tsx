@@ -1,11 +1,11 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient, type UseQueryOptions } from "@tanstack/react-query";
-import { api, ApiError, createKubernetesApi, retainKubernetesHistoryCounts, type KubernetesClusters, type KubernetesCrashQuery } from "./api";
+import { api, ApiError, createKubernetesApi, retainKubernetesHistoryCounts, type KubernetesChangesPage, type KubernetesClusters, type KubernetesCrashQuery, type KubernetesIssuePage } from "./api";
 import { useCursorPagination } from "./pagination";
-import { hasKubernetesPublication, kubernetesAccessLost, kubernetesCursorExpired, kubernetesFailureCode, retainKubernetesPublication } from "./kubernetesContinuity";
+import { hasKubernetesPublication, kubernetesAccessLost, kubernetesCursorExpired, kubernetesFailureCode, kubernetesInventoryNotReady, retainKubernetesPublication } from "./kubernetesContinuity";
 import { focusedCrashes } from "./kubernetesFocusedHistory";
 import { historyOff } from "./kubernetesNamespaceAccess";
-import { kubernetesFailureBackingOff, kubernetesFailureRefetchInterval } from "./kubernetesFailureBackoff";
+import { inventoryWarmingRetryMs, kubernetesConnectorRetrySoon, kubernetesConnectorRetrying, kubernetesFailureBackingOff, kubernetesFailureRefetchInterval, kubernetesWarmingRetryInterval } from "./kubernetesFailureBackoff";
 
 export function kubernetesKey(cluster: string | undefined, ...parts: readonly unknown[]) {
   return ["kubernetes", cluster ?? "_", ...parts] as const;
@@ -39,7 +39,12 @@ export function useKubernetesCluster(): ClusterContext {
   return useContext(KubernetesClusterContext) ?? singleContext;
 }
 
-export function useKubernetesQuery<T>(options: UseQueryOptions<T, Error, T, readonly unknown[]>, firstReadyAt?: string) {
+/**
+ * `published`, when given, names answers this read may show even where the
+ * shared publication rule would hold them back: an answer that carries its
+ * own counted rows is an observation, whatever the sync state beside it says.
+ */
+export function useKubernetesQuery<T>(options: UseQueryOptions<T, Error, T, readonly unknown[]>, firstReadyAt?: string, published?: (data: T) => boolean) {
   const { key } = useKubernetesCluster();
   const cache = useQueryClient();
   const queryFn = options.queryFn;
@@ -48,7 +53,9 @@ export function useKubernetesQuery<T>(options: UseQueryOptions<T, Error, T, read
     queryFn: typeof queryFn === "function" ? async (context) => {
       const data = await queryFn(context);
       const authority = (data as { authority?: string } | undefined)?.authority;
-      if (authority === "denied" || authority === "unknown") throw new ApiError(403, "Stored evidence authority is unavailable.", { code: `authority_${authority}` });
+      // A denial is final. An unknown authority (the server could not yet
+      // establish it, for example just after a restart) is worth asking again.
+      if (authority === "denied" || authority === "unknown") throw new ApiError(403, "Stored evidence authority is unavailable.", { code: `authority_${authority}`, retryable: authority === "unknown" });
       const parts = [...options.queryKey];
       const cursorIndex = parts[0] === "kubernetes-timeline" && parts[1] === "list" ? parts.length - 1
         : parts[0] === "kubernetes-issues" && parts.length === 6 ? 5
@@ -105,7 +112,7 @@ export function useKubernetesQuery<T>(options: UseQueryOptions<T, Error, T, read
     // Keep the authoritative error, but discard its now-unauthorized cache.
     cache.getQueryCache().find({ queryKey: JSON.parse(scopedKey) as readonly unknown[], exact: true })?.setState({ data: undefined });
   }, [accessLost, cache, scopedKey]);
-  const missingPublication = query.data !== undefined && !hasKubernetesPublication(query.data, firstReadyAt);
+  const missingPublication = query.data !== undefined && !hasKubernetesPublication(query.data, firstReadyAt) && !published?.(query.data);
   const unpublished = missingPublication && (query.data as { sync?: { state?: string } }).sync?.state === "syncing";
   const hidden = accessLost || missingPublication;
   return { ...settled, unpublished, data: hidden ? undefined : retained, dataUpdatedAt: query.dataUpdatedAt || lastGood.current?.at || 0 };
@@ -151,9 +158,104 @@ export function useKubernetesCursorReset(
   return expiry;
 }
 
+/**
+ * An issue answer that counted something: rows, or a broken total above
+ * zero, with no access refusal beside them. It shows its counts and rows
+ * even when the cluster sync next to it reports an error, as it can for a
+ * moment after a restart; only an answer that counted nothing waits.
+ */
+export function countedIssueAnswer(page: KubernetesIssuePage): boolean {
+  if (page.partial_failures?.some((failure) => ["forbidden", "unauthorized", "namespace_scope", "credential_unavailable"].includes(failure.class))) return false;
+  return (Array.isArray(page.items) && page.items.length > 0) || (page.broken?.total ?? 0) > 0;
+}
+
+/**
+ * The server cannot tell yet whether this reader may see stored data: it is
+ * still checking after a start (inventory not ready) or the answer's authority
+ * is not established. Nothing is shown meanwhile, and nothing is called unknown.
+ */
+export function kubernetesCheckingAccess(error: unknown): boolean {
+  return kubernetesInventoryNotReady(error) || kubernetesFailureCode(error) === "authority_unknown";
+}
+
+/**
+ * While access is being checked, or the cluster did not answer a short check
+ * and asked to be retried soon, the read is asked again on a short step (the
+ * failure backoff caps how long an unreachable cluster keeps that pace).
+ */
+function checkingAccessInterval(error: unknown): number | undefined {
+  return kubernetesWarmingRetryInterval(error)
+    ?? (kubernetesFailureCode(error) === "authority_unknown" || kubernetesConnectorRetrySoon(error) ? inventoryWarmingRetryMs : undefined);
+}
+
 export function useBrokenIssues(enabled = true) {
-  const { client, cluster } = useKubernetesCluster();
-  return useKubernetesQuery({ queryKey: ["kubernetes-issues", "broken", cluster], queryFn: ({ signal }) => client.kubernetesIssues({ broken: true, include: "changes", limit: 5 }, signal), enabled, retry: false });
+  const { client, cluster, key } = useKubernetesCluster();
+  const cache = useQueryClient();
+  const query = useKubernetesQuery({
+    queryKey: ["kubernetes-issues", "broken", cluster],
+    queryFn: ({ signal }) => client.kubernetesIssues({ broken: true, include: "changes,current_totals", limit: 5 }, signal),
+    enabled,
+    retry: false,
+    // While the server is still checking access to stored data it says when
+    // to ask again; any other answer is refreshed by the commit feed.
+    refetchInterval: (query) => checkingAccessInterval(query.state.error),
+  }, undefined, countedIssueAnswer);
+  // Between short retries of an unreachable cluster the read is still on its
+  // way, not failed.
+  const retrying = !query.data && kubernetesConnectorRetrying(cache.getQueryCache().find({ queryKey: key("kubernetes-issues", "broken", cluster), exact: true }));
+  return { ...query, retrying };
+}
+
+/** The span the Overview's change card asks for, as the request sends it. */
+export interface OverviewChangeWindow { since: string; until: string }
+
+/** The Overview change card's first page, with the window it was asked for. */
+export type OverviewChangesPage = KubernetesChangesPage & { requested_window?: OverviewChangeWindow };
+
+const minuteMs = 60_000;
+
+/**
+ * The last hour in whole minutes: the start rounded down and the end rounded
+ * up, so a change seen this minute is inside the window and every poll in the
+ * same minute asks the server for the same window (which it can answer from
+ * its count cache).
+ */
+export function overviewChangeWindow(now: number): OverviewChangeWindow {
+  const since = Math.floor((now - 60 * minuteMs) / minuteMs) * minuteMs;
+  const until = Math.ceil(now / minuteMs) * minuteMs;
+  return { since: new Date(since).toISOString(), until: new Date(until).toISOString() };
+}
+
+/**
+ * The Overview's change count and activity bars. One page only: the count is
+ * the first page's to give, and the bars draw from its rows, so the card never
+ * walks further pages before it can show anything; the full list lives on the
+ * Timeline view.
+ */
+export function useOverviewChanges(enabled = true) {
+  const { client } = useKubernetesCluster();
+  return useKubernetesQuery<OverviewChangesPage>({
+    queryKey: ["kubernetes-changes", "overview"],
+    queryFn: async ({ signal }) => {
+      const requested = overviewChangeWindow(Date.now());
+      const page = await client.kubernetesChanges({ ...requested, limit: 100 }, signal, "single");
+      return { ...page, requested_window: requested };
+    },
+    enabled,
+    retry: false,
+    refetchInterval: (query) => kubernetesWarmingRetryInterval(query.state.error),
+  });
+}
+
+/**
+ * The commit generation an answer says it reflects, when the server stamps
+ * its answer with one: the same `revision:evidence_sequence` pair the commit
+ * feed announces. An answer without both numbers has no known generation.
+ */
+export function answerGeneration(data: unknown): string | undefined {
+  if (!data || typeof data !== "object") return undefined;
+  const { revision, evidence_sequence: sequence } = data as { revision?: unknown; evidence_sequence?: unknown };
+  return Number.isSafeInteger(revision) && Number.isSafeInteger(sequence) ? `${String(revision)}:${String(sequence)}` : undefined;
 }
 
 /** One commit feed per mounted explorer; missed commits converge by invalidation. */
@@ -185,6 +287,11 @@ export function useKubernetesCommitEvents(enabled: boolean, namespaceOnly = fals
     // open, and the periodic refresh is the source of truth.
     let liveOff = false;
     let controller: AbortController | undefined;
+    // A tab that stays hidden gives its connection back: browsers share a few
+    // connections per host across every tab, so a dozen open tabs would
+    // otherwise hold them all and queue the reads of the tab in front.
+    let paused = false;
+    let hiding: ReturnType<typeof setTimeout> | undefined;
     // The visible feed state follows the stream only through `show`. While the
     // stream is between connections a grace timer holds the current state; it
     // turns into "reconnecting" only when no event has arrived before it fires.
@@ -198,7 +305,7 @@ export function useKubernetesCommitEvents(enabled: boolean, namespaceOnly = fals
     };
     const release = () => { clearTimeout(grace); grace = undefined; };
     const families = new Set([
-      "kubernetes-overview", "kubernetes-sync-health", "kubernetes-graph", "kubernetes-overview-topology",
+      "kubernetes-overview", "kubernetes-sync-health", "kubernetes-graph", "kubernetes-topology",
       "kubernetes-namespaces", "kubernetes-workloads", "kubernetes-nodes", "kubernetes-node-pods",
       "kubernetes-issues", "kubernetes-top", "kubernetes-diagnosis", "kubernetes-drawer-changes",
       "kubernetes-changes", "kubernetes-crashes", "kubernetes-timeline", "kubernetes-break-logs",
@@ -225,11 +332,18 @@ export function useKubernetesCommitEvents(enabled: boolean, namespaceOnly = fals
     // generation, and one that has not moved changes nothing on screen.
     let generation: string | undefined;
     let syncSignature: string | undefined;
+    // A read whose answer already carries the generation the feed last
+    // announced shows that commit; asking it again would repeat it. This is
+    // what keeps the first event of a connection (which only names the
+    // current generation) from asking every read of a fresh page a second
+    // time. Only an exact match counts: revisions restart with the server.
+    const current = (data: unknown) => generation !== undefined && answerGeneration(data) === generation;
     const unsubscribe = cache.getQueryCache().subscribe(event => {
       if (disposed || event.type !== "updated") return;
       if (event.action.type === "fetch") fetchStarts.set(event.query, ++order);
       if (event.query.state.fetchStatus !== "idle" || !pending.delete(event.query.queryHash)) return;
       if (denied || kubernetesAccessLost(event.query.state.error)) return;
+      if (current(event.query.state.data)) return;
       void cache.invalidateQueries({ queryKey: event.query.queryKey, exact: true }, { cancelRefetch: false });
     });
     const refresh = () => {
@@ -244,7 +358,7 @@ export function useKubernetesCommitEvents(enabled: boolean, namespaceOnly = fals
       // them may hold the earlier state, so it is asked again.
       const covered = (query: object) => (fetchStarts.get(query) ?? 0) > change;
       for (const query of cache.getQueryCache().findAll({ queryKey: key() })) {
-        if (families.has(String(query.queryKey[2])) && query.isActive() && query.state.fetchStatus === "fetching" && !covered(query)) pending.add(query.queryHash);
+        if (families.has(String(query.queryKey[2])) && query.isActive() && query.state.fetchStatus === "fetching" && !covered(query) && !current(query.state.data)) pending.add(query.queryHash);
       }
       // Do not cancel a slow persisted read on every commit. Mark it stale
       // and schedule one trailing refresh when its current request settles.
@@ -253,7 +367,7 @@ export function useKubernetesCommitEvents(enabled: boolean, namespaceOnly = fals
       // A read waiting out its failure backoff is asked again when the
       // backoff ends, not on every notice.
       void cache.invalidateQueries({ queryKey: key(), predicate: query =>
-        families.has(String(query.queryKey[2])) && !covered(query) && !historyOff(query.state.data) && !kubernetesFailureBackingOff(query),
+        families.has(String(query.queryKey[2])) && !covered(query) && !current(query.state.data) && !historyOff(query.state.data) && !kubernetesFailureBackingOff(query),
       }, { cancelRefetch: false });
     };
     // Every change notice lands here. Notices are gathered into one refresh:
@@ -268,6 +382,7 @@ export function useKubernetesCommitEvents(enabled: boolean, namespaceOnly = fals
       flush = setTimeout(refresh, Math.max(commitRefreshDelayMs, lastFlushAt + commitRefreshIntervalMs - Date.now()));
     };
     const run = async () => {
+      if (disposed || paused) return;
       const currentController = new AbortController();
       controller = currentController;
       let active = true;
@@ -331,7 +446,7 @@ export function useKubernetesCommitEvents(enabled: boolean, namespaceOnly = fals
         }, currentController.signal, lastID);
       } catch (error) {
         cleanEnd = false;
-        if (disposed) return;
+        if (disposed || controller !== currentController) return;
         if (namespaceOnly && error instanceof ApiError && error.status === 403 && kubernetesFailureCode(error) === "history_authority_denied") {
           release();
           setState("polling");
@@ -373,7 +488,8 @@ export function useKubernetesCommitEvents(enabled: boolean, namespaceOnly = fals
           recover();
         }
       } finally { active = false; }
-      if (disposed) return;
+      // A connection given up for a hidden tab, or replaced since, decides nothing.
+      if (disposed || controller !== currentController) return;
       connected = false;
       if (delivered && !denied) {
         // The stream was live and has ended: the server closes every stream
@@ -390,15 +506,51 @@ export function useKubernetesCommitEvents(enabled: boolean, namespaceOnly = fals
       retry = setTimeout(() => void run(), commitStreamRetryDelay(failures++));
     };
     const fallback = setInterval(() => {
+      if (paused || document.visibilityState === "hidden") return;
       if (denied && recoveryOnly) recover();
       else if ((!connected || liveOff) && !denied) invalidate();
     }, 30000);
+    // Quick tab switching keeps the stream; only a tab hidden for a while
+    // lets it go. Coming back reconnects at once under the same grace as a
+    // lease reconnect, and the first event's generation decides whether
+    // anything on screen is refreshed. A refusal on that reconnect runs the
+    // access fence like any other.
+    const pause = () => {
+      hiding = undefined;
+      if (disposed || paused) return;
+      paused = true;
+      clearTimeout(retry);
+      retry = undefined;
+      const open = controller;
+      controller = undefined;
+      connected = false;
+      release();
+      open?.abort();
+    };
+    const resume = () => {
+      if (disposed || !paused) return;
+      paused = false;
+      void run();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        if (!paused && !hiding) hiding = setTimeout(pause, commitStreamHiddenReleaseMs);
+        return;
+      }
+      clearTimeout(hiding);
+      hiding = undefined;
+      resume();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     void run();
+    onVisibility();
     return () => {
       disposed = true;
+      document.removeEventListener("visibilitychange", onVisibility);
       unsubscribe();
       controller?.abort();
       clearTimeout(retry);
+      clearTimeout(hiding);
       clearTimeout(flush);
       release();
       clearInterval(fallback);
@@ -414,6 +566,12 @@ export function useKubernetesCommitEvents(enabled: boolean, namespaceOnly = fals
  * still silent after five seconds is treated as down.
  */
 export const commitStreamGraceMs = 5_000;
+
+/**
+ * How long a tab stays hidden before its commit feed lets go of its
+ * connection. Shorter hides, such as switching tabs back and forth, keep it.
+ */
+export const commitStreamHiddenReleaseMs = 5_000;
 
 /** How soon after a first change notice the views are asked again. */
 export const commitRefreshDelayMs = 100;
@@ -467,5 +625,5 @@ export function useKubernetesCrashes(options: Omit<KubernetesCrashQuery, "limit"
   // as a later page; a page already on screen keeps its rows and offers
   // Restart crashes.
   useKubernetesCursorReset(paging, query);
-  return { ...query, paging, focused };
+  return { ...query, paging };
 }

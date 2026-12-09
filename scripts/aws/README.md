@@ -90,8 +90,15 @@ a Terraform state file you share more widely than the credentials.
 | Security Hub findings | `securityhub:GetFindings` |
 | AWS Config advanced query | `config:SelectResourceConfig` |
 | Trusted Advisor checks | `trustedadvisor:Describe*` |
+| A fresh IAM credential report when none is recent (changes no identity, key or policy) | `iam:GenerateCredentialReport` |
 
-Turn it on only for the FinOps and posture features. Cost Explorer charges
+Turn it on only for the FinOps and posture features. Versus asks IAM for a
+credential report only when its own setting is on too
+(`connectors.aws.optionalData.credentialReport`, env
+`VERSUS_CONNECTORS_AWS_OPTIONAL_DATA_CREDENTIAL_REPORT`, off by default).
+Otherwise the access key, root and MFA checks read the report someone else
+generated (`aws iam generate-credential-report`), and show "not assessed" in
+an account where none exists. Cost Explorer charges
 about $0.01 per request, so enabling it means Versus polling cost data on your
 account's bill (Versus caps this at 20 paid requests a day per deployment by
 default). In Terraform the same switch is `optional_data = true`.

@@ -34,8 +34,7 @@ const (
 	SourceFindings         = "findings"
 )
 
-// Sources lists every budget source in display order. Credential report and
-// findings have a budget before they have a collector.
+// Sources lists every budget source in display order.
 func Sources() []string {
 	return []string{SourceHealth, SourceInventory, SourceChanges, SourceIdentity, SourcePolicies, SourceCredentialReport, SourceFindings}
 }
@@ -48,7 +47,9 @@ const (
 	// stacks described and the ECS clusters, each at its cap.
 	healthCallBudget = maxTargetGroupHealth + maxStacksDescribed + maxClusters
 	// inventoryCallBudget covers the three detail calls of each bucket at
-	// its cap, plus the list pages.
+	// its cap, plus the list pages. The ACL and website reads of the
+	// buckets where they count are bounded by the same cap and are not
+	// budgeted on their own.
 	inventoryCallBudget = 3*maxBucketDetails + 100
 	// policiesCallBudget covers one policy call for each repository at
 	// its cap, plus the list pages.
@@ -69,16 +70,98 @@ func DefaultCallBudgets() map[string]int {
 	}
 }
 
+// NamedRead is one read the cost card shows as its own line: Key names it
+// to the page, Row is its unit service, its row in the call ledger.
+type NamedRead struct {
+	Key string `json:"key"`
+	Row string `json:"row"`
+}
+
+// NamedReads are the reads the cost card shows as their own lines beside
+// the budget sources they count against: the reliability checks, the RDS
+// event read among them.
+func NamedReads() []NamedRead {
+	return []NamedRead{
+		{Key: "certificates", Row: serviceCertificates},
+		{Key: "eks_insights", Row: serviceInsights},
+		{Key: "service_quotas", Row: serviceQuotas},
+		{Key: "support_dates", Row: serviceSupportDates},
+		{Key: "rds_events", Row: serviceDatabaseEvents},
+		{Key: "network_acls", Row: serviceNetworkACLs},
+		{Key: "listeners", Row: serviceListeners},
+		{Key: "function_urls", Row: serviceFunctionURLs},
+		{Key: "api_auth", Row: serviceAPIAuth},
+		{Key: "public_images", Row: servicePublicImages},
+		{Key: "rds_snapshots", Row: serviceDBSnapshots},
+		{Key: "role_use", Row: serviceRoleUse},
+		{Key: "detached_volumes", Row: serviceVolumes},
+		{Key: "guardduty", Row: serviceGuardDuty},
+		{Key: "inspector", Row: serviceInspector},
+		{Key: "access_analyzer", Row: serviceAccessAnalyzer},
+		{Key: "security_hub", Row: serviceSecurityHub},
+	}
+}
+
 // identityService is the unit that reads the account's IAM identities.
 const identityService = "iam"
 
-// SourceOf names the budget source a unit service belongs to.
+// CatchUpSource is the ledger row of the change polls' catch-up calls:
+// pages read back over history a steady poll does not read (the first
+// day's back-fill, a gap after an outage). They are real calls, counted
+// under the change source, and kept apart so the daily target's floor
+// leaves out calls that will not repeat, whichever replica made them.
+const CatchUpSource = snapshot.ChangeService + "-catch-up"
+
+// firstReadSuffix ends the ledger row of a unit's first whole read after
+// its account is connected (FirstReadSource).
+const firstReadSuffix = "-first-read"
+
+// FirstReadSource is the ledger row of a unit service's first whole read
+// after its account is connected: every unit reads at once then, and a
+// rotating read reads every item, work that does not repeat. Like the
+// catch-up row it is kept apart, so the daily target is held to the calls
+// a day repeats.
+func FirstReadSource(service string) string { return service + firstReadSuffix }
+
+// rereadSuffix ends the ledger row of a unit service's re-reads of the
+// resources changes named (RereadSource).
+const rereadSuffix = "-reread"
+
+// RereadSource is the ledger row of a unit service's runs that changes
+// drove: re-reads of the resources they named, and whole re-reads. They
+// repeat while the account keeps changing, so they count in the steady
+// totals; kept apart, every replica's and every earlier process's price
+// the projected day, and the unit's own row holds only its cadence's runs.
+// The row's Runs count only the whole re-reads: each starts the unit's
+// cadence again, so it stands in for one of the cadence's runs.
+func RereadSource(service string) string { return service + rereadSuffix }
+
+// UnitOfRow is the unit service a ledger row belongs to: a first-read or
+// re-read row is its unit's.
+func UnitOfRow(source string) string {
+	return strings.TrimSuffix(strings.TrimSuffix(source, firstReadSuffix), rereadSuffix)
+}
+
+// OneTimeSource reports a ledger row of calls that do not repeat: the
+// change polls' catch-up and the units' first reads. The daily target's
+// floor and the "last 24 hours over the target" check leave them out.
+func OneTimeSource(source string) bool {
+	return source == CatchUpSource || strings.HasSuffix(source, firstReadSuffix)
+}
+
+// SourceOf names the budget source a unit service, or its first-read row,
+// belongs to.
 func SourceOf(service string) string {
+	service = UnitOfRow(service)
 	switch {
-	case service == snapshot.ChangeService:
+	case service == snapshot.ChangeService, service == CatchUpSource:
 		return SourceChanges
-	case service == identityService:
+	case service == identityService, service == serviceRoleUse:
 		return SourceIdentity
+	case service == serviceCredentialReport:
+		return SourceCredentialReport
+	case service == serviceGuardDuty, service == serviceInspector, service == serviceAccessAnalyzer, service == serviceSecurityHub:
+		return SourceFindings
 	}
 	switch KindOf(service) {
 	case KindHealth:
@@ -107,6 +190,11 @@ const listCeiling = 5
 // next run, and how many items its last run had.
 type rotation struct {
 	start, items int
+	// since is, for a capped per-item read, how far the stored changes it
+	// reads first were matched: the next run matches from there. pending
+	// are the changed items the cap left unread, read first next run.
+	since   time.Time
+	pending []string
 }
 
 // meter counts one unit run's requests and enforces its budget. It is
@@ -147,6 +235,8 @@ type meter struct {
 	// skipped are the items, by operation, whose detail was not read.
 	skipped map[string][]string
 	item    string
+	// windows are where the capped per-item reads start on the next run.
+	windows map[string]rotation
 }
 
 func newMeter(budget int, rotations map[string]rotation) *meter {
@@ -205,11 +295,66 @@ func (m *meter) take(ctx context.Context) error {
 // serves first when it is too small to serve each of them every run.
 const opsKey = ""
 
+// windowPrefix marks, in a unit's rotations, where a per-item read with a
+// fixed cap of its own (not the budget's window) starts on the next run.
+const windowPrefix = "window:"
+
+// windowStart is where a capped per-item read of items starts this run:
+// where the last run stopped, so successive runs rotate through them all.
+func (m *meter) windowStart(name string, items int) int {
+	if m == nil || items == 0 {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.rotations[windowPrefix+name].start % items
+}
+
+// windowSince is how far the stored changes a capped per-item read reads
+// first were matched on the last run; zero before its first run.
+func (m *meter) windowSince(name string) time.Time {
+	if m == nil {
+		return time.Time{}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.rotations[windowPrefix+name].since
+}
+
+// windowPending are the changed items of a capped per-item read the last
+// run left unread.
+func (m *meter) windowPending(name string) []string {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.rotations[windowPrefix+name].pending
+}
+
+// windowRead records that a capped per-item read read count of items from
+// start, so the next run starts after them, matched stored changes up to
+// since, and left pending changed items unread.
+func (m *meter) windowRead(name string, start, count, items int, since time.Time, pending []string) {
+	if m == nil {
+		return
+	}
+	if items == 0 {
+		count, items = 0, 1
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.windows == nil {
+		m.windows = map[string]rotation{}
+	}
+	m.windows[windowPrefix+name] = rotation{start: (start + count) % items, items: items, since: since, pending: pending}
+}
+
 // knownOperations are the detail operations the last runs made, sorted.
 func (m *meter) knownOperations() []string {
 	var out []string
 	for operation := range m.rotations {
-		if operation != opsKey {
+		if operation != opsKey && !strings.HasPrefix(operation, windowPrefix) {
 			out = append(out, operation)
 		}
 	}
@@ -311,12 +456,20 @@ func (m *meter) nextRotations() map[string]rotation {
 	// An operation this run did not reach (its items come from a call
 	// the budget skipped) is still one of the unit's operations.
 	for operation, last := range m.rotations {
-		if _, ok := out[operation]; !ok && operation != opsKey {
+		if _, ok := out[operation]; !ok && operation != opsKey && !strings.HasPrefix(operation, windowPrefix) {
 			out[operation] = last
 		}
 	}
 	if operations := len(out); operations > 0 && m.budget > 0 && m.budget < operations {
 		out[opsKey] = rotation{start: (m.rotations[opsKey].start + m.budget) % operations}
+	}
+	for name, last := range m.rotations {
+		if strings.HasPrefix(name, windowPrefix) {
+			out[name] = last
+		}
+	}
+	for name, next := range m.windows {
+		out[name] = next
 	}
 	return out
 }
@@ -401,6 +554,46 @@ func (collector *Collector) recordCalls(ctx context.Context, c *call) {
 	}
 	count := storage.AWSCallCount{AccountID: c.unit.Account, Region: c.unit.Region, Source: c.unit.Service,
 		Hour: c.now.Truncate(time.Hour), Calls: int64(calls), Metered: int64(metered), Runs: 1, Peak: int64(calls)}
+	switch {
+	case c.firstRead:
+		// The unit's first read goes on its own row.
+		count.Source = FirstReadSource(c.unit.Service)
+	case c.namedRead > 0:
+		// So does a re-read of the resources changes named. It stands in
+		// for no cadence run.
+		count.Source, count.Runs = RereadSource(c.unit.Service), 0
+	case c.changeDriven:
+		// And a whole re-read changes drove: it stands in for one of the
+		// cadence's runs.
+		count.Source = RereadSource(c.unit.Service)
+	}
+	if catchUp := min(c.catchUp, calls); catchUp > 0 {
+		// The poll's catch-up pages go on their own row.
+		count.Calls -= int64(catchUp)
+		count.Peak, count.Metered = count.Calls, min(count.Metered, count.Calls)
+		collector.addCount(ctx, storage.AWSCallCount{AccountID: c.unit.Account, Region: c.unit.Region, Source: CatchUpSource,
+			Hour: count.Hour, Calls: int64(catchUp)})
+	}
+	collector.addCount(ctx, count)
+}
+
+// recordRead writes the requests of one read made outside a unit run (the
+// Region opt-in status) to the call ledger under the API and Region it
+// called. It is not a unit run, so it adds no run.
+func (collector *Collector) recordRead(ctx context.Context, account, region, source string, m *meter) {
+	if collector.ledger == nil {
+		return
+	}
+	calls, metered, _, _ := m.counts()
+	if calls == 0 {
+		return
+	}
+	collector.addCount(ctx, storage.AWSCallCount{AccountID: account, Region: region, Source: source,
+		Hour: collector.now().Truncate(time.Hour), Calls: int64(calls), Metered: int64(metered)})
+}
+
+// addCount holds one count and writes every unsent one.
+func (collector *Collector) addCount(ctx context.Context, count storage.AWSCallCount) {
 	collector.ledgerMu.Lock()
 	defer collector.ledgerMu.Unlock()
 	collector.holdLocked(count)
@@ -446,7 +639,17 @@ func (collector *Collector) flushLocked(ctx context.Context) error {
 		return err
 	}
 	clear(collector.held)
+	collector.heldFlushes.Add(1)
 	return nil
+}
+
+// HeldFlushes is how many times counts held through a ledger outage were
+// written: each puts calls into hours already past.
+func (collector *Collector) HeldFlushes() int64 {
+	if collector == nil {
+		return 0
+	}
+	return collector.heldFlushes.Load()
 }
 
 // FlushLedger writes the counts a failed ledger write kept, best effort:
@@ -484,6 +687,23 @@ func (collector *Collector) rotationsOf(unit model.Unit) map[string]rotation {
 	collector.rotationMu.Lock()
 	defer collector.rotationMu.Unlock()
 	return collector.rotations[unit.Key()]
+}
+
+// keepWindows is next with the per-item windows (windowPrefix) put back
+// to previous: a run that did not commit leaves them as they were.
+func keepWindows(next, previous map[string]rotation) map[string]rotation {
+	out := make(map[string]rotation, len(next))
+	for name, value := range next {
+		if !strings.HasPrefix(name, windowPrefix) {
+			out[name] = value
+		}
+	}
+	for name, value := range previous {
+		if strings.HasPrefix(name, windowPrefix) {
+			out[name] = value
+		}
+	}
+	return out
 }
 
 // keepRotations records where a unit's detail reads start on its next run.
@@ -633,4 +853,85 @@ func sameParent(left, right []model.Relation) bool {
 		}
 	}
 	return false
+}
+
+// CallHistory is what the call ledger holds of one account's last 24
+// hours: where its record starts (the start of its oldest hour with calls,
+// at most 24 hours back), and its change-driven runs by unit.
+type CallHistory struct {
+	Since time.Time
+	// Rereads are keyed "<region>/<service>".
+	Rereads map[string]RereadCount
+	// Cadence is, keyed the same way, the calls and runs of each unit's
+	// own row: the runs its cadence made, failed ones included. A process
+	// that starts with the units' records but none of their runs prices
+	// each unit from it until the unit runs again.
+	Cadence map[string]RereadCount
+	// LastWhole is, keyed the same way, the start of the latest hour in
+	// which the unit made a whole run (a first read, a cadence run or a
+	// whole re-read changes drove); Named the start of the latest hour of
+	// re-reads of named resources only.
+	LastWhole map[string]time.Time
+	Named     map[string]time.Time
+	// HealthRuns is, keyed the same way, the cadence runs of each health
+	// unit by hour: a fast spell shows as hours of many runs.
+	HealthRuns map[string]map[time.Time]int64
+}
+
+// RereadCount is the calls of a unit's change-driven runs, and how many of
+// them were whole re-reads, each standing in for a cadence run.
+type RereadCount struct {
+	Calls, Runs int64
+}
+
+// HistoryOf builds each account's CallHistory from the ledger rows of the
+// window that starts at start.
+func HistoryOf(rows []storage.AWSCallCount, start time.Time) map[string]CallHistory {
+	out := map[string]CallHistory{}
+	for _, row := range rows {
+		if row.Calls <= 0 {
+			continue
+		}
+		history, ok := out[row.AccountID]
+		if !ok {
+			history = CallHistory{Rereads: map[string]RereadCount{}, Cadence: map[string]RereadCount{}, LastWhole: map[string]time.Time{},
+				Named: map[string]time.Time{}, HealthRuns: map[string]map[time.Time]int64{}}
+		}
+		at := row.Hour
+		if at.Before(start) {
+			at = start
+		}
+		if !ok || at.Before(history.Since) {
+			history.Since = at
+		}
+		if unit := row.Region + "/" + UnitOfRow(row.Source); row.Source != CatchUpSource {
+			switch {
+			case row.Runs > 0 && row.Hour.After(history.LastWhole[unit]):
+				history.LastWhole[unit] = row.Hour
+			case row.Runs == 0 && strings.HasSuffix(row.Source, rereadSuffix) && row.Hour.After(history.Named[unit]):
+				history.Named[unit] = row.Hour
+			}
+		}
+		if strings.HasSuffix(row.Source, rereadSuffix) {
+			key := row.Region + "/" + UnitOfRow(row.Source)
+			count := history.Rereads[key]
+			count.Calls += row.Calls
+			count.Runs += row.Runs
+			history.Rereads[key] = count
+		} else if row.Runs > 0 && !OneTimeSource(row.Source) && UnitOfRow(row.Source) == row.Source {
+			key := row.Region + "/" + row.Source
+			count := history.Cadence[key]
+			count.Calls += row.Calls
+			count.Runs += row.Runs
+			history.Cadence[key] = count
+			if KindOf(row.Source) == KindHealth {
+				if history.HealthRuns[key] == nil {
+					history.HealthRuns[key] = map[time.Time]int64{}
+				}
+				history.HealthRuns[key][row.Hour] += row.Runs
+			}
+		}
+		out[row.AccountID] = history
+	}
+	return out
 }

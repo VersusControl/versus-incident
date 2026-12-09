@@ -308,3 +308,156 @@ func TestIssueRoutesWithoutTheStore(t *testing.T) {
 		t.Fatalf("bulk reject = %d", res.StatusCode)
 	}
 }
+
+// The list pages: limit defaults to 50 and takes 1 to 200, next_cursor
+// reads the next page and is null on the last, every state pages (resolved
+// included), and the summary counts every issue the filter selects on
+// every page. A bad limit or cursor is a 400 that names it.
+func TestIssueListPagesWithACursor(t *testing.T) {
+	provider := storage.NewMemory()
+	states := make([]issues.State, 0, 120)
+	for range 60 {
+		states = append(states, issues.StateOpen, issues.StateResolved)
+	}
+	seedIssues(t, provider, states...)
+	app := issuesApp(t, issuesViewer, provider)
+	type listPage struct {
+		Summary    issues.Summary `json:"summary"`
+		Items      []issues.Issue `json:"items"`
+		NextCursor *string        `json:"next_cursor"`
+	}
+	read := func(query string) listPage {
+		t.Helper()
+		res, body := awsTestRequest(t, app, http.MethodGet, "/api/admin/aws/issues"+query, "")
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = %d %s", query, res.StatusCode, body)
+		}
+		return decodeBody[listPage](t, body)
+	}
+	first := read("")
+	if len(first.Items) != issues.DefaultPageLimit || first.NextCursor == nil || first.Summary.Open != 60 {
+		t.Fatalf("first page: %d items, cursor %v, open %d; want 50, a cursor, 60", len(first.Items), first.NextCursor, first.Summary.Open)
+	}
+	second := read("?cursor=" + *first.NextCursor)
+	if len(second.Items) != 10 || second.NextCursor != nil || second.Summary != first.Summary {
+		t.Fatalf("second page: %d items, cursor %v, summary %+v; want the last 10, no cursor, the same summary", len(second.Items), second.NextCursor, second.Summary)
+	}
+	seen := map[string]bool{}
+	for _, issue := range append(first.Items, second.Items...) {
+		if seen[issue.ID] {
+			t.Fatalf("issue %s listed twice across pages", issue.ID)
+		}
+		seen[issue.ID] = true
+	}
+	resolved := map[string]bool{}
+	for query := "?state=resolved&limit=25"; ; {
+		page := read(query)
+		if len(page.Items) > 25 {
+			t.Fatalf("resolved page of %d; want at most 25", len(page.Items))
+		}
+		for _, issue := range page.Items {
+			resolved[issue.ID] = true
+		}
+		if page.NextCursor == nil {
+			break
+		}
+		query = "?state=resolved&limit=25&cursor=" + *page.NextCursor
+	}
+	if len(resolved) != 60 {
+		t.Fatalf("resolved issues over every page = %d; want 60", len(resolved))
+	}
+	for query, code := range map[string]string{
+		"?limit=0": "invalid_limit", "?limit=201": "invalid_limit", "?limit=ten": "invalid_limit",
+		"?cursor=not-a-cursor": "invalid_cursor", "?cursor=" + strings.Repeat("A", 300): "invalid_cursor",
+	} {
+		res, body := awsTestRequest(t, app, http.MethodGet, "/api/admin/aws/issues"+query, "")
+		if res.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), code) {
+			t.Errorf("GET %s = %d %s; want 400 %s", query, res.StatusCode, body, code)
+		}
+	}
+	if page := read("?limit=200"); len(page.Items) != 60 || page.NextCursor != nil {
+		t.Fatalf("limit 200: %d items, cursor %v; want 60 and no cursor", len(page.Items), page.NextCursor)
+	}
+}
+
+// The list, the report and the summary take region, tier and q; each issue
+// carries where it is and its account's name; a bad region or tier is a
+// 400, and a cursor given under another filter is a 400 invalid_cursor.
+func TestIssueListFiltersAndPlaces(t *testing.T) {
+	provider := storage.NewMemory()
+	ids := seedIssues(t, provider, issues.StateOpen, issues.StateOpen, issues.StateOpen)
+	actions, err := issues.NewActions(provider, tenancy.DefaultOrgScope(), func() time.Time { return issuesNow })
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := fiber.New(fiber.Config{Immutable: true})
+	app.Use(middleware.OrgInjector())
+	app.Use(func(ctx *fiber.Ctx) error {
+		middleware.MarkAuthorized(ctx)
+		for permission, allowed := range issuesViewer {
+			middleware.SetRequestPermission(ctx, permission, allowed)
+		}
+		return ctx.Next()
+	})
+	NewAWSIssuesController(actions, nil, nil, func() time.Time { return issuesNow }).WithPlaces(
+		func(_ context.Context, list []issues.Issue) (map[string]issues.Place, error) {
+			out := map[string]issues.Place{}
+			for _, issue := range list {
+				out[issue.ID] = issues.Place{Where: "bucket " + strings.TrimPrefix(issue.Owner, "arn:aws:s3:::"), AccountName: "payments"}
+			}
+			return out, nil
+		}).Register(app.Group("/api"))
+	type item struct {
+		ID          string `json:"id"`
+		Where       string `json:"where"`
+		AccountName string `json:"account_name"`
+	}
+	type listPage struct {
+		Summary    issues.Summary `json:"summary"`
+		Items      []item         `json:"items"`
+		NextCursor *string        `json:"next_cursor"`
+	}
+	read := func(query string) listPage {
+		t.Helper()
+		res, body := awsTestRequest(t, app, http.MethodGet, "/api/admin/aws/issues"+query, "")
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s = %d %s", query, res.StatusCode, body)
+		}
+		return decodeBody[listPage](t, body)
+	}
+	all := read("?region=eu-west-1&tier=act_now")
+	if len(all.Items) != 3 || all.Summary.Open != 3 || all.Items[0].Where == "" || all.Items[0].AccountName != "payments" {
+		t.Fatalf("eu-west-1, act now = %+v", all)
+	}
+	if other := read("?region=us-east-1"); len(other.Items) != 0 || other.Summary.Open != 0 {
+		t.Fatalf("us-east-1 = %+v; want nothing listed or counted", other)
+	}
+	if worth := read("?tier=worth_a_look"); len(worth.Items) != 0 || worth.Summary.Open != 0 {
+		t.Fatalf("worth a look = %+v; want nothing", worth)
+	}
+	searched := read("?q=BUCKET-1&limit=1")
+	if len(searched.Items) != 1 || searched.Items[0].ID != ids[1] || searched.Summary.Open != 3 {
+		t.Fatalf("q=BUCKET-1 = %+v; want bucket-1 listed and the whole summary", searched)
+	}
+	paged := read("?limit=1")
+	res, body := awsTestRequest(t, app, http.MethodGet, "/api/admin/aws/issues?limit=1&tier=act_now&cursor="+*paged.NextCursor, "")
+	if res.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "invalid_cursor") {
+		t.Fatalf("a cursor under another filter = %d %s; want 400 invalid_cursor", res.StatusCode, body)
+	}
+	for _, query := range []string{"?tier=now", "?region=Mars", "?q=" + strings.Repeat("x", 129)} {
+		res, body := awsTestRequest(t, app, http.MethodGet, "/api/admin/aws/issues"+query, "")
+		if res.StatusCode != http.StatusBadRequest || !strings.Contains(string(body), "invalid_filter") {
+			t.Errorf("GET %s = %d %s; want 400 invalid_filter", query, res.StatusCode, body)
+		}
+	}
+	res, body = awsTestRequest(t, app, http.MethodGet, "/api/admin/aws/issues/report?region=eu-west-1&tier=act_now&q=bucket-2", "")
+	report := decodeBody[issues.IssueReport](t, body)
+	if res.StatusCode != http.StatusOK || report.Included != 1 || report.Filters.Region != "eu-west-1" || report.Filters.Tier != "act_now" ||
+		report.Sections.ActNow[0].Where != "bucket bucket-2" || report.Sections.ActNow[0].AccountName != "payments" {
+		t.Fatalf("report = %d %s", res.StatusCode, body)
+	}
+	res, body = awsTestRequest(t, app, http.MethodGet, "/api/admin/aws/issues/"+ids[0], "")
+	if detail := decodeBody[struct{ Issue item }](t, body); res.StatusCode != http.StatusOK || detail.Issue.Where != "bucket bucket-0" {
+		t.Fatalf("detail = %d %s", res.StatusCode, body)
+	}
+}

@@ -192,3 +192,27 @@ func TestOptionalDataSourcesFollowExplicitConfig(t *testing.T) {
 		t.Fatalf("stored budget = %+v", view.Budget)
 	}
 }
+
+// The optional-data summary counts the credential report setting: off by
+// default, on (and config-managed) for every account when the
+// configuration turns it on.
+func TestOptionalDataCountsTheCredentialReport(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		connector := config.AWSConnectorConfig{Enable: true, HealthCheckInterval: "5m",
+			Accounts:     []config.AWSAccountConfig{{AccountID: "111122223333"}, {AccountID: "444455556666"}},
+			OptionalData: config.AWSOptionalDataConfig{CredentialReport: on}}
+		service := NewService(testStore(t), WithConfig(func() config.AWSConnectorConfig { return connector }), WithLimiter(limit.NewManager(100)))
+		view, err := service.Connection(context.Background(), Principal{Org: "default", CanWrite: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := view.OptionalData.CredentialReport
+		want := OptionalCount{On: 0, Source: sourceDefault}
+		if on {
+			want = OptionalCount{On: len(view.Accounts), Source: string(SourceConfig)}
+		}
+		if got != want || on && got.On == 0 {
+			t.Fatalf("credential report setting %v: %+v; want %+v", on, got, want)
+		}
+	}
+}

@@ -3,6 +3,7 @@ package snapshot
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/aws/changes"
@@ -130,6 +131,12 @@ func changeRow(region string, change model.Change) storage.AWSChange {
 	if len(change.Resources) > 0 {
 		row.ResourceARN = change.Resources[0]
 	}
+	if strings.Contains(change.Actor.PrincipalARN, changes.MaskedEmail) {
+		// The feed thins a masked caller's failed attempts by its keyed
+		// hash. With no key loaded the callers share one keep, which the
+		// rules read as uncounted.
+		row.ActorKey, row.ActorMasked = change.Actor.Key, true
+	}
 	return row
 }
 
@@ -193,7 +200,8 @@ func syncOf(state storage.AWSSyncState) (model.SyncState, bool) {
 	if err != nil {
 		return model.SyncState{State: model.SyncFailed, LastGoodAt: state.LastGoodAt, AttemptedAt: state.AttemptedAt, ErrorCode: state.ErrorCode}, false
 	}
-	return model.SyncState{State: model.SyncStatus(state.State), LastGoodAt: state.LastGoodAt, AttemptedAt: state.AttemptedAt, ErrorCode: state.ErrorCode, Gaps: gaps}, true
+	return model.SyncState{State: model.SyncStatus(state.State), LastGoodAt: state.LastGoodAt, AttemptedAt: state.AttemptedAt, ErrorCode: state.ErrorCode, Gaps: gaps,
+		NotSet: state.NotSet}, true
 }
 
 // storeError maps the tables' errors onto the package's own.
@@ -205,6 +213,8 @@ func storeError(err error) error {
 		return ErrPurged
 	case errors.Is(err, storage.ErrInvalidAWSInventory):
 		return ErrInvalidCandidate
+	case errors.Is(err, storage.ErrAWSGenerationMoved):
+		return ErrGenerationMoved
 	}
 	return err
 }

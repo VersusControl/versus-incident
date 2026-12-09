@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
@@ -15,6 +17,7 @@ import (
 	"github.com/aws/smithy-go"
 
 	"github.com/VersusControl/versus-incident/pkg/aws/limit"
+	"github.com/VersusControl/versus-incident/pkg/aws/optin"
 	"github.com/VersusControl/versus-incident/pkg/awsauth"
 )
 
@@ -36,10 +39,13 @@ func (conn *Service) DiscoverRegions(ctx context.Context, org, draftID string) (
 	if accountID == "" {
 		accountID = accountIDFromRoleARN(draft.RoleARN)
 	}
-	regions, err := conn.discoverAccountRegions(ctx, accountID, credentials, defaultHomeRegion)
+	// The wizard asks for a fresh read: the role may have changed since
+	// any status already known for the account.
+	regions, readAt, err := conn.describeRegions(ctx, accountID, credentials, defaultHomeRegion, 0)
 	if err != nil {
 		return nil, err
 	}
+	conn.markResources(ctx, accountID, credentials, regions)
 	draft.Regions = regions
 	if draft.Status == DraftStarted {
 		draft.Status = DraftVerified
@@ -51,7 +57,7 @@ func (conn *Service) DiscoverRegions(ctx context.Context, org, draftID string) (
 		unlock := conn.lockHealth(draft.AccountID)
 		if health, healthErr := conn.store.GetHealth(org, draft.AccountID); healthErr == nil {
 			health.Regions = regions
-			conn.markRegionsRead(&health, conn.now().UTC())
+			conn.markRegionsRead(&health, readAt)
 			_ = conn.store.SaveHealth(org, health)
 		}
 		unlock()
@@ -59,31 +65,78 @@ func (conn *Service) DiscoverRegions(ctx context.Context, org, draftID string) (
 	return regions, nil
 }
 
-// discoverAccountRegions lists the account's regions and checks resource
-// presence. Every call goes through the shared per-account, per-region
-// limiter, so discovery is counted against the API-use meter and backs off
-// after a throttling reply like any other read.
-func (conn *Service) discoverAccountRegions(ctx context.Context, accountID string, credentials aws.CredentialsProvider, home string) ([]RegionStatus, error) {
-	regions, err := conn.describeRegions(ctx, accountID, credentials, home)
-	if err != nil {
-		return nil, err
-	}
+// resourceProbesParallel bounds the Regions whose resources are looked for
+// at once. Every call still waits on the shared limiter, per account and
+// Region, so this only keeps one slow Region from holding the others.
+const resourceProbesParallel = 6
+
+// markResources looks, in every enabled Region, for resources and marks
+// the Regions where it found some. The Regions are probed side by side.
+// Every call goes through the shared per-account, per-region limiter, so
+// the probes are counted against the API-use meter and back off after a
+// throttling reply like any other read.
+func (conn *Service) markResources(ctx context.Context, accountID string, credentials aws.CredentialsProvider, regions []RegionStatus) {
+	slots := make(chan struct{}, resourceProbesParallel)
+	var group sync.WaitGroup
 	for index := range regions {
 		if !regions[index].Enabled {
 			continue
 		}
-		regions[index].ResourcesFound = conn.resourcesInRegion(ctx, accountID, credentials, regions[index].Region)
+		group.Add(1)
+		go func(index int) {
+			defer group.Done()
+			select {
+			case slots <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-slots }()
+			regions[index].ResourcesFound = conn.resourcesInRegion(ctx, accountID, credentials, regions[index].Region)
+		}(index)
 	}
-	return regions, nil
+	group.Wait()
 }
 
-// describeRegions reads every Region's opt-in status for the account, sorted
-// by name: one EC2 DescribeRegions call, signed in the account's home Region
-// (the partition's always-enabled one).
-func (conn *Service) describeRegions(ctx context.Context, accountID string, credentials aws.CredentialsProvider, home string) ([]RegionStatus, error) {
+// regionStatusShareAge is how recent a Region opt-in status another
+// reader (the collectors) made must be for a health check to use it
+// instead of reading again: half a health interval.
+func (conn *Service) regionStatusShareAge() time.Duration {
+	return conn.healthInterval() / 2
+}
+
+// describeRegions returns every Region's opt-in status for the account,
+// sorted by name, and when it was read. It comes from the shared resolver,
+// so a status the collectors read less than maxAge ago is used as is;
+// otherwise it is one EC2 DescribeRegions call, signed in the account's
+// home Region (the partition's always-enabled one). maxAge zero always
+// reads.
+func (conn *Service) describeRegions(ctx context.Context, accountID string, credentials aws.CredentialsProvider, home string, maxAge time.Duration) ([]RegionStatus, time.Time, error) {
 	if home == "" {
 		home = defaultHomeRegion
 	}
+	status, _, err := conn.regions.Read(ctx, accountID, conn.now().UTC(), maxAge, func(ctx context.Context) ([]optin.Region, error) {
+		return conn.readRegions(ctx, accountID, credentials, home)
+	})
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	regions := make([]RegionStatus, 0, len(status.Regions))
+	for _, region := range status.Regions {
+		if awsauth.ValidateRegion(region.Name) != nil {
+			continue
+		}
+		regions = append(regions, RegionStatus{Region: region.Name, Enabled: region.Enabled(), OptInStatus: region.Status})
+	}
+	if len(regions) == 0 {
+		return nil, time.Time{}, awsauth.ErrNetwork
+	}
+	sort.Slice(regions, func(left, right int) bool { return regions[left].Region < regions[right].Region })
+	return regions, status.ReadAt, nil
+}
+
+// readRegions is the DescribeRegions call itself, metered on the shared
+// limiter.
+func (conn *Service) readRegions(ctx context.Context, accountID string, credentials aws.CredentialsProvider, home string) ([]optin.Region, error) {
 	host := "ec2." + home + ".amazonaws.com"
 	if strings.HasPrefix(home, "cn-") {
 		host += ".cn"
@@ -101,20 +154,10 @@ func (conn *Service) describeRegions(ctx context.Context, accountID string, cred
 	if output == nil {
 		return nil, awsauth.ErrNetwork
 	}
-	regions := make([]RegionStatus, 0, len(output.Regions))
+	regions := make([]optin.Region, 0, len(output.Regions))
 	for _, region := range output.Regions {
-		name := aws.ToString(region.RegionName)
-		if awsauth.ValidateRegion(name) != nil {
-			continue
-		}
-		status := strings.ToLower(aws.ToString(region.OptInStatus))
-		enabled := status != "not-opted-in"
-		regions = append(regions, RegionStatus{Region: name, Enabled: enabled, OptInStatus: status})
+		regions = append(regions, optin.Region{Name: aws.ToString(region.RegionName), Status: strings.ToLower(aws.ToString(region.OptInStatus))})
 	}
-	if len(regions) == 0 {
-		return nil, awsauth.ErrNetwork
-	}
-	sort.Slice(regions, func(left, right int) bool { return regions[left].Region < regions[right].Region })
 	return regions, nil
 }
 
@@ -201,7 +244,7 @@ func typedAWSError(err error) error {
 	}
 	var apiError smithy.APIError
 	if errors.As(err, &apiError) {
-		switch apiError.ErrorCode() {
+		switch awsauth.KnownCode(apiError.ErrorCode()) {
 		case "RegionDisabledException", "RegionDisabled":
 			return awsauth.ErrRegionDisabled
 		case "Throttling", "ThrottlingException", "RequestLimitExceeded", "TooManyRequestsException", "SlowDown":

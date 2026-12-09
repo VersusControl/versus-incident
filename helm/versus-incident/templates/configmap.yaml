@@ -456,6 +456,7 @@ data:
       {{- $awsApplications := $aws.applications | default dict }}
       {{- $awsFinOps := $aws.finops | default dict }}
       {{- $awsFinOpsReport := $awsFinOps.report | default dict }}
+      {{- $awsIssues := $aws.issues | default dict }}
       aws:
         enable: {{ dig "enable" false $aws }}
         accounts:
@@ -503,6 +504,7 @@ data:
           security_hub: {{ dig "securityHub" false $awsOptional }}
           config: {{ dig "config" false $awsOptional }}
           trusted_advisor: {{ dig "trustedAdvisor" false $awsOptional }}
+          credential_report: {{ dig "credentialReport" false $awsOptional }}
         health_check_interval: {{ $aws.healthCheckInterval | default "5m" | quote }}
         collect:
           enable: {{ dig "enable" true $awsCollect }}
@@ -572,6 +574,8 @@ data:
           report:
             timezone: {{ $awsFinOpsReport.timezone | default "UTC" | quote }}
             slack_summary: {{ dig "slackSummary" false $awsFinOpsReport }}
+        issues:
+          critical_page_cap: {{ $awsIssues.criticalPageCap | default 5 }}
   {{- if .Values.agent.enable }}
   {{- $tools := .Values.agent.tools | default dict }}
   {{- $recentChanges := $tools.recentChanges | default dict }}

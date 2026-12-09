@@ -42,7 +42,15 @@ export function AwsPage({
   );
 }
 
-/** Labelled pickers ("Accounts [All 4 ▾]", "Regions [3 regions ▾]"), then the page's own controls on the right. */
+/**
+ * One toolbar row: labelled pickers ("Accounts [All 4 ▾]", "Regions [3
+ * regions ▾]"), then the page's own controls. Every control wraps on its
+ * own, so a narrow window breaks the row between controls, never inside
+ * one; the page's controls sit on the right while the row has room (a
+ * control that grows, like Topology's search, fills the row instead).
+ * Groups are set apart by space, not by dividers, so no divider is left at
+ * the start of a wrapped line.
+ */
 export function ScopeBar({
   accounts,
   regions,
@@ -63,7 +71,7 @@ export function ScopeBar({
   children?: ReactNode;
 }) {
   return (
-    <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-ink-500/40 pb-3 text-xs text-ink-300" data-scope-bar>
+    <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-ink-300" data-scope-bar>
       <span className="flex min-w-0 max-w-full items-center gap-1.5" data-accounts-filter>
         <span aria-hidden="true">Accounts</span>
         <Dropdown
@@ -75,7 +83,7 @@ export function ScopeBar({
           onChange={onAccount}
           aria-label="Accounts"
           wrapOptions
-          className="min-w-[8rem] max-w-full sm:w-44"
+          className="min-w-[8rem] max-w-full sm:w-40"
           listClassName="w-max min-w-full max-w-[min(22rem,calc(100vw-2rem))]"
         />
       </span>
@@ -94,7 +102,8 @@ export function ScopeBar({
           />
         </span>
       )}
-      {children && <div className="flex flex-wrap items-center gap-3 sm:ml-auto">{children}</div>}
+      {/* The page's controls are items of the row too; the first starts the right-hand side. */}
+      {children && <div className="contents [&>:first-child]:ml-auto">{children}</div>}
     </div>
   );
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/aws/model"
+	"github.com/VersusControl/versus-incident/pkg/aws/snapshot"
 	"github.com/VersusControl/versus-incident/pkg/logging"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 	"github.com/VersusControl/versus-incident/pkg/tenancy"
@@ -46,14 +47,24 @@ var (
 // AccountResult is what one evaluation wrote for one account.
 type AccountResult struct {
 	Account string
+	// Partial says which capped reads of the account have not yet read
+	// every item once ("100 of 300 database snapshots read so far …").
+	Partial []string
 	// Baselines are the rules first assessed in this evaluation, per
-	// Region.
+	// Region, each tagged with its first-read episode.
 	Baselines []storage.AWSIssueBaseline
-	Changes   []Change
+	// Episode is the first-read episode this evaluation opened for the
+	// account, if any.
+	Episode *storage.AWSIssueEpisode
+	Changes []Change
 	// Dropped counts issues the store would refuse (a rule's oversize
 	// title, a malformed Region); each is left as it was.
 	Dropped     int
 	NotAssessed []NotAssessed
+	// WaitsOnUser are the rules not assessed anywhere on the account for
+	// a reason no later read changes on its own (RuleOutcome.waitsOnUser),
+	// each with when the reads that wait were last tried.
+	WaitsOnUser map[string]time.Time
 	// Disconnected is set when the account is no longer connected and
 	// its issues were resolved.
 	Disconnected bool
@@ -66,6 +77,31 @@ type Report struct {
 	Skipped  bool
 	Accounts []AccountResult
 	Pruned   int64
+	// Collection is how far each connected account's first collection
+	// has come; CollectionRead is set when it was read, and
+	// CollectionFailed when the source can say but the read failed. The
+	// alert path holds the first-read summary while an account is still
+	// in it, and keeps a summary it already holds when the read failed.
+	Collection       []AccountCollection
+	CollectionRead   bool
+	CollectionFailed bool
+	// Assessed are, per rule, the accounts whose baseline for it is in
+	// force after this evaluation: the accounts that have assessed it.
+	Assessed map[string]map[string]bool
+	// BaselineEpisode is the first-read episode each baseline in force
+	// after this evaluation was taken in, by its start, keyed by account,
+	// rule ID and Region ("" for the whole account). A baseline taken
+	// before episodes existed has none.
+	BaselineEpisode map[storage.AWSIssueBaselineKey]time.Time
+	// Episodes are every account's first-read episodes after this
+	// evaluation, read across the deployment's read scope.
+	Episodes []storage.AWSIssueEpisode
+	// WaitsOnUser are, per rule, the accounts evaluated now that can't
+	// assess it until the user grants a permission or turns a setting or
+	// feature on, each with when the reads that wait were last tried. An
+	// episode's summary waits for no such account once those reads were
+	// tried at or after the episode started.
+	WaitsOnUser map[string]map[string]time.Time
 }
 
 // Evaluator runs the rules over every account and writes the issues. One
@@ -87,6 +123,9 @@ type Evaluator struct {
 	after     []func(ctx context.Context, report Report)
 	connected func(ctx context.Context) ([]ConnectedAccount, error)
 	debugf    func(format string, args ...any)
+	// cadence is how often a unit service is read; it sizes a transient
+	// rule's confirm window.
+	cadence func(service string) time.Duration
 	// wait is the pace seam of the trigger loop.
 	wait func(ctx context.Context, d time.Duration) bool
 	// beforeWrite runs before each account's batch is written; tests use it
@@ -95,6 +134,9 @@ type Evaluator struct {
 
 	mu      sync.Mutex
 	lastRun time.Time
+	// seen is when each connected account with no stored connect time
+	// was first seen connected by this process.
+	seen map[string]time.Time
 
 	trigger  chan struct{}
 	stopped  chan struct{}
@@ -132,6 +174,12 @@ func WithRules(rules *Registry) Option {
 	}
 }
 
+// WithCadence sets how often each unit service is read, so a transient
+// rule's confirm window follows its confirming inputs' cadence.
+func WithCadence(cadence func(service string) time.Duration) Option {
+	return func(e *Evaluator) { e.cadence = cadence }
+}
+
 // WithMinInterval sets the least time between two evaluations.
 func WithMinInterval(interval time.Duration) Option {
 	return func(e *Evaluator) {
@@ -166,6 +214,10 @@ func WithAfterEvaluate(after func(ctx context.Context, report Report)) Option {
 type ConnectedAccount struct {
 	Account string
 	Regions []string
+	// ConnectedAt is when the account was connected (added in the setup
+	// wizard); zero when not stored, as for an account from the
+	// configuration file.
+	ConnectedAt time.Time
 }
 
 // WithConnectedAccounts reads the accounts and Regions the connector
@@ -351,6 +403,11 @@ func (e *Evaluator) Evaluate(ctx context.Context) (Report, error) {
 		return report, err
 	}
 	known := baselinesByAccount(baselines)
+	episodes, err := e.store.AWSIssueEpisodes(ctx, e.scope, "")
+	if err != nil {
+		e.failures.fail(e, "accounts", err, now)
+		return report, err
+	}
 	var firstErr error
 	scope, err := e.connectedScope(ctx, accounts, known)
 	switch {
@@ -363,6 +420,13 @@ func (e *Evaluator) Evaluate(ctx context.Context) (Report, error) {
 		firstErr = err
 	default:
 		e.failures.clear("connected accounts")
+	}
+	// The collectors' progress says when each account's first read
+	// began, which starts its initial episode.
+	report.Collection, report.CollectionRead, report.CollectionFailed = e.collection(ctx, scope, now)
+	firstRead := map[string]time.Time{}
+	for _, entry := range report.Collection {
+		firstRead[entry.Account] = cmp.Or(entry.StartedAt, entry.ConnectedAt)
 	}
 	stop := func(err error) bool {
 		return errors.Is(err, ErrLockLost) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
@@ -386,7 +450,8 @@ func (e *Evaluator) Evaluate(ctx context.Context) (Report, error) {
 		if ctx.Err() != nil {
 			return report, ctx.Err()
 		}
-		result, err := e.evaluateAccount(ctx, account, scope.regions[account], known[account], now, check)
+		place := episodePlace{held: known[account], episodes: episodesOf(episodes, account), firstRead: firstRead[account]}
+		result, err := e.evaluateAccount(ctx, account, scope.regions[account], place, now, check)
 		if stop(err) {
 			// Another replica may hold the lock now; stop without writing.
 			return report, err
@@ -398,6 +463,9 @@ func (e *Evaluator) Evaluate(ctx context.Context) (Report, error) {
 		}
 		e.failures.clear("account " + account)
 		report.Accounts = append(report.Accounts, result)
+		if result.Episode != nil {
+			episodes = append(episodes, *result.Episode)
+		}
 	}
 	if err := check(ctx); err != nil {
 		return report, err
@@ -407,16 +475,134 @@ func (e *Evaluator) Evaluate(ctx context.Context) (Report, error) {
 		firstErr = cmp.Or(firstErr, err)
 	}
 	report.Pruned = pruned
+	report.Episodes = episodes
+	report.Assessed, report.BaselineEpisode = e.assessed(baselines, report.Accounts)
+	report.WaitsOnUser = waitingOnUser(report.Accounts)
 	for _, after := range e.after {
 		after(ctx, report)
 	}
 	return report, firstErr
 }
 
+// collection reads how far each account's first collection has come, when
+// the source can say. With the connected accounts known, only they count,
+// and one with no unit recorded yet is still pending. A pending account
+// whose first read has not started carries its connect time: the stored
+// one, or else when this process first saw it connected, so an account
+// that never starts holds the summary for a bounded time. A failed read
+// holds back no new summary, and keeps the one the alert path already
+// holds.
+func (e *Evaluator) collection(ctx context.Context, scope connectedScope, now time.Time) (progress []AccountCollection, read, failed bool) {
+	connected := scope.connected
+	reader, ok := e.source.(CollectionReader)
+	if !ok {
+		return nil, false, false
+	}
+	progress, err := reader.Collection(ctx)
+	if err != nil {
+		e.debugf("aws issues: collection progress not read, a first-read summary already held stays held: %v", err)
+		return nil, false, true
+	}
+	if connected == nil {
+		for index := range progress {
+			progress[index].ConnectedAt = e.connectedSince(progress[index], nil, now)
+		}
+		return progress, true, false
+	}
+	byAccount := make(map[string]AccountCollection, len(progress))
+	for _, entry := range progress {
+		byAccount[entry.Account] = entry
+	}
+	out := make([]AccountCollection, 0, len(connected))
+	for _, account := range connected {
+		entry, ok := byAccount[account]
+		if !ok {
+			entry = AccountCollection{Account: account, Pending: true}
+		}
+		entry.ConnectedAt = e.connectedSince(entry, scope.connectedAt, now)
+		out = append(out, entry)
+	}
+	slices.SortFunc(out, func(left, right AccountCollection) int { return strings.Compare(left.Account, right.Account) })
+	return out, true, false
+}
+
+// connectedSince is the connect time of a pending account whose first
+// read has not started: the stored one, or when this process first saw it
+// so. Zero for any other account. A process that restarts, or another
+// replica, counts afresh from when it first sees the account, so the hold
+// stays bounded either way. It runs inside Evaluate, which holds e.mu.
+func (e *Evaluator) connectedSince(entry AccountCollection, stored map[string]time.Time, now time.Time) time.Time {
+	if at := stored[entry.Account]; !at.IsZero() {
+		return at
+	}
+	if !entry.Pending || !entry.StartedAt.IsZero() {
+		delete(e.seen, entry.Account)
+		return time.Time{}
+	}
+	if e.seen == nil {
+		e.seen = map[string]time.Time{}
+	}
+	at, ok := e.seen[entry.Account]
+	if !ok {
+		at = now.UTC()
+		e.seen[entry.Account] = at
+	}
+	return at
+}
+
+// assessed lists, per rule, the accounts that hold a baseline in force for
+// it anywhere, and the first-read episode each baseline in force was taken
+// in, keyed by rule ID: the stored baselines with the ones this evaluation
+// took.
+func (e *Evaluator) assessed(stored []storage.AWSIssueBaseline, results []AccountResult) (map[string]map[string]bool, map[storage.AWSIssueBaselineKey]time.Time) {
+	rows := slices.Clone(stored)
+	for _, result := range results {
+		rows = append(rows, result.Baselines...)
+	}
+	byAccount := baselinesByAccount(rows)
+	out := map[string]map[string]bool{}
+	in := map[storage.AWSIssueBaselineKey]time.Time{}
+	for _, rule := range e.rules.Rules() {
+		stable := e.rules.StableID(rule.ID())
+		for account, held := range byAccount {
+			for key := range held.taken {
+				if key.Rule != stable || !held.valid(key) {
+					continue
+				}
+				if out[rule.ID()] == nil {
+					out[rule.ID()] = map[string]bool{}
+				}
+				out[rule.ID()][account] = true
+				if episode := held.episode[key]; !episode.IsZero() {
+					in[storage.AWSIssueBaselineKey{AccountID: account, Rule: rule.ID(), Region: key.Region}] = episode
+				}
+			}
+		}
+	}
+	return out, in
+}
+
+// waitingOnUser lists, per rule, the accounts whose result says the rule
+// waits on the user.
+func waitingOnUser(results []AccountResult) map[string]map[string]time.Time {
+	out := map[string]map[string]time.Time{}
+	for _, result := range results {
+		for rule, seen := range result.WaitsOnUser {
+			if out[rule] == nil {
+				out[rule] = map[string]time.Time{}
+			}
+			out[rule][result.Account] = seen
+		}
+	}
+	return out
+}
+
 // baselines are one account's baselines and resets.
 type baselines struct {
 	taken  map[storage.AWSIssueBaselineKey]time.Time
 	resets map[string]time.Time
+	// episode is the first-read episode each baseline was taken in.
+	episode map[storage.AWSIssueBaselineKey]time.Time
 }
 
 func baselinesByAccount(rows []storage.AWSIssueBaseline) map[string]*baselines {
@@ -424,7 +610,8 @@ func baselinesByAccount(rows []storage.AWSIssueBaseline) map[string]*baselines {
 	for _, row := range rows {
 		account := out[row.AccountID]
 		if account == nil {
-			account = &baselines{taken: map[storage.AWSIssueBaselineKey]time.Time{}, resets: map[string]time.Time{}}
+			account = &baselines{taken: map[storage.AWSIssueBaselineKey]time.Time{}, resets: map[string]time.Time{},
+				episode: map[storage.AWSIssueBaselineKey]time.Time{}}
 			out[row.AccountID] = account
 		}
 		if row.Rule == "" {
@@ -432,6 +619,7 @@ func baselinesByAccount(rows []storage.AWSIssueBaseline) map[string]*baselines {
 			continue
 		}
 		account.taken[row.Key()] = row.FirstAssessedAt
+		account.episode[row.Key()] = row.Episode
 	}
 	return out
 }
@@ -472,6 +660,10 @@ type connectedScope struct {
 	evaluate []string
 	regions  map[string]map[string]bool
 	gone     []string
+	// connected are the connected accounts; nil when not known.
+	connected []string
+	// connectedAt are the stored connect times of the connected accounts.
+	connectedAt map[string]time.Time
 }
 
 // connectedScope reads the configuration. Without a reader, or when it
@@ -487,8 +679,14 @@ func (e *Evaluator) connectedScope(ctx context.Context, accounts []string, known
 		return scope, err
 	}
 	keep := map[string]bool{}
+	scope.connected = []string{}
+	scope.connectedAt = map[string]time.Time{}
 	for _, account := range connected {
 		keep[account.Account] = true
+		scope.connected = append(scope.connected, account.Account)
+		if !account.ConnectedAt.IsZero() {
+			scope.connectedAt[account.Account] = account.ConnectedAt.UTC()
+		}
 		if account.Regions != nil {
 			regions := map[string]bool{}
 			for _, region := range account.Regions {
@@ -542,6 +740,30 @@ func (e *Evaluator) readIssues(ctx context.Context, account string) ([]Issue, er
 	return stored, nil
 }
 
+// readPending reads an account's confirmation marks by issue ID.
+func (e *Evaluator) readPending(ctx context.Context, account string) (map[string]PendingMark, error) {
+	records, err := e.store.AWSIssuePending(ctx, e.scope, account)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]PendingMark, len(records))
+	for _, record := range records {
+		out[record.IssueID] = PendingMark{IssueID: record.IssueID, Rule: record.Rule, Region: record.Region, FirstAt: record.FirstAt.UTC(),
+			FirstRead: record.FirstRead}
+	}
+	return out, nil
+}
+
+// pendingRecords encodes new confirmation marks for the store.
+func pendingRecords(account string, marks []PendingMark) []storage.AWSIssuePending {
+	out := make([]storage.AWSIssuePending, 0, len(marks))
+	for _, mark := range marks {
+		out = append(out, storage.AWSIssuePending{AccountID: account, IssueID: mark.IssueID, Rule: mark.Rule, Region: mark.Region,
+			FirstAt: mark.FirstAt, FirstRead: mark.FirstRead})
+	}
+	return out
+}
+
 // disconnect resolves the issues of an account that is no longer
 // connected and resets its baselines, in one transaction, reading again on
 // a conflict. Rejections are kept.
@@ -557,6 +779,14 @@ func (e *Evaluator) disconnect(ctx context.Context, account string, now time.Tim
 		if err != nil {
 			return AccountResult{}, err
 		}
+		pending, err := e.readPending(ctx, account)
+		if err != nil {
+			return AccountResult{}, err
+		}
+		for id := range pending {
+			batch.Unpend = append(batch.Unpend, id)
+		}
+		sort.Strings(batch.Unpend)
 		err = e.write(ctx, batch, check)
 		if errors.Is(err, storage.ErrAWSIssueConflict) && attempt < maxConflictRetries {
 			continue
@@ -607,7 +837,8 @@ func removedRegions(configured map[string]bool, issues []Issue, held *baselines)
 
 // evaluateAccount evaluates one account and writes it in one transaction,
 // reading the account again when an issue changed since it was read.
-func (e *Evaluator) evaluateAccount(ctx context.Context, account string, configured map[string]bool, held *baselines, now time.Time, check func(context.Context) error) (AccountResult, error) {
+func (e *Evaluator) evaluateAccount(ctx context.Context, account string, configured map[string]bool, place episodePlace, now time.Time, check func(context.Context) error) (AccountResult, error) {
+	held := place.held
 	view, err := e.source.View(ctx, account)
 	if err != nil {
 		return AccountResult{}, fmt.Errorf("%w: %w", errInventory, err)
@@ -617,18 +848,36 @@ func (e *Evaluator) evaluateAccount(ctx context.Context, account string, configu
 		if err != nil {
 			return AccountResult{}, err
 		}
+		pending, err := e.readPending(ctx, account)
+		if err != nil {
+			return AccountResult{}, err
+		}
 		removed := removedRegions(configured, issues, held)
 		outcomes, taken := e.outcomes(view, held, removed, now)
-		result := Advance(Cycle{Account: account, Now: now, Removed: removed, Issues: issues, Outcomes: outcomes})
+		if !view.ChangesComplete() || view.ChangesSkipped() {
+			KeepChangeRaises(account, view.AsOf(), issues, outcomes)
+		}
+		KeepOnPartialChanges(account, issues, outcomes, e.rules.Lookup, view)
+		result := Advance(Cycle{Account: account, Now: now, Removed: removed, Issues: issues, Outcomes: outcomes, Pending: pending})
 		resets := make([]storage.AWSIssueBaseline, 0, len(removed))
 		for region := range held.regionsWithBaselines() {
 			if removed[region] {
 				resets = append(resets, storage.AWSIssueBaseline{AccountID: account, Region: region, FirstAssessedAt: now})
 			}
 		}
+		episode, opened, tagged := place.episodeFor(account, len(taken) > 0 || result.LateFirstRead, now)
+		if tagged {
+			for index := range taken {
+				taken[index].Episode = episode.StartedAt
+			}
+		}
 		batch, kept, dropped, err := e.batchOf(account, result.Changes, append(taken, resets...))
 		if err != nil {
 			return AccountResult{}, err
+		}
+		batch.Pending, batch.Unpend = pendingRecords(account, result.Pend), result.Unpend
+		if opened {
+			batch.Episodes = []storage.AWSIssueEpisode{episode}
 		}
 		err = e.write(ctx, batch, check)
 		if errors.Is(err, storage.ErrAWSIssueConflict) && attempt < maxConflictRetries {
@@ -644,9 +893,109 @@ func (e *Evaluator) evaluateAccount(ctx context.Context, account string, configu
 				baselined = append(baselined, baseline)
 			}
 		}
-		return AccountResult{Account: account, Baselines: baselined, Changes: kept, Dropped: len(result.Changes) - len(kept),
-			NotAssessed: result.NotAssessed}, nil
+		waits := map[string]time.Time{}
+		for _, outcome := range outcomes {
+			if ok, seen := outcome.waitsOnUser(); ok {
+				waits[outcome.Rule] = seen
+			}
+		}
+		out := AccountResult{Account: account, Partial: partialReads(view), Baselines: baselined, Changes: kept, Dropped: len(result.Changes) - len(kept),
+			NotAssessed: result.NotAssessed, WaitsOnUser: waits}
+		if opened {
+			out.Episode = &episode
+		}
+		return out, nil
 	}
+}
+
+// episodePlace is what decides which first-read episode an account's new
+// baselines are taken in: its baselines, its episodes and when its first
+// read began.
+type episodePlace struct {
+	held      *baselines
+	episodes  []storage.AWSIssueEpisode
+	firstRead time.Time
+}
+
+// firstPassNouns name what each capped read goes through, in words.
+var firstPassNouns = map[string]string{
+	"rds-snapshots":    "database snapshots",
+	"lambda-urls":      "functions (for a URL)",
+	"api-gateway-auth": "APIs (for their authorization)",
+}
+
+// partialReads are the account's capped reads whose first pass is not
+// complete, each as one line, from their stored first-pass records.
+func partialReads(view View) []string {
+	var out []string
+	for _, record := range view.Resources() {
+		if record.Type != model.SettingType || record.Attributes[model.AttrKind] != model.FirstPassKind || record.State != "partial" {
+			continue
+		}
+		noun := firstPassNouns[record.Name]
+		if noun == "" {
+			noun = "items of " + record.Name
+		}
+		where := ""
+		if record.Region != "" && record.Region != model.GlobalRegion {
+			where = " in " + record.Region
+		}
+		out = append(out, record.Attributes[model.AttrPassRead]+" of "+record.Attributes[model.AttrPassTotal]+" "+noun+" read so far"+where+
+			"; items that existed before are reported the same way, without paging; anything new still pages")
+	}
+	sort.Strings(out)
+	return out
+}
+
+// episodesOf lists one account's episodes.
+func episodesOf(all []storage.AWSIssueEpisode, account string) []storage.AWSIssueEpisode {
+	var out []storage.AWSIssueEpisode
+	for _, episode := range all {
+		if episode.AccountID == account {
+			out = append(out, episode)
+		}
+	}
+	return out
+}
+
+// episodeFor is the episode an account's new baselines are taken in, and
+// whether this evaluation opens it. The account's open episode, whose
+// summary has not gone out, takes them. Otherwise an account with no
+// baseline in force and no episode since it was (re)connected opens its
+// initial episode, from when its first read began, even before anything
+// is assessed: a first read that only met refusals is still the initial
+// one. Any other new baseline opens a later episode starting now: a
+// permission granted, a Region or a rule added. tagged is false when there
+// is nothing to tag and nothing to open.
+func (place episodePlace) episodeFor(account string, baselining bool, now time.Time) (episode storage.AWSIssueEpisode, opened, tagged bool) {
+	now = now.UTC().Truncate(time.Microsecond)
+	var since time.Time
+	if place.held != nil {
+		since = place.held.resets[""]
+	}
+	begun := false
+	for _, one := range place.episodes {
+		if one.SummarySentAt.IsZero() && (!tagged || one.StartedAt.After(episode.StartedAt)) {
+			episode, tagged = one, true
+		}
+		if one.StartedAt.After(since) {
+			begun = true
+		}
+	}
+	if tagged {
+		return episode, false, true
+	}
+	if !begun && len(place.held.regionsWithBaselines()) == 0 {
+		started := place.firstRead.UTC().Truncate(time.Microsecond)
+		if started.IsZero() || !started.After(since) || started.After(now) {
+			started = now
+		}
+		return storage.AWSIssueEpisode{AccountID: account, StartedAt: started, Kind: storage.AWSIssueEpisodeInitial}, true, true
+	}
+	if !baselining {
+		return storage.AWSIssueEpisode{}, false, false
+	}
+	return storage.AWSIssueEpisode{AccountID: account, StartedAt: now, Kind: storage.AWSIssueEpisodeLater}, true, true
 }
 
 // outcomes runs every rule over the view and assesses it for the whole
@@ -669,32 +1018,88 @@ func (e *Evaluator) outcomes(view View, held *baselines, removed map[string]bool
 	}
 	for _, rule := range rules {
 		stable := e.rules.StableID(rule.ID())
-		assessment, missing := Assess(rule, view)
+		whole := AssessWhere(rule, view, "")
 		outcome := RuleOutcome{
 			Rule: rule.ID(), StableID: stable, Names: e.rules.names(rule.ID()),
-			Kind: rule.Kind(), Assessment: assessment, Missing: missing, Regions: map[string]Assessed{},
-			Findings: rule.Evaluate(view),
+			Kind: rule.Kind(), Assessment: whole.Assessment, Missing: whole.Missing, Needs: whole.Needs, Add: whole.Add, Fix: whole.Fix, WaitsOnUser: whole.WaitsOnUser, WaitsSeenAt: whole.WaitsSeenAt, ObservedAt: whole.ObservedAt,
+			Regions:   map[string]Assessed{},
+			Transient: isTransient(rule), ConfirmWindow: ConfirmWindowFor(rule, e.cadence), Findings: rule.Evaluate(view),
 		}
-		outcome.Baseline = first(stable, "", assessment)
+		outcome.Baseline = first(stable, "", whole.Assessment)
+		// A Region the configuration no longer reads still counts for a
+		// rule assessed there only through account-wide reads: no read of
+		// its own was removed.
+		kept := func(region string) bool { return !removed[region] || globalIn(rule, view, region) }
 		var regions []string
 		for _, region := range view.Regions() {
-			if !removed[region] {
+			if kept(region) {
 				regions = append(regions, region)
 			}
 		}
 		for _, finding := range outcome.Findings {
-			if finding.Region != "" && !removed[finding.Region] && !slices.Contains(regions, finding.Region) {
+			if finding.Region != "" && kept(finding.Region) && !slices.Contains(regions, finding.Region) {
 				regions = append(regions, finding.Region)
 			}
 		}
+		if readsChanges(rule) && whole.Assessment != AssessNotAssessed && !slices.Contains(regions, model.GlobalRegion) {
+			// The change feed is the account's, so a rule judging it
+			// assesses the global pseudo-Region its issues live in on
+			// every evaluation it can assess, finding or not: a complete
+			// read resolves what it no longer finds, a capped one holds
+			// it.
+			regions = append(regions, model.GlobalRegion)
+		}
 		sort.Strings(regions)
 		for _, region := range regions {
-			assessed, missing := AssessIn(rule, view, region)
-			outcome.Regions[region] = Assessed{Assessment: assessed, Missing: missing, Baseline: first(stable, region, assessed)}
+			assessed := AssessWhere(rule, view, region)
+			if region == model.GlobalRegion && readsChanges(rule) {
+				assessed = noStronger(assessed, whole)
+			}
+			account := storage.AWSIssueBaselineKey{AccountID: view.Account(), Rule: stable}
+			own := storage.AWSIssueBaselineKey{AccountID: view.Account(), Rule: stable, Region: region}
+			if region == model.GlobalRegion && !held.valid(own) && (outcome.Baseline || held.valid(account)) {
+				// The global pseudo-Region (the change feed's who and
+				// when) is the account's once the account has a baseline:
+				// a finding there after the account's first read is new,
+				// never a first read of its own. Before that (the
+				// account-wide stream read while a Region still pends) it
+				// takes its own, so the feed's history stays in the first
+				// read.
+				assessed.Baseline, assessed.AccountWide = outcome.Baseline, true
+			} else if globalIn(rule, view, region) {
+				// Assessed only through account-wide reads: the account's
+				// baseline is the one in force here, so a finding that
+				// first appears in this Region after the account's first
+				// read is new, not first read.
+				assessed.Baseline, assessed.AccountWide = outcome.Baseline, true
+			} else {
+				assessed.Baseline = first(stable, region, assessed.Assessment)
+			}
+			outcome.Regions[region] = assessed
 		}
 		out = append(out, outcome)
 	}
 	return out, taken
+}
+
+// globalIn reports whether rule is assessed in region only through
+// account-wide reads: every input it reads has a global read and none of
+// its own in region, as for the bucket list. Such a place takes the
+// account's baseline rather than one of its own.
+func globalIn(rule Rule, view View, region string) bool {
+	inputs := rule.Inputs()
+	if len(inputs) == 0 || readsLabels(rule) {
+		return false
+	}
+	for _, input := range inputs {
+		if _, ok := view.data.Reads[ReadKey{Service: input.Service, Region: region}]; ok {
+			return false
+		}
+		if _, ok := view.data.Reads[ReadKey{Service: input.Service, Region: model.GlobalRegion}]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // drop is one issue left out of a batch because the store refuses it.
@@ -861,4 +1266,27 @@ func (log *failureLog) clear(key string) {
 	log.mu.Lock()
 	defer log.mu.Unlock()
 	delete(log.seen, key)
+}
+
+// readsChanges reports whether rule judges the change feed: it lists it as
+// an input or counts denied attempts.
+func readsChanges(rule Rule) bool {
+	return countsFailures(rule) || slices.ContainsFunc(rule.Inputs(), func(input Input) bool { return input.Service == snapshot.ChangeService })
+}
+
+// noStronger is assessed no stronger than whole. A rule judging the
+// change feed reads the global pseudo-Region only through the account's
+// global stream, while its feed is read in every Region: a Region whose
+// feed was not read, or was read in part, holds the global issues too.
+func noStronger(assessed, whole Assessed) Assessed {
+	if whole.Assessment == AssessNotAssessed {
+		whole.Baseline, whole.AccountWide, whole.ObservedAt = assessed.Baseline, assessed.AccountWide, assessed.ObservedAt
+		return whole
+	}
+	if whole.Assessment == AssessPartial && assessed.Assessment == AssessComplete {
+		assessed.Assessment = AssessPartial
+		assessed.Missing = append(slices.Clone(assessed.Missing), whole.Missing...)
+		assessed.Needs = append(slices.Clone(assessed.Needs), whole.Needs...)
+	}
+	return assessed
 }

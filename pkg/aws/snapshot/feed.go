@@ -532,7 +532,7 @@ func labelGaps(ctx gapContext, since, until time.Time) []FeedGap {
 				permission := detail
 				piece.MissingPermission = &permission
 			}
-			if reason == GapTooBusy {
+			if reason == GapTooBusy || reason == GapDailyCallBudget {
 				if rate, ok := strings.CutPrefix(detail, "events_per_hour="); ok {
 					if value, err := strconv.ParseInt(rate, 10, 64); err == nil {
 						piece.EventsPerHour = &value
@@ -661,11 +661,12 @@ func (feed *ChangeFeed) coverage(pairs []pairScope, accounts []ScopeAccount, sto
 			}
 			// It was polled before Settings recorded it as off: what was
 			// read counts, and a stretch whose read failed for another
-			// reason keeps that real reason. An opt-in refusal and the
-			// unread rest are now the confirmed region_not_enabled.
+			// reason keeps that real reason. An opt-in refusal, a refused
+			// token (the answer an off Region gives) and the unread rest
+			// are now the confirmed region_not_enabled.
 			ctx := gapContext{pair: pair, entry: entry, settledUntil: until, retentionCutoff: time.Time{}}
 			for _, gap := range labelGaps(ctx, since, until) {
-				if !labelled(entry, gap.From) || gap.Reason == string(GapRegionNotEnabled) {
+				if !labelled(entry, gap.From) || gap.Reason == string(GapRegionNotEnabled) || gap.Reason == string(GapCredentialsInvalid) {
 					gap.Reason, gap.MissingPermission, gap.EventsPerHour, gap.confirmedOff = string(GapRegionNotEnabled), nil, nil, true
 				}
 				notEnabled = append(notEnabled, gap)

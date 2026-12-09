@@ -293,6 +293,13 @@ type EvidenceQuery struct {
 	// that only looks rows up. A provider may skip the count read, leaving
 	// Total and Counts empty; the items and Next are unchanged.
 	ItemsOnly bool
+	// Buckets, when set on a first page that is counted, asks for the counted
+	// rows of [Since, Until] split into this many equal intervals, oldest
+	// first, from the same capped count. BucketWidth, when set, fixes the
+	// intervals' length instead: they then end at Until, and rows before the
+	// first one are counted in the total only.
+	Buckets     int
+	BucketWidth time.Duration
 }
 
 type EvidencePage struct {
@@ -301,7 +308,13 @@ type EvidencePage struct {
 	Since, Until time.Time
 	Total        int
 	Counts       map[string]int
-	Items        []EvidenceRecord `json:"items"`
+	// Buckets holds, when the query asked for them, the counted rows of each
+	// interval, oldest first. BucketsCounted is how many of the newest
+	// intervals were counted in full; the older ones lie beyond the count's
+	// cap and their counts are only what the cap reached.
+	Buckets        []int
+	BucketsCounted int
+	Items          []EvidenceRecord `json:"items"`
 	// Gaps holds the page's coverage gaps when the query keeps them apart.
 	Gaps       []EvidenceRecord   `json:"gaps,omitempty"`
 	Next       string             `json:"next,omitempty"`
@@ -1589,6 +1602,18 @@ func (p *fileProvider) DeleteEvidence(ctx context.Context, s EvidenceScope) erro
 }
 func (p *memoryProvider) DeleteEvidence(ctx context.Context, s EvidenceScope) error {
 	return blobEvidenceDelete(ctx, p, s)
+}
+
+// SameEvidenceInstant reports whether a stored record's time and the time in
+// its payload name the same instant at the precision history keeps. Postgres
+// keeps microseconds, so a capture time with nanoseconds comes back cut to the
+// microsecond in the record while its payload keeps every digit.
+func SameEvidenceInstant(stored, payload time.Time) bool {
+	difference := stored.Sub(payload)
+	if difference < 0 {
+		difference = -difference
+	}
+	return difference < time.Microsecond
 }
 
 // EvidenceAuthorityAllows evaluates a namespace proof only if it is at least as

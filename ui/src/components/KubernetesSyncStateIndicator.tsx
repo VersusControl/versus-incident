@@ -6,6 +6,7 @@ import { KubernetesReadCoverage } from "@/components/KubernetesUnreadableNote";
 import { useAnchoredPopover } from "@/lib/useAnchoredPopover";
 import { namespaceAccessDocsUrl, namespaceAccessLabel } from "@/lib/kubernetesNamespaceAccess";
 import { retryCountdown } from "@/lib/kubernetesLiveFailure";
+import { busyButtonProps } from "@/lib/busyButton";
 
 /** How the index record feed is doing, which only matters once the sync is ready. */
 /** "polling": live updates are unavailable by design for this identity; views refresh on a timer. */
@@ -135,7 +136,9 @@ export function KubernetesSyncStateIndicator({ refreshNote, refreshRetryAt, stat
             <span aria-hidden="true" data-sync-label-short className="sm:hidden">May be out of date</span>
             <span className="sr-only">{spoken}</span>
           </span></>
-          : <>{marker}<span data-sync-label title={label} className="min-w-0 truncate">{spoken ? <><span aria-hidden="true">{label}</span><span className="sr-only">{spoken}</span></> : label}</span></>}
+          : <>{marker}<span data-sync-label title={label} className="min-w-0 truncate">{spoken ? <>{ticking
+            ? <><span aria-hidden="true" className="hidden sm:inline">{label}</span><span aria-hidden="true" data-sync-label-short className="sm:hidden">{`Updated ${Math.round(ageSeconds!)}s ago`}</span></>
+            : <span aria-hidden="true">{label}</span>}<span className="sr-only">{spoken}</span></> : label}</span></>}
     {showNote && <RefreshNoteText note={refreshNote!} retryAt={refreshRetryAt} />}
   </span>
   {spoken && <span id={describedBy} hidden>{label}</span>}
@@ -304,7 +307,7 @@ function SyncFailureDetails({ state, label, marker, problems, staleSeconds, onRe
           })}
         </ul>
         : <p className="mt-2">{summary}</p>}
-      {onRetry && <button type="button" className="btn mt-3" onClick={onRetry} disabled={retrying} data-sync-retry>
+      {onRetry && <button type="button" className="btn mt-3" {...busyButtonProps(Boolean(retrying), onRetry)} data-sync-retry>
         <RefreshCw size={13} aria-hidden="true" className={retrying ? "animate-spin motion-reduce:animate-none" : undefined} />Retry sync
       </button>}
       {coverage}

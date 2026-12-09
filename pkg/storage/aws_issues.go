@@ -100,6 +100,36 @@ type AWSIssueBatch struct {
 	AccountID string
 	Writes    []AWSIssueWrite
 	Baselines []AWSIssueBaseline
+	// Pending are confirmation marks to keep: a mark already stored keeps
+	// its first sighting.
+	Pending []AWSIssuePending
+	// Unpend names the issues whose confirmation mark is dropped.
+	Unpend []string
+	// Episodes are first-read episodes to keep: a new one is added, and a
+	// SummarySentAt marks a stored one sent. Nothing unmarks one.
+	Episodes []AWSIssueEpisode
+}
+
+// AWSIssuePending is the first sighting of an issue a rule reports only
+// once a later evaluation confirms it. It is never shown, counted or
+// alerted; it survives a restart and every replica reads it.
+type AWSIssuePending struct {
+	AccountID string    `json:"account_id"`
+	IssueID   string    `json:"issue_id"`
+	Rule      string    `json:"rule"`
+	Region    string    `json:"region,omitempty"`
+	FirstAt   time.Time `json:"first_at"`
+	// FirstRead marks a sighting made in the rule's first assessment of
+	// its place: the issue opens as existed when first read.
+	FirstRead bool `json:"first_read,omitempty"`
+}
+
+// AWSIssueCursor is the last issue of one page in queue order: a read with
+// it as After continues with the next issue.
+type AWSIssueCursor struct {
+	Severity string
+	OpenedAt time.Time
+	ID       string
 }
 
 // AWSIssueBaseline is when one rule was first assessed on one account, in
@@ -115,6 +145,30 @@ type AWSIssueBaseline struct {
 	Rule            string    `json:"rule"`
 	Region          string    `json:"region,omitempty"`
 	FirstAssessedAt time.Time `json:"first_assessed_at"`
+	// Episode is the start of the first-read episode the baseline was
+	// taken in (AWSIssueEpisode.StartedAt); zero for a baseline taken
+	// before episodes existed, and for a reset.
+	Episode time.Time `json:"episode,omitzero"`
+}
+
+// AWSIssueEpisode kinds.
+const (
+	// AWSIssueEpisodeInitial is an account's initial collection.
+	AWSIssueEpisodeInitial = "initial"
+	// AWSIssueEpisodeLater is a first read after the initial one: a
+	// permission granted, a Region or a rule added.
+	AWSIssueEpisodeLater = "later"
+)
+
+// AWSIssueEpisode is one first read of an account: the baselines taken in
+// it share one summary. It is keyed by account and start and read across
+// the read scope, so an episode begun before a licence is the same one
+// after it. SummarySentAt is zero until its summary has gone out.
+type AWSIssueEpisode struct {
+	AccountID     string    `json:"account_id"`
+	StartedAt     time.Time `json:"started_at"`
+	Kind          string    `json:"kind"`
+	SummarySentAt time.Time `json:"summary_sent_at,omitzero"`
 }
 
 // AWSIssueBaselineKey names one baseline.
@@ -151,7 +205,18 @@ type AWSIssueQuery struct {
 	QueueOrder bool
 	// Limit bounds the issues read; zero reads every one.
 	Limit int
+	// After, with QueueOrder, reads only the issues the queue lists after
+	// this one. Counts ignore it.
+	After *AWSIssueCursor
+	// Search keeps the issues whose title or owner holds it, ignoring
+	// case, or whose account is in SearchAccounts (the accounts whose
+	// name holds it). At most MaxAWSIssueSearch characters.
+	Search         string
+	SearchAccounts []string
 }
+
+// MaxAWSIssueSearch bounds a search, in characters.
+const MaxAWSIssueSearch = 128
 
 // AWSIssueCount is how many issues a query selects in one state, severity
 // and tier.
@@ -204,13 +269,29 @@ type AWSIssueStore interface {
 	// of every account when accountID is empty, merged across the read
 	// scope: per key the latest time wins.
 	AWSIssueBaselines(ctx context.Context, scope tenancy.OrgScope, accountID string) ([]AWSIssueBaseline, error)
+	// AWSIssueEpisodes lists the first-read episodes of one account, or of
+	// every account when accountID is empty, merged across the read
+	// scope: one per account and start, sent when any organization
+	// recorded it sent (the earliest time).
+	AWSIssueEpisodes(ctx context.Context, scope tenancy.OrgScope, accountID string) ([]AWSIssueEpisode, error)
 	// WriteAWSIssues writes one batch atomically. When any issue changed
 	// since it was read it writes nothing and answers ErrAWSIssueConflict.
 	WriteAWSIssues(ctx context.Context, scope tenancy.OrgScope, batch AWSIssueBatch) error
+	// AWSIssuePending lists one account's confirmation marks, or every
+	// account's when accountID is empty, from every organization the scope
+	// reads, one per issue, the first organization in read order winning:
+	// a sighting stored before a licence was applied still confirms under
+	// it. A mark the write organization drops while another organization
+	// still holds it is shadowed by a mark of PendingShadowAt, which reads
+	// as stale (no sighting), so the inherited one never confirms an issue
+	// on one sighting.
+	AWSIssuePending(ctx context.Context, scope tenancy.OrgScope, accountID string) ([]AWSIssuePending, error)
 	// PruneAWSIssues deletes the write organization's issues resolved
 	// before before, with their events, and events whose issue is gone. It
 	// never deletes an open, acknowledged, regressed or rejected issue, an
-	// issue that carries a rejection, or any event of one.
+	// issue that carries a rejection, or any event of one. Confirmation
+	// marks first seen before before go too, and first-read episodes sent
+	// before before that no other organization in the read scope holds.
 	PruneAWSIssues(ctx context.Context, scope tenancy.OrgScope, before time.Time) (int64, error)
 }
 
@@ -422,10 +503,35 @@ func cleanAWSIssueBatch(scope tenancy.OrgScope, batch AWSIssueBatch) (AWSIssueBa
 			baseline.Region != "" && (!validTableKey(baseline.Region) || len(baseline.Region) > 64) || baseline.FirstAssessedAt.IsZero() {
 			return AWSIssueBatch{}, ErrInvalidAWSIssue
 		}
-		baseline.FirstAssessedAt = tableTime(baseline.FirstAssessedAt)
+		baseline.FirstAssessedAt, baseline.Episode = tableTime(baseline.FirstAssessedAt), tableTime(baseline.Episode)
 		baselines = append(baselines, baseline)
 	}
 	batch.Baselines = baselines
+	episodes := make([]AWSIssueEpisode, 0, len(batch.Episodes))
+	for _, episode := range batch.Episodes {
+		if episode.AccountID != batch.AccountID || episode.StartedAt.IsZero() ||
+			episode.Kind != AWSIssueEpisodeInitial && episode.Kind != AWSIssueEpisodeLater {
+			return AWSIssueBatch{}, ErrInvalidAWSIssue
+		}
+		episode.StartedAt, episode.SummarySentAt = tableTime(episode.StartedAt), tableTime(episode.SummarySentAt)
+		episodes = append(episodes, episode)
+	}
+	batch.Episodes = episodes
+	pending := make([]AWSIssuePending, 0, len(batch.Pending))
+	for _, mark := range batch.Pending {
+		if mark.AccountID != batch.AccountID || !awsIssueIDPattern.MatchString(mark.IssueID) || !awsIssueRulePattern.MatchString(mark.Rule) ||
+			mark.Region != "" && (!validTableKey(mark.Region) || len(mark.Region) > 64) || mark.FirstAt.IsZero() {
+			return AWSIssueBatch{}, ErrInvalidAWSIssue
+		}
+		mark.FirstAt = tableTime(mark.FirstAt)
+		pending = append(pending, mark)
+	}
+	batch.Pending = pending
+	for _, id := range batch.Unpend {
+		if !awsIssueIDPattern.MatchString(id) {
+			return AWSIssueBatch{}, ErrInvalidAWSIssue
+		}
+	}
 	seen := map[string]bool{}
 	writes := make([]AWSIssueWrite, 0, len(batch.Writes))
 	for _, write := range batch.Writes {
@@ -495,7 +601,34 @@ func validAWSIssueQuery(query AWSIssueQuery) bool {
 			return false
 		}
 	}
+	if utf8.RuneCountInString(query.Search) > MaxAWSIssueSearch || !validTableStrings(query.Search) || len(query.SearchAccounts) > maxAWSIssueAccounts {
+		return false
+	}
+	for _, account := range query.SearchAccounts {
+		if !awsAccountIDPattern.MatchString(account) {
+			return false
+		}
+	}
+	if after := query.After; after != nil && (!query.QueueOrder || !awsIssueSeverities[after.Severity] ||
+		!awsIssueIDPattern.MatchString(after.ID) || after.OpenedAt.IsZero()) {
+		return false
+	}
 	return true
+}
+
+// afterCursor reports whether the queue lists record after cursor: less
+// severe, or as severe and opened earlier, or opened at the same time with
+// a greater ID.
+func afterCursor(record AWSIssueRecord, cursor AWSIssueCursor) bool {
+	rank, at := awsIssueSeverityRank[record.Severity], awsIssueSeverityRank[cursor.Severity]
+	if rank != at {
+		return rank < at
+	}
+	opened := tableTime(cursor.OpenedAt)
+	if !record.OpenedAt.Equal(opened) {
+		return record.OpenedAt.Before(opened)
+	}
+	return record.ID > cursor.ID
 }
 
 func (query AWSIssueQuery) matches(record AWSIssueRecord) bool {
@@ -510,6 +643,15 @@ func (query AWSIssueQuery) matches(record AWSIssueRecord) bool {
 	}
 	if query.Accounts != nil && !slices.Contains(query.Accounts, record.AccountID) {
 		return false
+	}
+	if query.Search != "" {
+		// strings.ToLower folds every Unicode letter, as Postgres's LOWER
+		// does.
+		needle := strings.ToLower(query.Search)
+		if !strings.Contains(strings.ToLower(record.Title), needle) && !strings.Contains(strings.ToLower(record.Owner), needle) &&
+			!slices.Contains(query.SearchAccounts, record.AccountID) {
+			return false
+		}
 	}
 	if len(query.IDs) == 0 {
 		return true
@@ -618,6 +760,46 @@ func mergeAWSIssueBaselines(baselines []AWSIssueBaseline) []AWSIssueBaseline {
 	return out
 }
 
+// AWSIssueEpisodeKey names one episode: its account and start.
+type AWSIssueEpisodeKey struct {
+	AccountID string
+	StartedAt time.Time
+}
+
+// Key returns the episode's key.
+func (episode AWSIssueEpisode) Key() AWSIssueEpisodeKey {
+	return AWSIssueEpisodeKey{AccountID: episode.AccountID, StartedAt: episode.StartedAt.UTC()}
+}
+
+// mergeAWSIssueEpisodes folds the episodes of every read organization:
+// one per account and start, sent at the earliest time any organization
+// recorded, in account and start order.
+func mergeAWSIssueEpisodes(episodes []AWSIssueEpisode) []AWSIssueEpisode {
+	folded := map[AWSIssueEpisodeKey]AWSIssueEpisode{}
+	for _, episode := range episodes {
+		kept, ok := folded[episode.Key()]
+		if !ok {
+			folded[episode.Key()] = episode
+			continue
+		}
+		if !episode.SummarySentAt.IsZero() && (kept.SummarySentAt.IsZero() || episode.SummarySentAt.Before(kept.SummarySentAt)) {
+			kept.SummarySentAt = episode.SummarySentAt
+			folded[episode.Key()] = kept
+		}
+	}
+	out := make([]AWSIssueEpisode, 0, len(folded))
+	for _, episode := range folded {
+		out = append(out, episode)
+	}
+	sort.Slice(out, func(left, right int) bool {
+		if out[left].AccountID != out[right].AccountID {
+			return out[left].AccountID < out[right].AccountID
+		}
+		return out[left].StartedAt.Before(out[right].StartedAt)
+	})
+	return out
+}
+
 // CheckAWSIssueRecord reports whether the store would accept record, so a
 // writer can drop one bad issue instead of failing the whole batch.
 func CheckAWSIssueRecord(record AWSIssueRecord) error {
@@ -675,8 +857,12 @@ func (t *sqlTables) AWSIssues(ctx context.Context, scope tenancy.OrgScope, query
 	where := awsIssueWhere(inventoryScope(scope), query)
 	order := ` ORDER BY i.account_id, i.id`
 	if query.QueueOrder {
-		order = ` ORDER BY CASE i.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END DESC,` +
-			` i.opened_at DESC, i.id`
+		order = ` ORDER BY ` + awsIssueRankSQL + ` DESC, i.opened_at DESC, i.id`
+	}
+	if after := query.After; after != nil {
+		rank, opened := awsIssueSeverityRank[after.Severity], t.at(after.OpenedAt)
+		where.add(`(`+awsIssueRankSQL+` < ? OR (`+awsIssueRankSQL+` = ? AND (i.opened_at < ? OR (i.opened_at = ? AND i.id > ?))))`,
+			rank, rank, opened, opened, after.ID)
 	}
 	if query.Limit > 0 {
 		order += ` LIMIT ` + strconv.Itoa(query.Limit)
@@ -699,6 +885,10 @@ func (t *sqlTables) AWSIssues(ctx context.Context, scope tenancy.OrgScope, query
 	}
 	return out, nil
 }
+
+// awsIssueRankSQL is the severity rank the queue orders by, most severe
+// highest.
+const awsIssueRankSQL = `CASE i.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END`
 
 // awsIssueWhere renders a query's filters over the issues visible in the
 // read scope, aliased i.
@@ -724,8 +914,29 @@ func awsIssueWhere(scope tenancy.OrgScope, query AWSIssueQuery) sqlWhere {
 	}
 	where.equal("i.group_id", query.GroupID)
 	where.in("i.id", query.IDs)
+	if query.Search != "" {
+		// Both sides go through the database's own LOWER, so a search in
+		// the exact case of the text always matches. Postgres's LOWER, like
+		// the memory store's strings.ToLower, folds every Unicode letter;
+		// the local SQLite tables fold ASCII letters only, so there a
+		// non-ASCII letter matches only in its own case. A substring LIKE
+		// uses no index: it filters the rows the other filters leave, all
+		// in one organization.
+		pattern := "%" + likeEscaper.Replace(query.Search) + "%"
+		term := `(LOWER(i.title) LIKE LOWER(?) ESCAPE '\' OR LOWER(i.owner) LIKE LOWER(?) ESCAPE '\'`
+		args := []any{pattern, pattern}
+		if len(query.SearchAccounts) > 0 {
+			term += ` OR i.account_id IN (` + placeholders(len(query.SearchAccounts)) + `)`
+			args = append(args, stringArgs(query.SearchAccounts)...)
+		}
+		where.add(term+`)`, args...)
+	}
 	return where
 }
+
+// likeEscaper escapes the LIKE wildcards in a search, so it matches as
+// typed.
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 
 func (t *sqlTables) AWSIssueCounts(ctx context.Context, scope tenancy.OrgScope, query AWSIssueQuery) ([]AWSIssueCount, error) {
 	if !validAWSIssueQuery(query) {
@@ -801,7 +1012,7 @@ func (t *sqlTables) AWSIssueBaselines(ctx context.Context, scope tenancy.OrgScop
 	var where sqlWhere
 	where.add(`org_id IN (`+placeholders(len(scope.Read))+`)`, stringArgs(scope.Read)...)
 	where.equal("account_id", accountID)
-	rows, err := db.QueryContext(ctx, t.q(`SELECT account_id, rule, region, first_assessed_at FROM aws_issue_baselines WHERE `+where.String()), where.args...)
+	rows, err := db.QueryContext(ctx, t.q(`SELECT account_id, rule, region, first_assessed_at, episode_started_at FROM aws_issue_baselines WHERE `+where.String()), where.args...)
 	if err != nil {
 		return nil, err
 	}
@@ -809,11 +1020,11 @@ func (t *sqlTables) AWSIssueBaselines(ctx context.Context, scope tenancy.OrgScop
 	var baselines []AWSIssueBaseline
 	for rows.Next() {
 		var baseline AWSIssueBaseline
-		var first tableTimeValue
-		if err := rows.Scan(&baseline.AccountID, &baseline.Rule, &baseline.Region, &first); err != nil {
+		var first, episode tableTimeValue
+		if err := rows.Scan(&baseline.AccountID, &baseline.Rule, &baseline.Region, &first, &episode); err != nil {
 			return nil, err
 		}
-		baseline.FirstAssessedAt = first.Time
+		baseline.FirstAssessedAt, baseline.Episode = first.Time, episode.Time
 		baselines = append(baselines, baseline)
 	}
 	if err := rows.Err(); err != nil {
@@ -834,9 +1045,11 @@ func (t *sqlTables) WriteAWSIssues(ctx context.Context, scope tenancy.OrgScope, 
 				return err
 			}
 		}
-		statement := t.q(`INSERT INTO aws_issue_baselines (org_id, account_id, rule, region, first_assessed_at)
- VALUES (?, ?, ?, ?, ?) ON CONFLICT (org_id, account_id, rule, region) DO UPDATE
- SET first_assessed_at = CASE WHEN excluded.first_assessed_at > aws_issue_baselines.first_assessed_at
+		statement := t.q(`INSERT INTO aws_issue_baselines (org_id, account_id, rule, region, first_assessed_at, episode_started_at)
+ VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (org_id, account_id, rule, region) DO UPDATE
+ SET episode_started_at = CASE WHEN excluded.first_assessed_at > aws_issue_baselines.first_assessed_at
+ THEN excluded.episode_started_at ELSE aws_issue_baselines.episode_started_at END,
+ first_assessed_at = CASE WHEN excluded.first_assessed_at > aws_issue_baselines.first_assessed_at
  THEN excluded.first_assessed_at ELSE aws_issue_baselines.first_assessed_at END`)
 		for _, baseline := range batch.Baselines {
 			newest, err := t.newestOpposingBaselineTx(ctx, tx, scope, baseline)
@@ -844,12 +1057,160 @@ func (t *sqlTables) WriteAWSIssues(ctx context.Context, scope tenancy.OrgScope, 
 				return err
 			}
 			at := orderedBaselineTime(baseline.FirstAssessedAt, newest)
-			if _, err := tx.ExecContext(ctx, statement, scope.Write, baseline.AccountID, baseline.Rule, baseline.Region, t.at(at)); err != nil {
+			if _, err := tx.ExecContext(ctx, statement, scope.Write, baseline.AccountID, baseline.Rule, baseline.Region, t.at(at), t.at(baseline.Episode)); err != nil {
 				return err
 			}
 		}
-		return nil
+		episode := t.q(`INSERT INTO aws_issue_episodes (org_id, account_id, started_at, kind, summary_sent_at)
+ VALUES (?, ?, ?, ?, ?) ON CONFLICT (org_id, account_id, started_at) DO UPDATE
+ SET summary_sent_at = COALESCE(aws_issue_episodes.summary_sent_at, excluded.summary_sent_at)`)
+		for _, one := range batch.Episodes {
+			if _, err := tx.ExecContext(ctx, episode, scope.Write, one.AccountID, t.at(one.StartedAt), one.Kind, t.at(one.SummarySentAt)); err != nil {
+				return err
+			}
+		}
+		return t.writeAWSIssuePendingTx(ctx, tx, scope, batch)
 	})
+}
+
+func (t *sqlTables) AWSIssueEpisodes(ctx context.Context, scope tenancy.OrgScope, accountID string) ([]AWSIssueEpisode, error) {
+	if accountID != "" && !awsAccountIDPattern.MatchString(accountID) {
+		return nil, ErrInvalidAWSIssue
+	}
+	db, err := t.tablesDB()
+	if err != nil {
+		return nil, err
+	}
+	scope = inventoryScope(scope)
+	var where sqlWhere
+	where.add(`org_id IN (`+placeholders(len(scope.Read))+`)`, stringArgs(scope.Read)...)
+	where.equal("account_id", accountID)
+	rows, err := db.QueryContext(ctx, t.q(`SELECT account_id, started_at, kind, summary_sent_at FROM aws_issue_episodes WHERE `+where.String()), where.args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var episodes []AWSIssueEpisode
+	for rows.Next() {
+		var episode AWSIssueEpisode
+		var started, sent tableTimeValue
+		if err := rows.Scan(&episode.AccountID, &started, &episode.Kind, &sent); err != nil {
+			return nil, err
+		}
+		episode.StartedAt, episode.SummarySentAt = started.Time, sent.Time
+		episodes = append(episodes, episode)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return mergeAWSIssueEpisodes(episodes), nil
+}
+
+// PendingShadowAt is the sighting time of a mark that shadows one the write
+// organization dropped while another organization it reads still holds
+// it: old enough to read as stale, so the issue starts over at its next
+// sighting.
+var PendingShadowAt = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+
+// writeAWSIssuePendingTx drops the batch's unpended marks and adds its
+// pending ones; a mark already stored keeps its first sighting. A dropped
+// mark another read organization still holds is shadowed in the write
+// organization (PendingShadowAt) rather than deleted.
+func (t *sqlTables) writeAWSIssuePendingTx(ctx context.Context, tx *sql.Tx, scope tenancy.OrgScope, batch AWSIssueBatch) error {
+	org := scope.Write
+	drop := t.q(`DELETE FROM aws_issue_pending WHERE org_id = ? AND account_id = ? AND issue_id = ?`)
+	inherited := t.q(`SELECT rule, region FROM aws_issue_pending WHERE org_id <> ? AND org_id IN (` + placeholders(len(scope.Read)) +
+		`) AND account_id = ? AND issue_id = ? LIMIT 1`)
+	shadow := t.q(`INSERT INTO aws_issue_pending (org_id, issue_id, account_id, rule, region, first_at, first_read)
+ VALUES (?, ?, ?, ?, ?, ?, ?)`)
+	for _, id := range batch.Unpend {
+		if _, err := tx.ExecContext(ctx, drop, org, batch.AccountID, id); err != nil {
+			return err
+		}
+		args := append(append([]any{org}, stringArgs(scope.Read)...), batch.AccountID, id)
+		var rule, region string
+		switch err := tx.QueryRowContext(ctx, inherited, args...).Scan(&rule, &region); {
+		case errors.Is(err, sql.ErrNoRows):
+			continue
+		case err != nil:
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, shadow, org, id, batch.AccountID, rule, region, t.at(PendingShadowAt), false); err != nil {
+			return err
+		}
+	}
+	add := t.q(`INSERT INTO aws_issue_pending (org_id, issue_id, account_id, rule, region, first_at, first_read)
+ VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (org_id, issue_id) DO UPDATE SET rule = excluded.rule, region = excluded.region,
+ first_at = excluded.first_at, first_read = excluded.first_read WHERE aws_issue_pending.first_at = ?`)
+	for _, mark := range batch.Pending {
+		if _, err := tx.ExecContext(ctx, add, org, mark.IssueID, mark.AccountID, mark.Rule, mark.Region, t.at(mark.FirstAt), mark.FirstRead,
+			t.at(PendingShadowAt)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (t *sqlTables) AWSIssuePending(ctx context.Context, scope tenancy.OrgScope, accountID string) ([]AWSIssuePending, error) {
+	if accountID != "" && !awsAccountIDPattern.MatchString(accountID) {
+		return nil, ErrInvalidAWSIssue
+	}
+	db, err := t.tablesDB()
+	if err != nil {
+		return nil, err
+	}
+	scope = inventoryScope(scope)
+	var where sqlWhere
+	where.add(`org_id IN (`+placeholders(len(scope.Read))+`)`, stringArgs(scope.Read)...)
+	where.equal("account_id", accountID)
+	rows, err := db.QueryContext(ctx, t.q(`SELECT org_id, account_id, issue_id, rule, region, first_at, first_read FROM aws_issue_pending WHERE `+
+		where.String()+` ORDER BY account_id, issue_id`), where.args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	byOrg := map[string][]AWSIssuePending{}
+	for rows.Next() {
+		var org string
+		var mark AWSIssuePending
+		var first tableTimeValue
+		if err := rows.Scan(&org, &mark.AccountID, &mark.IssueID, &mark.Rule, &mark.Region, &first, &mark.FirstRead); err != nil {
+			return nil, err
+		}
+		mark.FirstAt = first.Time
+		byOrg[org] = append(byOrg[org], mark)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return mergeAWSIssuePending(scope, byOrg), nil
+}
+
+// mergeAWSIssuePending folds the confirmation marks of every organization
+// the scope reads, one per issue: the mark of the first organization in
+// read order (the write organization's over default's). A sighting stored
+// before a licence was applied still confirms under it, as the baselines
+// and episodes it belongs with do.
+func mergeAWSIssuePending(scope tenancy.OrgScope, byOrg map[string][]AWSIssuePending) []AWSIssuePending {
+	out := make([]AWSIssuePending, 0)
+	seen := map[string]bool{}
+	for _, org := range scope.Read {
+		for _, mark := range byOrg[org] {
+			key := mark.AccountID + "/" + mark.IssueID
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, mark)
+		}
+	}
+	sort.Slice(out, func(left, right int) bool {
+		if out[left].AccountID != out[right].AccountID {
+			return out[left].AccountID < out[right].AccountID
+		}
+		return out[left].IssueID < out[right].IssueID
+	})
+	return out
 }
 
 // newestOpposingBaselineTx reads, in the write transaction, the newest
@@ -969,6 +1330,37 @@ func (t *sqlTables) PruneAWSIssues(ctx context.Context, scope tenancy.OrgScope, 
 		}
 	}
 	for {
+		// A sent episode goes once the cutoff passes, unless another
+		// organization the deployment reads holds a row of it: that row
+		// may be the unsent one, and this row is what marks it sent.
+		batch, err := t.sweepDelete(ctx, "aws_issue_episodes", `org_id = ? AND summary_sent_at IS NOT NULL AND summary_sent_at < ?
+ AND NOT EXISTS (SELECT 1 FROM aws_issue_episodes o WHERE o.org_id IN (`+placeholders(len(scope.Read))+`) AND o.org_id <> aws_issue_episodes.org_id
+ AND o.account_id = aws_issue_episodes.account_id AND o.started_at = aws_issue_episodes.started_at)`,
+			append([]any{scope.Write, cutoff}, stringArgs(scope.Read)...), DefaultAWSRetentionBatch)
+		if err != nil {
+			return removed, err
+		}
+		removed += batch
+		if batch < DefaultAWSRetentionBatch {
+			break
+		}
+	}
+	for {
+		// A shadow (PendingShadowAt) is kept while another organization
+		// the deployment reads still holds the mark it hides; any other
+		// mark goes once the cutoff passes.
+		batch, err := t.sweepDelete(ctx, "aws_issue_pending", `org_id = ? AND first_at < ? AND NOT (first_at = ? AND EXISTS (SELECT 1 FROM aws_issue_pending o
+ WHERE o.org_id IN (`+placeholders(len(scope.Read))+`) AND o.org_id <> aws_issue_pending.org_id AND o.account_id = aws_issue_pending.account_id
+ AND o.issue_id = aws_issue_pending.issue_id))`, append([]any{scope.Write, cutoff, t.at(PendingShadowAt)}, stringArgs(scope.Read)...), DefaultAWSRetentionBatch)
+		if err != nil {
+			return removed, err
+		}
+		removed += batch
+		if batch < DefaultAWSRetentionBatch {
+			break
+		}
+	}
+	for {
 		batch, err := t.sweepDelete(ctx, "aws_issues", `org_id = ? AND state = 'resolved' AND rejected_at IS NULL AND resolved_at < ?`,
 			[]any{scope.Write, cutoff}, DefaultAWSRetentionBatch)
 		if err != nil {
@@ -988,6 +1380,15 @@ func (t *memoryTables) AWSIssues(_ context.Context, scope tenancy.OrgScope, quer
 		return nil, ErrInvalidAWSIssue
 	}
 	out := t.matchingAWSIssues(inventoryScope(scope), query, true)
+	if query.After != nil {
+		kept := out[:0]
+		for _, record := range out {
+			if afterCursor(record, *query.After) {
+				kept = append(kept, record)
+			}
+		}
+		out = kept
+	}
 	if query.QueueOrder {
 		sortAWSIssuesQueue(out)
 	} else {
@@ -1126,7 +1527,83 @@ func (t *memoryTables) WriteAWSIssues(_ context.Context, scope tenancy.OrgScope,
 			t.issueBaselines[scope.Write][baseline.Key()] = baseline
 		}
 	}
+	if t.issueEpisodes == nil {
+		t.issueEpisodes = map[string]map[AWSIssueEpisodeKey]AWSIssueEpisode{}
+	}
+	if t.issueEpisodes[scope.Write] == nil {
+		t.issueEpisodes[scope.Write] = map[AWSIssueEpisodeKey]AWSIssueEpisode{}
+	}
+	for _, episode := range batch.Episodes {
+		kept, ok := t.issueEpisodes[scope.Write][episode.Key()]
+		if ok && !kept.SummarySentAt.IsZero() {
+			continue
+		}
+		if ok {
+			kept.SummarySentAt = episode.SummarySentAt
+			episode = kept
+		}
+		t.issueEpisodes[scope.Write][episode.Key()] = episode
+	}
+	if t.issuePending == nil {
+		t.issuePending = map[string]map[string]AWSIssuePending{}
+	}
+	if t.issuePending[scope.Write] == nil {
+		t.issuePending[scope.Write] = map[string]AWSIssuePending{}
+	}
+	for _, id := range batch.Unpend {
+		if mark, ok := t.issuePending[scope.Write][id]; ok && mark.AccountID == batch.AccountID {
+			delete(t.issuePending[scope.Write], id)
+		}
+		for _, org := range scope.Read {
+			if mark, ok := t.issuePending[org][id]; ok && org != scope.Write && mark.AccountID == batch.AccountID {
+				t.issuePending[scope.Write][id] = AWSIssuePending{AccountID: mark.AccountID, IssueID: id, Rule: mark.Rule, Region: mark.Region,
+					FirstAt: PendingShadowAt}
+				break
+			}
+		}
+	}
+	for _, mark := range batch.Pending {
+		if held, ok := t.issuePending[scope.Write][mark.IssueID]; !ok || held.FirstAt.Equal(PendingShadowAt) {
+			t.issuePending[scope.Write][mark.IssueID] = mark
+		}
+	}
 	return nil
+}
+
+func (t *memoryTables) AWSIssueEpisodes(_ context.Context, scope tenancy.OrgScope, accountID string) ([]AWSIssueEpisode, error) {
+	if accountID != "" && !awsAccountIDPattern.MatchString(accountID) {
+		return nil, ErrInvalidAWSIssue
+	}
+	scope = inventoryScope(scope)
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	var episodes []AWSIssueEpisode
+	for _, org := range scope.Read {
+		for _, episode := range t.issueEpisodes[org] {
+			if accountID == "" || episode.AccountID == accountID {
+				episodes = append(episodes, episode)
+			}
+		}
+	}
+	return mergeAWSIssueEpisodes(episodes), nil
+}
+
+func (t *memoryTables) AWSIssuePending(_ context.Context, scope tenancy.OrgScope, accountID string) ([]AWSIssuePending, error) {
+	if accountID != "" && !awsAccountIDPattern.MatchString(accountID) {
+		return nil, ErrInvalidAWSIssue
+	}
+	scope = inventoryScope(scope)
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	byOrg := map[string][]AWSIssuePending{}
+	for _, org := range scope.Read {
+		for _, mark := range t.issuePending[org] {
+			if accountID == "" || mark.AccountID == accountID {
+				byOrg[org] = append(byOrg[org], mark)
+			}
+		}
+	}
+	return mergeAWSIssuePending(scope, byOrg), nil
 }
 
 func (t *memoryTables) PruneAWSIssues(_ context.Context, scope tenancy.OrgScope, before time.Time) (int64, error) {
@@ -1138,6 +1615,38 @@ func (t *memoryTables) PruneAWSIssues(_ context.Context, scope tenancy.OrgScope,
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	var removed int64
+	for key, episode := range t.issueEpisodes[scope.Write] {
+		if episode.SummarySentAt.IsZero() || !episode.SummarySentAt.Before(before) {
+			continue
+		}
+		elsewhere := false
+		for _, org := range scope.Read {
+			if _, ok := t.issueEpisodes[org][key]; ok && org != scope.Write {
+				elsewhere = true
+			}
+		}
+		if !elsewhere {
+			delete(t.issueEpisodes[scope.Write], key)
+			removed++
+		}
+	}
+	for id, mark := range t.issuePending[scope.Write] {
+		if !mark.FirstAt.Before(before) {
+			continue
+		}
+		// A shadow stays while another read organization holds its mark.
+		held := false
+		for _, org := range scope.Read {
+			if other, ok := t.issuePending[org][id]; ok && org != scope.Write && other.AccountID == mark.AccountID {
+				held = true
+			}
+		}
+		if mark.FirstAt.Equal(PendingShadowAt) && held {
+			continue
+		}
+		delete(t.issuePending[scope.Write], id)
+		removed++
+	}
 	for id, events := range t.issueEvents[scope.Write] {
 		if record, ok := t.issues[scope.Write][id]; ok && !prunableAWSIssue(record, before) {
 			continue

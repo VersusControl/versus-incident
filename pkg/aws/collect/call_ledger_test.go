@@ -2,6 +2,7 @@ package collect
 
 import (
 	"context"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	trailtypes "github.com/aws/aws-sdk-go-v2/service/cloudtrail/types"
@@ -42,7 +44,27 @@ func (recorder *ledgerRecorder) record(ctx context.Context, counts []storage.AWS
 	return recorder.store.AddAWSCallCounts(ctx, tenancy.DefaultOrgScope(), counts)
 }
 
+// rows are the ledger's rows by unit: a unit's first-read and re-read rows
+// are added to its own, so a test counts every run of the unit.
 func (recorder *ledgerRecorder) rows(t *testing.T) []storage.AWSCallCount {
+	t.Helper()
+	byKey := map[storage.AWSCallCountKey]*storage.AWSCallCount{}
+	var out []storage.AWSCallCount
+	for _, row := range recorder.rawRows(t) {
+		row.Source = UnitOfRow(row.Source)
+		key := storage.AWSCallCountKey{AccountID: row.AccountID, Region: row.Region, Source: row.Source, Hour: row.Hour}
+		if held, ok := byKey[key]; ok {
+			held.Calls, held.Metered, held.Runs, held.Peak = held.Calls+row.Calls, held.Metered+row.Metered, held.Runs+row.Runs, max(held.Peak, row.Peak)
+			continue
+		}
+		out = append(out, row)
+		byKey[key] = &out[len(out)-1]
+	}
+	return out
+}
+
+// rawRows are the ledger's rows as stored.
+func (recorder *ledgerRecorder) rawRows(t *testing.T) []storage.AWSCallCount {
 	t.Helper()
 	rows, err := recorder.store.AWSCallCounts(context.Background(), tenancy.DefaultOrgScope(), storage.AWSCallCountQuery{})
 	if err != nil {
@@ -67,6 +89,87 @@ func syncState(t *testing.T, h harness, account, service string) model.SyncState
 		t.Fatalf("%s statuses = %+v, %v", service, statuses, err)
 	}
 	return statuses[0].Sync
+}
+
+// A unit's first read after its account is connected is one-time work:
+// its calls go on the unit's first-read row, which the daily target's floor
+// leaves out. Every later read, the account's second sync and a restarted
+// collector's first, goes on the unit's own row.
+func TestAUnitsFirstReadIsKeptOnItsOwnLedgerRow(t *testing.T) {
+	ledger := newLedgerRecorder()
+	h := newHarness(t, fakeaws.ScenarioEstateHubSpoke, WithCallLedger(ledger.record))
+	tgt := target(fakeaws.EstateData, fakeaws.EstateHomeRegion)
+	byRow := func() map[string]storage.AWSCallCount {
+		out := map[string]storage.AWSCallCount{}
+		for _, row := range ledger.rawRows(t) {
+			out[row.Region+"/"+row.Source] = row
+		}
+		return out
+	}
+	first := mustSync(t, h, tgt)
+	rows := byRow()
+	checked := 0
+	for _, unit := range first.Units {
+		if unit.Unit.Service == snapshot.ChangeService || unit.Calls == 0 || unit.Outcome != OutcomeCommitted {
+			continue
+		}
+		checked++
+		row, ok := rows[unit.Unit.Region+"/"+FirstReadSource(unit.Unit.Service)]
+		if !unit.FirstRead || !ok || row.Calls != int64(unit.Calls) || !OneTimeSource(row.Source) {
+			t.Errorf("%s: first read %v made %d calls, first-read row %+v; want them all on it", unit.Unit.Key(), unit.FirstRead, unit.Calls, row)
+		}
+		if _, steady := rows[unit.Unit.Region+"/"+unit.Unit.Service]; steady {
+			t.Errorf("%s: its first read wrote its steady row", unit.Unit.Key())
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no unit committed a first read")
+	}
+	restarted := New(h.store, h.limiter, WithHTTPClient(h.fake.HTTPClient()), WithCallLedger(ledger.record))
+	for _, collector := range []*Collector{h.collector, restarted} {
+		report, err := collector.Sync(context.Background(), tgt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, unit := range report.Units {
+			if unit.FirstRead {
+				t.Errorf("%s: a later read is taken for the first", unit.Unit.Key())
+			}
+		}
+	}
+	for key, row := range byRow() {
+		if OneTimeSource(row.Source) && row.Runs != 1 {
+			t.Errorf("%s: %d runs on the first-read row; want the first one only", key, row.Runs)
+		}
+	}
+}
+
+// A store that cannot say whether a unit was ever read does not make its
+// run a first read: the calls stay on the unit's own row, counted against
+// the daily target.
+func TestAStoreErrorIsNotTakenForAFirstRead(t *testing.T) {
+	ledger := newLedgerRecorder()
+	h := newHarness(t, fakeaws.ScenarioEstateHubSpoke, WithCallLedger(ledger.record))
+	// Units run on several workers at once, so the count is atomic.
+	var asked atomic.Int64
+	h.collector.generationKnown = func(model.Unit) (bool, error) {
+		asked.Add(1)
+		return false, errors.New("storage unavailable")
+	}
+	report := mustSync(t, h, target(fakeaws.EstateData, fakeaws.EstateHomeRegion))
+	for _, unit := range report.Units {
+		if unit.FirstRead {
+			t.Errorf("%s: taken for a first read while the store could not answer", unit.Unit.Key())
+		}
+	}
+	for _, row := range ledger.rawRows(t) {
+		if strings.HasSuffix(row.Source, firstReadSuffix) {
+			t.Errorf("%s/%s: a first-read row while the store could not answer", row.Region, row.Source)
+		}
+	}
+	if asked.Load() == 0 {
+		t.Fatal("the store was never asked")
+	}
 }
 
 // The ledger counts every request a unit run makes, once per run, under
@@ -104,8 +207,14 @@ func TestLedgerCountsEveryCallPerSource(t *testing.T) {
 	}
 	for key, row := range byUnit {
 		metered := strings.HasSuffix(key, "/s3") || strings.HasSuffix(key, "/s3-policy") || strings.HasSuffix(key, "/kms") || strings.HasSuffix(key, "/sqs")
+		want := row.Calls
+		if strings.HasSuffix(key, "/kms") {
+			// The data account's key pending deletion: one EC2 read of the
+			// volumes using it, which is not a metered call.
+			want--
+		}
 		switch {
-		case metered && row.Metered != row.Calls:
+		case metered && row.Metered != want:
 			t.Errorf("%s: %d of %d calls metered, want all", key, row.Metered, row.Calls)
 		case !metered && row.Metered != 0:
 			t.Errorf("%s: %d calls metered, want none", key, row.Metered)
@@ -115,14 +224,26 @@ func TestLedgerCountsEveryCallPerSource(t *testing.T) {
 		t.Fatalf("metered rows = %+v", byUnit)
 	}
 
-	// A second run in the same hour adds to the same rows.
+	// A second run in the same hour adds to the same rows. A findings
+	// service that is off was read off within the day: its unit makes no
+	// call until the next day's status read.
 	mustSync(t, h, target(fakeaws.EstateData, fakeaws.EstateHomeRegion))
 	for _, row := range ledger.rows(t) {
+		if offFindings[row.Source] {
+			if row.Runs != 1 {
+				t.Errorf("%s/%s: an off service was read again within the day: %+v", row.Region, row.Source, row)
+			}
+			continue
+		}
 		if row.Runs != 2 {
 			t.Errorf("%s/%s after two runs: %+v", row.Region, row.Source, row)
 		}
 	}
 }
+
+// offFindings are the findings units the estate's data account has off in
+// its home Region: Inspector (its GuardDuty and Access Analyzer are on).
+var offFindings = map[string]bool{serviceInspector: true}
 
 // Over its per-cycle budget a unit's per-item detail calls stop and are
 // named as capped with counts ("N of M"); its lists run to the end, and
@@ -175,9 +296,9 @@ func TestOverBudgetStopsAndRecordsCapped(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// The bucket list and four detail calls: the budget counts detail
-		// calls only.
-		if sent := h.fake.TotalRequests() - before; sent != 5 || report.Units[0].Calls != 5 {
+		// The bucket list, the account's block and four detail calls: the
+		// budget counts detail calls only.
+		if sent := h.fake.TotalRequests() - before; sent != 6 || report.Units[0].Calls != 6 {
 			t.Fatalf("a budget of 4 sent %d calls (%+v)", sent, report.Units)
 		}
 		// Nothing was read before, so the partial read commits, with the

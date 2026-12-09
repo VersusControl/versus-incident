@@ -2,6 +2,7 @@ package collect
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"slices"
 	"sort"
@@ -16,9 +17,12 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/health"
 	healthtypes "github.com/aws/aws-sdk-go-v2/service/health/types"
 	"github.com/aws/aws-sdk-go-v2/service/resourcegroupstaggingapi"
+	taggingtypes "github.com/aws/aws-sdk-go-v2/service/resourcegroupstaggingapi/types"
 	"github.com/aws/aws-sdk-go-v2/service/servicecatalogappregistry"
+	"github.com/aws/smithy-go"
 
 	"github.com/VersusControl/versus-incident/pkg/aws/model"
+	"github.com/VersusControl/versus-incident/pkg/aws/snapshot"
 )
 
 // alarmTarget resolves the resource a metric alarm watches from its
@@ -434,42 +438,123 @@ func regionOr(region, fallback string) string {
 // unless allowlisted.
 func collectTags(ctx context.Context, c *call) (result, error) {
 	var out result
-	endpoint, client, stack, err := c.env.endpoint("tagging", c.endpointRegion)
+	api, err := taggingClient(c)
 	if err != nil {
 		return out, err
 	}
-	api := resourcegroupstaggingapi.NewFromConfig(c.env.config(c.endpointRegion), func(options *resourcegroupstaggingapi.Options) {
-		options.BaseEndpoint = &endpoint
-		options.HTTPClient = client
-		options.RetryMaxAttempts = 1
-		options.APIOptions = append(options.APIOptions, stack...)
-	})
 	var token *string
 	for {
 		page, err := api.GetResources(ctx, &resourcegroupstaggingapi.GetResourcesInput{ResourcesPerPage: aws.Int32(100), PaginationToken: token})
 		if err != nil {
 			return out, err
 		}
-		for _, mapping := range page.ResourceTagMappingList {
-			arn := deref(mapping.ResourceARN)
-			if arn == "" {
-				continue
-			}
-			tags := make(map[string]string, len(mapping.Tags))
-			for _, tag := range mapping.Tags {
-				if key := deref(tag.Key); key != "" {
-					tags[key] = deref(tag.Value)
-				}
-			}
-			resource := c.newResource(arn, "tags", "", "")
-			c.applyTags(&resource, tags)
-			out.resources = append(out.resources, resource)
-		}
+		out.resources = append(out.resources, c.tagMappings(page.ResourceTagMappingList)...)
 		if token = page.PaginationToken; deref(token) == "" {
 			break
 		}
 	}
 	return out, nil
+}
+
+func taggingClient(c *call) (*resourcegroupstaggingapi.Client, error) {
+	endpoint, client, stack, err := c.env.endpoint("tagging", c.endpointRegion)
+	if err != nil {
+		return nil, err
+	}
+	return resourcegroupstaggingapi.NewFromConfig(c.env.config(c.endpointRegion), func(options *resourcegroupstaggingapi.Options) {
+		options.BaseEndpoint = &endpoint
+		options.HTTPClient = client
+		options.RetryMaxAttempts = 1
+		options.APIOptions = append(options.APIOptions, stack...)
+	}), nil
+}
+
+// tagMappings are the tag read's records of one page of mappings.
+func (c *call) tagMappings(mappings []taggingtypes.ResourceTagMapping) []model.Resource {
+	out := make([]model.Resource, 0, len(mappings))
+	for _, mapping := range mappings {
+		arn := deref(mapping.ResourceARN)
+		if arn == "" {
+			continue
+		}
+		tags := make(map[string]string, len(mapping.Tags))
+		for _, tag := range mapping.Tags {
+			if key := deref(tag.Key); key != "" {
+				tags[key] = deref(tag.Value)
+			}
+		}
+		resource := c.newResource(arn, "tags", "", "")
+		c.applyTags(&resource, tags)
+		out = append(out, resource)
+	}
+	return out
+}
+
+// taggingARNListSize is the most ARNs one tag read by ARN takes.
+const taggingARNListSize = 100
+
+// readTagsNamed re-reads the tags of the named resources, by ARN. A
+// resource not in the answer has no tags left, or is gone.
+func readTagsNamed(ctx context.Context, c *call, arns []string, _ snapshot.Generation) (result, map[string]bool, error) {
+	var out result
+	asked := askedSet(arns)
+	api, err := taggingClient(c)
+	if err != nil {
+		return out, asked, err
+	}
+	for _, batch := range chunks(arns, taggingARNListSize) {
+		resources, err := c.tagsByARN(ctx, api, batch)
+		if err != nil {
+			return out, asked, err
+		}
+		// Every record in the answer is current, in whatever form AWS
+		// spells its ARN: it replaces the stored one.
+		for _, resource := range resources {
+			asked[resource.ARN] = true
+			out.resources = append(out.resources, resource)
+		}
+	}
+	return out, asked, nil
+}
+
+// tagsByARN reads the tags of a batch of ARNs. The tagging API refuses the
+// whole batch for one ARN it does not accept (a failed call's malformed
+// name): each ARN is then asked alone, and one it refuses is left out (no
+// tags), so the others are still read.
+func (c *call) tagsByARN(ctx context.Context, api *resourcegroupstaggingapi.Client, batch []string) ([]model.Resource, error) {
+	var out []model.Resource
+	var token *string
+	for {
+		page, err := api.GetResources(ctx, &resourcegroupstaggingapi.GetResourcesInput{ResourceARNList: batch, PaginationToken: token})
+		if err != nil {
+			if !tagARNRefused(err) {
+				return nil, err
+			}
+			if len(batch) == 1 {
+				return nil, nil
+			}
+			out = out[:0]
+			for _, arn := range batch {
+				one, err := c.tagsByARN(ctx, api, []string{arn})
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, one...)
+			}
+			return out, nil
+		}
+		out = append(out, c.tagMappings(page.ResourceTagMappingList)...)
+		if token = page.PaginationToken; deref(token) == "" {
+			return out, nil
+		}
+	}
+}
+
+// tagARNRefused reports the tagging API refusing an ARN in the list it was
+// asked: the request is invalid, not throttled or denied.
+func tagARNRefused(err error) bool {
+	var apiErr smithy.APIError
+	return errors.As(err, &apiErr) && (awsCode(apiErr.ErrorCode()) == "InvalidParameterException" || awsCode(apiErr.ErrorCode()) == "ValidationException")
 }
 
 // collectAppRegistry reads AppRegistry applications and the stacks and

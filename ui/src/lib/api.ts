@@ -22,10 +22,14 @@ import {
   type AccountLabelEntry,
   type AccountLabelsView,
   type CollectionCostView,
+  type CoverageNote,
+  type CoverageRow,
   type CoverageView,
   type GroupCorrection,
   type GroupCorrectionRequest,
   type GroupCorrectionsView,
+  type IssueSeverity,
+  type IssueTier,
   type OverviewView,
   type SearchResult,
   type TopologyQuery,
@@ -1746,8 +1750,12 @@ export interface KubernetesClusterSummary {
    * "syncing" marks a cluster whose first sync is still running: its node,
    * pod and issue numbers are placeholders until the first generation
    * publishes, so surfaces must present them as pending rather than as facts.
+   * "credential_rejected" marks a cluster whose API server refused the
+   * connector's credential; it clears after the next successful sync.
+   * Surfaces must treat any value they do not know as not healthy: older and
+   * newer servers mix during an upgrade.
    */
-  health: "healthy" | "attention" | "partial" | "unreachable" | "unknown" | "syncing";
+  health: "healthy" | "attention" | "partial" | "unreachable" | "credential_rejected" | "unknown" | "syncing";
   nodes: number;
   ready_nodes: number;
   pods: number;
@@ -2432,6 +2440,8 @@ export interface KubernetesIssue {
   partial?: boolean;
   /** The changes around this break exceeded the bounded history read. */
   history_truncated?: boolean;
+  /** The server ran out of time reading this row's changes; the ones listed are only part of them. */
+  changes_partial?: boolean;
   /** Evidence resource ids still loading; history and changes may be incomplete for that reason only. */
   pending?: string[];
 }
@@ -2483,6 +2493,11 @@ export interface KubernetesIssuePage extends KubernetesHistoryCounts {
   items: KubernetesIssue[];
   /** Absent on pages after the first, which carry no counts. */
   totals?: Record<string, number>;
+  /**
+   * Every current issue by severity, whatever the request filtered on. Sent
+   * only when the request includes `current_totals`.
+   */
+  current_totals?: Record<string, number>;
   broken?: { total: number; by_severity: Record<string, number> };
   truncated: boolean;
   next?: string;
@@ -2592,6 +2607,17 @@ export interface KubernetesCrashPage extends KubernetesHistoryCounts {
 
 export interface KubernetesChangesPage extends KubernetesHistoryCounts {
   authority?: "current" | "stale" | "denied" | "unknown";
+  /**
+   * Changes per interval across the window, oldest first. A number is a full
+   * count (0 is a real zero); null is an interval that was not counted in full.
+   */
+  buckets?: Array<number | null>;
+  /** Start of the first interval in `buckets`. */
+  buckets_since?: string;
+  /** Length of each interval in `buckets`, in seconds. */
+  bucket_seconds?: number;
+  /** True when any interval in `buckets` was not counted in full. */
+  buckets_capped?: boolean;
   /** "off_namespace_access": no history is kept for a namespace-only identity, so the page is empty by design. */
   history?: "off_namespace_access" | (string & {});
   items: KubernetesChange[];
@@ -3269,7 +3295,7 @@ export function createKubernetesApi(cluster?: string) {
   kubernetesSaveAgentSettings: (settings: KubernetesAgentSettingsInput) => request<KubernetesAgentSettings>("/api/admin/kubernetes/agent-settings", { method: "PUT", body: JSON.stringify({ learning: settings.learning, break_logs: settings.break_logs }) }),
   kubernetesTestLink: (source: string, fields: KubernetesLogFields) => request<KubernetesTestLinkResult>("/api/admin/kubernetes/agent-settings/test-link", { method: "POST", body: JSON.stringify({ source, fields }) }),
   kubernetesOverviewGraph: () => request<KubernetesGraph>("/api/admin/kubernetes/graph/overview"),
-  kubernetesIssues: (options: { since?: string; until?: string; namespace?: string; severity?: string; kind?: string; limit?: number; cursor?: string; broken?: boolean; include?: "changes"; root_uid?: string; context?: "persisted"; occurrence_id?: string; center?: string } = {}, signal?: AbortSignal) => {
+  kubernetesIssues: (options: { since?: string; until?: string; namespace?: string; severity?: string; kind?: string; limit?: number; cursor?: string; broken?: boolean; include?: "changes" | "changes,current_totals"; root_uid?: string; context?: "persisted"; occurrence_id?: string; center?: string } = {}, signal?: AbortSignal) => {
     const query = new URLSearchParams();
     for (const [key, value] of Object.entries(options)) {
       if (value !== undefined && value !== "") query.set(key, String(value));
@@ -3671,7 +3697,9 @@ export type AwsOptionalDataKey =
   | "cost_explorer"
   | "config"
   | "security_hub"
-  | "trusted_advisor";
+  | "trusted_advisor"
+  // Set from configuration only: the wizard has no control for it.
+  | "credential_report";
 
 // Where an editable setting came from: `config` is explicitly configured and
 // therefore read-only in the UI; `default` is unset (editable); `wizard` is a
@@ -4860,8 +4888,234 @@ const awsEstateApi = {
     }),
 };
 
+/** A kept judgement on the Coverage page; defined beside the coverage view. */
+export type { CoverageNote };
+
+// AWS issues (/api/admin/aws/issues): the queue, one issue with its
+// events, the report, and the writes (acknowledge, reject, reopen, bulk
+// reject) that need infrastructure:issues:write. Types follow the server's
+// JSON. Reasons and every other user-written text are plain text: render
+// them as text, never as markup.
+
+export type AwsIssueKind = "reliability" | "security";
+export type AwsIssueState = "open" | "acknowledged" | "rejected" | "resolved" | "regressed";
+export type AwsIssueConfirm = "confirmed" | "cant_confirm";
+export type AwsEvidenceStatus = "proven" | "assumed" | "not_read";
+
+export interface AwsIssueEvidence {
+  text: string;
+  status: AwsEvidenceStatus;
+  /** Why the link is assumed or not read. */
+  reason?: string;
+  source?: string;
+  as_of?: string;
+}
+
+/** One thing to do: a console path or a command the user runs. */
+export interface AwsIssueStep {
+  text: string;
+  console?: string;
+  command?: string;
+}
+
+/** The likely-cause lookup's answer: found, none, start_unknown or incomplete. */
+export interface AwsIssueCause {
+  status: string;
+  text?: string;
+  change?: string;
+  resource?: string;
+  actor?: string;
+  at?: string;
+  checked?: string;
+}
+
+export interface AwsIssueRejection {
+  /** User-written plain text. */
+  reason: string;
+  by: string;
+  at: string;
+  /** YYYY-MM-DD; empty keeps the rejection until the evidence or severity changes. */
+  review_on?: string;
+  severity_at_reject?: IssueSeverity;
+}
+
+export interface AwsIssue {
+  id: string;
+  rule: string;
+  kind: AwsIssueKind;
+  severity: IssueSeverity;
+  tier: IssueTier;
+  account: string;
+  region?: string;
+  /** The stable owner: an ARN, or a key naming the account. */
+  owner: string;
+  group_id?: string;
+  title: string;
+  state: AwsIssueState;
+  confirm: AwsIssueConfirm;
+  since?: string;
+  since_known: boolean;
+  first_seen: string;
+  opened_at: string;
+  resolved_at?: string;
+  rejection?: AwsIssueRejection;
+  evidence?: AwsIssueEvidence[];
+  cause?: AwsIssueCause;
+  steps?: AwsIssueStep[];
+  hygiene_count?: number;
+  version: number;
+  updated_at: string;
+  /** The short place in words ("cluster ci-eks", "the account"); empty when not known. */
+  where?: string;
+  /** The account's display name, when one is known. */
+  account_name?: string;
+}
+
+export interface AwsIssueSummary {
+  open: number;
+  critical: number;
+  high: number;
+  worth_a_look: number;
+  accounts_read: number;
+  accounts_total: number;
+  rejected_count: number;
+}
+
+export interface AwsIssueNotAssessed {
+  account: string;
+  /** `add` lists the IAM actions that would let the rule be assessed. */
+  not_assessed: Array<{
+    rule: string;
+    region?: string;
+    missing: string[];
+    add?: string[];
+    /** What to do in words, when adding the permission alone is not enough. Plain text. */
+    fix?: string;
+  }> | null;
+  /** What assessed rules left unjudged on purpose, one plain-text line each. They name no permission to add. */
+  notes?: Array<{ rule: string; note: string }>;
+}
+
+/** One page of the queue. A null or absent `next_cursor` means this is the last page. */
+export interface AwsIssuesPage {
+  enabled: boolean;
+  summary?: AwsIssueSummary;
+  warning?: { not_read: number } | null;
+  items?: AwsIssue[];
+  rejected_count?: number;
+  not_assessed?: AwsIssueNotAssessed[];
+  next_cursor?: string | null;
+  /**
+   * How many issues the whole filter holds (tab, severity, State, accounts,
+   * Regions and search), counted in the same read as the page.
+   */
+  total: number;
+}
+
+export interface AwsIssueEvent {
+  issue_id: string;
+  seq?: number;
+  at: string;
+  kind: string;
+  actor?: string;
+  /** Why; for a rejection the user's reason. Plain text. */
+  detail?: string;
+}
+
+export interface AwsIssueDetail {
+  enabled?: boolean;
+  issue: AwsIssue;
+  events: AwsIssueEvent[];
+  impact: { account: string; region?: string; owner: string; group_id?: string };
+}
+
+export interface AwsIssuesQuery {
+  kind?: string;
+  severity?: string;
+  account?: string;
+  region?: string;
+  state?: string;
+  group?: string;
+  tier?: string;
+  /** Search over title, owner ARN and account name, at most 128 characters. Not applied to the summary. */
+  q?: string;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface AwsIssueReportRow {
+  id: string;
+  severity: IssueSeverity;
+  kind: AwsIssueKind;
+  title: string;
+  account: string;
+  region?: string;
+  owner: string;
+  state: AwsIssueState;
+  confirm: AwsIssueConfirm;
+  since?: string;
+  since_text: string;
+  where?: string;
+  account_name?: string;
+  likely_cause?: string;
+  steps?: AwsIssueStep[];
+  rejection?: AwsIssueRejection;
+}
+
+export interface AwsIssueReport {
+  /** Absent on a report; false when the AWS connector is off. */
+  enabled?: boolean;
+  filters: Partial<Record<"kind" | "severity" | "account" | "state" | "group" | "region" | "tier" | "q", string>>;
+  as_of: string;
+  summary: AwsIssueSummary;
+  warning: { not_read: number } | null;
+  not_read: CoverageRow[];
+  sections: { act_now: AwsIssueReportRow[]; worth_a_look: AwsIssueReportRow[]; rejected: AwsIssueReportRow[] };
+  rows: number;
+  included: number;
+  capped: boolean;
+  capped_text?: string;
+}
+
+export interface AwsIssueBulkResult {
+  id: string;
+  /** rejected, already_rejected, not_found or conflict. */
+  result: string;
+}
+
+/** The most issues one bulk reject may name. */
+export const AWS_ISSUES_BULK_MAX = 200;
+
+export function awsIssuesQueryString(q: AwsIssuesQuery): string {
+  const p = new URLSearchParams();
+  for (const k of ["kind", "severity", "account", "region", "state", "group", "tier", "q", "cursor"] as const) {
+    const v = q[k];
+    if (v) p.set(k, v);
+  }
+  if (q.limit) p.set("limit", String(q.limit));
+  const qs = p.toString();
+  return qs ? `?${qs}` : "";
+}
+
+const AWS_ISSUES = "/api/admin/aws/issues";
+const issuePath = (id: string) => `${AWS_ISSUES}/${encodeURIComponent(id)}`;
+
+const awsIssuesApi = {
+  awsIssues: (q: AwsIssuesQuery = {}) => request<AwsIssuesPage>(`${AWS_ISSUES}${awsIssuesQueryString(q)}`),
+  awsIssue: (id: string) => request<AwsIssueDetail>(issuePath(id)),
+  awsIssuesReport: (q: AwsIssuesQuery = {}) =>
+    request<AwsIssueReport>(`${AWS_ISSUES}/report${awsIssuesQueryString({ ...q, limit: undefined, cursor: undefined })}`),
+  awsIssueAcknowledge: (id: string) => request<{ issue: AwsIssue }>(`${issuePath(id)}/acknowledge`, { method: "POST" }),
+  awsIssueReject: (id: string, body: { reason: string; review_on?: string }) =>
+    request<{ issue: AwsIssue }>(`${issuePath(id)}/reject`, { method: "POST", body: JSON.stringify(body) }),
+  awsIssueReopen: (id: string) => request<{ issue: AwsIssue }>(`${issuePath(id)}/reopen`, { method: "POST" }),
+  awsIssuesReject: (body: { ids: string[]; reason: string; review_on?: string }) =>
+    request<{ results: AwsIssueBulkResult[] }>(`${AWS_ISSUES}/reject`, { method: "POST", body: JSON.stringify(body) }),
+};
+
 export const api = {
   ...agentCapabilitiesApi,
+  ...awsIssuesApi,
   ...awsSettingsApi,
   ...awsChangesApi,
   ...awsEstateApi,

@@ -20,7 +20,7 @@
 [data-resource-detail] .metric-tile > p:first-of-type { margin-top: 10px; }
 [data-resource-detail] .metric-allocation { position: static; display: inline; margin-left: 5px; font-size: 10px; font-weight: 400; color: rgb(var(--ink-400)); }
 [data-resource-detail] .metric-corner { position: absolute; right: 12px; top: 12px; font-size: 11px; line-height: 12px; }
-[data-resource-detail] .metric-restart-description { font-size: 10px; font-weight: 400; color: rgb(var(--ink-400)); margin-left: 5px; }
+[data-resource-detail] .metric-restart-description { display: block; margin-top: 2px; font-size: 10px; font-weight: 400; color: rgb(var(--ink-300)); }
 [data-resource-detail] .metric-tile > svg { margin-top: 8px; }
 [data-resource-detail] .resource-usage-chart { height: auto; min-height: 180px; }
 .metric-inspector { position: relative; margin-top: 8px; font-size: 10px; }
@@ -113,7 +113,7 @@
   [data-resource-detail] .resource-facts { flex: none; }
   [data-resource-detail] .metric-tile > p:first-of-type { margin-top: 10px; }
   [data-resource-detail] .metric-tile:nth-child(-n+2) .metric-allocation { display: none; }
-  [data-resource-detail] .metric-restart-description { font-size: 9px; margin-left: 4px; }
+  [data-resource-detail] .metric-restart-description { font-size: 9px; }
   [data-resource-detail] .metric-tile:nth-child(3) > p:first-of-type { float: none; margin-right: 0; }
   [data-resource-detail] .metric-tile:nth-child(3) > .relative { margin-top: 4px; }
   [data-resource-detail] .metric-corner { font-size: 10px; }
@@ -614,7 +614,7 @@
   [data-resource-detail] .resource-metrics .metric-tile:nth-child(-n+2) > p:first-of-type { margin-top: 4px; }
   [data-resource-detail] .resource-metrics .metric-tile:nth-child(-n+2) > svg { height: 16px; margin-top: 4px; }
   [data-resource-detail] .resource-metrics .metric-tile:nth-child(n+3) > p:first-of-type { margin-top: 4px; line-height: 22px; }
-  [data-resource-detail] .resource-metrics .metric-tile:nth-child(4) > p:last-child { margin-top: 0; font-size: 9px; line-height: 10px; }
+  [data-resource-detail] .resource-metrics .metric-tile:nth-child(4) > .metric-uptime-since { margin-top: 0; font-size: 9px; line-height: 10px; }
   [data-resource-detail] .resource-metrics .metric-tile:nth-child(3) > .relative { height: 8px; margin-top: 0; }
 }
 

@@ -20,6 +20,9 @@ var estateRegions = []string{fakeaws.EstateHomeRegion, fakeaws.EstateAggregation
 // steady pass of each unit, and every account stays under the daily
 // target.
 func TestEstateDayOfCallsMatchesTheEstimate(t *testing.T) {
+	// It runs on its own fake clock, store and scheduler, so it can run
+	// beside the other long simulations.
+	t.Parallel()
 	start := time.Date(2026, 11, 23, 0, 0, 0, 0, time.UTC)
 	clock := &fakeClock{now: start}
 	ledger := newLedgerRecorder()
@@ -145,8 +148,13 @@ func TestQuietEstateCallsStayFlatPerCycle(t *testing.T) {
 		perCycle[cycle] = h.fake.TotalRequests() - before
 	}
 	const period = 36 // 6 hours of 10-minute cycles
+	// The credential report is read every 4 hours, in every 24th cycle.
+	const report = 24
 	// The fast spell ends at 6 hours, in cycle 36.
 	for cycle := period + 1; cycle+period < cycles; cycle++ {
+		if cycle%report == 0 || (cycle+period)%report == 0 {
+			continue
+		}
 		if perCycle[cycle] != perCycle[cycle+period] {
 			t.Errorf("cycle %d made %d calls, cycle %d made %d", cycle, perCycle[cycle], cycle+period, perCycle[cycle+period])
 		}

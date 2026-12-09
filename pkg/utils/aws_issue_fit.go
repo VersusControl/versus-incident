@@ -120,7 +120,7 @@ func (step fitStep) apply(content map[string]interface{}, parts alertLists) map[
 	}
 	page := "issue page"
 	switch content["IssueAlert"] {
-	case "digest":
+	case "digest", "first_read":
 		page = "issues page"
 	case "coverage":
 		page = "coverage page"
@@ -259,4 +259,13 @@ func RenderAlert(tmpl AlertTemplate, data any, budget int, measure func(string) 
 		}
 		return execute(fitted)
 	})
+}
+
+// CommandShownExactly reports whether every channel shows command, as
+// code, exactly as it is: no channel breaks a backtick run or a Lark
+// mention in it with a hidden space, which would make the copied command
+// differ from the one shown. A command that is not shown exactly is left
+// to the issue page.
+func CommandShownExactly(command string) bool {
+	return breakBacktickRuns(command) == command && breakLarkMentions(command) == command
 }

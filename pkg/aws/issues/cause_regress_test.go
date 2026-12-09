@@ -96,14 +96,20 @@ func TestRegressLooksUpTheCauseOnTheNewSince(t *testing.T) {
 			if len(anchors) != 2 || !anchors[0].Start.IsZero() || !anchors[1].Start.Equal(regressAt) {
 				t.Fatalf("cause lookups anchored on %+v; want first read (no start), then the regress at %s", anchors, regressAt)
 			}
-			sent, _ := sink.alerts()
-			if len(sent) != 2 || sent[0].Kind != AlertOpened || sent[1].Kind != AlertRegressed {
-				t.Fatalf("alerts = %+v", sent)
+			// The first read goes out in the first-read summary, the
+			// regress on its own.
+			summaries := sink.summaries()
+			if len(summaries) != 1 || len(summaries[0]) != 1 || summaries[0][0].Kind != AlertFirstRead {
+				t.Fatalf("first-read summaries = %+v", summaries)
 			}
-			if cause := sent[0].Issue.Cause; cause == nil || cause.Status != string(suspect.StatusStartUnknown) || cause.Text != "existed when first read" {
+			if cause := summaries[0][0].Issue.Cause; cause == nil || cause.Status != string(suspect.StatusStartUnknown) || cause.Text != "existed when first read" {
 				t.Fatalf("opening cause = %+v", cause)
 			}
-			if cause := sent[1].Issue.Cause; !cause.Found() || cause.Change != "before-regress" || cause.Text != "Bucket policy changed by deployer, 5 min before" ||
+			sent, _ := sink.alerts()
+			if len(sent) != 1 || sent[0].Kind != AlertRegressed {
+				t.Fatalf("alerts = %+v", sent)
+			}
+			if cause := sent[0].Issue.Cause; !cause.Found() || cause.Change != "before-regress" || cause.Text != "Bucket policy changed by deployer, 5 min before" ||
 				!cause.Checked.Equal(regressAt) {
 				t.Fatalf("regress cause = %+v", cause)
 			}

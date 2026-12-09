@@ -35,7 +35,8 @@ func Record(issue Issue) (storage.AWSIssueRecord, error) {
 // through the shared secret redactor: the title, evidence, steps and
 // cause. It runs where an issue is recorded, like a rejection reason's
 // cleaning, so every reader (the pages, the report, alerts, agent tools)
-// gets redacted text. Applied again it changes nothing.
+// gets redacted text. A command the redactor would change is dropped,
+// never rewritten. Applied again it changes nothing.
 func redactIssueText(issue *Issue) {
 	issue.Title = utils.RedactSecrets(issue.Title)
 	if len(issue.Evidence) > 0 {
@@ -49,7 +50,13 @@ func redactIssueText(issue *Issue) {
 	if len(issue.Steps) > 0 {
 		steps := make([]Step, len(issue.Steps))
 		for index, step := range issue.Steps {
-			step.Text, step.Console, step.Command = utils.RedactSecrets(step.Text), utils.RedactSecrets(step.Console), utils.RedactSecrets(step.Command)
+			step.Text, step.Console = utils.RedactSecrets(step.Text), utils.RedactSecrets(step.Console)
+			if utils.RedactSecrets(step.Command) != step.Command {
+				// A redacted command is a different command: it is
+				// dropped whole and the console path stays, as for a
+				// value no quoting makes safe.
+				step.Command = ""
+			}
 			steps[index] = step
 		}
 		issue.Steps = steps

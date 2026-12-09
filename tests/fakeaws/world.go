@@ -31,10 +31,13 @@ const (
 
 // World identifiers tests can assert on.
 const (
-	WorldVPC              = "vpc-0a1b2c3d"
-	WorldSubnet           = "subnet-0a1b2c3d"
-	WorldSecurityGroup    = "sg-0a1b2c3d"
-	WorldAdminGroup       = "sg-0bad0ssh"
+	WorldVPC           = "vpc-0a1b2c3d"
+	WorldSubnet        = "subnet-0a1b2c3d"
+	WorldSecurityGroup = "sg-0a1b2c3d"
+	// WorldNetworkInterface is the world's one network interface, on the
+	// instance in WorldSubnet with a public address.
+	WorldNetworkInterface = "eni-0a1b2c3d"
+	WorldAdminGroup       = "sg-0bad0551"
 	WorldLoadBalancerID   = "app/versus/50dc6c495c0c9188"
 	WorldTargetGroupID    = "targetgroup/versus-web/6d0ecf831eec9f09"
 	WorldCluster          = "versus"

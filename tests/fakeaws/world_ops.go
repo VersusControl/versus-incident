@@ -31,6 +31,8 @@ func worldOperation(request awsRequest) string {
 	parts := strings.Split(strings.Trim(path, "/"), "/")
 	action := request.action
 	switch service {
+	case "guardduty", "inspector2", "access-analyzer", "securityhub":
+		_, action = estateRESTOperation(request)
 	case "lambda":
 		switch {
 		case strings.HasPrefix(path, "/2015-03-31/functions"):
@@ -48,6 +50,12 @@ func worldOperation(request awsRequest) string {
 			action = "ListNodegroups"
 		case len(parts) == 4 && parts[2] == "node-groups":
 			action = "DescribeNodegroup"
+		case len(parts) == 3 && parts[2] == "insights":
+			action = "ListInsights"
+		case len(parts) == 4 && parts[2] == "insights":
+			action = "DescribeInsight"
+		case len(parts) == 1 && parts[0] == "cluster-versions":
+			action = "DescribeClusterVersions"
 		}
 	case "apigateway":
 		if strings.HasPrefix(path, "/restapis") {
@@ -92,6 +100,9 @@ func worldOperation(request awsRequest) string {
 		case "/getresourceshareassociations":
 			action = "GetResourceShareAssociations"
 		}
+	}
+	if exposure, ok := exposureOperation(request, service, path, parts); ok {
+		action = exposure
 	}
 	if service == "" || action == "" {
 		return ""
@@ -331,8 +342,55 @@ func (s *Server) worldSecurityGroups(writer http.ResponseWriter, _ awsRequest, _
 		`</securityGroupInfo>`, "")
 }
 
-func (s *Server) worldNetworkInterfaces(writer http.ResponseWriter, _ awsRequest, w world) {
-	writeEC2(writer, "DescribeNetworkInterfaces", `<networkInterfaceSet><item>`+xmlText("networkInterfaceId", "eni-0a1b2c3d")+
+// SetWorldNetworkInterfaceDeleted deletes the world's network interface
+// (or brings it back): lists leave it out, and a read of it by ID fails as
+// EC2 fails one for an interface it does not know.
+func (s *Server) SetWorldNetworkInterfaceDeleted(deleted bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.worldInterfaceDeleted = deleted
+}
+
+// worldNetworkInterfaces answers the world's network interface. A read by
+// ID (NetworkInterfaceId.N) answers only those asked, and fails the whole
+// call naming the first ID it does not know, as EC2 does. A filter on
+// network-interface-id answers the asked interfaces it holds and leaves the
+// others out.
+func (s *Server) worldNetworkInterfaces(writer http.ResponseWriter, request awsRequest, w world) {
+	s.mu.Lock()
+	deleted := s.worldInterfaceDeleted
+	s.mu.Unlock()
+	for index := 1; request.params.Get("Filter."+strconv.Itoa(index)+".Name") != ""; index++ {
+		if request.params.Get("Filter."+strconv.Itoa(index)+".Name") != "network-interface-id" {
+			continue
+		}
+		asked := false
+		for value := 1; request.params.Get("Filter."+strconv.Itoa(index)+".Value."+strconv.Itoa(value)) != ""; value++ {
+			asked = asked || request.params.Get("Filter."+strconv.Itoa(index)+".Value."+strconv.Itoa(value)) == WorldNetworkInterface
+		}
+		if !asked {
+			deleted = true
+		}
+	}
+	var missing []string
+	for index := 1; ; index++ {
+		id := request.params.Get("NetworkInterfaceId." + strconv.Itoa(index))
+		if id == "" {
+			break
+		}
+		if id != WorldNetworkInterface || deleted {
+			missing = append(missing, id)
+		}
+	}
+	switch {
+	case len(missing) > 0:
+		writeErrorFor(writer, request, http.StatusBadRequest, "InvalidNetworkInterfaceID.NotFound", "The networkInterface ID '"+missing[0]+"' does not exist")
+		return
+	case deleted:
+		writeEC2(writer, "DescribeNetworkInterfaces", `<networkInterfaceSet></networkInterfaceSet>`, "")
+		return
+	}
+	writeEC2(writer, "DescribeNetworkInterfaces", `<networkInterfaceSet><item>`+xmlText("networkInterfaceId", WorldNetworkInterface)+
 		xmlText("subnetId", WorldSubnet)+xmlText("vpcId", WorldVPC)+xmlText("availabilityZone", w.region+"a")+xmlText("status", "in-use")+
 		`<groupSet><item>`+xmlText("groupId", WorldSecurityGroup)+`</item></groupSet>`+
 		`<attachment>`+xmlText("instanceId", "i-0123456789abcdef0")+`</attachment>`+
@@ -376,22 +434,74 @@ func (s *Server) worldAutoScaling(writer http.ResponseWriter, _ awsRequest, w wo
 }
 
 func (s *Server) worldLoadBalancers(writer http.ResponseWriter, _ awsRequest, w world) {
+	s.mu.Lock()
+	addressType := s.worldLoadBalancerAddressType
+	s.mu.Unlock()
+	if addressType == "" {
+		addressType = "ipv4"
+	}
 	balancer := xmlText("LoadBalancerArn", w.loadBalancerARN()) + xmlText("LoadBalancerName", "versus") +
 		xmlText("DNSName", "versus-1234567890."+w.region+".elb.amazonaws.com") + xmlText("Scheme", "internet-facing") +
-		xmlText("Type", "application") + xmlText("VpcId", WorldVPC) + `<State><Code>active</Code></State>` +
+		xmlText("Type", "application") + xmlText("IpAddressType", addressType) + xmlText("VpcId", WorldVPC) + `<State><Code>active</Code></State>` +
 		members("AvailabilityZones", []string{xmlText("ZoneName", w.region+"a") + xmlText("SubnetId", WorldSubnet)}) +
 		members("SecurityGroups", []string{WorldSecurityGroup})
 	writeQuery(writer, "DescribeLoadBalancers", members("LoadBalancers", []string{balancer}))
 }
 
+// SetTargetGroups serves count target groups in every Region of the world
+// ("tg-00" on), in place of the world's one, the groups whose index is in
+// unhealthy with every target unhealthy and the rest healthy. A count of 0
+// serves the world's own group again.
+func (s *Server) SetTargetGroups(count int, unhealthy ...int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.targetGroupCount = count
+	s.unhealthyGroups = map[int]bool{}
+	for _, index := range unhealthy {
+		s.unhealthyGroups[index] = true
+	}
+}
+
+// TargetGroupARN is the ARN of the world's target group index set by
+// SetTargetGroups, in account and region.
+func TargetGroupARN(account, region string, index int) string {
+	return "arn:aws:elasticloadbalancing:" + region + ":" + account + fmt.Sprintf(":targetgroup/tg-%02d/%016d", index, index)
+}
+
 func (s *Server) worldTargetGroups(writer http.ResponseWriter, _ awsRequest, w world) {
+	s.mu.Lock()
+	count := s.targetGroupCount
+	s.mu.Unlock()
+	if count > 0 {
+		groups := make([]string, 0, count)
+		for index := range count {
+			groups = append(groups, xmlText("TargetGroupArn", TargetGroupARN(w.account, w.region, index))+xmlText("TargetGroupName", fmt.Sprintf("tg-%02d", index))+
+				xmlText("VpcId", WorldVPC)+xmlText("TargetType", "ip")+xmlText("Protocol", "HTTP")+xmlText("Port", "80"))
+		}
+		writeQuery(writer, "DescribeTargetGroups", members("TargetGroups", groups))
+		return
+	}
 	group := xmlText("TargetGroupArn", w.targetGroupARN()) + xmlText("TargetGroupName", "versus-web") +
 		xmlText("VpcId", WorldVPC) + xmlText("TargetType", "instance") + xmlText("Protocol", "HTTP") + xmlText("Port", "80") +
 		members("LoadBalancerArns", []string{xmlEscape(w.loadBalancerARN())})
 	writeQuery(writer, "DescribeTargetGroups", members("TargetGroups", []string{group}))
 }
 
-func (s *Server) worldTargetHealth(writer http.ResponseWriter, _ awsRequest, w world) {
+func (s *Server) worldTargetHealth(writer http.ResponseWriter, request awsRequest, w world) {
+	s.mu.Lock()
+	count, unhealthy := s.targetGroupCount, s.unhealthyGroups
+	s.mu.Unlock()
+	if count > 0 {
+		arn := request.params.Get("TargetGroupArn")
+		state := `<TargetHealth><State>healthy</State></TargetHealth>`
+		for index := range count {
+			if arn == TargetGroupARN(w.account, w.region, index) && unhealthy[index] {
+				state = `<TargetHealth><State>unhealthy</State><Reason>Target.ResponseCodeMismatch</Reason></TargetHealth>`
+			}
+		}
+		writeQuery(writer, "DescribeTargetHealth", members("TargetHealthDescriptions", []string{`<Target>` + xmlText("Id", "10.0.1.20") + xmlText("Port", "80") + `</Target>` + state}))
+		return
+	}
 	targets := make([]string, 0, WorldTargets)
 	for index := 0; index < WorldTargets; index++ {
 		state := `<TargetHealth><State>healthy</State></TargetHealth>`
@@ -404,32 +514,49 @@ func (s *Server) worldTargetHealth(writer http.ResponseWriter, _ awsRequest, w w
 }
 
 func (s *Server) worldDBInstances(writer http.ResponseWriter, _ awsRequest, w world) {
-	instance := xmlText("DBInstanceIdentifier", "versus-db") + xmlText("DBInstanceArn", w.arn("rds", "db:versus-db")) +
-		xmlText("DBInstanceClass", "db.t3.micro") + xmlText("Engine", "postgres") + xmlText("DBInstanceStatus", "available") +
+	s.mu.Lock()
+	cluster := s.dbCluster
+	s.mu.Unlock()
+	membership := ""
+	if cluster != "" {
+		membership = xmlText("DBClusterIdentifier", cluster)
+	}
+	instance := membership + xmlText("DBInstanceIdentifier", "versus-db") + xmlText("DBInstanceArn", w.arn("rds", "db:versus-db")) +
+		xmlText("DBInstanceClass", "db.t3.micro") + xmlText("Engine", "postgres") + xmlText("EngineVersion", "16.4") + xmlText("DBInstanceStatus", "available") +
 		xmlText("AvailabilityZone", w.region+"a") + xmlText("PubliclyAccessible", "false") + xmlText("StorageEncrypted", "true") +
 		`<DBSubnetGroup>` + xmlText("VpcId", WorldVPC) + `<Subnets><Subnet>` + xmlText("SubnetIdentifier", WorldSubnet) + `</Subnet></Subnets></DBSubnetGroup>` +
 		`<VpcSecurityGroups><VpcSecurityGroupMembership>` + xmlText("VpcSecurityGroupId", WorldSecurityGroup) + xmlText("Status", "active") + `</VpcSecurityGroupMembership></VpcSecurityGroups>`
 	writeQuery(writer, "DescribeDBInstances", `<DBInstances><DBInstance>`+instance+`</DBInstance></DBInstances>`)
 }
 
-func (s *Server) worldDBClusters(writer http.ResponseWriter, _ awsRequest, _ world) {
-	writeQuery(writer, "DescribeDBClusters", `<DBClusters></DBClusters>`)
-}
-
-func (s *Server) worldDBEvents(writer http.ResponseWriter, _ awsRequest, _ world) {
-	writeQuery(writer, "DescribeEvents", `<Events></Events>`)
+func (s *Server) worldDBClusters(writer http.ResponseWriter, _ awsRequest, w world) {
+	s.mu.Lock()
+	cluster, global := s.dbCluster, s.dbGlobal
+	s.mu.Unlock()
+	if cluster == "" {
+		writeQuery(writer, "DescribeDBClusters", `<DBClusters></DBClusters>`)
+		return
+	}
+	if global != "" {
+		global = xmlText("GlobalClusterIdentifier", global)
+	}
+	writeQuery(writer, "DescribeDBClusters", "<DBClusters><DBCluster>"+global+xmlText("DBClusterIdentifier", cluster)+
+		xmlText("DBClusterArn", w.arn("rds", "cluster:"+cluster))+xmlText("Engine", "aurora-postgresql")+xmlText("EngineVersion", "16.4")+
+		xmlText("Status", "available")+xmlText("StorageEncrypted", "true")+
+		"<DBClusterMembers><DBClusterMember>"+xmlText("DBInstanceIdentifier", "versus-db")+xmlText("IsClusterWriter", "true")+
+		"</DBClusterMember></DBClusterMembers></DBCluster></DBClusters>")
 }
 
 func (s *Server) worldStacks(writer http.ResponseWriter, _ awsRequest, w world) {
 	stack := xmlText("StackName", WorldStack) + xmlText("StackId", w.stackARN()) + xmlText("StackStatus", "CREATE_COMPLETE") +
-		xmlText("CreationTime", iso(w.now.Add(-30*24*time.Hour))) + members("Tags", []string{xmlText("Key", "team") + xmlText("Value", "payments")})
+		xmlText("CreationTime", iso(w.start.Add(-30*24*time.Hour))) + members("Tags", []string{xmlText("Key", "team") + xmlText("Value", "payments")})
 	writeQuery(writer, "DescribeStacks", members("Stacks", []string{stack}))
 }
 
 func (s *Server) worldStackResources(writer http.ResponseWriter, _ awsRequest, w world) {
 	resource := func(logical, physical, kind string) string {
 		return xmlText("LogicalResourceId", logical) + xmlText("PhysicalResourceId", physical) + xmlText("ResourceType", kind) +
-			xmlText("ResourceStatus", "CREATE_COMPLETE") + xmlText("LastUpdatedTimestamp", iso(w.now.Add(-30*24*time.Hour)))
+			xmlText("ResourceStatus", "CREATE_COMPLETE") + xmlText("LastUpdatedTimestamp", iso(w.start.Add(-30*24*time.Hour)))
 	}
 	writeQuery(writer, "ListStackResources", members("StackResourceSummaries", []string{
 		resource("Service", w.serviceARN(), "AWS::ECS::Service"),
@@ -473,7 +600,14 @@ func (s *Server) worldRoles(writer http.ResponseWriter, _ awsRequest, w world) {
 		return xmlText("RoleName", name) + xmlText("Path", "/") + xmlText("RoleId", "AROAEXAMPLE"+strings.ToUpper(name[:3])) +
 			xmlText("Arn", "arn:aws:iam::"+w.account+":role/"+name) + xmlText("CreateDate", iso(w.now.Add(-90*24*time.Hour)))
 	}
-	writeQuery(writer, "ListRoles", members("Roles", []string{role("versus-reader"), role("github-actions-deploy")})+xmlText("IsTruncated", "false"))
+	roles := []string{role("versus-reader"), role("github-actions-deploy")}
+	s.mu.Lock()
+	cross := s.identity.crossRoles
+	s.mu.Unlock()
+	for index := 0; index < cross; index++ {
+		roles = append(roles, role(crossRoleName(index))+xmlText("AssumeRolePolicyDocument", policyEncode(trustAccountRoot(EstateOutside))))
+	}
+	writeQuery(writer, "ListRoles", members("Roles", roles)+xmlText("IsTruncated", "false"))
 }
 
 // ---- JSON protocol services ----
@@ -497,7 +631,9 @@ func (s *Server) worldECSDescribeServices(writer http.ResponseWriter, _ awsReque
 	deployment := map[string]any{
 		"id": "ecs-svc/0000000000000000041", "status": "PRIMARY", "taskDefinition": w.taskDefinitionARN(),
 		"desiredCount": WorldTargets, "runningCount": WorldTargets, "rolloutState": "COMPLETED",
-		"createdAt": w.now.Add(-48 * time.Hour).Unix(), "updatedAt": w.now.Add(-48 * time.Hour).Unix(),
+		// Anchored on the world's start, so two reads of a quiet world store
+		// the same rollout.
+		"createdAt": w.start.Add(-48 * time.Hour).Unix(), "updatedAt": w.start.Add(-48 * time.Hour).Unix(),
 	}
 	if w.badDeploy() {
 		start := BadDeployStart(w.now).Add(20 * time.Second)
@@ -578,7 +714,7 @@ func (s *Server) worldRuleTargets(writer http.ResponseWriter, _ awsRequest, w wo
 func (s *Server) worldStateMachines(writer http.ResponseWriter, _ awsRequest, w world) {
 	writeBody(writer, "application/x-amz-json-1.0", http.StatusOK, mustJSON(map[string]any{"stateMachines": []any{map[string]any{
 		"stateMachineArn": w.arn("states", "stateMachine:versus-checkpoint"), "name": "versus-checkpoint", "type": "STANDARD",
-		"creationDate": w.now.Add(-60 * 24 * time.Hour).Unix(),
+		"creationDate": w.start.Add(-60 * 24 * time.Hour).Unix(),
 	}}}))
 }
 
@@ -588,7 +724,7 @@ func (s *Server) worldStreams(writer http.ResponseWriter, _ awsRequest, w world)
 		"HasMoreStreams": false,
 		"StreamSummaries": []any{map[string]any{
 			"StreamName": "versus-events", "StreamARN": w.arn("kinesis", "stream/versus-events"), "StreamStatus": "ACTIVE",
-			"StreamCreationTimestamp": w.now.Add(-60 * 24 * time.Hour).Unix(),
+			"StreamCreationTimestamp": w.start.Add(-60 * 24 * time.Hour).Unix(),
 		}},
 	}))
 }
@@ -908,10 +1044,23 @@ func (s *Server) worldLookupEvents(writer http.ResponseWriter, request awsReques
 	fields := jsonBody(request)
 	start, hasStart := jsonTime(fields, "StartTime")
 	end, hasEnd := jsonTime(fields, "EndTime")
-	var matching []trailEvent
 	trail := w.trail()
 	if w.scenario == ScenarioSizingLarge && hasStart && hasEnd {
 		trail = sizingTrail(w, start, end)
+	}
+	s.serveLookupEvents(writer, request, w, trail)
+}
+
+// serveLookupEvents answers LookupEvents with trail and the events a test
+// added, newest first, in the request's time range and page.
+func (s *Server) serveLookupEvents(writer http.ResponseWriter, request awsRequest, w world, trail []trailEvent) {
+	fields := jsonBody(request)
+	start, hasStart := jsonTime(fields, "StartTime")
+	end, hasEnd := jsonTime(fields, "EndTime")
+	var matching []trailEvent
+	if added := s.addedEvents(w.account, w.region); len(added) > 0 {
+		trail = append(append([]trailEvent(nil), trail...), added...)
+		sort.SliceStable(trail, func(left, right int) bool { return trail[left].at.After(trail[right].at) })
 	}
 	for _, event := range trail {
 		if (hasStart && event.at.Before(start)) || (hasEnd && !event.at.Before(end)) {

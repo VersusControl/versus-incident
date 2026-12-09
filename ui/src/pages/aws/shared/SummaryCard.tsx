@@ -19,8 +19,22 @@ export function SummaryCard({ loading = false, children }: { loading?: boolean; 
 }
 
 /**
- * One number. `words` carries a capped count's "more than … not all read"
- * and a not-read dash; `to` links the number to the page that owns it.
+ * A figure from `countWords`. A lower bound draws as "14+" and keeps its
+ * meaning ("at least 14") for screen readers and the tooltip.
+ */
+export function CountFigure({ words }: { words: CountWords }) {
+  if (!words.label) return <>{words.value}</>;
+  return (
+    <span title={words.label} data-count-label={words.label}>
+      <span aria-hidden="true">{words.value}</span>
+      <span className="sr-only">{words.label}</span>
+    </span>
+  );
+}
+
+/**
+ * One number. `words` carries a lower bound ("14+") and a not-read dash;
+ * `to` links the number to the page that owns it.
  */
 export function SummaryNumber({
   k,
@@ -40,28 +54,14 @@ export function SummaryNumber({
   /** Hover words, such as why a number is not read. */
   title?: string;
 }) {
-  // Not read and not all read share the grey style; only a whole count is drawn bright.
-  const notRead = words?.state === "not_read" || words?.state === "capped";
-  // A count with no number to stand on ("Not all read") is words, not a figure: small and grey.
-  const wordsOnly = words?.state === "capped" && !words.prefix;
-  const shown = words ? words.value : value;
-  const body = (
-    <>
-      {words?.prefix && <span className="mr-1 font-sans text-xs font-normal text-ink-300" data-count-prefix>{words.prefix}</span>}
-      {shown}
-      {words?.suffix && <span className="ml-1 font-sans text-xs font-normal text-ink-300" data-count-suffix>{words.suffix}</span>}
-    </>
-  );
+  // Only a number not read is grey; a lower bound is drawn like a whole count.
+  const notRead = words?.state === "not_read";
+  const body = words ? <CountFigure words={words} /> : value;
   return (
     <div data-number={k} data-state={words?.state} className="min-w-[4.5rem]" title={title}>
       <dt className="text-2xs text-ink-300">{label}</dt>
       <dd
-        className={clsx(
-          "mt-0.5",
-          wordsOnly ? "pt-2 text-xs text-ink-300" : "font-mono text-2xl font-semibold tabular-nums",
-          !wordsOnly && (bad ? "text-sev-critical" : notRead ? "text-ink-300" : "text-ink-50"),
-        )}
-        data-words-only={wordsOnly || undefined}
+        className={clsx("mt-0.5 font-mono text-2xl font-semibold tabular-nums", bad ? "text-sev-critical" : notRead ? "text-ink-300" : "text-ink-50")}
       >
         {to && !notRead ? (
           <Link to={to} className="rounded hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-accent">

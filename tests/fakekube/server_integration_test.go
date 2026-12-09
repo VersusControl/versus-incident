@@ -99,7 +99,15 @@ func TestBadRolloutBackendContract(t *testing.T) {
 	if err != nil || page.Broken.Total != 3 || len(page.Items) != 2 || page.Next == "" {
 		t.Fatalf("page totals: %+v %v", page, err)
 	}
-	root, err := service.Issues(t.Context(), kubernetes.IssueOptions{RootUID: "deployment-checkout", IncludeChanges: true, Namespace: "shop"})
+	// The first sync publishes the core kinds; the reference kinds the
+	// history needs (ConfigMaps, Secrets, ControllerRevisions, ...) load
+	// after it and are listed as pending until then. The contract below is
+	// the answer once every kind has loaded, so wait for that event.
+	var root kubernetes.IssuePage
+	waitFirstSync(t, "bad rollout reference kinds to load", func() bool {
+		root, err = service.Issues(t.Context(), kubernetes.IssueOptions{RootUID: "deployment-checkout", IncludeChanges: true, Namespace: "shop"})
+		return err != nil || len(root.Items) != 1 || len(root.Items[0].Pending) == 0
+	})
 	if err != nil || len(root.Items) != 1 {
 		t.Fatalf("root query: %+v %v", root, err)
 	}
@@ -128,7 +136,9 @@ func TestBadRolloutBackendContract(t *testing.T) {
 		t.Fatal("out-of-scope root disclosed")
 	}
 	quiet, err := service.Issues(t.Context(), kubernetes.IssueOptions{RootUID: "node-agent", IncludeChanges: true})
-	if err != nil || len(quiet.Items) != 1 || quiet.Items[0].History != "gap" || quiet.Items[0].BrokeAtSource != "first_seen" {
+	// Every kind has loaded (above), so this gap is real coverage, not a
+	// loading gap.
+	if err != nil || len(quiet.Items) != 1 || len(quiet.Items[0].Pending) != 0 || quiet.Items[0].History != "gap" || quiet.Items[0].BrokeAtSource != "first_seen" {
 		t.Fatalf("cold quiet workload falsely complete: %+v %v", quiet, err)
 	}
 	ordinary, err := service.Issues(t.Context(), kubernetes.IssueOptions{})

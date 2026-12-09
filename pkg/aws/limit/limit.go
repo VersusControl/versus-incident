@@ -43,8 +43,17 @@ type Manager struct {
 	maxRPS int
 	// ceiling caps a lane's rate whatever the configured rate is; zero
 	// means no cap.
-	ceiling  int
-	lanes    map[string]*Manager
+	ceiling int
+	lanes   map[string]*Manager
+	// parent is the manager a lane was made from: its calls' requests
+	// count among the parent's requests in flight (see calls.go).
+	parent *Manager
+	// tokenGranted, when set, runs each time a Call's request has its
+	// token, before the pause and the turn are checked again.
+	tokenGranted func()
+	// blocked, when set, runs each time a Call starts waiting for its
+	// turn.
+	blocked  func(*Call)
 	now      func() time.Time
 	entries  map[string]*entry
 	expected map[string]map[string]struct{}
@@ -57,6 +66,21 @@ type entry struct {
 	grants       []time.Time
 	backoff      time.Duration
 	backoffUntil time.Time
+	// steppedAt is when backoff last grew: a throttling reply to a request
+	// sent before it answers the same burst and does not grow it again.
+	steppedAt time.Time
+	// The calls started with Start (see calls.go): recovering is set from
+	// a throttling reply until a request sent after it is answered; while
+	// it is, one call at a time (holder) sends, retries of throttled calls
+	// first. inflight and started count the requests those calls sent,
+	// retriers the calls waiting to retry a throttled request, and changed
+	// is closed whenever any of it changes.
+	recovering bool
+	holder     *Call
+	inflight   int
+	started    uint64
+	retriers   int
+	changed    chan struct{}
 }
 
 // NewManager builds a manager whose limiters allow maxRPS steady requests per
@@ -159,6 +183,7 @@ func (manager *Manager) Lane(name string, ceiling int) *Manager {
 	}
 	lane := newManager(manager.maxRPS, manager.now)
 	lane.ceiling = ceiling
+	lane.parent = manager
 	manager.lanes[name] = lane
 	return lane
 }
@@ -220,6 +245,12 @@ func (manager *Manager) Throttled(accountID, region string) time.Duration {
 
 	manager.mu.Lock()
 	defer manager.mu.Unlock()
+	item.step(manager.now())
+	return item.backoff
+}
+
+// step grows the throttling pause one step from now. The caller holds mu.
+func (item *entry) step(now time.Time) {
 	if item.backoff == 0 {
 		item.backoff = baseBackoff
 	} else {
@@ -228,8 +259,8 @@ func (manager *Manager) Throttled(accountID, region string) time.Duration {
 			item.backoff = maxBackoff
 		}
 	}
-	item.backoffUntil = manager.now().Add(item.backoff)
-	return item.backoff
+	item.steppedAt = now
+	item.backoffUntil = now.Add(item.backoff)
 }
 
 // Succeeded clears the throttling pause for this account and region.

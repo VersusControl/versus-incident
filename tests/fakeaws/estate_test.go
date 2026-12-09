@@ -495,7 +495,7 @@ func TestEstateNotConfiguredAndDeniedAnswers(t *testing.T) {
 			http.StatusNotFound, "ResourceNotFoundException"},
 		{"organization listing denied", EstateHub, EstateGlobalRegion, "organizations", http.MethodPost, "/", "AWSOrganizationsV20161128.ListAccounts", "{}",
 			http.StatusBadRequest, `"__type":"AccessDeniedException"`},
-		{"inspector not enabled", EstateHub, EstateHomeRegion, "inspector2", http.MethodPost, "/findings/list", "", "{}",
+		{"inspector not enabled", EstateData, EstateHomeRegion, "inspector2", http.MethodPost, "/findings/list", "", "{}",
 			http.StatusForbidden, "AccessDeniedException"},
 	}
 	for _, item := range cases {
@@ -516,7 +516,8 @@ func TestEstateNotConfiguredAndDeniedAnswers(t *testing.T) {
 	if reply := estateDo(t, server, EstateShared, EstateGlobalRegion, "guardduty", http.MethodGet, "/detector", "", ""); reply.body != `{"detectorIds":[]}` {
 		t.Fatalf("us-east-1 detectors = %s", reply.body)
 	}
-	if reply := estateDo(t, server, EstateData, EstateHomeRegion, "access-analyzer", http.MethodGet, "/analyzer", "", ""); reply.body != `{"analyzers":[]}` {
+	// Only the data account has an analyzer.
+	if reply := estateDo(t, server, EstateWorkloads, EstateHomeRegion, "access-analyzer", http.MethodGet, "/analyzer", "", ""); reply.body != `{"analyzers":[]}` {
 		t.Fatalf("analyzers = %s", reply.body)
 	}
 }
@@ -563,19 +564,26 @@ func TestEstateGuardDutyServesAnAttackSequence(t *testing.T) {
 	if strings.Join(types, ",") != "EKS_CLUSTER,EC2_INSTANCE,CONTAINER" {
 		t.Fatalf("sequence resource types = %v", types)
 	}
-	// maxResults pages the finding IDs.
-	reply = estateDo(t, server, EstateShared, EstateHomeRegion, "guardduty", http.MethodPost, "/detector/"+detector+"/findings", "", `{"maxResults":1}`)
+	// maxResults pages the finding IDs: three findings, one archived.
+	reply = estateDo(t, server, EstateShared, EstateHomeRegion, "guardduty", http.MethodPost, "/detector/"+detector+"/findings", "", `{"maxResults":2}`)
 	var ids struct {
 		FindingIds []string
 		NextToken  string
 	}
-	if err := json.Unmarshal([]byte(reply.body), &ids); err != nil || len(ids.FindingIds) != 1 || ids.NextToken == "" {
+	if err := json.Unmarshal([]byte(reply.body), &ids); err != nil || len(ids.FindingIds) != 2 || ids.NextToken == "" {
 		t.Fatalf("first ID page = %v %s", err, reply.body)
 	}
 	reply = estateDo(t, server, EstateShared, EstateHomeRegion, "guardduty", http.MethodPost, "/detector/"+detector+"/findings", "",
-		`{"maxResults":1,"nextToken":"`+ids.NextToken+`"}`)
+		`{"maxResults":2,"nextToken":"`+ids.NextToken+`"}`)
 	if err := json.Unmarshal([]byte(reply.body), &ids); err != nil || len(ids.FindingIds) != 1 || ids.NextToken != "" {
 		t.Fatalf("last ID page = %v %s", err, reply.body)
+	}
+	// The severity and archived criteria filter at the source: of the
+	// three, only the attack sequence is high and not archived.
+	reply = estateDo(t, server, EstateShared, EstateHomeRegion, "guardduty", http.MethodPost, "/detector/"+detector+"/findings", "",
+		`{"findingCriteria":{"criterion":{"severity":{"greaterThanOrEqual":7},"service.archived":{"equals":["false"]}}}}`)
+	if err := json.Unmarshal([]byte(reply.body), &ids); err != nil || strings.Join(ids.FindingIds, ",") != EstateAttackSequenceFinding {
+		t.Fatalf("high, not archived IDs = %v %s", err, reply.body)
 	}
 	// Inspector filters: a network finding has no exploitAvailable field,
 	// so an exploit filter drops it.
@@ -608,10 +616,15 @@ func TestEstateLeavesOtherScenariosAlone(t *testing.T) {
 		t.Fatal("the default scenario served an estate record")
 	}
 	// In the estate scenario, a caller outside the four accounts gets the
-	// ordinary fixture.
+	// ordinary fixture: the world's report, not the estate's.
 	reply := estateDo(t, server, "111122223333", EstateGlobalRegion, "iam", http.MethodPost, "/", "", url.Values{"Action": {"GetCredentialReport"}}.Encode())
-	if strings.Contains(reply.body, "GetCredentialReportResult") {
-		t.Fatalf("a non-estate caller got the estate report: %s", reply.body)
+	var report struct {
+		Content string `xml:"GetCredentialReportResult>Content"`
+	}
+	_ = xml.Unmarshal([]byte(reply.body), &report)
+	decoded, _ := base64.StdEncoding.DecodeString(report.Content)
+	if strings.Contains(string(decoded), "deploy-bot") || !strings.Contains(string(decoded), "versus-ci") {
+		t.Fatalf("a non-estate caller got the estate report: %s", decoded)
 	}
 	if len(EstateOperations()) < 40 {
 		t.Fatalf("estate answers %d operations", len(EstateOperations()))

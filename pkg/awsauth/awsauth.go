@@ -372,7 +372,7 @@ func classifyError(err error) error {
 }
 
 func classifyAPIError(apiError smithy.APIError) error {
-	code := apiError.ErrorCode()
+	code := KnownCode(apiError.ErrorCode())
 	message := strings.ToLower(apiError.ErrorMessage())
 	switch code {
 	case "RegionDisabledException", "RegionDisabled":

@@ -774,9 +774,11 @@ func nullEvidenceTime(value time.Time) any {
 }
 
 type evidenceCountSnapshot struct {
-	Total   int
-	Counts  map[string]int
-	Expires time.Time
+	Total          int
+	Counts         map[string]int
+	Buckets        []int
+	BucketsCounted int
+	Expires        time.Time
 }
 
 func cloneEvidenceCounts(counts map[string]int) map[string]int {
@@ -785,6 +787,38 @@ func cloneEvidenceCounts(counts map[string]int) map[string]int {
 		copy[kind] = count
 	}
 	return copy
+}
+
+// evidenceCountSnapshotFor returns the kept count of key, its intervals
+// included, as evidenceCounts does.
+func (p *postgresProvider) evidenceCountSnapshotFor(key string, generations ...uint64) (evidenceCountSnapshot, bool) {
+	p.evidenceQueryMu.Lock()
+	defer p.evidenceQueryMu.Unlock()
+	if p.evidenceDeleting > 0 || len(generations) > 0 && generations[0] != p.evidenceQueryGeneration {
+		return evidenceCountSnapshot{}, false
+	}
+	snapshot, found := p.evidenceQueries[key]
+	if !found || !snapshot.Expires.After(time.Now()) {
+		if found {
+			delete(p.evidenceQueries, key)
+		}
+		return evidenceCountSnapshot{}, false
+	}
+	snapshot.Counts = cloneEvidenceCounts(snapshot.Counts)
+	snapshot.Buckets = append([]int(nil), snapshot.Buckets...)
+	return snapshot, true
+}
+
+// rememberEvidenceCountSnapshot keeps a count with its intervals, as
+// rememberEvidenceCounts keeps a count.
+func (p *postgresProvider) rememberEvidenceCountSnapshot(key string, snapshot evidenceCountSnapshot, generations ...uint64) {
+	p.rememberEvidenceCounts(key, snapshot.Total, snapshot.Counts, generations...)
+	p.evidenceQueryMu.Lock()
+	defer p.evidenceQueryMu.Unlock()
+	if kept, found := p.evidenceQueries[key]; found {
+		kept.Buckets, kept.BucketsCounted = append([]int(nil), snapshot.Buckets...), snapshot.BucketsCounted
+		p.evidenceQueries[key] = kept
+	}
 }
 
 func (p *postgresProvider) evidenceCounts(key string, generations ...uint64) (int, map[string]int, bool) {

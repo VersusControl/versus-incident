@@ -1,207 +1,535 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import "@xyflow/react/dist/base.css";
+import { createContext, useCallback, useId, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import clsx from "clsx";
-import { ChevronDown, ChevronRight, Maximize2, Minus, Plus } from "lucide-react";
-import { fitView, linkStyle, pathData, type Layout } from "./layout";
+import {
+  Background,
+  BackgroundVariant,
+  EdgeLabelRenderer,
+  Handle,
+  MiniMap,
+  Position,
+  ReactFlow,
+  ReactFlowProvider,
+  useReactFlow,
+  useStore,
+  type Edge,
+  type EdgeProps,
+  type Node,
+  type NodeProps,
+} from "@xyflow/react";
+import { Download, Map as MapIcon, Scan, ZoomIn, ZoomOut } from "lucide-react";
+import { useToast } from "@/components/toastContext";
+import { downloadMap, MapExportError, mapSvg, readPalette, type CardInfo } from "./exportMap";
+import { canvasHeight, DRAWER_WIDTH, besidePointer, freeCorner, labelWidth, lineStates, linkStyle, openingViewport, pickLayout, revealViewport, type LineState, type MapEdge, type MapFrame, type MapLayout } from "./layout";
 import { mapHeight } from "./useMapView";
 
-// The drawing surface shared by the three levels: links as one SVG under
-// the boxes, boxes as positioned HTML so they stay real buttons and links,
-// both scaled together. On open, and whenever the map area changes size,
-// the map fits its view (see fitView); −, + and Fit zoom by hand. When
-// more of the map is out of view, an edge shade and a button say so.
+// The drawing surface shared by the three levels, on React Flow: a dot
+// grid, cards as real HTML (buttons and links stay keyboard reachable),
+// smooth lines under them, organization and Other accounts as soft frames.
+// The map opens fitted (or centred on the Focus resource); drag pans,
+// pinch or Ctrl+wheel zooms, and a bar above the map zooms, fits, shows the
+// overview and downloads the map, so no control ever covers a card. A line's words show on hover, or when one of its
+// cards is hovered or selected, so the map is not covered in labels.
 
-const ZOOM_MIN = 0.3;
-const ZOOM_MAX = 1.5;
-const ZOOM_STEP = 0.1;
+type CardNode = Node<Record<string, never>, "card">;
+type FrameNode = Node<{ frame: MapFrame }, "frame">;
+/** `cursor` is where the words sit beside the pointer, in map pixels, given only to a hovered line whose words have no clear spot. */
+type LineEdge = Edge<{ edge: MapEdge; state: LineState; words: boolean; hovered: boolean; cursor: { x: number; y: number } | null }, "line">;
 
-export function Canvas({
-  layout,
-  label,
-  children,
-}: {
-  layout: Layout;
+const RenderContext = createContext<(id: string) => ReactNode>(() => null);
+
+/**
+ * The ends lines attach to: once React Flow measures a card it reads its
+ * handles from the page, so every card draws one on each side (invisible,
+ * not connectable) or no line can find its end.
+ */
+function Ends({ source = true }: { source?: boolean }) {
+  const cls = "!h-px !w-px !min-h-0 !min-w-0 !border-0 !bg-transparent !opacity-0";
+  return (
+    <>
+      <Handle type="target" position={Position.Left} isConnectable={false} className={cls} />
+      {source && <Handle type="source" position={Position.Right} isConnectable={false} className={cls} />}
+    </>
+  );
+}
+
+function CardView({ id }: NodeProps<CardNode>) {
+  const render = useContext(RenderContext);
+  return (
+    <>
+      <Ends />
+      {render(id)}
+    </>
+  );
+}
+
+function FrameView({ data }: NodeProps<FrameNode>) {
+  const f = data.frame;
+  return (
+    <div className="pointer-events-none h-full w-full rounded-[12px] border border-ink-500/50 bg-ink-600/25" data-frame={f.heading}>
+      <Ends source={false} />
+      <p className="px-5 pt-4 text-2xs font-medium uppercase tracking-widest text-ink-300" data-heading={f.heading}>
+        {f.title}
+      </p>
+    </div>
+  );
+}
+
+function LineView({ data }: EdgeProps<LineEdge>) {
+  if (!data) return null;
+  const hover = data.hovered;
+  const e = data.edge;
+  const s = linkStyle(e.kind, e.sides);
+  // The layout puts the words where they cover no card, so a selected card's lines can show theirs.
+  // A line with no clear spot shows its words only on hover, as a tooltip beside the pointer.
+  const show = e.mid ? hover || (data.state === "active" && data.words) : hover && data.cursor !== null;
+  const place = e.mid
+    ? `translate(-50%, -50%) translate(${e.mid[0]}px, ${e.mid[1]}px)`
+    : data.cursor && `translate(${data.cursor.x}px, ${data.cursor.y}px)`;
+  return (
+    <>
+      <g
+        className={clsx(s.tone === "warn" ? "text-sev-warn" : "text-ink-400", data.state === "dim" && "opacity-40", "transition-opacity")}
+        data-link={`${e.from}>${e.to}`}
+        data-kind={e.kind}
+        data-sides={e.sides}
+        data-label={e.label}
+        data-count={e.count}
+      >
+        <title>{`${e.title}, ${s.name}`}</title>
+        <path d={e.path} fill="none" stroke="currentColor" strokeWidth={show ? 2.25 : 1.5} strokeDasharray={s.dash} strokeLinecap="round" />
+        {/* A wider invisible stroke, so the line is easy to hover. */}
+        <path d={e.path} fill="none" stroke="transparent" strokeWidth={14} />
+        {e.count > 1 && (
+          <g transform={`translate(${e.badge[0]} ${e.badge[1]})`} data-count-badge>
+            <circle r="9" className="fill-surface" stroke="currentColor" strokeWidth="1" />
+            <text textAnchor="middle" dy="3.5" fontSize="10" fontWeight="600" className="fill-ink-100">
+              {e.count}
+            </text>
+          </g>
+        )}
+      </g>
+      {show && place && e.label && (
+        <EdgeLabelRenderer>
+          <div
+            className="pointer-events-none absolute z-10 whitespace-nowrap rounded-full border border-ink-500 bg-surface-raised px-2 py-0.5 text-2xs font-medium text-ink-100 shadow-card"
+            style={{ transform: place }}
+            data-edge-label={`${e.from}>${e.to}`}
+            data-edge-label-at={e.mid ? "line" : "pointer"}
+          >
+            {e.label}
+          </div>
+        </EdgeLabelRenderer>
+      )}
+    </>
+  );
+}
+
+const nodeTypes = { card: CardView, frame: FrameView };
+const edgeTypes = { line: LineView };
+
+function toNodes(layout: MapLayout): Array<CardNode | FrameNode> {
+  const frames: FrameNode[] = layout.frames.map((f) => ({
+    id: f.id,
+    type: "frame",
+    position: { x: f.x, y: f.y },
+    width: f.w,
+    height: f.h,
+    data: { frame: f },
+    zIndex: -1,
+    draggable: false,
+    selectable: false,
+    connectable: false,
+    focusable: false,
+    // React Flow's own node style gives every node pointer events; a frame takes none, so lines and the pane under it stay reachable.
+    style: { pointerEvents: "none" },
+    handles: [{ type: "target", position: Position.Left, x: 0, y: f.h / 2, width: 1, height: 1 }],
+  }));
+  const cards: CardNode[] = [...layout.boxes.values()].map((b) => ({
+    id: b.id,
+    type: "card",
+    position: { x: b.x, y: b.y },
+    width: b.w,
+    height: b.h,
+    data: {},
+    draggable: false,
+    selectable: false,
+    connectable: false,
+    focusable: false,
+    handles: [
+      { type: "target", position: Position.Left, x: 0, y: b.h / 2, width: 1, height: 1 },
+      { type: "source", position: Position.Right, x: b.w, y: b.h / 2, width: 1, height: 1 },
+    ],
+  }));
+  return [...frames, ...cards];
+}
+
+/** The most lines of one card whose words show at once. */
+const MAX_LIT_WORDS = 4;
+/** Large maps draw only what is in view; below this many cards every card is in the page. */
+const VISIBLE_ONLY_FROM = 150;
+/** The minimap helps only once the map is bigger than the view. */
+const MINIMAP_FROM = 25;
+const MINIMAP_SIZE = { w: 168, h: 112 };
+const FALLBACK_WIDTH = 960;
+
+export interface CanvasProps {
+  layout: MapLayout;
+  /** The same map laid out the other way; drawn instead when it opens clearly larger in this view. */
+  alternative?: MapLayout;
+  /** Prefer whichever layout opens whole at this zoom or more (Accounts); otherwise the alternative wins only when clearly larger. */
+  wholeZoom?: number;
   label: string;
-  children: ReactNode;
-}) {
-  const scroller = useRef<HTMLDivElement>(null);
-  const [scale, setScale] = useState(1);
-  const pending = useRef<{ left: number; top: number } | null>(null);
-  const [more, setMore] = useState({ right: false, down: false });
-  const measure = useCallback(() => {
-    const el = scroller.current;
-    if (!el) return;
-    setMore({
-      right: el.scrollLeft + el.clientWidth < el.scrollWidth - 4,
-      down: el.scrollTop + el.clientHeight < el.scrollHeight - 4,
-    });
-  }, []);
+  /** The card drawn at a node. */
+  renderNode: (id: string) => ReactNode;
+  /** A node's name and line, for the downloaded picture. */
+  describe: (id: string) => CardInfo | undefined;
+  /** The selected card: its lines stay lit with their words. */
+  active?: string | null;
+  /** The file name, without extension, for Download. */
+  fileName: string;
+  /**
+   * The smallest zoom the map opens at, so card text stays readable; a
+   * larger map opens at this zoom from its top-left. Left out, the map
+   * always opens with every card in view (Focus, the issue page).
+   */
+  readable?: number;
+  /** The details drawer is open over the map's right side: the minimap folds away and `reveal` is panned clear of the drawer. */
+  drawerOpen?: boolean;
+  /** The card the drawer shows: it is panned into the part of the map the drawer leaves visible. */
+  reveal?: string | null;
+  /** Controls of the level's own (Focus's hops), at the start of the map's toolbar. */
+  toolbarStart?: ReactNode;
+}
 
-  /** Fit the map to its view and remember where to scroll once drawn at that scale. */
-  const fit = useCallback(() => {
-    const el = scroller.current;
-    if (!el) return;
-    const view = { width: el.clientWidth, height: mapHeight() };
-    if (view.width <= 0) {
-      // Nothing measured (no layout engine): draw at full size, still centred on the focus.
-      const box = layout.focus;
-      if (box) pending.current = { left: Math.max(0, box.x + box.w / 2 - 200), top: Math.max(0, box.y + box.h / 2 - 100) };
-      setScale(1);
-      return;
-    }
-    const r = fitView(layout, view);
-    pending.current = { left: r.left, top: r.top };
-    el.dataset.fit = r.target.id;
-    setScale(r.scale);
-  }, [layout]);
+export function Canvas(props: CanvasProps) {
+  return (
+    <ReactFlowProvider>
+      <Surface {...props} />
+    </ReactFlowProvider>
+  );
+}
 
-  /** Zoom by hand, keeping the middle of the view where it is. */
-  const zoom = (next: number) => {
-    const el = scroller.current;
-    const s = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(next * 10) / 10));
-    if (el) {
-      const cx = (el.scrollLeft + el.clientWidth / 2) / scale;
-      const cy = (el.scrollTop + el.clientHeight / 2) / scale;
-      pending.current = { left: Math.max(0, cx * s - el.clientWidth / 2), top: Math.max(0, cy * s - el.clientHeight / 2) };
-    }
-    setScale(s);
-  };
+function Surface({ layout: primary, alternative, wholeZoom = 0, label, renderNode, describe, active = null, fileName, readable, drawerOpen = false, reveal = null, toolbarStart }: CanvasProps) {
+  const wrap = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(0);
+  const [miniChoice, setMiniChoice] = useState<boolean | null>(null);
+  const [hover, setHover] = useState<string | null>(null);
+  const [hoverLine, setHoverLine] = useState<string | null>(null);
+  const [cursor, setCursor] = useState<{ x: number; y: number } | null>(null);
+  const flow = useReactFlow();
+  const zoom = useStore((s) => s.transform[2]);
 
-  // Fit on open and whenever the layout changes.
   useLayoutEffect(() => {
-    fit();
-  }, [fit]);
-
-  // Scroll once the map is drawn at its new scale.
-  useLayoutEffect(() => {
-    const el = scroller.current;
-    const at = pending.current;
-    if (!el || !at) return;
-    el.scrollLeft = at.left;
-    el.scrollTop = at.top;
-    el.dataset.scale = String(scale);
-    pending.current = null;
+    const el = wrap.current;
+    if (!el) return;
+    const measure = () => setWidth(el.clientWidth);
     measure();
-  });
-
-  // Fit again when the map area changes width (the side panel opens or closes, the window resizes).
-  useEffect(() => {
-    const el = scroller.current;
-    let width = el?.clientWidth ?? 0;
-    const onResize = () => {
-      const w = scroller.current?.clientWidth ?? 0;
-      if (w !== width) {
-        width = w;
-        fit();
-      }
-      measure();
-    };
-    window.addEventListener("resize", onResize);
-    const watcher = el && typeof ResizeObserver !== "undefined" ? new ResizeObserver(onResize) : null;
-    if (el) watcher?.observe(el);
+    window.addEventListener("resize", measure);
+    const watcher = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    watcher?.observe(el);
     return () => {
-      window.removeEventListener("resize", onResize);
+      window.removeEventListener("resize", measure);
       watcher?.disconnect();
     };
-  }, [fit, measure]);
+  }, []);
 
-  const height = Math.min(Math.ceil(layout.height * scale) + 2, mapHeight());
+  // A narrow view (the side panel open, a phone) can fit a top-to-bottom map larger than a wide one.
+  const layout = useMemo(
+    () => (alternative ? pickLayout([primary, alternative], { width: width || FALLBACK_WIDTH, height: mapHeight() }, wholeZoom) : primary),
+    [primary, alternative, width, wholeZoom],
+  );
+  const floor = readable;
+  const height = canvasHeight(layout, width, mapHeight(), floor);
+  const size = useMemo(() => ({ width: width || FALLBACK_WIDTH, height }), [width, height]);
+  const opening = useMemo(() => openingViewport(layout, size, { readable: floor }), [layout, size, floor]);
+  // Fit shows every card, however large the map.
+  const whole = useMemo(() => openingViewport(layout, size), [layout, size]);
+  const minZoom = Math.min(0.1, whole.zoom);
+  const partial = opening.zoom > whole.zoom;
+  // The minimap shows where it covers no card at the opening view, and folds away while the drawer is open;
+  // the Overview button shows or hides it by hand.
+  const corner = useMemo(() => freeCorner(layout, opening, size, MINIMAP_SIZE), [layout, opening, size]);
+  const miniShown = !drawerOpen && (miniChoice ?? ((partial || layout.boxes.size >= MINIMAP_FROM) && corner !== null));
+
+  // The card the drawer opened for is panned (not zoomed) into the part of the map the drawer leaves visible.
+  useEffect(() => {
+    if (!drawerOpen || !reveal) return;
+    const box = layout.boxes.get(reveal);
+    if (!box) return;
+    const pane = wrap.current?.getBoundingClientRect();
+    const drawer = document.querySelector("[data-drawer-panel]")?.getBoundingClientRect();
+    const measured = Boolean(pane && drawer && pane.width > 0);
+    // A drawer across the whole width is a phone's bottom sheet: it covers the bottom, not the right.
+    const sheet = measured && drawer!.left <= pane!.left + 24;
+    const coveredRight = !measured ? DRAWER_WIDTH : sheet ? 0 : Math.max(0, pane!.right - drawer!.left);
+    const coveredBottom = sheet ? Math.max(0, pane!.bottom - drawer!.top) : 0;
+    const next = revealViewport(box, flow.getViewport(), size, coveredRight, 16, coveredBottom);
+    if (next) void flow.setViewport(next);
+  }, [drawerOpen, reveal, layout, flow, size]);
+
+  // Open fitted, again for a new answer and when the map area changes width (the side panel opens or closes).
+  useEffect(() => {
+    void flow.setViewport(opening);
+  }, [flow, opening]);
+
+  const nodes = useMemo(() => toNodes(layout), [layout]);
+  const lit = hover ?? active;
+  const edges = useMemo<LineEdge[]>(() => {
+    const states = lineStates(layout.edges, lit);
+    // A card's lines show their words while they fit beside each other; past that, only on hover.
+    const words = [...states.values()].filter((v) => v === "active").length <= MAX_LIT_WORDS;
+    return layout.edges.map((e) => ({
+      id: e.key,
+      source: e.from,
+      target: e.to,
+      type: "line",
+      data: { edge: e, state: states.get(e.key) ?? "idle", words, hovered: hoverLine === e.key, cursor: hoverLine === e.key && !e.mid ? cursor : null },
+      selectable: false,
+      focusable: false,
+    }));
+  }, [layout, lit, hoverLine, cursor]);
+  // Only a line whose words have no clear spot follows the pointer, so other lines do not re-render on every move.
+  const track = useCallback(
+    (ev: { clientX: number; clientY: number }, id: string) => {
+      const line = layout.edges.find((e) => e.key === id);
+      if (!line || line.mid) return;
+      setCursor(besidePointer(flow.screenToFlowPosition({ x: ev.clientX, y: ev.clientY }), labelWidth(line.label), [...layout.boxes.values()]));
+    },
+    [flow, layout],
+  );
+
+  const [menu, setMenu] = useState(false);
+  const menuId = useId();
+  const menuButton = useRef<HTMLButtonElement>(null);
+  const firstChoice = useRef<HTMLButtonElement>(null);
+  const toast = useToast();
+  const download = useCallback(
+    (format: "svg" | "png") => {
+      setMenu(false);
+      menuButton.current?.focus();
+      // Any failure, drawing the SVG or the PNG, says so: never a silent nothing.
+      const fail = (e: unknown) =>
+        toast.push({
+          tone: "error",
+          title: "Couldn't download the map",
+          description: e instanceof MapExportError && e.trySvg ? `${e.message} Download the SVG instead.` : "Try again.",
+        });
+      try {
+        const svg = mapSvg(layout, describe, readPalette(wrap.current ?? document.documentElement));
+        downloadMap(svg, { width: layout.width, height: layout.height }, fileName, format).catch(fail);
+      } catch (e) {
+        fail(e);
+      }
+    },
+    [layout, describe, fileName, toast],
+  );
+  // Opening the choices moves focus to the first, so Tab and Enter (or the arrows) pick one.
+  useEffect(() => {
+    if (menu) firstChoice.current?.focus();
+  }, [menu]);
+
+  // How the last focus came: a press of the pointer, or the keyboard. Browsers
+  // already keep :focus-visible off a clicked button; this also covers those
+  // that match it for any focus.
+  const pointerFocus = useRef(false);
+  useEffect(() => {
+    const pointer = () => (pointerFocus.current = true);
+    const keyboard = () => (pointerFocus.current = false);
+    document.addEventListener("pointerdown", pointer, true);
+    document.addEventListener("mousedown", pointer, true);
+    document.addEventListener("keydown", keyboard, true);
+    return () => {
+      document.removeEventListener("pointerdown", pointer, true);
+      document.removeEventListener("mousedown", pointer, true);
+      document.removeEventListener("keydown", keyboard, true);
+    };
+  }, []);
+
+  /**
+   * A card reached from the keyboard while out of view is brought into the
+   * middle of the view, at the same zoom. A card pressed with the pointer
+   * never moves: panning on mousedown would pull it from under the click.
+   */
+  const revealFocused = useCallback(
+    (target: EventTarget) => {
+      const el = target as Element;
+      if (pointerFocus.current || !el.matches?.(":focus-visible")) return;
+      const id = el.closest?.(".react-flow__node")?.getAttribute("data-id");
+      const b = id ? layout.boxes.get(id) : undefined;
+      if (!b) return;
+      const v = flow.getViewport();
+      const left = b.x * v.zoom + v.x;
+      const top = b.y * v.zoom + v.y;
+      const inView = left >= 0 && top >= 0 && left + b.w * v.zoom <= size.width && top + b.h * v.zoom <= size.height;
+      // Centred in this map's own size (React Flow's setCenter uses its own measure, which may lag).
+      if (!inView) void flow.setViewport({ zoom: v.zoom, x: Math.round(size.width / 2 - (b.x + b.w / 2) * v.zoom), y: Math.round(size.height / 2 - (b.y + b.h / 2) * v.zoom) });
+    },
+    [flow, layout, size],
+  );
+
+  // The height belongs to the map's pane alone; the bar of controls sits above it.
+  const style = {
+    "--xy-minimap-background-color": "rgb(var(--surface))",
+    "--xy-minimap-mask-background-color": "rgb(var(--ink-600) / 0.55)",
+    "--xy-minimap-node-background-color": "rgb(var(--ink-500))",
+  } as CSSProperties;
+
+  const tool = "btn-icon h-7 w-7";
   return (
-    <div className="relative min-w-0">
-      {/* The zoom control sits in its own row above the map, so it never covers a card. */}
-      <div className="flex justify-end px-3 pb-1 pt-2" data-zoom-row>
-        <div className="flex items-center gap-1 rounded-control border border-ink-500/60 bg-surface-raised p-0.5" role="group" aria-label="Zoom">
-          <button type="button" className="btn-icon" aria-label="Zoom out" title="Zoom out" disabled={scale <= ZOOM_MIN} onClick={() => zoom(scale - ZOOM_STEP)}>
-            <Minus size={14} aria-hidden="true" />
+    <div
+      className="min-w-0"
+      style={style}
+      data-canvas
+      data-direction={layout.direction ?? "LR"}
+      data-scale={Math.round(zoom * 100) / 100}
+      role="group"
+      aria-label={label}
+    >
+      {/* The map's controls sit in a bar above it, never over a card; the details drawer opens below this bar. */}
+      <div className="flex min-h-11 flex-wrap items-center gap-x-3 gap-y-1 border-b border-ink-500/40 px-3 py-1.5" data-map-toolbar>
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-4 gap-y-1 text-xs text-ink-300">{toolbarStart}</div>
+        <div className="flex items-center gap-1.5">
+          <div role="group" aria-label="Zoom" className="flex items-center rounded-control border border-ink-500/60 bg-surface-raised p-0.5" data-zoom>
+            <button type="button" className={tool} aria-label="Zoom in" title="Zoom in" disabled={zoom >= 2} onClick={() => void flow.zoomIn({ duration: 0 })}>
+              <ZoomIn size={15} aria-hidden="true" />
+            </button>
+            <button type="button" className={tool} aria-label="Zoom out" title="Zoom out" disabled={zoom <= minZoom + 0.001} onClick={() => void flow.zoomOut({ duration: 0 })}>
+              <ZoomOut size={15} aria-hidden="true" />
+            </button>
+            <button type="button" className={tool} aria-label="Fit all cards in view" title="Fit all" onClick={() => void flow.setViewport(whole)}>
+              <Scan size={15} aria-hidden="true" />
+            </button>
+          </div>
+          <button
+            type="button"
+            className={clsx(tool, "hidden rounded-control border border-ink-500/60 bg-surface-raised sm:inline-flex", miniShown && "border-accent text-ink-50")}
+            aria-label="Overview map"
+            title={drawerOpen ? "Overview map (hidden while the details are open)" : "Overview map"}
+            aria-pressed={miniShown}
+            disabled={drawerOpen}
+            onClick={() => setMiniChoice(!miniShown)}
+          >
+            <MapIcon size={15} aria-hidden="true" />
           </button>
-          <button type="button" className="btn-icon" aria-label="Zoom in" title="Zoom in" disabled={scale >= ZOOM_MAX} onClick={() => zoom(scale + ZOOM_STEP)}>
-            <Plus size={14} aria-hidden="true" />
-          </button>
-          <button type="button" className="btn-icon" aria-label="Fit the map to the view" title="Fit" onClick={fit}>
-            <Maximize2 size={14} aria-hidden="true" />
-          </button>
-        </div>
-      </div>
-      <div ref={scroller} className="min-w-0 overflow-auto" style={{ height }} data-canvas data-scale={scale} onScroll={measure}>
-        <div className="relative" style={{ width: layout.width * scale, height: layout.height * scale }}>
-          <div className="absolute left-0 top-0 origin-top-left" style={{ width: layout.width, height: layout.height, transform: `scale(${scale})` }}>
-            <svg
-              className="absolute inset-0"
-              width={layout.width}
-              height={layout.height}
-              viewBox={`0 0 ${layout.width} ${layout.height}`}
-              role="img"
-              aria-label={label}
+          <div
+            className="relative"
+            // The menu closes when focus leaves it, as well as on Escape.
+            onBlur={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Element | null)) setMenu(false);
+            }}
+          >
+            {/* A disclosure of two buttons, not an ARIA menu: Tab moves through them, arrows too. */}
+            <button
+              ref={menuButton}
+              type="button"
+              className={clsx(tool, "rounded-control border border-ink-500/60 bg-surface-raised")}
+              aria-label="Download the map"
+              title="Download"
+              aria-expanded={menu}
+              aria-controls={menuId}
+              onClick={() => setMenu((m) => !m)}
+              onKeyDown={(e) => {
+                // Escape closes only the menu, not the details drawer.
+                if (e.key === "Escape" && menu) {
+                  e.preventDefault();
+                  setMenu(false);
+                }
+              }}
             >
-              {layout.frame && (
-                <rect
-                  x={layout.frame.x}
-                  y={layout.frame.y}
-                  width={layout.frame.w}
-                  height={layout.frame.h}
-                  rx="8"
-                  className="fill-none stroke-ink-500"
-                  strokeOpacity="0.6"
-                />
-              )}
-              {layout.links.map((l) => {
-                const s = linkStyle(l.kind, l.sides);
-                return (
-                  <g
-                    key={l.key}
-                    className={s.tone === "warn" ? "text-sev-warn" : "text-ink-300"}
-                    data-link={`${l.from}>${l.to}`}
-                    data-kind={l.kind}
-                    data-sides={l.sides}
-                    data-label-shown={l.labelAt ? "true" : "false"}
+              <Download size={15} aria-hidden="true" />
+            </button>
+            {menu && (
+              <div
+                id={menuId}
+                role="group"
+                aria-label="Download as"
+                // Above the details drawer, which lies over the map just below this bar.
+                className="absolute right-0 top-full z-modal mt-1 w-36 rounded-card border border-ink-500/60 bg-surface-raised py-1 shadow-overlay"
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setMenu(false);
+                    menuButton.current?.focus();
+                  } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                    e.preventDefault();
+                    const items = [...e.currentTarget.querySelectorAll("button")];
+                    const at = items.indexOf(document.activeElement as HTMLButtonElement);
+                    items[(at + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length]?.focus();
+                  }
+                }}
+              >
+                {(["png", "svg"] as const).map((f, i) => (
+                  <button
+                    key={f}
+                    ref={i === 0 ? firstChoice : undefined}
+                    type="button"
+                    className="block w-full px-3 py-1.5 text-left text-xs text-ink-100 hover:bg-ink-600/50 focus:bg-ink-600/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent"
+                    onClick={() => download(f)}
                   >
-                    <title>{`${l.title}, ${s.name}`}</title>
-                    <path d={pathData(l.points)} fill="none" stroke="currentColor" strokeWidth="1.5" strokeDasharray={s.dash} />
-                    {l.labelAt && (
-                      <>
-                        <rect x={l.labelAt.x} y={l.labelAt.y} width={l.labelAt.w} height={l.labelAt.h} rx="4" className="fill-surface" />
-                        <text x={l.labelAt.x + l.labelAt.w / 2} y={l.labelAt.y + 13} textAnchor="middle" fontSize="12" className="fill-ink-100">
-                          {l.labelLines.map((line, i) => (
-                            <tspan key={i} x={l.labelAt!.x + l.labelAt!.w / 2} dy={i === 0 ? 0 : 18}>
-                              {line}
-                            </tspan>
-                          ))}
-                        </text>
-                      </>
-                    )}
-                  </g>
-                );
-              })}
-            </svg>
-            {children}
+                    {f === "png" ? "PNG image" : "SVG image"}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       </div>
-      {more.right && (
-        <div className="pointer-events-none absolute bottom-0 right-0 top-12 flex w-12 items-center justify-end bg-gradient-to-l from-surface to-transparent pr-1" data-scroll-cue="right">
-          <button
-            type="button"
-            className="btn-icon pointer-events-auto border-ink-500 bg-surface-raised"
-            aria-label="Scroll the map right"
-            title="More of the map to the right"
-            onClick={() => scroller.current?.scrollBy({ left: (scroller.current?.clientWidth ?? 300) * 0.8, behavior: "smooth" })}
+      <div ref={wrap} className="relative min-w-0 overflow-hidden" style={{ height }} data-map-pane onFocusCapture={(e) => revealFocused(e.target)}>
+        <RenderContext.Provider value={renderNode}>
+          <ReactFlow
+            nodes={nodes}
+            edges={edges}
+            nodeTypes={nodeTypes}
+            edgeTypes={edgeTypes}
+            defaultViewport={opening}
+            minZoom={minZoom}
+            maxZoom={2}
+            nodesDraggable={false}
+            nodesConnectable={false}
+            nodesFocusable={false}
+            edgesFocusable={false}
+            elementsSelectable={false}
+            // The page scrolls under the wheel; pinch or Ctrl+wheel zooms the map.
+            zoomOnScroll={false}
+            preventScrolling={false}
+            zoomOnDoubleClick={false}
+            onlyRenderVisibleElements={layout.boxes.size >= VISIBLE_ONLY_FROM}
+            onNodeMouseEnter={(_, n) => n.type === "card" && setHover(n.id)}
+            onNodeMouseLeave={() => setHover(null)}
+            onEdgeMouseEnter={(ev, e) => {
+              setHoverLine(e.id);
+              track(ev, e.id);
+            }}
+            onEdgeMouseMove={(ev, e) => track(ev, e.id)}
+            onEdgeMouseLeave={() => setHoverLine(null)}
+            // A tap shows a line's words on touch screens. A click handler also keeps React Flow
+            // from marking lines inactive (pointer-events: none), which would make them unhoverable.
+            onEdgeClick={(ev, e) => {
+              track(ev, e.id);
+              setHoverLine((cur) => (cur === e.id ? null : e.id));
+            }}
+            proOptions={{ hideAttribution: true }}
+            // A pane not yet measured (zero size) is expected before layout; every other warning is kept.
+            onError={(id, message) => {
+              if (id !== "004") console.warn(message);
+            }}
           >
-            <ChevronRight size={14} aria-hidden="true" />
-          </button>
-        </div>
-      )}
-      {more.down && (
-        <div className={clsx("pointer-events-none absolute inset-x-0 bottom-0 flex h-10 items-end justify-center bg-gradient-to-t from-surface to-transparent pb-1")} data-scroll-cue="down">
-          <button
-            type="button"
-            className="btn-icon pointer-events-auto border-ink-500 bg-surface-raised"
-            aria-label="Scroll the map down"
-            title="More of the map below"
-            onClick={() => scroller.current?.scrollBy({ top: (scroller.current?.clientHeight ?? 300) * 0.8, behavior: "smooth" })}
-          >
-            <ChevronDown size={14} aria-hidden="true" />
-          </button>
-        </div>
-      )}
+            <Background variant={BackgroundVariant.Dots} gap={18} size={1.2} color="rgb(var(--ink-400) / 0.45)" bgColor="transparent" />
+            {miniShown && (
+              <MiniMap
+                pannable
+                zoomable
+                position={corner ?? "bottom-right"}
+                style={{ width: MINIMAP_SIZE.w, height: MINIMAP_SIZE.h }}
+                className="!m-3 hidden overflow-hidden rounded-card border border-ink-500/60 sm:block"
+                ariaLabel="Overview of the whole map"
+                nodeBorderRadius={6}
+              />
+            )}
+          </ReactFlow>
+        </RenderContext.Provider>
+      </div>
     </div>
   );
 }
@@ -218,19 +546,20 @@ const KEYS: Array<{ id: string; label: string; dash?: string; warn?: boolean; bo
 /** The line key under a map; each level names only the styles it draws. */
 export function Legend({ keys }: { keys: string[] }) {
   return (
-    <ul className="flex flex-wrap items-center gap-x-8 gap-y-2 px-6 pb-5 pt-2 text-xs text-ink-300" aria-label="Line key" data-legend>
+    <ul className="flex flex-wrap items-center gap-x-5 gap-y-1.5 border-t border-ink-500/40 px-4 py-2.5 text-2xs text-ink-300" aria-label="Line key" data-legend>
       {KEYS.filter((k) => keys.includes(k.id)).map((k) => (
-        <li key={k.id} className="inline-flex items-center gap-2" data-key={k.id}>
+        <li key={k.id} className="inline-flex items-center gap-1.5" data-key={k.id}>
           {k.box ? (
-            <span className="inline-block h-3.5 w-5 rounded-sm border border-dashed border-ink-300" aria-hidden="true" />
+            <span className="inline-block h-3 w-4 rounded-sm border border-dashed border-ink-300" aria-hidden="true" />
           ) : (
-            <svg width="28" height="4" aria-hidden="true" className={clsx(k.warn ? "text-sev-warn" : "text-ink-300")}>
-              <line x1="0" y1="2" x2="28" y2="2" stroke="currentColor" strokeWidth="1.5" strokeDasharray={k.dash} />
+            <svg width="22" height="4" aria-hidden="true" className={clsx(k.warn ? "text-sev-warn" : "text-ink-300")}>
+              <line x1="0" y1="2" x2="22" y2="2" stroke="currentColor" strokeWidth="1.5" strokeDasharray={k.dash} />
             </svg>
           )}
           {k.label}
         </li>
       ))}
+      <li className="ml-auto hidden md:block">Drag to move, pinch or Ctrl + scroll to zoom</li>
     </ul>
   );
 }

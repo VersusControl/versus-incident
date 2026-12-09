@@ -703,3 +703,28 @@ func (s *Source) accountName(st *statusRecord, id string) string {
 	}
 	return ""
 }
+
+// UnattachedVolumeSavings is the monthly saving, in micros, Cost
+// Optimization Hub gave for deleting each unattached EBS volume of account
+// at the last refresh, by volume ID. It reads the refresh state only, never
+// AWS and never the cost lines. Empty when the hub was not read or found
+// none.
+func (s *Source) UnattachedVolumeSavings(account string) (map[string]int64, error) {
+	st, err := s.cache.status()
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]int64{}
+	for _, p := range s.payers() {
+		ps := st.Payers[p.AccountID]
+		if ps == nil {
+			continue
+		}
+		for _, idle := range ps.IdleFound {
+			if idle.Kind == finops.IdleUnattachedVolume && idle.Account == account && idle.ID != "" && idle.Monthly > 0 {
+				out[idle.ID] = idle.Monthly
+			}
+		}
+	}
+	return out, nil
+}

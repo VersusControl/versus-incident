@@ -2,6 +2,8 @@ package collect
 
 import (
 	"context"
+	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -118,12 +120,18 @@ func harnessAt(t *testing.T, scenario string, clock *fakeClock, options ...Optio
 }
 
 // unitRuns counts how often each unit attempted a read, from the ledger
-// runs.
+// runs. A re-read row counts as runs only its whole re-reads (each stands
+// in for a cadence run); an hour of it with calls and no whole re-read
+// held a re-read of named resources, counted once.
 func unitRuns(t *testing.T, ledger *ledgerRecorder) map[string]int64 {
 	t.Helper()
 	out := map[string]int64{}
-	for _, row := range ledger.rows(t) {
-		out[row.Region+"/"+row.Source] += row.Runs
+	for _, row := range ledger.rawRows(t) {
+		runs := row.Runs
+		if strings.HasSuffix(row.Source, rereadSuffix) && runs == 0 && row.Calls > 0 {
+			runs = 1
+		}
+		out[row.Region+"/"+UnitOfRow(row.Source)] += runs
 	}
 	return out
 }
@@ -218,13 +226,27 @@ func TestChangeFeedDrivesReReads(t *testing.T) {
 	if got := scheduler.Cadence(rds); !got.Hot || got.Interval != 2*time.Minute {
 		t.Errorf("rds after a change = %+v", got)
 	}
-	// The same change seen again on the next scan is not acted on twice.
+	// On the next poll the same change, seen again, is not acted on twice.
+	// A later tag change within ChangeRereadWindow of the tag re-read
+	// waits, and is read with any others at the window's end; a later
+	// change to a function, which a security rule reads, is read at once.
 	clock.Advance(5 * time.Minute)
+	change("1b", "s3", "PutBucketTagging", testRegion)
+	change("1c", "lambda", "UpdateFunctionCode20150331v2", testRegion)
 	scheduler.RunDue(context.Background())
-	again := unitRuns(t, ledger)
-	if again[testRegion+"/lambda"] != after[testRegion+"/lambda"] {
-		t.Error("a change was acted on twice")
+	held := unitRuns(t, ledger)
+	if held[testRegion+"/tagging"] != after[testRegion+"/tagging"] {
+		t.Errorf("a second tag change 5 minutes after the re-read was read at once (%d runs); want it held to the window's end", held[testRegion+"/tagging"]-after[testRegion+"/tagging"])
 	}
+	if held[testRegion+"/lambda"] != after[testRegion+"/lambda"]+1 {
+		t.Errorf("a second function change 5 minutes after the re-read ran lambda %d more times; want it read on this poll, once", held[testRegion+"/lambda"]-after[testRegion+"/lambda"])
+	}
+	clock.Advance(ChangeRereadWindow - 5*time.Minute)
+	scheduler.RunDue(context.Background())
+	if runs := unitRuns(t, ledger)[testRegion+"/tagging"]; runs != after[testRegion+"/tagging"]+1 {
+		t.Errorf("at the window's end the held change ran tagging %d more times; want one trailing re-read", runs-after[testRegion+"/tagging"])
+	}
+	after = unitRuns(t, ledger)
 	clock.Advance(5 * time.Minute)
 	change("4", "s3", "PutBucketPolicy", testRegion)
 	scheduler.RunDue(context.Background())
@@ -281,7 +303,8 @@ func TestDailyTargetStretchesInventoryBeforeHealth(t *testing.T) {
 }
 
 // A change re-reads the units its API answers for, and only for events
-// that can change them: instance churn does not re-read the network.
+// that can change them: an instance stopping does not re-read the network,
+// a launch does (its interfaces are what the exposure rules judge).
 func TestUnitsForChange(t *testing.T) {
 	services := func(service, name string) map[string]bool {
 		out := map[string]bool{}
@@ -290,7 +313,10 @@ func TestUnitsForChange(t *testing.T) {
 		}
 		return out
 	}
-	if got := services("ec2", "RunInstances"); len(got) != 1 || !got[testRegion+"/ec2"] {
+	if got := services("ec2", "StopInstances"); len(got) != 1 || !got[testRegion+"/ec2"] {
+		t.Errorf("StopInstances = %v", got)
+	}
+	if got := services("ec2", "RunInstances"); len(got) != 2 || !got[testRegion+"/ec2"] || !got[testRegion+"/vpc"] {
 		t.Errorf("RunInstances = %v", got)
 	}
 	if got := services("ec2", "AuthorizeSecurityGroupIngress"); !got[testRegion+"/vpc"] || got[testRegion+"/transit-gateway"] {
@@ -318,5 +344,148 @@ func TestUnitsForChange(t *testing.T) {
 	}
 	if got := services("ssm", "PutParameter"); len(got) != 0 {
 		t.Errorf("a service Versus does not read re-read %v", got)
+	}
+}
+
+// What makes a Region hold a workload: anything someone put there or
+// turned on, never what AWS gives every Region (the default VPC and its
+// pieces, an AWS managed key), a copy of the organization trail, a tag
+// record, a setting, or a detection service that is off.
+func TestWorkloadIsWhatSomeoneAddedToTheRegion(t *testing.T) {
+	resource := func(kind, state string, attributes map[string]string) model.Resource {
+		return model.Resource{Type: kind, State: state, Attributes: attributes}
+	}
+	status := func(state string) model.Resource {
+		return resource(model.SettingType, state, map[string]string{model.AttrKind: findingKindStatus})
+	}
+	for _, tc := range []struct {
+		name     string
+		service  string
+		resource model.Resource
+		want     bool
+	}{
+		{"an instance", "ec2", resource("instance", "running", nil), true},
+		{"a customer key", serviceKMS, resource("key", "", map[string]string{model.AttrKeyManager: "CUSTOMER"}), true},
+		{"a certificate", serviceCertificates, resource("certificate", "ISSUED", nil), true},
+		{"GuardDuty on", serviceGuardDuty, status(findingsOn), true},
+		{"a recording Config recorder", serviceConfig, resource("configuration-recorder", recorderRecording, nil), true},
+		{"the default VPC", "vpc", resource("vpc", "available", nil), false},
+		{"the default network ACL", serviceNetworkACLs, resource("network-acl", "", nil), false},
+		{"a tag record", snapshot.TagService, resource("tags", "", nil), false},
+		{"an AWS managed key", serviceKMS, resource("key", "", map[string]string{model.AttrKeyManager: "AWS"}), false},
+		{"the organization trail's copy", serviceTrails, resource(model.TrailType, "", nil), false},
+		{"GuardDuty off", serviceGuardDuty, status(findingsOff), false},
+		{"Security Hub with its optional data off", serviceSecurityHub, status(findingsOptionalOff), false},
+		{"a function URL setting", serviceFunctionURLs, resource(model.SettingType, "", nil), false},
+		{"a stopped Config recorder", serviceConfig, resource("configuration-recorder", recorderStopped, nil), false},
+	} {
+		if got := workload(tc.service, tc.resource); got != tc.want {
+			t.Errorf("%s: workload = %v; want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// Two plans either side of the target, the less stretched one wobbling
+// just over and just under it pass after pass, never take turns: once
+// stretched, the account is released only to a plan that projects well
+// under the target.
+func TestStretchDoesNotFlapAtTheTarget(t *testing.T) {
+	level, held := 0, false
+	changes := 0
+	for pass := range 200 {
+		unstretched := 19900.0
+		if pass%2 == 0 {
+			unstretched = 20100
+		}
+		// The stretched plan sits under 80% of the target.
+		projected := []float64{unstretched, 15900, 15000}
+		next := chooseLevel(projected, 20000, level, held)
+		if held && next != level {
+			changes++
+		}
+		level, held = next, true
+	}
+	if changes > 1 {
+		t.Fatalf("the plan changed %d times over 200 passes; want it to settle", changes)
+	}
+	// Well under the target, the stretch is released.
+	if got := chooseLevel([]float64{17000, 15900, 15000}, 20000, 1, true); got != 0 {
+		t.Fatalf("an unstretched plan at 85%% of the target: level %d; want released to 0", got)
+	}
+}
+
+// A replica's own reading of when it may claim a unit while a retry is
+// pending, after two or more failures in a row: the replica whose attempt
+// failed last asks at the retry time, any other a yield after the failure
+// (the store grants it then only if its last pass did not fail), and any
+// replica with a change asks at once (the store knows whether a running
+// replica is not sick, and whether this one is).
+func TestSharedFailureClaimAtAfterTwoFailures(t *testing.T) {
+	failedAt := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	retryAt := failedAt.Add(4 * time.Minute)
+	const yield = 20 * time.Second
+	before, after := failedAt.Add(-time.Minute), failedAt.Add(time.Minute)
+	for _, check := range []struct {
+		name    string
+		mine    bool
+		changed time.Time
+		want    time.Time
+	}{
+		{"failed last, no change", true, time.Time{}, retryAt},
+		{"failed last, a change before the last failure", true, before, time.Time{}},
+		{"failed last, a change after the last failure", true, after, time.Time{}},
+		{"another, no change", false, time.Time{}, failedAt.Add(yield)},
+		{"another, a change before the last failure", false, before, time.Time{}},
+		{"another, a change after the last failure", false, after, time.Time{}},
+	} {
+		failure := sharedFailure{streak: 2, mine: check.mine, failedAt: failedAt, retryAt: retryAt}
+		if got := failure.claimAt(check.changed, yield); !got.Equal(check.want) {
+			t.Errorf("%s: claim at %s; want %s", check.name, got, check.want)
+		}
+	}
+}
+
+// Effective returns filled intervals as they are, and still fills any one
+// field left zero, and a fast health cadence slower than the normal one,
+// among otherwise filled intervals: no field can skip its default.
+func TestEffectiveFillsEveryFieldOfFilledIntervals(t *testing.T) {
+	full := Intervals{}.Effective()
+	if again := full.Effective(); again != full {
+		t.Fatalf("filled intervals came back as %+v; want %+v", again, full)
+	}
+	fields := reflect.TypeOf(full).NumField()
+	for index := range fields {
+		partial := full
+		field := reflect.ValueOf(&partial).Elem().Field(index)
+		field.SetInt(0)
+		if got := partial.Effective(); got != full {
+			t.Errorf("with %s zero, Effective = %+v; want %+v", reflect.TypeOf(full).Field(index).Name, got, full)
+		}
+	}
+	slowHot := full
+	slowHot.HealthHot = 2 * full.Health
+	if got := slowHot.Effective(); got.HealthHot != full.Health {
+		t.Errorf("a fast health cadence of %s over a %s health cadence came back as %s; want it capped at %s", slowHot.HealthHot, full.Health, got.HealthHot, full.Health)
+	}
+}
+
+// The units a quiet Region's floor checks are the units Plan lists for the
+// Region, bar its change feed, and an invalid Region name lists none.
+func TestQuietFloorChecksTheUnitsPlanListsForARegion(t *testing.T) {
+	var planned []string
+	for _, unit := range Plan(productionAccount, []string{"eu-west-3"}) {
+		if unit.Region == "eu-west-3" && unit.Service != snapshot.ChangeService {
+			planned = append(planned, unit.Service)
+		}
+	}
+	if strings.Join(planned, ",") != strings.Join(regionalServices, ",") {
+		t.Fatalf("Plan lists %v for a Region; the quiet floor checks %v", planned, regionalServices)
+	}
+	for _, region := range []string{" eu-west-3", "not a region"} {
+		for _, unit := range Plan(productionAccount, []string{region}) {
+			if unit.Region == region {
+				t.Fatalf("Plan lists %s for the invalid Region %q; the quiet floor checks none", unit.Key(), region)
+			}
+		}
 	}
 }

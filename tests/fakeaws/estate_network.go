@@ -538,6 +538,9 @@ func (s *Server) estateTargetHealth(writer http.ResponseWriter, call estateCall)
 
 // ---- EKS ----
 
+// EstateClusterName is the name of the account's one EKS cluster.
+func EstateClusterName(account string) string { return estateClusterName(account) }
+
 func estateClusterName(account string) string {
 	return "estate-" + strings.ToLower(estateShort(account))
 }

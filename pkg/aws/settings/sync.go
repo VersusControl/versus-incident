@@ -62,6 +62,9 @@ type CollectTarget struct {
 	AccountID   string
 	Regions     []string
 	Credentials aws.CredentialsProvider
+	// ReaderRole is the role the account is read through, when it assumes
+	// one.
+	ReaderRole string
 	// Cause is set only on a cost target that cannot be read now (see
 	// CostTargets); Credentials are then nil and Since says from when.
 	Cause string
@@ -228,7 +231,8 @@ func (conn *Service) targets(ctx context.Context, needRegions bool) []CollectTar
 			}
 			continue
 		}
-		targets = append(targets, CollectTarget{AccountID: account.AccountID, Regions: append([]string(nil), regions...), Credentials: credentials})
+		targets = append(targets, CollectTarget{AccountID: account.AccountID, Regions: append([]string(nil), regions...), Credentials: credentials,
+			ReaderRole: account.RoleARN})
 	}
 	return targets
 }

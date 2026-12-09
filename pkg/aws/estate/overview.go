@@ -281,6 +281,30 @@ func sortAttention(list []issues.Issue) {
 	})
 }
 
+// Places names where each issue is, by issue ID, with the same words and
+// account names Overview's Needs attention rows use. It reads the estate
+// once for every connected account and Region; with the connector off it
+// names nothing.
+func (s *Service) Places(ctx context.Context, list []issues.Issue) (map[string]issues.Place, error) {
+	out := make(map[string]issues.Place, len(list))
+	if s.snapshots == nil || len(list) == 0 {
+		return out, nil
+	}
+	ctx = s.snapshots.ReadContext(ctx)
+	read, err := s.read(ctx, Scope{})
+	if err != nil || !read.enabled {
+		return out, err
+	}
+	names := map[string]string{}
+	for _, state := range read.byID {
+		names[state.scope.Account] = state.scope.Name
+	}
+	for _, issue := range list {
+		out[issue.ID] = issues.Place{Where: read.where(issue), AccountName: names[issue.Account]}
+	}
+	return out, nil
+}
+
 // attention shapes the needs-attention rows, already Act now first.
 func attention(queue []issues.Issue, names map[string]string, where func(issues.Issue) string) []AttentionRow {
 	out := make([]AttentionRow, 0, MaxNeedsAttention)

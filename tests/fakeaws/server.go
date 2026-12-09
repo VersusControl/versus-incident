@@ -119,6 +119,54 @@ type Server struct {
 
 	cost          costCounters
 	costThrottled bool
+	// dbBackups and dbNotices are the routine events the world's
+	// database had in the last day before its failover (SetDBEvents).
+	dbBackups, dbNotices int
+	dbIncident           bool
+	// dbFleet databases each have dbFleetPerDay storage changes a day
+	// (SetDBFleet).
+	dbFleet, dbFleetPerDay int
+	// dbSnapshots is how many manual database snapshots the world holds
+	// (SetDBSnapshots); the first is shared with everyone.
+	dbSnapshots int
+	// dbSnapshotPublic are the world's manual database snapshots shared
+	// with everyone, by index (SetDBSnapshotPublic); the first always is.
+	dbSnapshotPublic map[int]bool
+	// dbSnapshotCreated are creation times of the world's manual database
+	// snapshots, by index; one not set has none.
+	dbSnapshotCreated map[int]time.Time
+	// httpAPIs is how many HTTP APIs the world lists (SetHTTPAPIs), and
+	// httpAPIsFailAfter, when above zero, how many listing pages answer
+	// before the next one fails: with a passing error when
+	// httpAPIsTransient, otherwise refused.
+	httpAPIs, httpAPIsFailAfter int
+	httpAPIsTransient           bool
+	// httpAPICreated are creation times of the world's HTTP APIs, by
+	// index; one not set has none.
+	httpAPICreated map[int]time.Time
+	// dbSnapshotFailing are the snapshots whose attribute read is refused.
+	dbSnapshotFailing map[int]bool
+	// worldImagePublic makes the world publish a machine image to every
+	// account (SetWorldImagePublic).
+	worldImagePublic bool
+	// worldLoadBalancerAddressType is the world load balancer's
+	// IpAddressType; empty answers ipv4 (SetWorldLoadBalancerAddressType).
+	worldLoadBalancerAddressType string
+	// dbCluster is the Aurora cluster versus-db belongs to (SetDBCluster).
+	dbCluster string
+	// targetGroupCount and unhealthyGroups shape the world's target groups
+	// (SetTargetGroups).
+	targetGroupCount int
+	unhealthyGroups  map[int]bool
+	dbGlobal         string
+	// identity is the world's scripted credential report and detached
+	// volumes (SetCredentialReport, SetDetachedVolumes).
+	identity identityState
+	findings findingsState
+	activity activityState
+	// worldInterfaceDeleted makes the world's network interface gone
+	// (SetWorldNetworkInterfaceDeleted).
+	worldInterfaceDeleted bool
 }
 
 // New starts a fake AWS endpoint for the given scenario and stops it when the
@@ -214,8 +262,8 @@ func (s *Server) SetThrottle(every int) {
 }
 
 // SetExpiredToken makes every call fail as with expired temporary
-// credentials: ExpiredToken on query and XML APIs, ExpiredTokenException on
-// JSON APIs.
+// credentials: RequestExpired on EC2, ExpiredToken on the other query and
+// XML APIs, ExpiredTokenException on JSON APIs.
 func (s *Server) SetExpiredToken(on bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -329,7 +377,11 @@ func (s *Server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	s.mu.Unlock()
 	if expired {
 		code := "ExpiredToken"
-		if parsed.protocol == protocolJSON || (restJSONServices[parsed.service] && parsed.protocol == protocolREST) {
+		switch {
+		case parsed.service == "ec2":
+			// EC2 names an expired session RequestExpired.
+			code = "RequestExpired"
+		case parsed.protocol == protocolJSON || (restJSONServices[parsed.service] && parsed.protocol == protocolREST):
 			code = "ExpiredTokenException"
 		}
 		writeErrorFor(writer, parsed, http.StatusForbidden, code, "The security token included in the request is expired")
@@ -638,7 +690,8 @@ func (s *Server) writeError(writer http.ResponseWriter, protocol string, status 
 
 // restJSONServices answer errors as REST-JSON: the code in the
 // X-Amzn-Errortype header and the body.
-var restJSONServices = map[string]bool{"lambda": true, "eks": true, "apigateway": true, "servicecatalog": true, "ram": true}
+var restJSONServices = map[string]bool{"lambda": true, "eks": true, "apigateway": true, "servicecatalog": true, "ram": true,
+	"guardduty": true, "inspector2": true, "access-analyzer": true, "securityhub": true}
 
 // writeErrorFor answers an error in the exact shape the calling service's
 // SDK parses: EC2's query errors, S3's bare <Error>, REST-JSON's header and
@@ -648,6 +701,10 @@ func writeErrorFor(writer http.ResponseWriter, request awsRequest, status int, c
 	case request.service == "ec2":
 		writeBody(writer, "text/xml", status, `<Response><Errors><Error><Code>`+xmlEscape(code)+`</Code><Message>`+
 			xmlEscape(message)+`</Message></Error></Errors><RequestID>`+requestID+`</RequestID></Response>`)
+	case request.service == "s3" && strings.HasPrefix(request.path, "/v20180820/"):
+		// S3 Control wraps its errors in an ErrorResponse.
+		writeBody(writer, "application/xml", status, `<ErrorResponse><Error><Code>`+xmlEscape(code)+`</Code><Message>`+
+			xmlEscape(message)+`</Message></Error><RequestId>`+requestID+`</RequestId></ErrorResponse>`)
 	case request.service == "s3":
 		writeBody(writer, "application/xml", status, `<Error><Code>`+xmlEscape(code)+`</Code><Message>`+
 			xmlEscape(message)+`</Message><RequestId>`+requestID+`</RequestId></Error>`)

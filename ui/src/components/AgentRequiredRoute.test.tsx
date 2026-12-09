@@ -56,6 +56,24 @@ describe("AgentRequiredRoute", () => {
     expect(api.getAgentConfig).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps focus on Check again while checking and ignores a second press", async () => {
+    vi.mocked(api.getAgentConfig).mockResolvedValueOnce({ enable: false });
+    show();
+    const check = await screen.findByRole("button", { name: "Check again" });
+    let answer!: (value: { enable: boolean }) => void;
+    vi.mocked(api.getAgentConfig).mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+    check.focus();
+    fireEvent.click(check);
+    await waitFor(() => expect(check.getAttribute("aria-disabled")).toBe("true"));
+    expect(check.hasAttribute("disabled")).toBe(false);
+    expect(document.activeElement).toBe(check);
+    fireEvent.click(check);
+    expect(api.getAgentConfig).toHaveBeenCalledTimes(2);
+    answer({ enable: false });
+    await waitFor(() => expect(check.hasAttribute("aria-disabled")).toBe(false));
+    expect(document.activeElement).toBe(check);
+  });
+
   it("mounts the page when enabled or when the config probe itself fails", async () => {
     vi.mocked(api.getAgentConfig).mockResolvedValueOnce({ enable: true });
     const first = show();

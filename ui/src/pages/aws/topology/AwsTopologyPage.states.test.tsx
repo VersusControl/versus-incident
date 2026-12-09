@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import "./flowTestEnv";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { api, ApiError } from "@/lib/api";
@@ -118,13 +119,13 @@ describe("Topology cards over counts that were not read", () => {
     expect(none.textContent).not.toMatch(/not read/i);
   });
 
-  it("reads a capped change count on a group card as more than N, not all read", async () => {
+  it("reads a capped change count on a group card as N+", async () => {
     vi.mocked(api.awsTopology).mockResolvedValue(
       groupsWith((n) => (n.group === "tag:app=checkout" ? { ...n, changes_24h: 50, changes_capped: true } : n)),
     );
     page(`/aws/topology?level=groups&account=${PROD}`);
     const card = await found('[data-group="tag:app=checkout"]');
-    expect(card.textContent).toContain("more than 50, not all read changed in 24 h");
+    expect(card.textContent).toContain("50+ changed in 24 h");
   });
 
   it("never shows Ungrouped's share as exact when another group's count is capped", async () => {
@@ -192,7 +193,7 @@ describe("Topology too many to draw", () => {
         ? { ...focusTopology(), hops: 3, too_many: true, node_count: 1200, hint: { text: "Draw fewer hops.", level: "focus", hops: 2 } }
         : focusTopology(),
     );
-    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}&hops=3`);
+    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}&hops=3`);
     const box = await found("[data-too-many]");
     expect(document.querySelector("[data-canvas]")).toBeNull();
     fireEvent.click(within(box).getByRole("button", { name: "Show 2 hops" }));
@@ -220,7 +221,7 @@ describe("Topology scope reaches every read", () => {
     vi.mocked(api.awsTopology).mockImplementation(async (q: TopologyQuery) => (q.level === "focus" ? focusTopology() : groupsTopology()));
     for (const path of [
       "/aws/topology?level=groups",
-      `/aws/topology?level=focus&ref=${encodeURIComponent(TG)}`,
+      `/aws/topology?level=focus&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`,
       "/aws/topology?level=focus&ref=svc",
       `/aws/topology?ref=${encodeURIComponent(TG)}`,
     ]) {
@@ -309,7 +310,7 @@ describe("Topology never green over unread data", () => {
           : n,
       ),
     });
-    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}`);
+    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`);
     const panel = await found("[data-focus-panel]");
     const main = document.querySelector("main") as HTMLElement;
     expect(greenElements(main)).toEqual([]);
@@ -329,7 +330,7 @@ describe("Topology never green over unread data", () => {
       ...base,
       nodes: base.nodes.map((n) => (n.id === TG ? { ...n, health: { state } } : n)),
     });
-    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}`);
+    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`);
     await found("[data-focus-panel]");
     expect(greenElements(document.querySelector("main") as HTMLElement)).toEqual([]);
   });
@@ -346,7 +347,7 @@ describe("Topology never green over unread data", () => {
 describe("Topology robustness", () => {
   it.each([
     ["Groups", `/aws/topology?level=groups&account=${PROD}`],
-    ["Focus", `/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}`],
+    ["Focus", `/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`],
   ])("shows a retry on a server error at the %s level", async (_level, path) => {
     vi.mocked(api.awsTopology).mockRejectedValue(new ApiError(500, "boom"));
     page(path);
@@ -385,7 +386,7 @@ describe("Topology robustness", () => {
 
   it("draws an empty Focus answer and an empty group without failing", async () => {
     vi.mocked(api.awsTopology).mockResolvedValue({ ...focusTopology(), nodes: [], links: [] });
-    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}`);
+    page(`/aws/topology?level=focus&account=${PROD}&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`);
     expect(await screen.findByText("This resource is not in the stored reads")).toBeTruthy();
     cleanup();
     vi.mocked(api.awsTopology).mockResolvedValue({ ...groupsTopology(), group: "tag:app=checkout", nodes: [], links: [] });
@@ -412,7 +413,7 @@ describe("Topology robustness", () => {
     await found('[data-group="g39"]');
     expect(document.querySelectorAll("[data-group]")).toHaveLength(40);
     const name = screen.getByRole("button", { name: long });
-    expect(name.className).toContain("truncate");
+    expect(name.className).toContain("line-clamp-2");
     expect(name.getAttribute("title")).toBe(long);
   });
 });
