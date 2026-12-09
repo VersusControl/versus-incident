@@ -1,4 +1,4 @@
-{{ if eq .IssueAlert "coverage" }}⚪ *Not read*{{ else if eq .Severity "critical" }}🔴 *Critical*{{ else }}🟠 *High*{{ end }} {{ escapeSlack (or .AlertName "AWS issue") }}
+{{ if eq .IssueAlert "coverage" }}⚪ *Not read*{{ else if eq .IssueAlert "first_read" }}🔵 *First read*{{ else if eq .Severity "critical" }}🔴 *Critical*{{ else }}🟠 *High*{{ end }} {{ escapeSlack (or .AlertName "AWS issue") }}
 {{ if .Where }}{{ escapeSlack .Where }}
 {{ end }}{{ if .Reopened }}*Why it reopened:* {{ escapeSlack .Reopened }}
 {{ end }}{{ range .Evidence }}• {{ escapeSlack . }}

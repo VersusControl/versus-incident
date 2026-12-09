@@ -21,6 +21,7 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/aws/issues"
 	awslimit "github.com/VersusControl/versus-incident/pkg/aws/limit"
 	"github.com/VersusControl/versus-incident/pkg/aws/model"
+	"github.com/VersusControl/versus-incident/pkg/aws/optin"
 	awssettings "github.com/VersusControl/versus-incident/pkg/aws/settings"
 	awssnapshot "github.com/VersusControl/versus-incident/pkg/aws/snapshot"
 	"github.com/VersusControl/versus-incident/pkg/aws/snapshot/alarmsuspect"
@@ -28,6 +29,7 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/controllers"
 	"github.com/VersusControl/versus-incident/pkg/core"
 	"github.com/VersusControl/versus-incident/pkg/finops"
+	"github.com/VersusControl/versus-incident/pkg/logging"
 	"github.com/VersusControl/versus-incident/pkg/services"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 	"github.com/VersusControl/versus-incident/pkg/tenancy"
@@ -231,7 +233,14 @@ func liveAWS(boot *c.Config) func() c.AWSConnectorConfig {
 // share one limiter.
 func mountConnector(deps Deps) *Mounted {
 	cfg, store, scope := deps.Config, deps.Store, deps.Scope
+	// Principals masked for display are matched on a keyed hash; the key
+	// is the deployment's own, made once.
+	keys := &principalKeyLoader{store: store, warnf: logging.Warnf, debugf: logging.Debugf}
+	keys.ensure()
 	limiter := awslimit.NewManager(cfg.Connectors.AWS.Budgets.MaxRequestsPerSecond)
+	// One Region opt-in status per account, shared by the health check and
+	// the collectors, so the account is not read twice.
+	regionStatus := optin.NewResolver()
 	current := liveAWS(cfg)
 	if warning := cfg.Connectors.AWS.Collect.HistoryHorizonWarning(); warning != "" && cfg.Connectors.AWS.Enable {
 		log.Printf("aws collect: %s", warning)
@@ -268,6 +277,7 @@ func mountConnector(deps Deps) *Mounted {
 			MaxAge:          connector.Collect.MaxAge(),
 			ChangeRetention: connector.Collect.ChangeRetention(),
 			AppSources:      connector.Applications.EffectiveSources(),
+			FailureKeep:     connector.Collect.ChangeFailureKeep(),
 		}
 	}))
 	ledger, hasLedger := storage.AWSCallCountsOf(store)
@@ -281,15 +291,21 @@ func mountConnector(deps Deps) *Mounted {
 	}
 	collector := awscollect.New(snapshots, limiter, append(collectorOptions,
 		awscollect.WithHTTPClient(deps.HTTPClient),
+		awscollect.WithRegionStatus(regionStatus),
 		awscollect.WithLogger(log.Printf),
 		awscollect.WithAccountHealth(collectAccountHealth(awssettings.NewStore(store, scope), scope.Write)),
 		awscollect.WithOptions(func() awscollect.Options {
 			collect := current().Collect
 			return awscollect.Options{
-				TagAllowlist:     service.TagValueAllowlist(),
+				TagAllowlist: service.TagValueAllowlist(),
+				// Generating the credential report is optional data.
+				GenerateCredentialReport: current().OptionalData.CredentialReport,
+				// Security Hub's failed controls are optional data too.
+				SecurityHub:      current().OptionalData.SecurityHub,
 				AppTagKeys:       current().Applications.EffectiveTagKeys(),
 				ChangeLookback:   collect.ChangeLookback(),
 				ChangeOverlap:    collect.ChangeOverlap(),
+				HealthInterval:   collect.HealthInterval(),
 				ChangesInterval:  collect.ChangesInterval(),
 				ChangePageBudget: collect.Changes.PageBudget,
 				RoutineEvents:    collect.ChangeRoutineEvents(),
@@ -299,13 +315,28 @@ func mountConnector(deps Deps) *Mounted {
 		}),
 	)...)
 	schedulerOptions := []awscollect.SchedulerOption{
-		awscollect.WithAccounts(func(ctx context.Context) ([]string, error) { return service.AccountIDs(ctx) }),
+		awscollect.WithAccounts(func(ctx context.Context) ([]string, error) {
+			// A secret that failed to load is tried again each cycle.
+			keys.ensure()
+			return service.AccountIDs(ctx)
+		}),
 	}
 	if hasLedger {
 		schedulerOptions = append(schedulerOptions, awscollect.WithCallTarget(
 			func() int { return current().Budgets.DailyCallTarget() },
 			func(ctx context.Context, since time.Time) (map[string]int64, error) {
-				return callcost.Totals(ctx, ledger, scope, since.Add(24*time.Hour))
+				return callcost.SteadyTotals(ctx, ledger, scope, since.Add(24*time.Hour))
+			}),
+			awscollect.WithCallHistory(func(ctx context.Context, since time.Time) (map[string]awscollect.CallHistory, error) {
+				return callcost.History(ctx, ledger, scope, since.Add(24*time.Hour))
+			}),
+			awscollect.WithSteadyWindow(func(ctx context.Context, from, to time.Time) (map[string]int64, error) {
+				return callcost.SteadyBetween(ctx, ledger, scope, from, to)
+			}),
+			awscollect.WithCallWindow(func(ctx context.Context, from, to time.Time) (map[string]int64, error) {
+				return callcost.CallsBetween(ctx, ledger, scope, from, to)
+			}, func(ctx context.Context, account string) (time.Time, bool, error) {
+				return callcost.FirstRecord(ctx, ledger, scope, account, time.Now())
 			}))
 	}
 	scheduler := awscollect.NewScheduler(collector,
@@ -313,7 +344,8 @@ func mountConnector(deps Deps) *Mounted {
 			targets := service.CollectTargets(ctx)
 			out := make([]awscollect.Target, 0, len(targets))
 			for _, target := range targets {
-				out = append(out, awscollect.Target{AccountID: target.AccountID, Regions: target.Regions, Credentials: target.Credentials})
+				out = append(out, awscollect.Target{AccountID: target.AccountID, Regions: target.Regions, Credentials: target.Credentials,
+					ReaderRole: target.ReaderRole})
 			}
 			return out
 		},
@@ -328,6 +360,7 @@ func mountConnector(deps Deps) *Mounted {
 		awssettings.NewStore(store, scope),
 		awssettings.WithConfig(func() c.AWSConnectorConfig { return current() }),
 		awssettings.WithLimiter(limiter),
+		awssettings.WithRegionStatus(regionStatus),
 		awssettings.WithAIInfo(awssettings.AIInfo{Enabled: cfg.Agent.AI.Enable, Provider: cfg.Agent.AI.Provider, Model: cfg.Agent.AI.Model}),
 		awssettings.WithSnapshots(snapshots),
 		awssettings.WithAccountAdded(scheduler.Trigger),
@@ -396,7 +429,9 @@ func mountCollectionCost(deps Deps, mounted *Mounted) {
 			Ledger: ledger, Scope: deps.Scope, Snapshots: mounted.Snapshots, Accounts: accounts,
 			Budgets: conn.Budgets.CycleBudgets(), CallsPerDay: conn.Budgets.DailyCallTarget(), Now: clock(),
 			Stretched:         mounted.Collectors.Stretched,
+			Plans:             mounted.Collectors.Plans,
 			LedgerFailedSince: mounted.Collectors.Collector().LedgerFailedSince,
+			DailyBudgets:      mounted.Collectors.DailyBudgets,
 		}, true, nil
 	}).Register(deps.Router)
 }
@@ -461,7 +496,12 @@ func mountCoverage(deps Deps, mounted *Mounted) {
 		}
 		expected, _, err := coverageScope(mounted.accounts(settingsStore), deps.Scope.Write, conn, time.Now)
 		return expected, true, err
-	}).Register(deps.Router)
+	}, controllers.WithSlowedReads(func(ctx context.Context) []awscollect.SlowedRead {
+		if mounted.Collectors == nil {
+			return nil
+		}
+		return mounted.Collectors.SlowedReads(ctx)
+	})).Register(deps.Router)
 }
 
 // mountEstate mounts the Overview and Topology routes over one estate

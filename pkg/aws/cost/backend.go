@@ -89,6 +89,15 @@ func (b *Backend) OpenIncreaseServices(ctx context.Context) []string {
 // Reader is the read-only service for the agent tools.
 func (b *Backend) Reader() finops.Reader { return b.Service() }
 
+// UnattachedVolumeSavings is the hub's monthly saving per unattached EBS
+// volume of account, by volume ID, from the last refresh.
+func (b *Backend) UnattachedVolumeSavings(_ context.Context, account string) (map[string]int64, error) {
+	if b == nil || b.adapter == nil {
+		return nil, nil
+	}
+	return b.adapter.Source().UnattachedVolumeSavings(account)
+}
+
 // Estimate prices a refresh without calling AWS.
 func (b *Backend) Estimate(ctx context.Context, kind Kind) (finops.Plan, error) {
 	return b.adapter.Estimate(ctx, kind)

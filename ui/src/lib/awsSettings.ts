@@ -6,6 +6,7 @@
 // did not answer is "not checked" — never "denied", never zero.
 
 import { fmtClockOrDay } from "@/lib/awsChanges";
+import { countText, fmtNumber } from "@/lib/awsEstate";
 import { awsErrorText } from "@/lib/api";
 import type {
   AwsAccountSync,
@@ -76,6 +77,11 @@ const SERVICE_LABELS = new Map<string, string>([
   ["appregistry", "AppRegistry"],
   ["tagging", "Tagging"],
   ["vpc", "VPC"],
+  // The imported security findings.
+  ["guardduty", "GuardDuty"],
+  ["inspector", "Inspector"],
+  ["access-analyzer", "IAM Access Analyzer"],
+  ["security-hub", "Security Hub"],
 ]);
 
 /** Human name for a service key; an unknown key is shown as-is, never guessed. */
@@ -186,8 +192,10 @@ export const OPTIONAL_DATA_LABELS: Record<AwsOptionalDataKey, string> = {
   config: "Config",
   security_hub: "Security Hub",
   trusted_advisor: "Trusted Advisor",
+  credential_report: "IAM credential report (generate)",
 };
 
+/** The optional sources the wizard can turn on and off. */
 export const OPTIONAL_DATA_KEYS: AwsOptionalDataKey[] = [
   "cost_explorer",
   "config",
@@ -195,13 +203,31 @@ export const OPTIONAL_DATA_KEYS: AwsOptionalDataKey[] = [
   "trusted_advisor",
 ];
 
+/** Optional sources set from configuration only: shown, never toggled. */
+export const CONFIG_ONLY_OPTIONAL_KEYS: AwsOptionalDataKey[] = ["credential_report"];
+
+/** How to turn the credential report on, shown while it is off. Plain text. */
+export const CREDENTIAL_REPORT_HINT =
+  "turn on in configuration (aws.optionalData.credentialReport) and grant iam:GenerateCredentialReport";
+
+/**
+ * The credential report's line, or null when the server does not send the
+ * key (an older server): then nothing about it shows.
+ */
+export function credentialReportState(optionalData: AwsOptionalData): { on: number; fromConfig: boolean; hint: string | null } | null {
+  const entry = optionalData.credential_report;
+  if (!entry) return null;
+  const on = entry.on ?? 0;
+  return { on, fromConfig: entry.source === "config", hint: on > 0 ? null : CREDENTIAL_REPORT_HINT };
+}
+
 /** "Cost on in all accounts, Config in 2, Security Hub in 1" (no prefix). */
 export function optionalDataSummary(
   optionalData: AwsOptionalData,
   accountCount: number,
 ): string {
   const parts: string[] = [];
-  for (const key of OPTIONAL_DATA_KEYS) {
+  for (const key of [...OPTIONAL_DATA_KEYS, ...CONFIG_ONLY_OPTIONAL_KEYS]) {
     const on = optionalData[key]?.on ?? 0;
     if (on <= 0) continue;
     const label = OPTIONAL_DATA_LABELS[key];
@@ -550,18 +576,21 @@ function itemCount(value: unknown): number {
 }
 
 /**
- * A gap in words. A capped read with both counts reads "28 of 35 read";
- * with the total unknown, "more than 28, not all read"; with nothing read
- * counted, "Not all read" (never a zero count).
+ * A gap in words. A capped read with both counts reads "28 of 35 read".
+ * The zero rule, shared with the Coverage page's cappedLine: a count that
+ * was sent reads as a lower bound, "3,000+ read" and "0+ read" alike;
+ * "Not all read" only when no usable count was sent (missing, negative or
+ * not a number).
  */
 export function gapWords(gap: string | AwsGap): string {
   const reason = typeof gap === "string" ? gap : gap.reason;
   if (reason === "capped" && typeof gap !== "string") {
+    const sent = typeof gap.seen === "number" && Number.isFinite(gap.seen) && gap.seen >= 0;
     const seen = itemCount(gap.seen);
     const total = itemCount(gap.total);
     // A total below what was read is not a real total; the server drops it too.
-    if (seen > 0 && total >= seen) return `${seen} of ${total} read`;
-    if (seen > 0) return `more than ${seen}, not all read`;
+    if (seen > 0 && total >= seen) return `${fmtNumber(seen)} of ${fmtNumber(total)} read`;
+    if (sent) return `${countText(seen, "capped")} read`;
   }
   return GAP_WORDS[reason] ?? reason.replace(/_/g, " ");
 }

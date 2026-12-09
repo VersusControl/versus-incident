@@ -264,7 +264,7 @@ describe("serviceExcluded", () => {
   });
 });
 
-describe("patternExcluded (E1 per-log-pattern grain)", () => {
+describe("patternExcluded (per-log-pattern grain)", () => {
   const patterns = ["p-5a71ebd3a010", "p-569be0e472f8"];
   it("is true only for an exact pattern-key membership match", () => {
     expect(patternExcluded("p-5a71ebd3a010", patterns)).toBe(true);

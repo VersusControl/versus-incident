@@ -121,6 +121,13 @@ func Normalize(account, region string, event Event) (model.Change, bool) {
 		Actor:       ClassifyActor(raw.UserIdentity, raw.UserAgent),
 		ErrorCode:   safeIdentifier(raw.ErrorCode),
 	}
+	if change.ErrorCode == "" && dryRunSources[event.Source] && dryRun(raw.RequestParameters) {
+		// EC2 answers every dry run with an error; one stored without it
+		// still changed nothing. Other services decide by AWS's own error
+		// code: a request member a service ignores must not turn a real
+		// change into a failed attempt.
+		change.ErrorCode = dryRunCode
+	}
 
 	// Resources are canonical ARNs, built from the resource type the
 	// template knows plus the event's account and Region. A name that
@@ -168,6 +175,25 @@ func Normalize(account, region string, event Event) (model.Change, bool) {
 	} else {
 		change.Template = GenericTemplateID
 		change.Summary = GenericSummary(event.Source, event.Name)
+	}
+	// Set after the template's fields, which would replace it.
+	if reassigned(event.Source, event.Name, raw.RequestParameters) {
+		if change.Fields == nil {
+			change.Fields = map[string]string{}
+		}
+		change.Fields[FieldAllowReassignment] = "true"
+	}
+	// A launch names every instance it started, not only the first one
+	// its template reads.
+	named := launchedInstances(event.Source, event.Name, raw.ResponseElements)
+	named = append(named, interfaceEventIDs(event.Source, event.Name, raw.RequestParameters, raw.ResponseElements)...)
+	for _, id := range named {
+		if value := safeIdentifier(id); value != "" && !resolved[value] {
+			if arn, found := ec2ARN(value, scope); found {
+				addResource(arn)
+				resolved[value] = true
+			}
+		}
 	}
 	for _, name := range event.Resources {
 		value := safeIdentifier(name)
@@ -220,6 +246,10 @@ func maskPersonal(change *model.Change) {
 	for _, arn := range change.Resources {
 		if masked := maskText(arn); masked != arn {
 			change.Unresolved = append(change.Unresolved, masked)
+			// No key while the deployment's secret is not loaded.
+			if key := model.PrincipalKey(arn); key != "" {
+				change.MaskedKeys = append(change.MaskedKeys, key)
+			}
 			continue
 		}
 		resources = append(resources, arn)
@@ -291,6 +321,12 @@ func extractFields(fields []Field, tags string, request, response json.RawMessag
 			}
 			continue
 		}
+		if classify, ok := fieldClasses[field.Name]; ok {
+			if text := scalar(value); text != "" {
+				out[field.Name] = classify(text)
+			}
+			continue
+		}
 		if text := safeIdentifier(scalar(value)); text != "" {
 			out[field.Name] = text
 		}
@@ -303,6 +339,25 @@ func extractFields(fields []Field, tags string, request, response json.RawMessag
 		}
 	}
 	return out
+}
+
+// fieldClasses are the fields stored only as a class of their value: an
+// inbound rule's source range says whether it is the whole internet, and
+// the range itself (an office or partner network) is never kept.
+var fieldClasses = map[string]func(string) string{"cidr_class": cidrClass, "cidr6_class": cidrClass}
+
+// Classes of a source range.
+const (
+	CIDRInternet = "internet"
+	CIDROther    = "other"
+)
+
+// cidrClass is "internet" for a range of every address, "other" otherwise.
+func cidrClass(cidr string) string {
+	if cidr == "0.0.0.0/0" || cidr == "::/0" {
+		return CIDRInternet
+	}
+	return CIDROther
 }
 
 // TagFieldPrefix names a field that records one tag a call set. Its value
@@ -436,4 +491,152 @@ func contains(values []string, value string) bool {
 		}
 	}
 	return false
+}
+
+// launchedInstances lists the IDs of the instances an EC2 launch started,
+// from its response: every item of RunInstances' instancesSet, and every
+// instance of each fleet item of an instant CreateFleet. A request or
+// maintain fleet, which launches later, names none.
+func launchedInstances(source, name string, response json.RawMessage) []string {
+	if source != "ec2.amazonaws.com" || len(response) == 0 || name != "RunInstances" && name != "CreateFleet" {
+		return nil
+	}
+	var doc any
+	if json.Unmarshal(response, &doc) != nil {
+		return nil
+	}
+	var out []string
+	add := func(value any) {
+		if id, ok := value.(string); ok && strings.HasPrefix(id, "i-") {
+			out = append(out, id)
+		}
+	}
+	if name == "RunInstances" {
+		for _, item := range listOf(walkAny(doc, []string{"instancesSet", "items"})) {
+			if fields, ok := item.(map[string]any); ok {
+				add(fields["instanceId"])
+			}
+		}
+		return out
+	}
+	fleet := walkAny(doc, []string{"CreateFleetResponse", "fleetInstanceSet", "item"})
+	if fleet == nil {
+		fleet = walkAny(doc, []string{"fleetInstanceSet", "item"})
+	}
+	for _, item := range listOf(fleet) {
+		if fields, ok := item.(map[string]any); ok {
+			for _, id := range listOf(walkAny(fields, []string{"instanceIds", "item"})) {
+				add(id)
+			}
+		}
+	}
+	return out
+}
+
+// interfaceEventIDs lists the IDs an EC2 event that changes a network
+// interface's reachability names, from its request and response: the
+// interface it created (a service's, such as a Fargate task's, included),
+// the interface or instance it attached, addressed or changed, and the
+// instances it started. CloudTrail's own resource list does not always
+// carry them. A detach names only the attachment, which no read takes.
+func interfaceEventIDs(source, name string, request, response json.RawMessage) []string {
+	if source != "ec2.amazonaws.com" {
+		return nil
+	}
+	parse := func(raw json.RawMessage) any {
+		var doc any
+		if len(raw) == 0 || json.Unmarshal(raw, &doc) != nil {
+			return nil
+		}
+		return doc
+	}
+	var out []string
+	add := func(value any) {
+		if id, ok := value.(string); ok && id != "" {
+			out = append(out, id)
+		}
+	}
+	switch name {
+	case "CreateNetworkInterface":
+		add(walkAny(parse(response), []string{"networkInterface", "networkInterfaceId"}))
+	case "DeleteNetworkInterface", "ModifyNetworkInterfaceAttribute", "AssignIpv6Addresses", "UnassignIpv6Addresses",
+		"AssignPrivateIpAddresses", "UnassignPrivateIpAddresses":
+		add(walkAny(parse(request), []string{"networkInterfaceId"}))
+	case "AttachNetworkInterface", "AssociateAddress":
+		doc := parse(request)
+		add(walkAny(doc, []string{"networkInterfaceId"}))
+		add(walkAny(doc, []string{"instanceId"}))
+	case "StartInstances":
+		for _, item := range listOf(walkAny(parse(request), []string{"instancesSet", "items"})) {
+			if fields, ok := item.(map[string]any); ok {
+				add(fields["instanceId"])
+			}
+		}
+	}
+	return out
+}
+
+// dryRunCode is the error AWS answers a dry run that would have worked.
+const dryRunCode = "Client.DryRunOperation"
+
+// dryRunSources are the event sources whose DryRun request parameter AWS
+// documents as "check, change nothing": EC2's. A call of another service
+// is a failed attempt only when AWS recorded an error.
+var dryRunSources = map[string]bool{"ec2.amazonaws.com": true}
+
+// FieldAllowReassignment is set to "true" on an EC2
+// AssignPrivateIpAddresses change that may move the address from another
+// interface: the Elastic IP associated with it moves too.
+const FieldAllowReassignment = "allow_reassignment"
+
+// reassigned reports an EC2 AssignPrivateIpAddresses request with
+// AllowReassignment set.
+func reassigned(source, name string, request json.RawMessage) bool {
+	if source != "ec2.amazonaws.com" || name != "AssignPrivateIpAddresses" {
+		return false
+	}
+	var params map[string]any
+	if len(request) == 0 || json.Unmarshal(request, &params) != nil {
+		return false
+	}
+	for key, value := range params {
+		if strings.EqualFold(key, "allowReassignment") {
+			// Read as moved when in doubt: a re-read costs one ID.
+			switch flag := value.(type) {
+			case bool:
+				return flag
+			case string:
+				return strings.EqualFold(flag, "true")
+			}
+		}
+	}
+	return false
+}
+
+// dryRun reports a request that only asked whether it would work.
+func dryRun(request json.RawMessage) bool {
+	var params map[string]any
+	if len(request) == 0 || json.Unmarshal(request, &params) != nil {
+		return false
+	}
+	for key, value := range params {
+		if strings.EqualFold(key, "dryRun") {
+			if flag, ok := value.(bool); ok && flag {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// listOf is a response list as CloudTrail renders it: an array, or a lone
+// item where the list held one.
+func listOf(value any) []any {
+	switch typed := value.(type) {
+	case nil:
+		return nil
+	case []any:
+		return typed
+	}
+	return []any{value}
 }

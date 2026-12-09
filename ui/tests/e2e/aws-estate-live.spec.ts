@@ -2,7 +2,7 @@
 // Focus with the side panel), Coverage, the Collection cost card in Settings,
 // and Changes, at desktop and phone width in both themes.
 //
-// The stack is plans/harness-run/tests/aws/aws-changes.sh browser-up with
+// The stack is the harness's aws-changes.sh browser-up with
 // AWS_CHANGES_ACCOUNTS=estate and the fakeaws estate-hub-spoke scenario: the
 // real server binary (harness_awsendpoint build, file storage) reading four
 // accounts of one organization from tests/fakeaws. Nothing reaches AWS. One
@@ -78,11 +78,38 @@ async function open(browser: Browser, viewport: Viewport, theme: Theme, url: str
   });
   await page.emulateMedia({ colorScheme: theme });
   await openApp(page, url);
+  await everyAccountRead(page);
   watch.console.length = 0;
   watch.http.length = 0;
   watch.aws.length = 0;
   await page.goto(url);
   return page;
+}
+
+// How many accounts the estate stack connects; the Accounts map is judged only once each has been read.
+const ACCOUNTS = Number(process.env.AWS_ESTATE_ACCOUNTS || "4");
+let accountsRead = false;
+
+/**
+ * Wait until the Accounts map shows every connected account read (or read in
+ * part). Before that the map has fewer cards, and its opening zoom says
+ * nothing about the whole estate. Checked once per run: a read account stays read.
+ */
+async function everyAccountRead(page: Page) {
+  if (accountsRead) return;
+  const read = page.locator('[data-account-card][data-state="read"], [data-account-card][data-state="partial"]');
+  await expect
+    .poll(
+      async () => {
+        await page.goto("/aws/topology?level=accounts&view=map");
+        await expect(page.locator('[data-level="accounts"], [data-list]').first()).toBeVisible({ timeout: 30_000 });
+        await page.waitForLoadState("networkidle").catch(() => {});
+        return read.count();
+      },
+      { message: `all ${ACCOUNTS} accounts read`, timeout: 180_000, intervals: [5_000] },
+    )
+    .toBeGreaterThanOrEqual(ACCOUNTS);
+  accountsRead = true;
 }
 
 async function settle(page: Page) {
@@ -91,9 +118,10 @@ async function settle(page: Page) {
   await page.waitForTimeout(300);
 }
 
-/** The whole page: grow the viewport by what the main scroller hides, then shoot. */
-// AWS_ESTATE_SURFACE_PREFIX names a capture set (e.g. "a17-" for the final images).
+// AWS_ESTATE_SURFACE_PREFIX names a capture set, e.g. "release-final-" for the images a release keeps.
 const PREFIX = process.env.AWS_ESTATE_SURFACE_PREFIX ?? "";
+
+/** The whole page: grow the viewport by what the main scroller hides, then shoot. */
 
 async function shot(page: Page, viewport: Viewport, theme: Theme, surface: string, state = STATE) {
   const out = capturePath(PREFIX + surface, viewport.width, theme, state);
@@ -216,7 +244,7 @@ async function repeatedNumbers(page: Page): Promise<string[]> {
   });
 }
 
-/** The map's scroll box: content size, scroll offset, and which account cards are inside the visible part. */
+/** The map's view: its size, pan and zoom, and which account cards are inside the visible part. */
 async function canvasProbe(page: Page) {
   return page.evaluate(() => {
     const c = document.querySelector<HTMLElement>("[data-canvas]");
@@ -239,11 +267,61 @@ async function canvasProbe(page: Page) {
       const r = range.getBoundingClientRect();
       headings[t] = r.left >= box.left - 1 && r.right <= box.right + 1 && r.top >= box.top - 1 && r.bottom <= box.bottom + 1;
     }
-    // The frame box (the first SVG rect): how far its top-left corner sits from the visible part's top-left.
-    const frame = c.querySelector("svg rect")?.getBoundingClientRect();
+    // The organization frame: how far its top-left corner sits from the visible part's top-left.
+    const frame = c.querySelector('[data-frame="organization"]')?.getBoundingClientRect();
     const frameTopLeft = frame ? { dx: Math.round(frame.left - box.left), dy: Math.round(frame.top - box.top), inView: frame.left >= box.left - 1 && frame.top >= box.top - 1 } : null;
-    return { client: [c.clientWidth, c.clientHeight], content: [c.scrollWidth, c.scrollHeight], scroll: [c.scrollLeft, c.scrollTop], cards, headings, frameTopLeft };
+    // React Flow pans and zooms by a transform on its viewport: translate(x, y) scale(zoom).
+    const t = c.querySelector<HTMLElement>(".react-flow__viewport")?.style.transform ?? "";
+    const [x, y, zoom] = (t.match(/-?\d+(\.\d+)?/g) ?? []).map(Number);
+    return { client: [c.clientWidth, c.clientHeight], view: { x, y, zoom }, scale: Number(c.dataset.scale), cards, headings, frameTopLeft };
   });
+}
+
+/**
+ * The rule every map opens by: all cards in view when that fits at zoom 0.7
+ * or more (0.55 on Accounts); else at that zoom, on the Focus resource or
+ * from the top-left. The minimap and the controls never cover a card.
+ */
+async function openRule(page: Page, surface: string) {
+  const view = await page.evaluate(() => {
+    const c = document.querySelector<HTMLElement>("[data-canvas]");
+    if (!c) return null;
+    const box = c.getBoundingClientRect();
+    const cards = Array.from(c.querySelectorAll<HTMLElement>(".react-flow__node-card"));
+    const allIn = cards.every((el) => {
+      const r = el.getBoundingClientRect();
+      return r.left >= box.left - 1 && r.right <= box.right + 1 && r.top >= box.top - 1 && r.bottom <= box.bottom + 1;
+    });
+    const root = c.querySelector("[data-root]")?.getBoundingClientRect();
+    // The minimap and the controls never sit on a card at open.
+    const overlays = [c.querySelector(".react-flow__minimap"), c.querySelector("[data-map-toolbar]")].filter((e): e is Element => Boolean(e)).map((e) => e.getBoundingClientRect());
+    const covered = cards
+      .filter((el) => {
+        const r = el.getBoundingClientRect();
+        return overlays.some((o) => o.width > 0 && r.left < o.right && o.left < r.right && r.top < o.bottom && o.top < r.bottom);
+      })
+      .map((el) => el.getAttribute("data-id"));
+    return {
+      zoom: Number(c.dataset.scale),
+      cards: cards.length,
+      allIn,
+      covered,
+      minimap: Boolean(c.querySelector(".react-flow__minimap")),
+      rootIn: root ? root.left >= box.left - 1 && root.right <= box.right + 1 && root.top >= box.top - 1 && root.bottom <= box.bottom + 1 : null,
+    };
+  });
+  expect(view, `${surface}: a map is drawn`).not.toBeNull();
+  // Accounts, the overview, opens whole down to 0.55; Groups and Focus no smaller than 0.7.
+  const floor = surface.startsWith("aws-topology-accounts") ? 0.55 : 0.7;
+  expect(view!.zoom, `${surface}: opens no smaller than ${floor}`).toBeGreaterThanOrEqual(floor - 0.005);
+  expect(view!.covered, `${surface}: no card under the minimap or the controls at open`).toEqual([]);
+  if (!view!.allIn && view!.rootIn !== null) expect(view!.rootIn, `${surface}: the Focus resource is in view`).toBe(true);
+  // Accounts is the overview: at desktop width the whole estate opens in view, at 0.6 or more.
+  if (surface === "aws-topology-accounts" && (page.viewportSize()?.width ?? 0) >= 1280) {
+    expect(view!.allIn, `${surface}: every account in view at open`).toBe(true);
+    expect(view!.zoom, `${surface}: opens at 0.6 or more`).toBeGreaterThanOrEqual(0.595);
+  }
+  return view!;
 }
 
 async function review(page: Page, name: string, viewport: Viewport, theme: Theme, watch: Watch, extra: Record<string, unknown> = {}) {
@@ -294,16 +372,47 @@ for (const viewport of VIEWPORTS) {
         const ready = p.surface === "aws-topology-groups" ? `${p.ready}, [data-not-read]` : p.ready;
         await expect(page.locator(ready).first()).toBeVisible({ timeout: 30_000 });
         await settle(page);
-        if ("panel" in p && p.panel && (await page.locator("[data-group] button[aria-pressed]").count()) > 0) {
-          // Open the side panel on the first named group.
-          const first = page.locator("[data-group] button[aria-pressed]").first();
-          await first.click();
-          await expect(page.locator("[data-group-panel]")).toBeVisible({ timeout: 15_000 });
-          await settle(page);
-        }
-        if (p.surface === "aws-topology-focus" && (await page.locator('[data-level="focus"]').count()) > 0) await expect(page.locator("[data-focus-panel]")).toBeVisible({ timeout: 15_000 });
+        const isMap = p.surface.startsWith("aws-topology-") && (await page.locator("[data-canvas]").count()) > 0;
+        // The details drawer is closed when a map opens; the map has the full width.
+        if (isMap) expect(await page.locator("[data-drawer]").count(), `${p.surface}: drawer closed at open`).toBe(0);
+        const openView = isMap ? await openRule(page, p.surface) : undefined;
         if (p.surface === "aws-settings") await page.locator("[data-collection-cost]").scrollIntoViewIfNeeded();
         const file = await shot(page, viewport, theme, p.surface);
+        if (isMap) {
+          // Then a card's details, in the drawer over the map: a named group, or the Focus resource.
+          const opener = p.surface === "aws-topology-groups" ? page.locator("[data-group] button[aria-pressed]").first() : p.surface === "aws-topology-focus" ? page.locator("button[data-root]") : null;
+          if (opener && (await opener.count()) > 0) {
+            const openerId = (await opener.first().getAttribute("data-node")) ?? (await opener.first().textContent()) ?? "";
+            await opener.first().focus();
+            await page.keyboard.press("Enter");
+            await expect(page.locator("[data-drawer]")).toBeVisible({ timeout: 15_000 });
+            await settle(page);
+            // The drawer is a named dialog, focus moves into it, and the chosen card stays visible left of it.
+            const drawer = await page.evaluate(() => {
+              const panel = document.querySelector("[data-drawer-panel]");
+              const pane = document.querySelector("[data-map-pane]")?.getBoundingClientRect();
+              const chosen = document.querySelector("[data-node][aria-pressed='true'], [data-group] button[aria-pressed='true']")?.getBoundingClientRect();
+              const d = panel?.getBoundingClientRect();
+              return {
+                role: panel?.getAttribute("role") ?? null,
+                name: panel?.getAttribute("aria-label") ?? null,
+                focusInside: Boolean(panel && panel.contains(document.activeElement)),
+                chosenVisible: Boolean(chosen && pane && d && chosen.left >= pane.left - 1 && chosen.right <= d.left + 1 && chosen.top >= pane.top - 1 && chosen.bottom <= pane.bottom + 1),
+              };
+            });
+            await shot(page, viewport, theme, `${p.surface}-details`);
+            await page.keyboard.press("Escape");
+            await expect(page.locator("[data-drawer]")).toHaveCount(0);
+            const back = await page.evaluate(() => (document.activeElement as HTMLElement | null)?.getAttribute("data-node") ?? document.activeElement?.textContent ?? "");
+            record("drawer", { surface: p.surface, viewport: viewport.name, theme, ...drawer, openerId, back });
+            expect(drawer.role, `${p.surface}: drawer is a dialog`).toBe("dialog");
+            expect(drawer.name, `${p.surface}: drawer is named`).toBeTruthy();
+            expect(drawer.focusInside, `${p.surface}: focus moves into the drawer`).toBe(true);
+            expect(drawer.chosenVisible, `${p.surface}: the chosen card is visible left of the drawer`).toBe(true);
+            expect(back, `${p.surface}: focus returns to the card`).toBe(openerId);
+          }
+          record("open view", { surface: p.surface, viewport: viewport.name, theme, ...openView });
+        }
         if (p.surface === "aws-settings") {
           // The Collection cost card alone, with the page grown so the whole card is drawn (the main area scrolls).
           const extra = await page.evaluate(() => {
@@ -322,8 +431,29 @@ for (const viewport of VIEWPORTS) {
           await page.goto(`${p.url}&view=map`);
           await expect(page.locator(`${p.ready.split(",")[0]}, [data-not-read]`).first()).toBeVisible({ timeout: 30_000 });
           await settle(page);
+          const openView = (await page.locator("[data-canvas]").count()) > 0 ? await openRule(page, `${p.surface} map`) : undefined;
           const file = await shot(page, viewport, theme, `${p.surface}-map`);
-          await review(page, `${p.surface} map`, viewport, theme, watch, { file });
+          await review(page, `${p.surface} map`, viewport, theme, watch, { file, openView });
+          // On a phone the details open as a bottom sheet and the chosen card stays visible above it.
+          if (p.surface === "aws-topology-focus" && (await page.locator("button[data-root]").count()) > 0) {
+            await page.locator("button[data-root]").click();
+            await expect(page.locator("[data-drawer]")).toBeVisible({ timeout: 15_000 });
+            await settle(page);
+            const sheet = await page.evaluate(() => {
+              const d = document.querySelector("[data-drawer-panel]")?.getBoundingClientRect();
+              const pane = document.querySelector("[data-map-pane]")?.getBoundingClientRect();
+              const c = document.querySelector("button[data-root]")?.getBoundingClientRect();
+              return {
+                fullWidth: Boolean(d && pane && d.left <= pane.left + 24),
+                chosenAbove: Boolean(d && c && pane && c.bottom <= d.top + 1 && c.top >= pane.top - 1 && c.left >= pane.left - 1 && c.right <= pane.right + 1),
+              };
+            });
+            await shot(page, viewport, theme, `${p.surface}-map-details`);
+            await page.keyboard.press("Escape");
+            record("sheet", { theme, ...sheet });
+            expect(sheet.fullWidth, "phone details open as a bottom sheet").toBe(true);
+            expect(sheet.chosenAbove, "the chosen card is visible above the sheet").toBe(true);
+          }
         }
       }
     });
@@ -409,7 +539,7 @@ test("search: capped, results, open in focus", async ({ browser }) => {
       const file = await shot(page, viewport, theme, "aws-topology-focus", "from-search-transit-gateway");
       await review(page, "focus from search", viewport, theme, watch, { file });
       // Hops 3 from the network hub: bounded, and the page says so when it would cut.
-      await page.getByRole("group", { name: "Hops" }).getByRole("button", { name: "3" }).click();
+      await page.getByRole("group", { name: "Hops", exact: true }).getByRole("button", { name: "3", exact: true }).click();
       await settle(page);
       const tooMany = await page.locator("[data-too-many]").count();
       const nodes = await page.locator('[data-level="focus"] [data-node]').count();
@@ -461,6 +591,11 @@ test("side panel: rename, merge, move, changed by someone else", async ({ browse
   const pick = async (group: string) => {
     // Ungrouped opens its panel from "Move resources ›"; a named group from its title.
     const opener = group === "ungrouped" ? page.locator(`[data-group="ungrouped"] button`).filter({ hasText: /Move resources/ }) : page.locator(`[data-group="${group}"] button[aria-pressed]`);
+    // The details drawer lies over the map's right side: close it first, so a card under it can be chosen.
+    if ((await page.locator("[data-drawer]").count()) > 0) {
+      await page.getByRole("button", { name: "Close details" }).click();
+      await expect(page.locator("[data-drawer]")).toHaveCount(0);
+    }
     await opener.first().click();
     await expect(page.locator(`[data-group-panel="${group}"]`)).toBeVisible({ timeout: 15_000 });
     await settle(page);
@@ -665,7 +800,8 @@ test("map zoom buttons by keyboard", async ({ browser }) => {
     await settle(page);
     steps.zoomedIn = await canvasProbe(page);
     await shotView(page, DESKTOP, theme, "aws-topology-zoom", "zoomed-in");
-    // Zoom out, Zoom in, Fit: one Tab from Zoom in reaches Fit.
+    // Zoom in, Zoom out, Fit, top to bottom: two Tabs from Zoom in reach Fit.
+    await page.keyboard.press("Tab");
     await page.keyboard.press("Tab");
     const fitName = await page.evaluate(() => document.activeElement?.getAttribute("aria-label") ?? "");
     await shotView(page, DESKTOP, theme, "aws-topology-zoom", "fit-focused");
@@ -675,6 +811,95 @@ test("map zoom buttons by keyboard", async ({ browser }) => {
     steps.fitName = fitName;
     await shotView(page, DESKTOP, theme, "aws-topology-zoom", "after-fit");
     record("zoom", { theme, steps });
-    expect(fitName).toBe("Fit the map to the view");
+    expect(fitName).toBe("Fit all cards in view");
+  }
+});
+
+test("map toolbar, line words, card keyboard focus and download menu", async ({ browser }) => {
+  for (const theme of THEMES) {
+    const watch: Watch = { console: [], http: [], aws: [] };
+    const page = await open(browser, DESKTOP, theme, `/aws/topology?level=focus&account=${FOCUS_ACCOUNT}&ref=${encodeURIComponent(FOCUS_REF)}`, watch);
+    await expect(page.locator('[data-level="focus"] [data-node]').first()).toBeVisible({ timeout: 30_000 });
+    await settle(page);
+    // At desktop width the filter bar is one row: Accounts, Regions, Lens, Map/List and Search.
+    const bar = await page.locator("[data-scope-bar]").boundingBox();
+    await shotView(page, DESKTOP, theme, "aws-topology-map", "focus-open");
+    // A line's words show on hover: the pointer goes to the middle of the first line itself.
+    const at = await page.evaluate(() => {
+      const path = document.querySelector("[data-link] path") as SVGPathElement | null;
+      if (!path) return null;
+      const m = path.getPointAtLength(path.getTotalLength() / 2);
+      const ctm = path.getScreenCTM();
+      return ctm ? { x: m.x * ctm.a + ctm.e, y: m.y * ctm.d + ctm.f } : null;
+    });
+    if (at) await page.mouse.move(at.x, at.y);
+    await expect(page.locator("[data-edge-label]").first()).toBeVisible({ timeout: 5_000 });
+    const words = await page.locator("[data-edge-label]").count();
+    await shotView(page, DESKTOP, theme, "aws-topology-map", "line-hover");
+    // A card takes keyboard focus and Enter opens its details.
+    const card = page.locator('[data-level="focus"] button[data-node]:not([data-root])').first();
+    const id = await card.getAttribute("data-node");
+    await card.focus();
+    await shotView(page, DESKTOP, theme, "aws-topology-map", "card-focused");
+    await page.keyboard.press("Enter");
+    await expect(page.locator(`[data-focus-panel="${id}"]`)).toBeVisible({ timeout: 15_000 });
+    await page.getByRole("button", { name: "Download the map" }).click();
+    await expect(page.getByRole("group", { name: "Download as" })).toBeVisible();
+    await shotView(page, DESKTOP, theme, "aws-topology-map", "download-menu");
+    // The PNG is drawn and saved under the server's image policy (no blob: images), with no error toast.
+    const [png] = await Promise.all([page.waitForEvent("download", { timeout: 20_000 }), page.getByRole("button", { name: "PNG image" }).click()]);
+    const pngName = png.suggestedFilename();
+    const pngPath = await png.path();
+    const pngBytes = pngPath ? (await import("node:fs")).statSync(pngPath).size : 0;
+    const blocked = watch.console.filter((m) => /Content Security Policy|violates/i.test(m));
+    await expect(page.getByText("Couldn't download the map")).toHaveCount(0);
+    record("map details", { theme, barHeight: bar?.height, words, pngName, pngBytes, blocked, canvas: await canvasProbe(page) });
+    expect(pngName).toMatch(/\.png$/);
+    expect(pngBytes).toBeGreaterThan(1000);
+    expect(blocked).toEqual([]);
+    expect(bar?.height ?? 0).toBeLessThan(44);
+    expect(words).toBeGreaterThan(0);
+  }
+});
+
+test("groups line words never cover a card", async ({ browser }) => {
+  for (const theme of THEMES) {
+    const watch: Watch = { console: [], http: [], aws: [] };
+    const page = await open(browser, DESKTOP, theme, `/aws/topology?level=groups&account=${GROUPS_ACCOUNT}&view=map`, watch);
+    await expect(page.locator('[data-level="groups"] [data-group]').first()).toBeVisible({ timeout: 30_000 });
+    await settle(page);
+    const lines = await page.locator("[data-link]").evaluateAll((els) => els.map((el) => el.getAttribute("data-link") ?? ""));
+    const seen: { link: string; at: string | null; covers: string[] }[] = [];
+    for (const link of lines) {
+      // The pointer goes to the middle of the line itself, as a person would hover it.
+      const at = await page.evaluate((key) => {
+        const path = document.querySelector(`[data-link="${CSS.escape(key)}"] path`) as SVGPathElement | null;
+        if (!path) return null;
+        const m = path.getPointAtLength(path.getTotalLength() / 2);
+        const ctm = path.getScreenCTM();
+        return ctm ? { x: m.x * ctm.a + ctm.e, y: m.y * ctm.d + ctm.f } : null;
+      }, link);
+      if (!at) continue;
+      await page.mouse.move(at.x, at.y);
+      const label = page.locator(`[data-edge-label="${link}"]`);
+      if ((await label.count()) === 0) continue;
+      const result = await label.evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        const covers = [...document.querySelectorAll<HTMLElement>(".react-flow__node-card")]
+          .filter((n) => {
+            const c = n.getBoundingClientRect();
+            return r.left < c.right && r.right > c.left && r.top < c.bottom && r.bottom > c.top;
+          })
+          .map((n) => n.getAttribute("data-id") ?? "");
+        return { at: el.getAttribute("data-edge-label-at"), covers };
+      });
+      seen.push({ link, ...result });
+      if (/orders|estate-wkl/.test(link)) await shotView(page, DESKTOP, theme, "aws-topology-groups-line", `hover-${link.replace(/[^a-z0-9]+/gi, "-").slice(0, 60)}`);
+      await page.mouse.move(2, 2);
+    }
+    record("groups line words", { theme, seen });
+    // Words never cover a card: on the line where it has a clear spot, else beside the pointer.
+    for (const s of seen) expect(s.covers, `${s.link} words (${s.at}) on a card`).toEqual([]);
+    expect(seen.length).toBeGreaterThan(0);
   }
 });

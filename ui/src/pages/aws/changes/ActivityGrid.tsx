@@ -13,6 +13,7 @@ import {
   fmtCount,
   fmtSpanOrDay,
   gapDetail,
+  TOO_BUSY_LIMIT,
   gapReasonText,
   gridBuckets,
   gridLayout,
@@ -54,7 +55,7 @@ function rowValue(b: ChangesBucket, key: RowKey): number {
 /** "Prod eu-west-1: CloudTrail throttled the collector 02:10–03:40 (…)": a band's hover text. */
 function bandTitle(view: ChangesView, g: ChangesGap): string {
   const detail = gapDetail(g);
-  return `${accountName(view, g.account)}${g.region ? ` ${g.region}` : ""}: ${gapReasonText(g.reason)} ${fmtSpanOrDay(g.from, g.to, view.window.until)}${detail ? ` (${detail})` : ""}`;
+  return `${accountName(view, g.account)}${g.region ? ` ${g.region}` : ""}: ${gapReasonText(g.reason)} ${fmtSpanOrDay(g.from, g.to, view.window.until)}${detail ? ` (${detail}, ${TOO_BUSY_LIMIT})` : ""}`;
 }
 
 /**
@@ -65,7 +66,7 @@ function bandTitle(view: ChangesView, g: ChangesGap): string {
 function stretchTitle(view: ChangesView, g: MissingStretch): string {
   const whole = Date.parse(g.from) <= Date.parse(view.window.since) && Date.parse(g.to) >= Date.parse(view.window.until);
   const span = whole ? "" : ` ${fmtSpanOrDay(g.from, g.to, view.window.until)}`;
-  return `${accountName(view, g.account)}${g.region ? ` ${g.region}` : ""}: ${gapReasonText(g.reason)}${span}${g.detail ? ` (${g.detail})` : ""}`;
+  return `${accountName(view, g.account)}${g.region ? ` ${g.region}` : ""}: ${gapReasonText(g.reason)}${span}${g.detail ? ` (${g.detail}, ${TOO_BUSY_LIMIT})` : ""}`;
 }
 
 /** The narrowest a hatch band is drawn, in percent of the grid, so a short gap stays visible. */

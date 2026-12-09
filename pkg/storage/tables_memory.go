@@ -15,19 +15,25 @@ import (
 // the same contract as the SQL tables: the same keys, temporal rows,
 // organization precedence, ordering and aggregation.
 type memoryTables struct {
-	mu        sync.RWMutex
-	epochs    map[string]uint64
-	units     map[memoryUnitKey]*memoryUnit
-	changes   map[string]map[string]AWSChange
-	coverage  map[memoryPairKey][]AWSInterval
-	counts    map[string]map[string]AWSChangeCount
-	gapLabels map[memoryPairKey][]AWSChangeGapReason
-	pairState map[memoryPairKey]AWSChangePairState
-	lines     map[string]map[finOpsLineKey]FinOpsCostLine
-	daily     map[string]map[finOpsDailyRowKey]finOpsDailyRow
-	increases map[string]map[string]FinOpsIncrease
-	reports   map[string]map[string]FinOpsReport
-	decisions map[string]map[string]FinOpsSavingDecision
+	mu       sync.RWMutex
+	epochs   map[string]uint64
+	units    map[memoryUnitKey]*memoryUnit
+	changes  map[string]map[string]AWSChange
+	coverage map[memoryPairKey][]AWSInterval
+	counts   map[string]map[string]AWSChangeCount
+	// changeFloor and countFloor hold, by organization, a time no stored
+	// change event or count minute is older than, so the retention prune
+	// skips the scan when nothing is old enough. A missing entry means
+	// unknown: the next prune scans and sets it.
+	changeFloor map[string]time.Time
+	countFloor  map[string]time.Time
+	gapLabels   map[memoryPairKey][]AWSChangeGapReason
+	pairState   map[memoryPairKey]AWSChangePairState
+	lines       map[string]map[finOpsLineKey]FinOpsCostLine
+	daily       map[string]map[finOpsDailyRowKey]finOpsDailyRow
+	increases   map[string]map[string]FinOpsIncrease
+	reports     map[string]map[string]FinOpsReport
+	decisions   map[string]map[string]FinOpsSavingDecision
 	// accountLabels holds the AWS account labels by organization and
 	// account.
 	accountLabels map[string]map[string]AWSAccountLabel
@@ -41,6 +47,11 @@ type memoryTables struct {
 	issues         map[string]map[string]AWSIssueRecord
 	issueEvents    map[string]map[string][]AWSIssueEvent
 	issueBaselines map[string]map[AWSIssueBaselineKey]AWSIssueBaseline
+	// issuePending holds the issues waiting for confirmation by
+	// organization and issue ID.
+	issuePending map[string]map[string]AWSIssuePending
+	// issueEpisodes are the first-read episodes, by organization.
+	issueEpisodes map[string]map[AWSIssueEpisodeKey]AWSIssueEpisode
 }
 
 type memoryUnitKey struct {
@@ -77,18 +88,20 @@ type memoryUnit struct {
 
 func newMemoryTables() *memoryTables {
 	return &memoryTables{
-		epochs:    map[string]uint64{},
-		units:     map[memoryUnitKey]*memoryUnit{},
-		changes:   map[string]map[string]AWSChange{},
-		coverage:  map[memoryPairKey][]AWSInterval{},
-		counts:    map[string]map[string]AWSChangeCount{},
-		gapLabels: map[memoryPairKey][]AWSChangeGapReason{},
-		pairState: map[memoryPairKey]AWSChangePairState{},
-		lines:     map[string]map[finOpsLineKey]FinOpsCostLine{},
-		daily:     map[string]map[finOpsDailyRowKey]finOpsDailyRow{},
-		increases: map[string]map[string]FinOpsIncrease{},
-		reports:   map[string]map[string]FinOpsReport{},
-		decisions: map[string]map[string]FinOpsSavingDecision{},
+		epochs:      map[string]uint64{},
+		units:       map[memoryUnitKey]*memoryUnit{},
+		changes:     map[string]map[string]AWSChange{},
+		coverage:    map[memoryPairKey][]AWSInterval{},
+		counts:      map[string]map[string]AWSChangeCount{},
+		changeFloor: map[string]time.Time{},
+		countFloor:  map[string]time.Time{},
+		gapLabels:   map[memoryPairKey][]AWSChangeGapReason{},
+		pairState:   map[memoryPairKey]AWSChangePairState{},
+		lines:       map[string]map[finOpsLineKey]FinOpsCostLine{},
+		daily:       map[string]map[finOpsDailyRowKey]finOpsDailyRow{},
+		increases:   map[string]map[string]FinOpsIncrease{},
+		reports:     map[string]map[string]FinOpsReport{},
+		decisions:   map[string]map[string]FinOpsSavingDecision{},
 	}
 }
 
@@ -149,57 +162,6 @@ func swapMemoryRows[T any](versions []memoryVersion[T], rows []T, digests []stri
 	return versions
 }
 
-func (m *memoryTables) CommitAWSUnit(_ context.Context, scope tenancy.OrgScope, unit AWSUnit, candidate AWSCandidate, guard *uint64) (AWSCommit, error) {
-	rows, err := prepareAWSCommit(unit, candidate)
-	if err != nil {
-		return AWSCommit{}, err
-	}
-	scope = inventoryScope(scope)
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := m.checkGuard(scope.Write, unit.Account, guard); err != nil {
-		return AWSCommit{}, err
-	}
-	key := memoryUnitKey{org: scope.Write, unit: unit}
-	entry := m.units[key]
-	if entry == nil {
-		entry = &memoryUnit{}
-		m.units[key] = entry
-	}
-	commitState := func(seq uint64) {
-		entry.sync = AWSSyncState{State: AWSSyncOK, Generation: seq, LastGoodAt: rows.at, AttemptedAt: rows.at, VerifiedAt: rows.at, Gaps: cloneTableJSON(rows.gaps)}
-	}
-	current := -1
-	for index := range entry.generations {
-		if !entry.generations[index].closed {
-			current = index
-		}
-	}
-	if current >= 0 && entry.generations[current].row.Digest == candidate.Digest {
-		entry.generations[current].row.VerifiedAt = rows.at
-		commitState(entry.generations[current].row.Seq)
-		generation := entry.generations[current].row
-		generation.Gaps = cloneTableJSON(generation.Gaps)
-		return AWSCommit{Generation: generation, Unchanged: true}, nil
-	}
-	seq := entry.sync.Generation
-	if current >= 0 {
-		if entry.generations[current].row.Seq > seq {
-			seq = entry.generations[current].row.Seq
-		}
-		entry.generations[current].closed, entry.generations[current].to = true, rows.at
-	}
-	seq++
-	generation := AWSGeneration{Seq: seq, Digest: candidate.Digest, CommittedAt: rows.at, VerifiedAt: rows.at, Count: len(rows.resources), Gaps: cloneTableJSON(rows.gaps)}
-	entry.generations = append(entry.generations, memoryVersion[AWSGeneration]{row: generation, from: rows.at})
-	entry.resources = swapMemoryRows(entry.resources, rows.resources, rows.digests[0], rows.at)
-	entry.health = swapMemoryRows(entry.health, rows.health, rows.digests[1], rows.at)
-	entry.flags = swapMemoryRows(entry.flags, rows.flags, rows.digests[2], rows.at)
-	commitState(seq)
-	generation.Gaps = cloneTableJSON(generation.Gaps)
-	return AWSCommit{Generation: generation}, nil
-}
-
 func (m *memoryTables) UpdateAWSSync(_ context.Context, scope tenancy.OrgScope, unit AWSUnit, guard *uint64, update func(state *AWSSyncState, found bool) bool) error {
 	if !validAWSUnit(unit) || update == nil {
 		return ErrInvalidAWSInventory
@@ -216,11 +178,12 @@ func (m *memoryTables) UpdateAWSSync(_ context.Context, scope tenancy.OrgScope, 
 	if entry != nil {
 		state = entry.sync
 		state.Gaps = cloneTableJSON(state.Gaps)
+		state.NotSet = cloneCount(state.NotSet)
 	}
 	if !update(&state, entry != nil) {
 		return nil
 	}
-	if !validTableStrings(state.State, state.ErrorCode) || !validTableJSON(state.Gaps) {
+	if !validTableStrings(state.State, state.ErrorCode) || !validTableJSON(state.Gaps) || state.NotSet != nil && *state.NotSet < 0 {
 		return ErrInvalidAWSInventory
 	}
 	if entry == nil {
@@ -230,8 +193,20 @@ func (m *memoryTables) UpdateAWSSync(_ context.Context, scope tenancy.OrgScope, 
 	state.Generation = entry.sync.Generation
 	state.LastGoodAt, state.AttemptedAt, state.VerifiedAt = tableTime(state.LastGoodAt), tableTime(state.AttemptedAt), tableTime(state.VerifiedAt)
 	state.Gaps = cloneTableJSON(state.Gaps)
+	state.NotSet = cloneCount(state.NotSet)
 	entry.sync = state
 	return nil
+}
+
+// countOf is a known count.
+func countOf(count int) *int { return &count }
+
+// cloneCount copies a count that may be unknown.
+func cloneCount(count *int) *int {
+	if count == nil {
+		return nil
+	}
+	return countOf(*count)
 }
 
 func (m *memoryTables) AppendAWSChanges(ctx context.Context, scope tenancy.OrgScope, account, region string, changes []AWSChange, covered []AWSInterval, guard *uint64) error {
@@ -400,15 +375,33 @@ func (m *memoryTables) PruneAWSChanges(_ context.Context, scope tenancy.OrgScope
 		}
 		m.gapLabels[key] = kept
 	}
-	for id, count := range m.counts[scope.Write] {
-		if count.Minute.Before(before) {
-			delete(m.counts[scope.Write], id)
+	if floor, known := m.countFloor[scope.Write]; !known || floor.Before(before) {
+		delete(m.countFloor, scope.Write)
+		var oldest time.Time
+		for id, count := range m.counts[scope.Write] {
+			if count.Minute.Before(before) {
+				delete(m.counts[scope.Write], id)
+			} else if oldest.IsZero() || count.Minute.Before(oldest) {
+				oldest = count.Minute
+			}
+		}
+		if !oldest.IsZero() {
+			m.countFloor[scope.Write] = oldest
 		}
 	}
-	for id, change := range m.changes[scope.Write] {
-		if change.EventTime.Before(before) {
-			delete(m.changes[scope.Write], id)
-			total++
+	if floor, known := m.changeFloor[scope.Write]; !known || floor.Before(before) {
+		delete(m.changeFloor, scope.Write)
+		var oldest time.Time
+		for id, change := range m.changes[scope.Write] {
+			if change.EventTime.Before(before) {
+				delete(m.changes[scope.Write], id)
+				total++
+			} else if oldest.IsZero() || change.EventTime.Before(oldest) {
+				oldest = change.EventTime
+			}
+		}
+		if !oldest.IsZero() {
+			m.changeFloor[scope.Write] = oldest
 		}
 	}
 	return total, nil
@@ -525,6 +518,7 @@ func (m *memoryTables) awsUnitsLocked(scope tenancy.OrgScope, query AWSUnitQuery
 		entry := m.units[key]
 		status := AWSUnitStatus{Org: key.org, Unit: key.unit, Sync: entry.sync}
 		status.Sync.Gaps = cloneTableJSON(status.Sync.Gaps)
+		status.Sync.NotSet = cloneCount(status.Sync.NotSet)
 		for _, version := range entry.generations {
 			if version.at(asOf) {
 				generation := version.row
@@ -644,7 +638,7 @@ func (m *memoryTables) AWSChanges(_ context.Context, scope tenancy.OrgScope, que
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make([]AWSChange, 0)
-	for _, change := range m.firstChangeCopiesLocked(scope, time.Time{}, nil) {
+	for change := range m.firstChangeCopiesLocked(scope, time.Time{}, nil) {
 		switch {
 		case query.Account != "" && change.Account != query.Account,
 			query.Region != "" && change.Region != query.Region,

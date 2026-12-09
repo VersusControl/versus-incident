@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"encoding/json"
+	"iter"
 	"slices"
 	"sort"
 	"strings"
@@ -24,38 +25,52 @@ func (m *memoryTables) RecordAWSChangePoll(_ context.Context, scope tenancy.OrgS
 	if err := m.checkGuard(scope.Write, cleaned.Account, guard); err != nil {
 		return AWSChangePollResult{}, err
 	}
-	// Work on copies so a failed poll leaves nothing behind, as a rolled
-	// back transaction would.
+	// Rows are written in place, each first write journaled, so a failed
+	// poll is undone as a rolled back transaction would be without copying
+	// the organization's whole feed on every poll.
 	ops := &memoryChangePoll{m: m, org: scope.Write, key: memoryPairKey{scope.Write, cleaned.Account, cleaned.Region}}
 	ops.begin()
 	result, err := recordChangePoll(ops, cleaned, dropped)
 	if err != nil {
+		ops.rollback()
 		return AWSChangePollResult{}, err
 	}
 	ops.commit()
 	return result, nil
 }
 
+// memoryPrior is a row's value before the poll first wrote it; held is
+// false when the row did not exist.
+type memoryPrior[T any] struct {
+	value T
+	held  bool
+}
+
 type memoryChangePoll struct {
-	m        *memoryTables
-	org      string
-	key      memoryPairKey
-	changes  map[string]AWSChange
-	counts   map[string]AWSChangeCount
+	m          *memoryTables
+	org        string
+	key        memoryPairKey
+	changes    map[string]AWSChange
+	counts     map[string]AWSChangeCount
+	priorRows  map[string]memoryPrior[AWSChange]
+	priorCount map[string]memoryPrior[AWSChangeCount]
+	// failures are the pair's stored failed attempts, read once by the
+	// first failureRows and dropped by any write to the rows.
+	failures []AWSChange
 	coverage []AWSInterval
 	labels   []AWSChangeGapReason
 	pair     *AWSChangePairState
 }
 
 func (op *memoryChangePoll) begin() {
-	op.changes = map[string]AWSChange{}
-	for id, change := range op.m.changes[op.org] {
-		op.changes[id] = change
+	if op.m.changes[op.org] == nil {
+		op.m.changes[op.org] = map[string]AWSChange{}
 	}
-	op.counts = map[string]AWSChangeCount{}
-	for id, count := range op.m.counts[op.org] {
-		op.counts[id] = count
+	if op.m.counts[op.org] == nil {
+		op.m.counts[op.org] = map[string]AWSChangeCount{}
 	}
+	op.changes, op.counts = op.m.changes[op.org], op.m.counts[op.org]
+	op.priorRows, op.priorCount = map[string]memoryPrior[AWSChange]{}, map[string]memoryPrior[AWSChangeCount]{}
 	op.coverage = append([]AWSInterval(nil), op.m.coverage[op.key]...)
 	op.labels = append([]AWSChangeGapReason(nil), op.m.gapLabels[op.key]...)
 	if state, ok := op.m.pairState[op.key]; ok {
@@ -63,9 +78,34 @@ func (op *memoryChangePoll) begin() {
 	}
 }
 
+// keepRow journals a change row before its first write in this poll.
+func (op *memoryChangePoll) keepRow(id string) {
+	if _, ok := op.priorRows[id]; ok {
+		return
+	}
+	value, held := op.changes[id]
+	op.priorRows[id] = memoryPrior[AWSChange]{value: value, held: held}
+}
+
+// rollback puts back every change and count row the poll wrote.
+func (op *memoryChangePoll) rollback() {
+	for id, prior := range op.priorRows {
+		if prior.held {
+			op.changes[id] = prior.value
+		} else {
+			delete(op.changes, id)
+		}
+	}
+	for key, prior := range op.priorCount {
+		if prior.held {
+			op.counts[key] = prior.value
+		} else {
+			delete(op.counts, key)
+		}
+	}
+}
+
 func (op *memoryChangePoll) commit() {
-	op.m.changes[op.org] = op.changes
-	op.m.counts[op.org] = op.counts
 	if len(op.coverage) == 0 {
 		delete(op.m.coverage, op.key)
 	} else {
@@ -99,10 +139,21 @@ func (op *memoryChangePoll) coverageTouching(from, to time.Time) ([]AWSInterval,
 }
 
 func (op *memoryChangePoll) failureRows(row AWSChange, from, to time.Time) ([]changeIDTime, error) {
+	if op.failures == nil {
+		// One pass over the feed finds the pair's failed attempts for
+		// every group of the poll.
+		op.failures = []AWSChange{}
+		for _, change := range op.changes {
+			if change.ErrorCode != "" && change.Account == op.key.account && change.Region == op.key.region {
+				op.failures = append(op.failures, change)
+			}
+		}
+	}
 	var out []changeIDTime
-	for _, change := range op.changes {
-		if change.Account == op.key.account && change.Region == op.key.region && change.EventName == row.EventName && change.ErrorCode == row.ErrorCode &&
-			change.Actor == row.Actor && change.SessionClass == row.SessionClass && !change.EventTime.Before(from) && change.EventTime.Before(to) {
+	for _, change := range op.failures {
+		if change.EventName == row.EventName && change.ErrorCode == row.ErrorCode &&
+			change.Actor == row.Actor && change.SessionClass == row.SessionClass && !change.EventTime.Before(from) && change.EventTime.Before(to) &&
+			(!row.ActorMasked || detailActorKey(change.Detail) == row.ActorKey) {
 			out = append(out, changeIDTime{id: change.EventID, at: change.EventTime})
 		}
 	}
@@ -110,19 +161,26 @@ func (op *memoryChangePoll) failureRows(row AWSChange, from, to time.Time) ([]ch
 }
 
 func (op *memoryChangePoll) deleteChanges(ids []string) error {
+	op.failures = nil
 	for _, id := range ids {
+		op.keepRow(id)
 		delete(op.changes, id)
 	}
 	return nil
 }
 
 func (op *memoryChangePoll) upsertChanges(rows []AWSChange, at time.Time) error {
+	op.failures = nil
 	for _, row := range rows {
 		row.RecordedAt = at
 		if existing, ok := op.changes[row.EventID]; ok {
 			row.RecordedAt = existing.RecordedAt
 		}
+		op.keepRow(row.EventID)
 		op.changes[row.EventID] = row
+		if floor, known := op.m.changeFloor[op.org]; known && row.EventTime.Before(floor) {
+			op.m.changeFloor[op.org] = row.EventTime
+		}
 	}
 	return nil
 }
@@ -130,6 +188,13 @@ func (op *memoryChangePoll) upsertChanges(rows []AWSChange, at time.Time) error 
 func (op *memoryChangePoll) upsertCounts(counts []AWSChangeCount) error {
 	for _, count := range counts {
 		key := count.key()
+		if _, ok := op.priorCount[key]; !ok {
+			value, held := op.counts[key]
+			op.priorCount[key] = memoryPrior[AWSChangeCount]{value: value, held: held}
+		}
+		if floor, known := op.m.countFloor[op.org]; known && count.Minute.Before(floor) {
+			op.m.countFloor[op.org] = count.Minute
+		}
 		if existing, ok := op.counts[key]; ok && existing.Events > count.Events {
 			count.Events = existing.Events
 		}
@@ -193,50 +258,75 @@ func (op *memoryChangePoll) upsertPair(poll AWSChangePoll, late, dropped int64) 
 	op.pair.Dropped += dropped
 	op.pair.NotChanges += poll.NotChanges
 	op.pair.ClockSkew = poll.ClockSkew.Truncate(time.Millisecond)
+	if poll.Reading != nil {
+		op.pair.Reading = AWSChangeReading{Every: poll.Reading.Every.Truncate(time.Millisecond), Run: poll.Reading.Run}
+	}
 	return nil
 }
 
-// firstChangeCopiesLocked lists one copy of each change event across the
+// firstChangeCopiesLocked yields one copy of each change event across the
 // read organizations: the copy of the first organization, in read order,
 // that stored it. recordedBefore, when set, counts only copies stored by
-// then. It is the memory form of the SQL firstChangeCopy.
-func (m *memoryTables) firstChangeCopiesLocked(scope tenancy.OrgScope, recordedBefore time.Time, limit *AWSInheritedLimit) []AWSChange {
-	pin := tableTime(recordedBefore)
-	seen := map[string]bool{}
-	var out []AWSChange
-	for _, org := range scope.Read {
-		for id, change := range m.changes[org] {
-			if seen[id] || !pin.IsZero() && !change.RecordedAt.IsZero() && change.RecordedAt.After(pin) || !limit.keeps(scope.Write, org, change.Account) {
-				continue
+// then. It is the memory form of the SQL firstChangeCopy. The rows are
+// yielded rather than collected, so a read that keeps a few of them does
+// not copy the whole feed.
+func (m *memoryTables) firstChangeCopiesLocked(scope tenancy.OrgScope, recordedBefore time.Time, limit *AWSInheritedLimit) iter.Seq[AWSChange] {
+	return func(yield func(AWSChange) bool) {
+		pin := tableTime(recordedBefore)
+		// One read organization holds each event once.
+		var seen map[string]bool
+		if len(scope.Read) > 1 {
+			seen = map[string]bool{}
+		}
+		for _, org := range scope.Read {
+			for id, change := range m.changes[org] {
+				if seen[id] || !pin.IsZero() && !change.RecordedAt.IsZero() && change.RecordedAt.After(pin) || !limit.keeps(scope.Write, org, change.Account) {
+					continue
+				}
+				if seen != nil {
+					seen[id] = true
+				}
+				if !yield(change) {
+					return
+				}
 			}
-			seen[id] = true
-			out = append(out, change)
 		}
 	}
-	return out
 }
 
-// largestCountsLocked keeps, for each minute and count key, the count of
+// largestCountsLocked yields, for each minute and count key, the count of
 // the organization that counted the most events, the first in read order
 // on a tie. It is the memory form of the SQL largestCount.
-func (m *memoryTables) largestCountsLocked(scope tenancy.OrgScope, limit *AWSInheritedLimit) []AWSChangeCount {
-	best := map[string]AWSChangeCount{}
-	for _, org := range scope.Read {
-		for key, count := range m.counts[org] {
-			if !limit.keeps(scope.Write, org, count.Account) {
-				continue
+func (m *memoryTables) largestCountsLocked(scope tenancy.OrgScope, limit *AWSInheritedLimit) iter.Seq[AWSChangeCount] {
+	return func(yield func(AWSChangeCount) bool) {
+		if len(scope.Read) == 1 {
+			// One read organization holds each count once.
+			org := scope.Read[0]
+			for _, count := range m.counts[org] {
+				if limit.keeps(scope.Write, org, count.Account) && !yield(count) {
+					return
+				}
 			}
-			if existing, ok := best[key]; ok && existing.Events >= count.Events {
-				continue
+			return
+		}
+		best := map[string]AWSChangeCount{}
+		for _, org := range scope.Read {
+			for key, count := range m.counts[org] {
+				if !limit.keeps(scope.Write, org, count.Account) {
+					continue
+				}
+				if existing, ok := best[key]; ok && existing.Events >= count.Events {
+					continue
+				}
+				best[key] = count
 			}
-			best[key] = count
+		}
+		for _, count := range best {
+			if !yield(count) {
+				return
+			}
 		}
 	}
-	out := make([]AWSChangeCount, 0, len(best))
-	for _, count := range best {
-		out = append(out, count)
-	}
-	return out
 }
 
 func feedMatches(query AWSChangeFeedQuery, account, region, service, actorClass string) bool {
@@ -322,7 +412,7 @@ func (m *memoryTables) AWSChangeFeed(_ context.Context, scope tenancy.OrgScope, 
 	var rows []AWSChange
 	before := query
 	before.Since, before.Until = time.Time{}, query.Since
-	for _, change := range m.firstChangeCopiesLocked(scope, query.RecordedBefore, query.Inherited) {
+	for change := range m.firstChangeCopiesLocked(scope, query.RecordedBefore, query.Inherited) {
 		if !query.Since.IsZero() && change.ErrorCode == "" && m.rowMatches(before, change) && change.EventTime.After(feed.LastBefore) {
 			feed.LastBefore = change.EventTime
 		}
@@ -348,7 +438,7 @@ func (m *memoryTables) AWSChangeFeed(_ context.Context, scope tenancy.OrgScope, 
 		rows = append(rows, change)
 	}
 	if query.ResourceARN == "" {
-		for _, count := range m.largestCountsLocked(scope, query.Inherited) {
+		for count := range m.largestCountsLocked(scope, query.Inherited) {
 			if !feedMatches(query, count.Account, count.Region, count.Service, count.ActorClass) ||
 				!since.IsZero() && count.Minute.Before(since) || !until.IsZero() && !count.Minute.Before(until) ||
 				query.Text != "" && !strings.Contains(asciiLower(count.EventName), asciiLower(query.Text)) &&

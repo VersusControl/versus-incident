@@ -2,11 +2,13 @@
   "Version": "2012-10-17",
   "Statement": [
     {
-      "Sid": "MetadataReads",
       "Effect": "Allow",
       "Resource": "*",
       "Action": [
         "apigateway:GET",
+        "acm:ListCertificates",
+        "acm:DescribeCertificate",
+        "servicequotas:GetServiceQuota",
         "autoscaling:Describe*",
         "health:Describe*",
         "cloudformation:Describe*",
@@ -28,6 +30,8 @@
         "elasticloadbalancing:Describe*",
         "events:Describe*",
         "events:List*",
+        "iam:GetCredentialReport",
+        "iam:GetPolicy*",
         "iam:GetRole",
         "iam:List*",
         "kinesis:Describe*",
@@ -42,10 +46,8 @@
         "rds:Describe*",
         "route53:GetHealthCheckStatus",
         "route53:List*",
-        "s3:GetBucketLocation",
-        "s3:GetBucketPolicy",
-        "s3:GetBucketPolicyStatus",
-        "s3:GetBucketPublicAccessBlock",
+        "s3:GetAccountPublicAccessBlock",
+        "s3:GetBucket*",
         "s3:GetEncryptionConfiguration",
         "s3:ListAllMyBuckets",
         "sns:GetTopicAttributes",
@@ -57,14 +59,7 @@
         "resource-explorer-2:Search",
         "servicecatalog:ListApplications",
         "servicecatalog:ListAssociatedResources",
-        "tag:GetResources"
-      ]
-    },
-    {
-      "Sid": "CostReads",
-      "Effect": "Allow",
-      "Resource": "*",
-      "Action": [
+        "tag:GetResources",
         "ce:GetCostAndUsage",
         "ce:GetCostAndUsageWithResources",
         "ce:GetCostForecast",
@@ -76,7 +71,6 @@
       ]
     },
     {
-      "Sid": "DenyDataPlaneAndSecretReads",
       "Effect": "Deny",
       "Resource": "*",
       "Action": [
@@ -89,14 +83,7 @@
         "dynamodb:Scan",
         "lambda:GetFunction",
         "ec2:GetConsoleOutput",
-        "logs:GetLogEvents"
-      ]
-    },
-    {
-      "Sid": "DenyBillingAccountSurfaces",
-      "Effect": "Deny",
-      "Resource": "*",
-      "Action": [
+        "logs:GetLogEvents",
         "account:*",
         "aws-portal:*",
         "billing:*",
@@ -106,6 +93,14 @@
         "purchase-orders:*",
         "tax:*"
       ]
+    },
+    {
+      "Effect": "Deny",
+      "Resource": [
+        "arn:aws:apigateway:*::/*keys*",
+        "arn:aws:apigateway:*::/*/*/stages*"
+      ],
+      "Action": "apigateway:GET"
     }
   ]
 }

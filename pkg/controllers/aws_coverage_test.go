@@ -5,8 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"reflect"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/VersusControl/versus-incident/pkg/aws/collect"
 	"github.com/VersusControl/versus-incident/pkg/aws/model"
 	"github.com/VersusControl/versus-incident/pkg/aws/snapshot"
 	"github.com/VersusControl/versus-incident/pkg/core"
@@ -17,7 +21,7 @@ import (
 	"github.com/gofiber/fiber/v2"
 )
 
-func coverageApp(t *testing.T, permissions map[string]bool, store *snapshot.Store, scope AWSCoverageScope) *fiber.App {
+func coverageApp(t *testing.T, permissions map[string]bool, store *snapshot.Store, scope AWSCoverageScope, options ...AWSCoverageOption) *fiber.App {
 	t.Helper()
 	app := fiber.New(fiber.Config{Immutable: true})
 	app.Use(middleware.OrgInjector())
@@ -28,7 +32,7 @@ func coverageApp(t *testing.T, permissions map[string]bool, store *snapshot.Stor
 		}
 		return ctx.Next()
 	})
-	NewAWSCoverageController(store, scope).Register(app.Group("/api"))
+	NewAWSCoverageController(store, scope, options...).Register(app.Group("/api"))
 	return app
 }
 
@@ -119,4 +123,90 @@ func TestCoverageRouteAnswersFromStoredStates(t *testing.T) {
 	if res, _ := awsTestRequest(t, broken, http.MethodGet, "/api/admin/aws/coverage", ""); res.StatusCode != fiber.StatusServiceUnavailable {
 		t.Fatalf("settings unreadable = %d", res.StatusCode)
 	}
+}
+
+// A source that kept its last judgement answers one note and no Not read
+// row; once its own read is denied, it answers a Not read row and no note.
+func TestCoverageRouteAnswersKeptJudgementNotes(t *testing.T) {
+	store := snapshot.New(storage.NewMemory(), tenancy.DefaultOrgScope())
+	const account, region = "123400000001", "eu-south-2"
+	unit := model.Unit{Account: account, Region: region, Service: "rds-events"}
+	judgedAt := time.Date(2026, 11, 22, 8, 0, 0, 0, time.UTC)
+	fact := model.DatabaseEventFact{Kind: "failover", Class: "unplanned", At: judgedAt.Add(-time.Hour)}
+	item := fact.Health(account, region, model.ARN("aws", "rds", region, account, "db:orders"), "Failed over with no planned cause")
+	if _, err := store.Commit(unit, snapshot.Candidate{Health: []model.Health{
+		snapshot.KeepJudgement(item, unit.Service, judgedAt, snapshot.KeptInventoryNotCurrent)}}); err != nil {
+		t.Fatal(err)
+	}
+	app := coverageApp(t, map[string]bool{string(core.PermissionInfrastructureView): true}, store, nil)
+	type answer struct {
+		Summary map[string]int             `json:"summary"`
+		NotRead []snapshot.CoverageRow     `json:"not_read"`
+		Notes   []map[string]any           `json:"notes"`
+		Raw     map[string]json.RawMessage `json:"-"`
+	}
+	read := func() (answer, string) {
+		t.Helper()
+		res, body := awsTestRequest(t, app, http.MethodGet, "/api/admin/aws/coverage", "")
+		var got answer
+		if res.StatusCode != fiber.StatusOK || json.Unmarshal(body, &got) != nil || json.Unmarshal(body, &got.Raw) != nil {
+			t.Fatalf("coverage = %d %s", res.StatusCode, body)
+		}
+		return got, string(body)
+	}
+
+	got, body := read()
+	want := map[string]any{"source": "rds-events", "accounts": []any{account}, "kept_from": "2026-11-22T08:00:00Z",
+		"because": "inventory_not_current", "note": "Judgement kept from 2026-11-22 08:00 UTC: database inventory not current."}
+	if len(got.NotRead) != 0 || got.Summary["not_read"] != 0 || len(got.Notes) != 1 || !reflect.DeepEqual(got.Notes[0], want) {
+		t.Fatalf("kept judgement: not read %+v, notes %+v; want no row and the note %+v: %s", got.NotRead, got.Notes, want, body)
+	}
+
+	if err := store.RecordFailure(unit, "denied"); err != nil {
+		t.Fatal(err)
+	}
+	got, body = read()
+	if len(got.NotRead) != 1 || got.NotRead[0].Source != "rds-events" || got.NotRead[0].Reason != model.GapDenied || string(got.Raw["notes"]) != "[]" {
+		t.Fatalf("denied read: not read %+v, notes %s; want one denied row and an empty note list: %s", got.NotRead, got.Raw["notes"], body)
+	}
+}
+
+// The coverage answer lists the reads running slower than their normal
+// cadence with their real interval, within the account and Region asked
+// for: an empty list, never null, when none is.
+func TestCoverageRouteListsSlowedReads(t *testing.T) {
+	store := snapshot.New(storage.NewMemory(), tenancy.DefaultOrgScope())
+	slowed := []collect.SlowedRead{
+		{Account: "123400000001", Region: "eu-west-3", IntervalSeconds: 86400, ChangesSeconds: 1200, Why: collect.SlowedQuietRegion},
+		{Account: "123400000001", Service: "inventory", IntervalSeconds: 43200, Why: collect.SlowedDailyTarget},
+		{Account: "123400000002", Region: "eu-west-3", IntervalSeconds: 86400, ChangesSeconds: 1200, Why: collect.SlowedQuietRegion},
+	}
+	view := map[string]bool{string(core.PermissionInfrastructureView): true}
+	app := coverageApp(t, view, store, nil, WithSlowedReads(func(context.Context) []collect.SlowedRead { return slowed }))
+	read := func(path string) []collect.SlowedRead {
+		t.Helper()
+		res, body := awsTestRequest(t, app, http.MethodGet, path, "")
+		var answer struct {
+			SlowedReads []collect.SlowedRead `json:"slowed_reads"`
+		}
+		if res.StatusCode != fiber.StatusOK || json.Unmarshal(body, &answer) != nil || answer.SlowedReads == nil {
+			t.Fatalf("%s = %d %s", path, res.StatusCode, body)
+		}
+		return answer.SlowedReads
+	}
+	if got := read("/api/admin/aws/coverage"); !reflect.DeepEqual(got, slowed) {
+		t.Fatalf("slowed reads = %+v; want %+v", got, slowed)
+	}
+	if got := read("/api/admin/aws/coverage?account=123400000001&region=us-east-1"); len(got) != 1 || got[0].Service != "inventory" {
+		t.Fatalf("one account in another Region = %+v; want its account-wide stretch only", got)
+	}
+	plain := coverageApp(t, view, store, nil)
+	res, body := awsTestRequest(t, plain, http.MethodGet, "/api/admin/aws/coverage", "")
+	if res.StatusCode != fiber.StatusOK || !json.Valid(body) || !containsJSON(body, `"slowed_reads":[]`) {
+		t.Fatalf("without a scheduler = %d %s; want an empty list", res.StatusCode, body)
+	}
+}
+
+func containsJSON(body []byte, part string) bool {
+	return strings.Contains(string(body), part)
 }

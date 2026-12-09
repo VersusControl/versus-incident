@@ -63,10 +63,9 @@ describe("Coverage gaps", () => {
   });
 
   it.each([
-    ["null", null],
     ["left out", undefined],
     ["zero", 0],
-  ])("shows no Not set number when the server sends it %s", async (_name, notSet) => {
+  ])("shows no Not set line when the server sends it %s", async (_name, notSet) => {
     const view = coverageView({ not_gaps: { not_set: notSet, services_not_offered: 7, regions_not_enabled: 16 } });
     if (notSet === undefined) delete view.not_gaps.not_set;
     vi.mocked(api.awsCoverage).mockResolvedValue(view);
@@ -78,6 +77,23 @@ describe("Coverage gaps", () => {
     fireEvent.click(folded);
     expect(section.textContent).not.toMatch(/not set/i);
     expect(section.querySelectorAll("li")).toHaveLength(2);
+  });
+
+  it("says Not set is unknown when the server could not count it, never zero", async () => {
+    vi.mocked(api.awsCoverage).mockResolvedValue(coverageView({ not_gaps: { not_set: null, services_not_offered: 7, regions_not_enabled: 16 } }));
+    page();
+    const folded = await screen.findByText(/Not gaps/);
+    expect(folded.textContent).toBe("Not gaps (3)");
+    fireEvent.click(folded);
+    const items = [...document.querySelectorAll('[data-section="not-gaps"] li')].map((li) => li.textContent);
+    expect(items).toEqual(["Not set: unknown", "7 services not offered", "16 Regions not turned on"]);
+  });
+
+  it("counts the settings not set when the server knows them", async () => {
+    vi.mocked(api.awsCoverage).mockResolvedValue(coverageView({ not_gaps: { not_set: 121, services_not_offered: 7, regions_not_enabled: 16 } }));
+    page();
+    fireEvent.click(await screen.findByText(/Not gaps/));
+    expect(document.querySelector('[data-section="not-gaps"] li')?.textContent).toBe("121 settings not set");
   });
 });
 

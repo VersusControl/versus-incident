@@ -1,26 +1,26 @@
-// A12 gate step G4 (plans/status/aws-harness/a12-enterprise-a8-a11.md §4): the
-// browser pass on the Enterprise gate image, desktop 1440, dark and light.
+// The AWS pages on an Enterprise image, with and without a license key, in
+// the browser: desktop 1440, dark and light.
 //
-//   Run A (E2E_A12_G4=a): the image booted without a key. The OSS screens
+//   Run A (E2E_ENTERPRISE_RUN=a): the image booted without a key. The OSS screens
 //   (Changes, FinOps, AWS Settings) are unchanged; 7d and the compare past
 //   24 h read as locked; there is no extra Enterprise UI.
-//   Run B (E2E_A12_G4=b): the same image with an active key. The built-in
+//   Run B (E2E_ENTERPRISE_RUN=b): the same image with an active key. The built-in
 //   admin signs in through the real login form (HARNESS_ADMIN_ENV); the SSO
 //   users the QA Integration driver granted (viewer, finance on all accounts,
 //   finance limited to Staging, responder limited to Staging) sign in by
 //   clicking "Sign in with QA IdP" against a loopback OIDC IdP this spec runs
 //   with the driver's key (qa-idp-key.pem in the stack folder).
 //
-// The stack is plans/harness-run/tests/aws/aws-changes.sh browser-up with
+// The stack is the harness's aws-changes.sh browser-up with
 // AWS_CHANGES_EDITION=enterprise (fakeaws, file storage). Nothing is
 // intercepted: every assertion is on what the server sent and the page
-// rendered. Captures: capturePath("g4-run<a|b>-<persona>-<page>", 1440, theme,
-// state). Findings: $HARNESS_RESULTS_DIR/a12-g4.jsonl.
+// rendered. Captures: capturePath("enterprise-run<a|b>-<persona>-<page>", 1440,
+// theme, state). Findings: $HARNESS_RESULTS_DIR/aws-enterprise-edition.jsonl.
 //
-// Run (traces off: B209):
+// Run with traces off (a trace of the SSO sign-in is too large to keep):
 //   HARNESS_OSS_PORT=18180 AWS_CHANGES_LICENSE=on|off harness.sh e2e oss \
-//     a12-enterprise-g4.spec.ts --trace off
-//   with E2E_A12_G4=a|b and AWS_CHANGES_BROWSER_DIR=<stack folder>.
+//     aws-enterprise-edition.spec.ts --trace off
+//   with E2E_ENTERPRISE_RUN=a|b and AWS_CHANGES_BROWSER_DIR=<stack folder>.
 import { expect, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import { createHash, createPrivateKey, createPublicKey, randomBytes, sign as signWith } from "node:crypto";
 import * as fs from "node:fs";
@@ -29,8 +29,8 @@ import * as path from "node:path";
 import { openApp } from "./helpers";
 import { capturePath, harnessResultsDir } from "./support/capture";
 
-const RUN = (process.env.E2E_A12_G4 ?? "").toLowerCase();
-test.skip(RUN !== "a" && RUN !== "b", "set E2E_A12_G4=a (no key) or b (key) against the aws-changes Enterprise browser stack");
+const RUN = (process.env.E2E_ENTERPRISE_RUN ?? "").toLowerCase();
+test.skip(RUN !== "a" && RUN !== "b", "set E2E_ENTERPRISE_RUN=a (no key) or b (key) against the aws-changes Enterprise browser stack");
 
 const BROWSER_DIR = process.env.AWS_CHANGES_BROWSER_DIR ?? "";
 const IDP_PORT = Number(process.env.GATE_IDP_PORT || 18098);
@@ -78,7 +78,7 @@ interface Watch {
 function record(name: string, data: Record<string, unknown>) {
   const dir = harnessResultsDir();
   fs.mkdirSync(dir, { recursive: true });
-  fs.appendFileSync(path.join(dir, "a12-g4.jsonl"), JSON.stringify({ run: RUN, test: name, at: new Date().toISOString(), ...data }) + "\n");
+  fs.appendFileSync(path.join(dir, "aws-enterprise-edition.jsonl"), JSON.stringify({ run: RUN, test: name, at: new Date().toISOString(), ...data }) + "\n");
 }
 
 async function newPage(browser: Browser, theme: Theme, watch: Watch): Promise<Page> {
@@ -101,7 +101,7 @@ async function newPage(browser: Browser, theme: Theme, watch: Watch): Promise<Pa
 
 async function shot(page: Page, persona: string, surface: string, theme: Theme, state: string) {
   await page.waitForTimeout(400);
-  await page.screenshot({ path: capturePath(`${process.env.G4_CAPTURE_PREFIX || "g4"}-run${RUN}-${persona}-${surface}`, VIEWPORT.width, theme, state), fullPage: true, mask: masks(page) });
+  await page.screenshot({ path: capturePath(`${process.env.E2E_ENTERPRISE_CAPTURE_PREFIX || "enterprise"}-run${RUN}-${persona}-${surface}`, VIEWPORT.width, theme, state), fullPage: true, mask: masks(page) });
 }
 
 async function mainText(page: Page): Promise<string> {
@@ -299,7 +299,7 @@ for (const theme of THEMES) {
     await shot(page, "operator", "changes", theme, "compare-30h-locked");
     const comparePresets = await listOptions(page, page.getByRole("button", { name: "Compare from" }));
     // The shell: the OSS Enterprise zone, the gateway-secret sign-in.
-    // Expected without a key: the shell's SSO probe (QA-447), the 7d and the
+    // Expected without a key: the shell's SSO probe, the 7d and the
     // compare-past-24h refusals (window_locked, shown as notes), and the Now
     // page's Enterprise baselines probe.
     const unexplained = watch.http.filter((h) => !/\/enterprise\/api\/sso\/deployment|window=7d|sign-in\]|\[compare-30h\] 403 GET \/api\/admin\/aws\/changes\/compare|\/api\/agent\/baselines/.test(h));
@@ -357,7 +357,7 @@ for (const theme of THEMES) {
 // show the previous filter's numbers as the new scope's (no flash of "No
 // changes" for every service). Samples the card every 100 ms.
 test("A services switch shows no stale answer (dark)", async ({ browser }) => {
-  test.skip(RUN !== "a" && process.env.G4_SWITCH !== "1", "Run A (or G4_SWITCH=1)");
+  test.skip(RUN !== "a" && process.env.E2E_ENTERPRISE_SWITCH !== "1", "Run A (or E2E_ENTERPRISE_SWITCH=1)");
   test.setTimeout(120_000);
   const watch: Watch = { phase: "", console: [], http: [] };
   const page = await newPage(browser, "dark", watch);
@@ -555,8 +555,8 @@ for (const theme of THEMES) {
     expect.soft(landing.shell, "app shell loads").toBe(true);
     expect.soft(problems).toEqual([]);
     expect.soft(finopsHttp, "FinOps page has no 4xx/5xx").toEqual([]);
-    expect.soft(shellHttp.filter((h) => !h.startsWith("[sign-in]")), "shell load: no unexplained 403s (QA-528)").toEqual([]);
-    expect.soft(shellConsole.filter((h) => !h.startsWith("[sign-in]")), "shell load: no console errors (QA-528)").toEqual([]);
+    expect.soft(shellHttp.filter((h) => !h.startsWith("[sign-in]")), "shell load: no unexplained 403s").toEqual([]);
+    expect.soft(shellConsole.filter((h) => !h.startsWith("[sign-in]")), "shell load: no console errors").toEqual([]);
   });
 
   test(`B finance limited to Staging (${theme})`, async ({ browser }) => {
@@ -741,8 +741,8 @@ test("B admin details (dark)", async ({ browser }) => {
 // ---------------------------------------------------------------- watch (Run B)
 
 test("B watch Changes over time (admin, dark)", async ({ browser }) => {
-  test.skip(RUN !== "b" || process.env.G4_WATCH !== "1", "set G4_WATCH=1 on Run B");
-  const minutes = Number(process.env.G4_WATCH_MIN || "5");
+  test.skip(RUN !== "b" || process.env.E2E_ENTERPRISE_WATCH !== "1", "set E2E_ENTERPRISE_WATCH=1 on Run B");
+  const minutes = Number(process.env.E2E_ENTERPRISE_WATCH_MIN || "5");
   test.setTimeout((minutes + 3) * 60_000);
   const watch: Watch = { phase: "", console: [], http: [] };
   const page = await newPage(browser, "dark", watch);
@@ -765,7 +765,7 @@ test("B watch Changes over time (admin, dark)", async ({ browser }) => {
     const lock = await page.locator("[data-lock-note]").count();
     const rows = await page.locator("[data-item]").count();
     samples.push({ at: new Date().toISOString(), tick, numbers, warning, errors, lock, rows });
-    await page.screenshot({ path: capturePath("g4-runb-admin-changes-watch", VIEWPORT.width, "dark", `t${String(tick).padStart(2, "0")}`), mask: masks(page) });
+    await page.screenshot({ path: capturePath("enterprise-runb-admin-changes-watch", VIEWPORT.width, "dark", `t${String(tick).padStart(2, "0")}`), mask: masks(page) });
     if (tick < ticks) await page.waitForTimeout(30_000);
   }
   record("B watch", { minutes, samples, server5xx, console: watch.console, http: watch.http });
@@ -773,11 +773,11 @@ test("B watch Changes over time (admin, dark)", async ({ browser }) => {
   expect.soft(samples.filter((s) => (s.errors as number) > 0 || (s.lock as number) > 0).map((s) => s.at), "no error panel or lock note flashes").toEqual([]);
 });
 
-// ---------------------------------------------------------------- G4 recheck (QA-530..535)
+// ---------------------------------------------------------------- Detail checks
 //
-// The second browser pass after the Front-End fixes (G4b). Tests are named
-// "R<run> …" so `-g "^RA "` / `-g "^RB "` select them. Captures carry the
-// prefix g4b-. Every request the page sends to the API is logged per phase,
+// Closer checks of the locked 7d, the Services filter, the role limits and the
+// FinOps details card. Tests are named "<run> detail …" so `-g "^A detail "` /
+// `-g "^B detail "` select them. Captures carry the prefix enterprise-detail-. Every request the page sends to the API is logged per phase,
 // so "never sends window=7d" and "no retry loop" are read off the wire.
 
 interface Recheck extends Watch {
@@ -809,14 +809,14 @@ async function recheckPage(browser: Browser, theme: Theme, viewport = VIEWPORT):
 
 async function rshot(page: Page, persona: string, surface: string, theme: Theme, state: string, width = VIEWPORT.width) {
   await page.waitForTimeout(400);
-  await page.screenshot({ path: capturePath(`${process.env.G4_CAPTURE_PREFIX || "g4b"}-run${RUN}-${persona}-${surface}`, width, theme, state), fullPage: true, mask: masks(page) });
+  await page.screenshot({ path: capturePath(`${process.env.E2E_ENTERPRISE_CAPTURE_PREFIX || "enterprise-detail"}-run${RUN}-${persona}-${surface}`, width, theme, state), fullPage: true, mask: masks(page) });
 }
 
 const inPhase = (lines: string[], phase: string) => lines.filter((l) => l.startsWith(`[${phase}]`));
 const navHrefs = (page: Page) =>
   page.locator('nav[aria-label="Primary"] a[href^="/"]').evaluateAll((els) => [...new Set(els.map((e) => e.getAttribute("href") ?? ""))]);
 
-/** Layout of the "What moved the cost" table (QA-535): overflow, clipped cells, empty bars, overlapping axis labels. */
+/** Layout of the "What moved the cost" table: overflow, clipped cells, empty bars, overlapping axis labels. */
 function bridgeLayout(page: Page) {
   return page.evaluate(() => {
     const table = document.querySelector<HTMLElement>("[data-bridge-table]");
@@ -901,7 +901,7 @@ async function askCost(page: Page, watch: Recheck): Promise<{ openedMs: number |
 // ---- Run A (no key)
 
 for (const theme of THEMES) {
-  test(`RA 7d stays locked without a key (${theme})`, async ({ browser }) => {
+  test(`A detail 7d stays locked without a key (${theme})`, async ({ browser }) => {
     test.skip(RUN !== "a", "Run A only");
     test.setTimeout(150_000);
     const { page, watch } = await recheckPage(browser, theme);
@@ -932,7 +932,7 @@ for (const theme of THEMES) {
     // After the page checks: the limits the OSS-mode answer publishes.
     const limits = await page.request.get("/api/admin/aws/changes?window=24h&limit=1").then(async (r) => ({ status: r.status(), limits: r.ok() ? (await r.json()).limits : null }));
     const unexplained = watch.http.filter((h) => !/\/enterprise\/api\/sso\/deployment|sign-in\]|\/api\/agent\/baselines/.test(h));
-    record(`RA 7d ${theme}`, { sevenState, clickNote, deep, comparePresets, sent7d, limits, problems, console: watch.console, http: watch.http,
+    record(`A detail 7d ${theme}`, { sevenState, clickNote, deep, comparePresets, sent7d, limits, problems, console: watch.console, http: watch.http,
       changesRequests: watch.requests.filter((r) => r.includes("/api/admin/aws/changes")).slice(0, 40) });
     expect.soft(sent7d, "the page never sends window=7d without a key").toEqual([]);
     expect.soft(problems).toEqual([]);
@@ -940,9 +940,9 @@ for (const theme of THEMES) {
     expect.soft(comparePresets.some((o) => /\b(2|3|7|14|30) ?d\b|days? ago/.test(o)), `no compare preset past 24 h: ${comparePresets.join(" | ")}`).toBe(false);
   });
 
-  // QA-530: after "Clear all" the card reads "Loading…", never "No changes".
-  test(`RA services clear-all shows loading, not "No changes" (${theme})`, async ({ browser }) => {
-    test.skip(RUN !== "a" && process.env.G4_SWITCH !== "1", "Run A (or G4_SWITCH=1)");
+  // After "Clear all" the card reads "Loading…", never "No changes".
+  test(`A detail services clear-all shows loading, not "No changes" (${theme})`, async ({ browser }) => {
+    test.skip(RUN !== "a" && process.env.E2E_ENTERPRISE_SWITCH !== "1", "Run A (or E2E_ENTERPRISE_SWITCH=1)");
     test.setTimeout(180_000);
     const result: Array<Record<string, unknown>> = [];
     for (let attempt = 1; attempt <= 2; attempt++) {
@@ -969,7 +969,7 @@ for (const theme of THEMES) {
         // The first loading frame, captured at once (it lasts a few hundred ms).
         if (busy === "true" && !shotLoading) {
           shotLoading = true;
-          await page.screenshot({ path: capturePath(`${process.env.G4_CAPTURE_PREFIX || "g4b"}-run${RUN}-operator-changes-clear-all`, VIEWPORT.width, theme, `loading-${attempt}`), mask: masks(page) });
+          await page.screenshot({ path: capturePath(`${process.env.E2E_ENTERPRISE_CAPTURE_PREFIX || "enterprise-detail"}-run${RUN}-operator-changes-clear-all`, VIEWPORT.width, theme, `loading-${attempt}`), mask: masks(page) });
         }
         if (/Changes [\d,]+/.test(card) && i > 5 && busy !== "true") break;
         await page.waitForTimeout(100);
@@ -979,7 +979,7 @@ for (const theme of THEMES) {
       result.push({ attempt, before, frames, changesCalls, console: watch.console });
       await page.context().close();
     }
-    record(`RA services clear-all ${theme}`, { result });
+    record(`A detail services clear-all ${theme}`, { result });
     // Frames still labelled with the old filter are the page before the click
     // landed (old answer, old label: correct). Any frame under the new label
     // must not say "No changes" or "Nothing to list." until the new answer lands.
@@ -995,7 +995,7 @@ for (const theme of THEMES) {
 // ---- Run B (key)
 
 for (const theme of THEMES) {
-  test(`RB admin changes 7d and compare (${theme})`, async ({ browser }) => {
+  test(`B detail admin changes 7d and compare (${theme})`, async ({ browser }) => {
     test.skip(RUN !== "b", "Run B only");
     test.setTimeout(180_000);
     const { page, watch } = await recheckPage(browser, theme);
@@ -1064,14 +1064,14 @@ for (const theme of THEMES) {
     const compareSent = inPhase(watch.requests, "compare").filter((r) => r.includes("/compare")).map((r) => r.split(" ").slice(2).join(" "));
     const limits = await page.request.get("/api/admin/aws/changes?window=24h&limit=1").then(async (r) => ({ status: r.status(), limits: r.ok() ? (await r.json()).limits : null }));
     problems.push(...rawCodes(await mainText(page)).map((c) => `raw "${c}"`));
-    record(`RB admin changes ${theme}`, { sevenState, r7: r7?.status() ?? null, r7window: r7json?.window, r7buckets: Array.isArray(r7json?.buckets) ? r7json.buckets.length : null,
+    record(`B detail admin changes ${theme}`, { sevenState, r7: r7?.status() ?? null, r7window: r7json?.window, r7buckets: Array.isArray(r7json?.buckets) ? r7json.buckets.length : null,
       card7, deep, comparePresets, compareAfter, compareSent, limits, problems, console: watch.console, http: watch.http });
     expect.soft(problems).toEqual([]);
     expect.soft(watch.http.filter((h) => !/sign-in\]/.test(h)), "no 4xx/5xx for the admin").toEqual([]);
     expect.soft(watch.console.filter((h) => !/sign-in\]/.test(h)), "no console errors for the admin").toEqual([]);
   });
 
-  test(`RB viewer denials (${theme})`, async ({ browser }) => {
+  test(`B detail viewer denials (${theme})`, async ({ browser }) => {
     test.skip(RUN !== "b", "Run B only");
     test.setTimeout(180_000);
     const { page, watch } = await recheckPage(browser, theme);
@@ -1106,11 +1106,11 @@ for (const theme of THEMES) {
       if (refused.length > 1) problems.push(`${href}: ${refused.length} refused requests in 8 s: ${refused.join(" ; ")}`);
       await rshot(page, "viewer", name, theme, "denied");
     }
-    record(`RB viewer ${theme}`, { nav, pages, problems, console: watch.console, http: watch.http });
+    record(`B detail viewer ${theme}`, { nav, pages, problems, console: watch.console, http: watch.http });
     expect.soft(problems).toEqual([]);
   });
 
-  test(`RB finance all accounts (${theme})`, async ({ browser }) => {
+  test(`B detail finance all accounts (${theme})`, async ({ browser }) => {
     test.skip(RUN !== "b", "Run B only");
     test.setTimeout(240_000);
     const { page, watch } = await recheckPage(browser, theme);
@@ -1150,14 +1150,14 @@ for (const theme of THEMES) {
     if (loopy(idle).length) problems.push(`requests repeat while chat is idle: ${JSON.stringify(loopy(idle))}`);
     const normal = watch.console.filter((c) => !c.startsWith("[sign-in]"));
     const refused = watch.http.filter((h) => !h.startsWith("[sign-in]"));
-    record(`RB finance-all ${theme}`, { landing, nav, navText, badge, topbar, chatOpenedMs: chat.openedMs, answer: chat.answer.slice(-1200), idle, chatOpenReqs,
+    record(`B detail finance-all ${theme}`, { landing, nav, navText, badge, topbar, chatOpenedMs: chat.openedMs, answer: chat.answer.slice(-1200), idle, chatOpenReqs,
       problems, console: watch.console, http: watch.http });
     expect.soft(problems).toEqual([]);
     expect.soft(refused, "no 4xx/5xx in normal use").toEqual([]);
     expect.soft(normal, "no console errors in normal use").toEqual([]);
   });
 
-  test(`RB finance limited to Staging (${theme})`, async ({ browser }) => {
+  test(`B detail finance limited to Staging (${theme})`, async ({ browser }) => {
     test.skip(RUN !== "b", "Run B only");
     test.setTimeout(240_000);
     const { page, watch } = await recheckPage(browser, theme);
@@ -1188,12 +1188,12 @@ for (const theme of THEMES) {
       if (!(chat.answer.includes(STAGING) || /Staging/.test(chat.answer))) problems.push(`chat answer does not name Staging: "${chat.answer.slice(-400)}"`);
     }
     await rshot(page, "finance-limited", "chat", theme, "cost-accounts-answer");
-    record(`RB finance-limited ${theme}`, { l1440, l1280, chatOpenedMs: chat.openedMs, answer: chat.answer.slice(-1200), problems, console: watch.console, http: watch.http });
+    record(`B detail finance-limited ${theme}`, { l1440, l1280, chatOpenedMs: chat.openedMs, answer: chat.answer.slice(-1200), problems, console: watch.console, http: watch.http });
     expect.soft(problems).toEqual([]);
     expect.soft(watch.console.filter((c) => !c.startsWith("[sign-in]")), "no console errors").toEqual([]);
   });
 
-  test(`RB admin finops details layout (${theme})`, async ({ browser }) => {
+  test(`B detail admin finops details layout (${theme})`, async ({ browser }) => {
     test.skip(RUN !== "b", "Run B only");
     test.setTimeout(150_000);
     const { page, watch } = await recheckPage(browser, theme);
@@ -1214,7 +1214,7 @@ for (const theme of THEMES) {
     problems.push(...layoutProblems("admin 1280", l1280));
     await rshot(page, "admin", "finops-details", theme, "populated", 1280);
     problems.push(...rawCodes(await mainText(page)).filter((c) => !/forbidden/.test(c)).map((c) => `raw "${c}"`));
-    record(`RB admin details ${theme}`, { l1440, l1280, problems, console: watch.console, http: watch.http });
+    record(`B detail admin details ${theme}`, { l1440, l1280, problems, console: watch.console, http: watch.http });
     expect.soft(problems).toEqual([]);
     expect.soft(watch.http.filter((h) => !/sign-in\]/.test(h)), "no 4xx/5xx for the admin").toEqual([]);
     expect.soft(watch.console.filter((h) => !/sign-in\]/.test(h)), "no console errors for the admin").toEqual([]);
@@ -1226,7 +1226,7 @@ for (const theme of THEMES) {
 // full-page capture stops at the fold).
 
 for (const theme of THEMES) {
-  test(`RB2 admin 7d grid every service (${theme})`, async ({ browser }) => {
+  test(`B detail admin 7d grid every service (${theme})`, async ({ browser }) => {
     test.skip(RUN !== "b", "Run B only");
     test.setTimeout(120_000);
     const { page, watch } = await recheckPage(browser, theme);
@@ -1250,13 +1250,13 @@ for (const theme of THEMES) {
     });
     const card = (await page.locator("[data-summary-card]").innerText()).replace(/\s+/g, " ").slice(0, 300);
     await rshot(page, "admin", "changes", theme, "7d-every-service");
-    record(`RB2 admin 7d grid ${theme}`, { card, grid, console: watch.console, http: watch.http });
+    record(`B detail admin 7d grid ${theme}`, { card, grid, console: watch.console, http: watch.http });
     const misplaced = (grid.labels as Array<{ i: number; x: number; cellX: number; visible: boolean; t: string }>).filter((l) => Math.abs(l.x - l.cellX) > 2);
     expect.soft(misplaced, "each axis label sits over its own hour").toEqual([]);
     expect.soft((grid.labels as Array<{ visible: boolean }>).filter((l) => !l.visible).length, "every axis label is on screen").toBe(0);
   });
 
-  test(`RB2 details card tall (${theme})`, async ({ browser }) => {
+  test(`B detail details card tall (${theme})`, async ({ browser }) => {
     test.skip(RUN !== "b", "Run B only");
     test.setTimeout(150_000);
     for (const persona of ["admin", "financeLimited"] as const) {
@@ -1265,23 +1265,24 @@ for (const theme of THEMES) {
         await signIn(page, persona, "/aws/finops", watch);
         await openDetails(page);
         const card = page.locator("section.card, div.card").filter({ has: page.locator("[data-bridge-table]") }).first();
-        await card.screenshot({ path: capturePath(`g4b-runb-${persona === "admin" ? "admin" : "finance-limited"}-finops-details-card`, width, theme, "full"), mask: masks(page) });
+        await card.screenshot({ path: capturePath(`enterprise-detail-runb-${persona === "admin" ? "admin" : "finance-limited"}-finops-details-card`, width, theme, "full"), mask: masks(page) });
         const layout = await bridgeLayout(page);
         const rowHeights = await page.locator("[data-bridge-table] tbody tr").evaluateAll((rs) => rs.map((r) => Math.round(r.getBoundingClientRect().height)));
         const colWidths = await page.locator("[data-bridge-table] thead th").evaluateAll((hs) => hs.map((h) => `${(h as HTMLElement).innerText.trim() || "-"}:${Math.round(h.getBoundingClientRect().width)}`));
-        record(`RB2 details tall ${persona} ${width} ${theme}`, { layout, rowHeights, colWidths });
+        record(`B detail details tall ${persona} ${width} ${theme}`, { layout, rowHeights, colWidths });
         await page.context().close();
       }
     }
   });
 }
 
-// ---------------------------------------------------------------- G4 final recheck (QA-536..539)
+// ---------------------------------------------------------------- Windows, compare and roles
 //
-// The third browser pass (G4c), after the Amendment 13 server (6 h buckets
-// past 24 h, `bucket_seconds`) and the Front-End fixes. Desktop 1280 and
-// 1440, dark and light. Tests are named "RC …"; run them with
-// G4_CAPTURE_PREFIX=g4c so every capture, old tests' included, carries g4c-.
+// The Changes grid at every window (6 h buckets past 24 h, `bucket_seconds`),
+// the Compare lists, a viewer's deep links and finance chat. Desktop 1280 and
+// 1440, dark and light. Tests are named "B windows …"; run them with
+// E2E_ENTERPRISE_CAPTURE_PREFIX=enterprise-windows so every capture, the
+// earlier tests' included, carries that prefix.
 
 const WIDTHS = [1280, 1440] as const;
 const CHANGES_API = "/api/admin/aws/changes?";
@@ -1303,7 +1304,7 @@ function gridGeometry(page: Page, ans: Answer) {
     const card = scroll?.closest<HTMLElement>("section");
     const table = scroll?.querySelector<HTMLElement>('[role="table"]');
     if (!scroll || !card || !table) return { missing: true } as Record<string, unknown>;
-    // In view, so the QA-547 elementFromPoint probe sees the painted layers.
+    // In view, so the band elementFromPoint probe sees the painted layers.
     scroll.scrollIntoView({ block: "center" });
     const r = (e: Element) => e.getBoundingClientRect();
     const round = (n: number) => Math.round(n * 10) / 10;
@@ -1369,7 +1370,7 @@ function gridGeometry(page: Page, ans: Answer) {
       const x1 = xAt(Math.min(Date.parse(g.to), until));
       return Math.abs(b.left - x0) <= 2 && (Math.abs(b.right - x1) <= 2 || x1 - x0 < 8);
     })).map((b) => `${b.reason} ${round(b.left)}–${round(b.right)} "${b.title}"`);
-    // QA-547: each band's edges against its gap's exact time (best match, px).
+    // Each band's edges against its gap's exact time (best match, px).
     out.bandOffsets = bands.map((b) => {
       const best = ans.gaps.map((g) => {
         const x0 = xAt(Math.max(Date.parse(g.from), since));
@@ -1380,7 +1381,7 @@ function gridGeometry(page: Page, ans: Answer) {
       }).sort((p, q) => Math.abs(p.dl) + Math.abs(p.dr) - Math.abs(q.dl) - Math.abs(q.dr))[0];
       return { reason: b.reason, left: round(b.left), right: round(b.right), ...(best ?? { dl: null, dr: null }) };
     });
-    // QA-547: a count in a column a band reaches sits on an opaque chip that
+    // A count in a column a band reaches sits on an opaque chip that
     // paints above the hatch and reads against it. Probed with elementFromPoint
     // across the text, after the grid is scrolled into view.
     {
@@ -1422,7 +1423,7 @@ function gridGeometry(page: Page, ans: Answer) {
     // Hatched columns sit where the answer says nothing was read.
     out.gapColumns = cellEls.map((c, i) => (c.getAttribute("data-state") === "gap" ? i : -1)).filter((i) => i >= 0);
     // The arriving outline starts at the left edge of the column that holds
-    // settled_until and runs to the last column's edge (QA-545 fix); none of
+    // settled_until and runs to the last column's edge; none of
     // its borders crosses a count in those columns.
     const arriving = table.querySelector<HTMLElement>("[data-arriving-outline]");
     out.arriving = arriving && ans.window.settled_until ? (() => {
@@ -1539,13 +1540,13 @@ function gridProblems(label: string, win: string, g: Record<string, unknown>): s
   if ((g.bandMisplaced as string[]).length) p.push(`${label}: hatch bands off their gap ${JSON.stringify(g.bandMisplaced)}`);
   const offs = (g.bandOffsets as Array<{ dl: number | null; dr: number | null }>) ?? [];
   const offBad = offs.filter((o) => o.dl === null || Math.abs(o.dl) > 1 || Math.abs(o.dr ?? 0) > 1);
-  if (offBad.length) p.push(`${label}: QA-547 band edge more than 1 px from its gap time ${JSON.stringify(offBad)}`);
+  if (offBad.length) p.push(`${label}: band edge more than 1 px from its gap time ${JSON.stringify(offBad)}`);
   // Fails where a band is drawn over the count's text without the chip above
   // it, or a chip reads below 4.5:1. A count in a reached column that no band
   // crosses may go without a chip.
   const bc = (g.bandCounts as Array<{ onTop: boolean; bgAlpha: number; contrast: number | null; overText: boolean }>) ?? [];
   const bcBad = bc.filter((c) => (c.overText && (!c.onTop || c.bgAlpha < 0.99)) || (c.bgAlpha >= 0.99 && (c.contrast ?? 0) < 4.5));
-  if (bcBad.length) p.push(`${label}: QA-547 count under a band not readable ${JSON.stringify(bcBad.slice(0, 6))}`);
+  if (bcBad.length) p.push(`${label}: count under a band not readable ${JSON.stringify(bcBad.slice(0, 6))}`);
   const a = g.arriving as Record<string, number | string | string[] | null> | null;
   if (a && a.expect !== undefined && (Math.abs((a.left as number) - (a.expect as number)) > 1.5 || Math.abs((a.right as number) - (a.lastCell as number)) > 1.5)) p.push(`${label}: arriving outline ${JSON.stringify(a)}`);
   if (a && ((a.covered as string[]) ?? []).length) p.push(`${label}: arriving outline border over counts ${JSON.stringify(a.covered)}`);
@@ -1570,8 +1571,8 @@ function gridProblems(label: string, win: string, g: Record<string, unknown>): s
 
 for (const theme of THEMES) {
   for (const width of WIDTHS) {
-    // QA-536: the grid at every window, against the answer it draws.
-    test(`RC grid windows ${width} (${theme})`, async ({ browser }) => {
+    // The grid at every window, against the answer it draws.
+    test(`B windows grid windows ${width} (${theme})`, async ({ browser }) => {
       test.setTimeout(240_000);
       const { page, watch } = await recheckPage(browser, theme, { width, height: 900 });
       const answers = new Map<string, Answer>();
@@ -1600,22 +1601,22 @@ for (const theme of THEMES) {
         const cardTotal = Number((/Changes\s*([\d,]+)/.exec(card)?.[1] ?? "-1").replace(/,/g, ""));
         const busiest = (await page.locator('section[aria-labelledby="changes-grid-title"]').innerText()).match(/Busiest (hour|span)[^\n]*/)?.[0] ?? "";
         const label = `${width} ${theme} ${win}`;
-        // While the first read runs the card and the row totals read "—" by design (QA-512): no count comparison then.
+        // While the first read runs the card and the row totals read "—" by design: no count comparison then.
         const firstRead = /^Changes —/.test(card);
         problems.push(...gridProblems(label, win, g).filter((p) => !firstRead || !/ cells \d+ \/ answer cells | card -1, /.test(p)));
         const dom = Object.entries(g.counts as Record<string, { cells: number }>).filter(([k]) => k !== "errors").reduce((s, [, v]) => s + v.cells, 0);
         if (!firstRead && (cardTotal !== g.apiTotal || dom !== g.apiTotal)) problems.push(`${label}: card ${cardTotal}, cells ${dom}, answer total ${g.apiTotal}, answer bucket sum ${g.apiBucketTotal}`);
         results[win] = { card, cardTotal, firstRead, busiest, grid: g };
         await rshot(page, persona, "changes-grid", theme, `${win}-every-service`, width);
-        await page.locator('section[aria-labelledby="changes-grid-title"]').screenshot({ path: capturePath(`${process.env.G4_CAPTURE_PREFIX || "g4c"}-run${RUN}-${persona}-changes-grid-card`, width, theme, win), mask: masks(page) });
+        await page.locator('section[aria-labelledby="changes-grid-title"]').screenshot({ path: capturePath(`${process.env.E2E_ENTERPRISE_CAPTURE_PREFIX || "enterprise-windows"}-run${RUN}-${persona}-changes-grid-card`, width, theme, win), mask: masks(page) });
       }
-      record(`RC grid ${width} ${theme}`, { results, problems, console: watch.console, http: watch.http });
+      record(`B windows grid ${width} ${theme}`, { results, problems, console: watch.console, http: watch.http });
       expect.soft(problems).toEqual([]);
       expect.soft(watch.http.filter((h) => !/sign-in\]|\/enterprise\/api\/sso\/deployment|\/api\/agent\/baselines/.test(h)), "no 4xx/5xx").toEqual([]);
     });
 
-    // QA-539: every Compare "from" option reads in full.
-    test(`RC compare from list ${width} (${theme})`, async ({ browser }) => {
+    // Every Compare "from" option reads in full.
+    test(`B windows compare from list ${width} (${theme})`, async ({ browser }) => {
       test.setTimeout(120_000);
       const { page, watch } = await recheckPage(browser, theme, { width, height: 900 });
       const persona = RUN === "b" ? "admin" : "operator";
@@ -1644,20 +1645,20 @@ for (const theme of THEMES) {
       if (RUN === "b" && !texts.some((t) => /\(2 d ago\)$/.test(t))) problems.push(`no option ends "(2 d ago)": ${texts.join(" | ")}`);
       if (!texts.some((t) => /\(24 h ago\)$/.test(t))) problems.push(`no option ends "(24 h ago)": ${texts.join(" | ")}`);
       await page.keyboard.press("Escape");
-      record(`RC compare from ${width} ${theme}`, { list, problems, console: watch.console, http: watch.http });
+      record(`B windows compare from ${width} ${theme}`, { list, problems, console: watch.console, http: watch.http });
       expect.soft(problems).toEqual([]);
     });
 
-    // QA-543: Run B (key on Run A's data). Compare from a time inside Run A
-    // (G4_UPGRADE_FROM, ISO) to now reads the same resources as unchanged:
+    // Run B (key on Run A's data). Compare from a time inside Run A
+    // (E2E_ENTERPRISE_UPGRADE_FROM, ISO) to now reads the same resources as unchanged:
     // the panel and the answer it draws both say 0 added and 0 removed.
-    test(`RC compare across the upgrade ${width} (${theme})`, async ({ browser }) => {
-      // G4_UPGRADE_TO (optional ISO) and G4_UPGRADE_LABEL (capture state, default
+    test(`B windows compare across the upgrade ${width} (${theme})`, async ({ browser }) => {
+      // E2E_ENTERPRISE_UPGRADE_TO (optional ISO) and E2E_ENTERPRISE_UPGRADE_LABEL (capture state, default
       // across-upgrade) give the "before only" and "after only" compares too.
-      const from = process.env.G4_UPGRADE_FROM ?? "";
-      const to = process.env.G4_UPGRADE_TO ?? "";
-      const stateLabel = process.env.G4_UPGRADE_LABEL || "across-upgrade";
-      test.skip(RUN !== "b" || !from, "Run B with G4_UPGRADE_FROM=<ISO time inside Run A>");
+      const from = process.env.E2E_ENTERPRISE_UPGRADE_FROM ?? "";
+      const to = process.env.E2E_ENTERPRISE_UPGRADE_TO ?? "";
+      const stateLabel = process.env.E2E_ENTERPRISE_UPGRADE_LABEL || "across-upgrade";
+      test.skip(RUN !== "b" || !from, "Run B with E2E_ENTERPRISE_UPGRADE_FROM=<ISO time inside Run A>");
       test.setTimeout(120_000);
       const { page, watch } = await recheckPage(browser, theme, { width, height: 900 });
       let answer: Record<string, unknown> | null = null;
@@ -1684,14 +1685,14 @@ for (const theme of THEMES) {
       }
       if (/Couldn't load|part of Enterprise/i.test(panel)) problems.push(`panel: "${panel}"`);
       await rshot(page, "admin", "changes-compare", theme, stateLabel, width);
-      record(`RC compare ${stateLabel} ${width} ${theme}`, { from, to, counts, panel, problems, console: watch.console, http: watch.http });
+      record(`B windows compare ${stateLabel} ${width} ${theme}`, { from, to, counts, panel, problems, console: watch.console, http: watch.http });
       expect.soft(problems).toEqual([]);
       expect.soft(watch.http.filter((h) => !/sign-in\]/.test(h)), "no 4xx/5xx").toEqual([]);
     });
   }
 
-  // QA-537: a viewer's deep link or reload of a refused page sends no refused request.
-  test(`RC viewer deep links (${theme})`, async ({ browser }) => {
+  // A viewer's deep link or reload of a refused page sends no refused request.
+  test(`B windows viewer deep links (${theme})`, async ({ browser }) => {
     test.skip(RUN !== "b", "Run B only");
     test.setTimeout(180_000);
     const { page, watch } = await recheckPage(browser, theme);
@@ -1723,12 +1724,12 @@ for (const theme of THEMES) {
         if (how === "load") await rshot(page, "viewer", name, theme, "deep-link-denied");
       }
     }
-    record(`RC viewer ${theme}`, { pages, problems, console: watch.console, http: watch.http });
+    record(`B windows viewer ${theme}`, { pages, problems, console: watch.console, http: watch.http });
     expect.soft(problems).toEqual([]);
   });
 
-  // QA-538: finance opens chat without the session list, and chat answers.
-  test(`RC finance chat (${theme})`, async ({ browser }) => {
+  // Finance opens chat without the session list, and chat answers.
+  test(`B windows finance chat (${theme})`, async ({ browser }) => {
     test.skip(RUN !== "b", "Run B only");
     test.setTimeout(300_000);
     const problems: string[] = [];
@@ -1765,23 +1766,24 @@ for (const theme of THEMES) {
         chatRequests: watch.requests.filter((r) => /^\[chat-/.test(r)).map((r) => `${r.split(" ")[0]} ${r.split(" ").slice(2).join(" ")}`), console: watch.console, http: watch.http };
       await page.context().close();
     }
-    record(`RC finance chat ${theme}`, { ...out, problems });
+    record(`B windows finance chat ${theme}`, { ...out, problems });
     expect.soft(problems).toEqual([]);
   });
 }
 
-// ---------------------------------------------------------------- G6: one real AWS account
+// ---------------------------------------------------------------- One real AWS account
 //
-// A12 gate step G6: the Enterprise gate image on one real account
+// The Enterprise image on one real account
 // (aws-changes.sh real-up with AWS_CHANGES_EDITION=enterprise; the quickstart
-// config, a default-chain account, Cost Explorer off). E2E_A12_G4=a is the run
+// config, a default-chain account, Cost Explorer off). E2E_ENTERPRISE_RUN=a is the run
 // without a key (and the lapse, booted again without it on the licensed
 // data), b the run with one. They run only with AWS_CHANGES_MASK_FILE set, so
-// the account ID is masked in every capture. Tests are named "G6 …"; with
-// G4_CAPTURE_PREFIX=g6 the RA/RB/RC tests that hold on any data join them.
+// the account ID is masked in every capture. Tests are named "real account …";
+// with E2E_ENTERPRISE_CAPTURE_PREFIX=enterprise-real the detail and windows
+// tests that hold on any data join them.
 
-const G6_ON = Boolean(MASK_TEXT);
-const g6Persona = () => (RUN === "b" ? "admin" : "operator");
+const REAL_ACCOUNT = Boolean(MASK_TEXT);
+const realPersona = () => (RUN === "b" ? "admin" : "operator");
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 async function getJson(page: Page, p: string): Promise<{ status: number; json: any; text: string }> {
@@ -1843,11 +1845,11 @@ async function waitFirstRead(page: Page): Promise<Record<string, unknown>> {
 }
 
 for (const theme of THEMES) {
-  test(`G6 settings connected (${theme})`, async ({ browser }) => {
-    test.skip(!G6_ON, "real-AWS run only (AWS_CHANGES_MASK_FILE)");
+  test(`real account settings connected (${theme})`, async ({ browser }) => {
+    test.skip(!REAL_ACCOUNT, "real-AWS run only (AWS_CHANGES_MASK_FILE)");
     test.setTimeout(150_000);
     const { page, watch } = await recheckPage(browser, theme);
-    await signIn(page, g6Persona(), "/now", watch);
+    await signIn(page, realPersona(), "/now", watch);
     watch.phase = "settings";
     await navTo(page, "Settings");
     await expect(page).toHaveURL(/\/aws\/settings/);
@@ -1866,18 +1868,18 @@ for (const theme of THEMES) {
     if (!notEnabled.includes("ap-southeast-7")) problems.push(`ap-southeast-7 (opt-in, off) not reported not enabled: ${JSON.stringify(acct.regions)}`);
     if (notEnabled.some((r) => r !== "ap-southeast-7")) problems.push(`an enabled Region reported not enabled: ${JSON.stringify(notEnabled)}`);
     const masked = await maskedCount(page);
-    await rshot(page, g6Persona(), "settings", theme, "connected");
-    record(`G6 settings ${theme}`, { status: acct.status, error_code: acct.error_code ?? null, regions: acct.regions, services: acct.services, sync: acct.sync,
+    await rshot(page, realPersona(), "settings", theme, "connected");
+    record(`real account settings ${theme}`, { status: acct.status, error_code: acct.error_code ?? null, regions: acct.regions, services: acct.services, sync: acct.sync,
       api_use: acct.api_use, masked, alarms, problems, console: watch.console, http: watch.http, text: text.slice(0, 2500) });
     expect.soft(problems).toEqual([]);
     expect.soft(watch.http.filter((h) => !/sign-in\]|\/enterprise\/api\/sso\/deployment|\/api\/agent\/baselines/.test(h)), "no 4xx/5xx").toEqual([]);
   });
 
-  test(`G6 changes real data (${theme})`, async ({ browser }) => {
-    test.skip(!G6_ON, "real-AWS run only (AWS_CHANGES_MASK_FILE)");
+  test(`real account changes real data (${theme})`, async ({ browser }) => {
+    test.skip(!REAL_ACCOUNT, "real-AWS run only (AWS_CHANGES_MASK_FILE)");
     test.setTimeout(300_000);
     const { page, watch } = await recheckPage(browser, theme);
-    await signIn(page, g6Persona(), "/now", watch);
+    await signIn(page, realPersona(), "/now", watch);
     watch.phase = "changes";
     await navTo(page, "Changes");
     await expect(page.locator("[data-summary-card]")).toBeVisible({ timeout: 30_000 });
@@ -1892,7 +1894,7 @@ for (const theme of THEMES) {
     const text = await mainText(page);
     problems.push(...rawCodes(text).map((c) => `raw "${c}" on Changes`));
     if (/Couldn't load/i.test(text)) problems.push("error panel on Changes");
-    await rshot(page, g6Persona(), "changes", theme, "24h-every-service");
+    await rshot(page, realPersona(), "changes", theme, "24h-every-service");
     // Load more until 200 rows (or the end): no row twice on screen.
     watch.phase = "load-more";
     for (let i = 0; i < 4; i++) {
@@ -1907,11 +1909,11 @@ for (const theme of THEMES) {
     const rowRepeats = [...rowSeen.entries()].filter(([, n]) => n > 1).map(([k, n]) => `${k} x${n}`);
     if (rows.length === 0) problems.push("no rows listed");
     if (rowRepeats.length) problems.push(`rows on screen twice: ${JSON.stringify(rowRepeats.slice(0, 6))}`);
-    await rshot(page, g6Persona(), "changes", theme, "24h-load-more");
+    await rshot(page, realPersona(), "changes", theme, "24h-load-more");
     // Expand the first row.
     await page.locator("[data-item]").first().click().catch(() => {});
     await page.waitForTimeout(500);
-    await rshot(page, g6Persona(), "changes", theme, "24h-row-open");
+    await rshot(page, realPersona(), "changes", theme, "24h-row-open");
     // The API listing, page by page: each item once; the card is the answer's total.
     const day = await listing(page, "window=24h&limit=200");
     const cardTotal = Number((/Changes\s*([\d,]+)/.exec(card)?.[1] ?? "-1").replace(/,/g, ""));
@@ -1927,16 +1929,16 @@ for (const theme of THEMES) {
       if ((week.summary?.total ?? 0) < (day.summary?.total ?? 0)) problems.push(`7 d total ${week.summary?.total} below 24 h total ${day.summary?.total}`);
     }
     const masked = await maskedCount(page);
-    record(`G6 changes ${theme}`, { firstRead, card, cardTotal, rowsOnScreen: rows.length, rowRepeats, day, week, masked, problems, console: watch.console, http: watch.http });
+    record(`real account changes ${theme}`, { firstRead, card, cardTotal, rowsOnScreen: rows.length, rowRepeats, day, week, masked, problems, console: watch.console, http: watch.http });
     expect.soft(problems).toEqual([]);
     expect.soft(watch.http.filter((h) => !/sign-in\]|\/enterprise\/api\/sso\/deployment|\/api\/agent\/baselines|window=7d/.test(h)), "no 4xx/5xx").toEqual([]);
   });
 
-  test(`G6 finops real data (${theme})`, async ({ browser }) => {
-    test.skip(!G6_ON, "real-AWS run only (AWS_CHANGES_MASK_FILE)");
+  test(`real account finops real data (${theme})`, async ({ browser }) => {
+    test.skip(!REAL_ACCOUNT, "real-AWS run only (AWS_CHANGES_MASK_FILE)");
     test.setTimeout(150_000);
     const { page, watch } = await recheckPage(browser, theme);
-    await signIn(page, g6Persona(), "/now", watch);
+    await signIn(page, realPersona(), "/now", watch);
     watch.phase = "finops";
     await navTo(page, "FinOps");
     await expect(page).toHaveURL(/\/aws\/finops/);
@@ -1954,16 +1956,16 @@ for (const theme of THEMES) {
       if (r.status !== 200) problems.push(`${p} answers ${r.status}`);
     }
     const masked = await maskedCount(page);
-    await rshot(page, g6Persona(), "finops", theme, "populated");
-    record(`G6 finops ${theme}`, { apis, masked, problems, console: watch.console, http: watch.http, text: text.slice(0, 2500) });
+    await rshot(page, realPersona(), "finops", theme, "populated");
+    record(`real account finops ${theme}`, { apis, masked, problems, console: watch.console, http: watch.http, text: text.slice(0, 2500) });
     expect.soft(problems).toEqual([]);
     expect.soft(watch.http.filter((h) => !/sign-in\]|\/enterprise\/api\/sso\/deployment|\/api\/agent\/baselines/.test(h)), "no 4xx/5xx").toEqual([]);
   });
 }
 
 // Run B: viewing Changes writes audit rows (one per Changes read the page sends).
-test("G6 audit rows for viewing Changes (dark)", async ({ browser }) => {
-  test.skip(!G6_ON || RUN !== "b", "real-AWS Run B only");
+test("real account audit rows for viewing Changes (dark)", async ({ browser }) => {
+  test.skip(!REAL_ACCOUNT || RUN !== "b", "real-AWS Run B only");
   test.setTimeout(150_000);
   const { page, watch } = await recheckPage(browser, "dark");
   await signIn(page, "admin", "/now", watch);
@@ -1988,14 +1990,14 @@ test("G6 audit rows for viewing Changes (dark)", async ({ browser }) => {
   if (before.status !== 200 || after.status !== 200) problems.push(`audit API ${before.status}/${after.status}`);
   if (added < 1) problems.push(`no audit row for viewing Changes (page sent ${reads} reads)`);
   if (fresh.some((e) => /denied/i.test(String(e.result)))) problems.push(`a viewing row reads denied: ${JSON.stringify(fresh.slice(0, 3))}`);
-  record("G6 audit", { org, before: before.list.length, after: after.list.length, added, reads, fresh: fresh.slice(0, 8), problems });
+  record("real account audit", { org, before: before.list.length, after: after.list.length, added, reads, fresh: fresh.slice(0, 8), problems });
   expect.soft(problems).toEqual([]);
 });
 
 // Run B: Compare past 24 h. The tier allows it; the inventory history of a
 // fresh store starts at Run A's boot, so the answer names that start.
-test("G6 compare past 24 h within history (dark)", async ({ browser }) => {
-  test.skip(!G6_ON || RUN !== "b", "real-AWS Run B only");
+test("real account compare past 24 h within history (dark)", async ({ browser }) => {
+  test.skip(!REAL_ACCOUNT || RUN !== "b", "real-AWS Run B only");
   test.setTimeout(150_000);
   const { page, watch } = await recheckPage(browser, "dark");
   await signIn(page, "admin", "/aws/changes", watch);
@@ -2036,6 +2038,6 @@ test("G6 compare past 24 h within history (dark)", async ({ browser }) => {
   if (await page.locator('[data-compare="locked"]').isVisible().catch(() => false)) problems.push(`compare from 30 h ago shows the lock: "${panel30}"`);
   await rshot(page, "admin", "changes-compare", "dark", "from-30h");
   const comparePresets = await listOptions(page, page.getByRole("button", { name: "Compare from" }));
-  record("G6 compare", { probes, historyReachHours: reach, within, panel30, comparePresets, problems, console: watch.console, http: watch.http });
+  record("real account compare", { probes, historyReachHours: reach, within, panel30, comparePresets, problems, console: watch.console, http: watch.http });
   expect.soft(problems).toEqual([]);
 });

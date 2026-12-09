@@ -47,8 +47,11 @@ data "aws_iam_policy_document" "metadata_reads" {
     resources = ["*"]
 
     actions = [
-      # API Gateway
-      "apigateway:GET",
+      # Certificate Manager: certificates and when they expire
+      "acm:ListCertificates",
+      "acm:DescribeCertificate",
+      # Service Quotas: the VPC quotas compared with the inventory
+      "servicequotas:GetServiceQuota",
       # Auto Scaling
       "autoscaling:Describe*",
       # AWS Health
@@ -58,10 +61,11 @@ data "aws_iam_policy_document" "metadata_reads" {
       "cloudformation:ListStackResources",
       # CloudFront
       "cloudfront:List*",
-      # CloudTrail: event history, and the trails that copy it
+      # CloudTrail: event history, the trails that copy it and whether they are logging
       "cloudtrail:LookupEvents",
       "cloudtrail:DescribeTrails",
       "cloudtrail:GetEventSelectors",
+      "cloudtrail:GetTrailStatus",
       # CloudWatch
       "cloudwatch:DescribeAlarms*",
       # AWS Config recorders
@@ -69,8 +73,9 @@ data "aws_iam_policy_document" "metadata_reads" {
       # DynamoDB tables, never items
       "dynamodb:DescribeTable",
       "dynamodb:ListTables",
-      # EC2 metadata only
+      # EC2 metadata only, and the entries of prefix lists security groups name
       "ec2:Describe*",
+      "ec2:GetManagedPrefixListEntries",
       # ECR repositories, their policies and image metadata (describe, never pull)
       "ecr:Describe*",
       "ecr:GetRepositoryPolicy",
@@ -87,13 +92,28 @@ data "aws_iam_policy_document" "metadata_reads" {
       # EventBridge
       "events:Describe*",
       "events:List*",
-      # IAM roles, without inline or managed policy documents
+      # GuardDuty, Inspector and IAM Access Analyzer findings: reading is free and never turns a service on
+      "access-analyzer:ListAnalyzers",
+      "access-analyzer:ListFindings",
+      "guardduty:GetDetector",
+      "guardduty:GetFindings",
+      "guardduty:ListDetectors",
+      "guardduty:ListFindings",
+      "inspector2:BatchGetAccountStatus",
+      "inspector2:ListFindings",
+      # IAM roles; a role's policies are read only to judge whether it is an administrator, never kept
+      "iam:GetCredentialReport",
+      "iam:GetPolicy",
+      "iam:GetPolicyVersion",
       "iam:GetRole",
+      "iam:GetRolePolicy",
+      "iam:GetUserPolicy",
       "iam:List*",
       # Kinesis
       "kinesis:Describe*",
       "kinesis:List*",
       # KMS keys and key policies, never key material
+      "kms:DescribeKey",
       "kms:GetKeyPolicy",
       "kms:ListKeys",
       # Lambda configuration, without function code
@@ -110,10 +130,13 @@ data "aws_iam_policy_document" "metadata_reads" {
       "route53:GetHealthCheckStatus",
       "route53:List*",
       # S3 bucket metadata and security flags, never objects
+      "s3:GetAccountPublicAccessBlock",
+      "s3:GetBucketAcl",
       "s3:GetBucketLocation",
       "s3:GetBucketPolicy",
       "s3:GetBucketPolicyStatus",
       "s3:GetBucketPublicAccessBlock",
+      "s3:GetBucketWebsite",
       "s3:GetEncryptionConfiguration",
       "s3:ListAllMyBuckets",
       # SNS
@@ -130,6 +153,23 @@ data "aws_iam_policy_document" "metadata_reads" {
       "servicecatalog:ListApplications",
       "servicecatalog:ListAssociatedResources",
       "tag:GetResources",
+    ]
+  }
+
+  # API Gateway authorises reads by path, so the GET is limited to the paths
+  # the collectors read: REST APIs and their resources, HTTP and WebSocket
+  # APIs and their routes. API keys and stage variables are not on them.
+  statement {
+    sid    = "ApiGatewayReads"
+    effect = "Allow"
+
+    actions = ["apigateway:GET"]
+
+    resources = [
+      "arn:aws:apigateway:*::/restapis",
+      "arn:aws:apigateway:*::/restapis/*/resources*",
+      "arn:aws:apigateway:*::/apis",
+      "arn:aws:apigateway:*::/apis/*/routes*",
     ]
   }
 }
@@ -163,10 +203,14 @@ data "aws_iam_policy_document" "optional_data" {
       "compute-optimizer:GetEC2InstanceRecommendations",
       # Security Hub findings
       "securityhub:GetFindings",
+      "securityhub:ListFindingAggregators",
       # AWS Config advanced query
       "config:SelectResourceConfig",
       # Trusted Advisor checks
       "trustedadvisor:Describe*",
+      # Asks IAM to build the credential report when none is recent; it
+      # changes no identity, key or policy
+      "iam:GenerateCredentialReport",
     ]
   }
 }

@@ -2,6 +2,7 @@ package collect
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/service/cloudtrail"
@@ -46,6 +47,25 @@ func collectTrails(ctx context.Context, c *call) (result, error) {
 	if err != nil {
 		return out, err
 	}
+	stored := c.storedResources(ctx)
+	listedARNs := map[string]bool{}
+	for _, trail := range listed.TrailList {
+		listedARNs[deref(trail.TrailARN)] = true
+	}
+	// A trail of this account read logging before that is gone is a trail
+	// switched off: it stays, deleted and not logging.
+	for arn, held := range stored {
+		if !listedARNs[arn] && held.Type == TrailType && held.Attributes[model.AttrSeenOn] == "yes" && held.Attributes[model.AttrOwnerAccount] == "" {
+			gone := held
+			gone.State = "deleted"
+			gone.Attributes = map[string]string{}
+			for key, value := range held.Attributes {
+				gone.Attributes[key] = value
+			}
+			gone.Attributes[model.AttrLogging] = "no"
+			out.resources = append(out.resources, gone)
+		}
+	}
 	for _, trail := range listed.TrailList {
 		arn := deref(trail.TrailARN)
 		if arn == "" {
@@ -63,6 +83,28 @@ func collectTrails(ctx context.Context, c *call) (result, error) {
 		}
 		resource := c.newResource(arn, TrailType, deref(trail.Name), "")
 		resource.Attributes = map[string]string{model.AttrReadEvents: readEvents}
+		// Whether the trail is logging is read once, in its home Region;
+		// an organization trail another account owns may refuse it, which
+		// leaves it unread, never off.
+		if c.readsTrailStatus(deref(trail.HomeRegion)) {
+			c.tried("GetTrailStatus", arn)
+			status, err := api.GetTrailStatus(ctx, &cloudtrail.GetTrailStatusInput{Name: trail.TrailARN})
+			switch {
+			case err == nil && status.IsLogging != nil:
+				on := *status.IsLogging
+				resource.Attributes[model.AttrLogging] = yesNo(on)
+				if seenOn(stored[arn], on) {
+					resource.Attributes[model.AttrSeenOn] = "yes"
+				}
+			case err == nil:
+			case owner == "" || owner == c.unit.Account || errorCode(err) == CodeCapped:
+				out.gaps = append(out.gaps, c.detailGap("GetTrailStatus", err))
+			}
+		}
+		if stored[arn].Attributes[model.AttrSeenOn] == "yes" {
+			// Read on before: still so when the status could not be read.
+			resource.Attributes[model.AttrSeenOn] = "yes"
+		}
 		if owner != "" && owner != c.unit.Account {
 			resource.Attributes[model.AttrOwnerAccount] = owner
 		}
@@ -126,4 +168,18 @@ func trailReadEvents(classic []trailtypes.EventSelector, advanced []trailtypes.A
 		}
 	}
 	return ReadEventsNo
+}
+
+// readsTrailStatus reports whether this unit reads the status of a trail
+// whose home is home: the home Region's unit when Versus reads that
+// Region, else the first Region it reads, by the trail's ARN, so no
+// trail's status goes unread.
+func (c *call) readsTrailStatus(home string) bool {
+	if home == "" || home == c.unit.Region {
+		return true
+	}
+	if len(c.regions) == 0 || slices.Contains(c.regions, home) {
+		return false
+	}
+	return slices.Min(c.regions) == c.unit.Region
 }

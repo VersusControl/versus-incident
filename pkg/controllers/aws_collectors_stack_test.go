@@ -56,16 +56,25 @@ const (
 	// awsCollectDefaultBudget is connectors.aws.budgets.max_requests_per_second
 	// when unset (pkg/config applies 2).
 	awsCollectDefaultBudget = 2
-	// One region: six regional health + aws-health, the region's cloudtrail
-	// and the account's global change stream, fourteen regional inventory +
-	// four global inventory units, the six link-read units (transit
-	// gateways, resource shares, the organization, keys, repositories and
-	// bucket policies) and the region's trail read.
-	awsCollectUnitsOneRegion = 34
 )
 
+// awsCollectUnitsOneRegion is how many units a first sync of one Region
+// registers and reads: the collector's own plan, so a new unit never makes
+// the count stale. awsCollectServicesOneRegion is how many services those
+// units belong to; the region's change poll and the account's global
+// change stream are two units of one service.
+var awsCollectUnitsOneRegion, awsCollectServicesOneRegion = func() (int, int) {
+	units := awscollect.Plan(awsCollectAccount, []string{awsCollectRegion})
+	services := map[string]bool{}
+	for _, unit := range units {
+		services[unit.Service] = true
+	}
+	return len(units), len(services)
+}()
+
 // awsCollectDenied is what access-denied-burst denies outright.
-var awsCollectDenied = []string{"lambda", "sqs", "sns", "eventbridge", "step-functions", "kinesis", awssnapshot.TagService}
+// The function URL read lists functions through the same Lambda API.
+var awsCollectDenied = []string{"lambda", "lambda-urls", "sqs", "sns", "eventbridge", "step-functions", "kinesis", awssnapshot.TagService}
 
 // ---- request ledger (harness side, wraps the fixture transport) ----------
 
@@ -564,10 +573,8 @@ func badDeployCollectGroup(t *testing.T) {
 		t.Fatalf("synced_at = %v (committed %s)", view.SyncedAt, committed)
 	}
 	t.Logf("Settings: synced %s ago, %d/%d units, %d services", time.Since(*view.SyncedAt).Round(time.Second), view.UnitsDone, view.Units, len(view.Services))
-	// The region's change poll and the account's global change stream are
-	// two units of one service.
-	if len(view.Services) != awsCollectUnitsOneRegion-1 {
-		t.Errorf("settings services = %d, want one per service (%d)", len(view.Services), awsCollectUnitsOneRegion-1)
+	if len(view.Services) != awsCollectServicesOneRegion {
+		t.Errorf("settings services = %d, want one per service (%d)", len(view.Services), awsCollectServicesOneRegion)
 	}
 	for _, row := range view.Services {
 		if row.UnitsDone != row.Units || row.LastGoodAt == nil {
@@ -724,6 +731,11 @@ func throttledCollectGroup(t *testing.T) {
 	failed := 0
 	codes := map[string]int{}
 	for _, status := range statuses {
+		if status.Unit.Service == "security-hub" && status.Sync.State == model.SyncOK {
+			// Security Hub is optional data, off here: its unit sends no
+			// request, so there is nothing to throttle.
+			continue
+		}
 		if status.Sync.State != model.SyncFailed {
 			t.Errorf("unit %s = %s under full throttling", status.Unit.Key(), status.Sync.State)
 			continue

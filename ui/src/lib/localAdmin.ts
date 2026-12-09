@@ -49,7 +49,7 @@ export function classifyLocalLoginError(err: unknown): LocalLoginState {
 
 // isLocalAdminSession reports whether the current session is the built-in
 // default admin (a local, non-SSO session). The sign-out affordance uses it to
-// pick the local-admin logout route over the SSO one (G4). Fail closed: an
+// pick the local-admin logout route over the SSO one. Fail closed: an
 // absent/unknown session is treated as NOT local (SSO logout still revokes the
 // shared session cookie).
 export function isLocalAdminSession(
@@ -60,7 +60,7 @@ export function isLocalAdminSession(
 
 // isNoOtherAdminError reports whether a disable-default-admin failure is the
 // server's no-lockout refusal (422 no_other_admin) — the case the Members card
-// must surface IN THE DOM, not only as a toast (G3).
+// must surface IN THE DOM, not only as a toast.
 export function isNoOtherAdminError(err: unknown): boolean {
   if (!(err instanceof ApiError) || err.status !== 422) return false;
   const body = err.body;

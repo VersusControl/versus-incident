@@ -1,12 +1,12 @@
 import type { RelationKind, TopologyLink, TopologyNode } from "@/lib/awsEstate";
-import { accountDisplay, linkLabel, linkSides, UNGROUPED_ID } from "@/lib/awsEstate";
-import { dagreLayout, type DagreNode } from "./dagreLayout";
+import { accountDisplay, fmtNumber, linkLabel, linkSides } from "@/lib/awsEstate";
+import { curvePath, curvePoint, layered, routeBetween, type LayeredEdge, type Pt } from "./dagreLayout";
 
-// The three Topology levels laid out by dagre: it places the cards and
-// routes the lines, with each line's label as a box of its own, so no line
-// crosses a card or a label. The map draws boxes as HTML and lines as one
-// SVG under them, as the Kubernetes view does. The same answer always
-// draws the same picture.
+// The three Topology levels as a left-to-right map: cards of one size in
+// columns, smooth lines from the right side of one card to the left side of
+// the next. Links between the same two cards are one line with a count.
+// Pure functions of the answer: the same answer always draws the same map,
+// and the page lays it out once per answer, not on every render.
 
 export interface Box {
   id: string;
@@ -16,61 +16,240 @@ export interface Box {
   h: number;
 }
 
-/** A box's place on the canvas, as an inline style. */
-export function boxStyle(b: Box): { left: number; top: number; width: number; height: number } {
-  return { left: b.x, top: b.y, width: b.w, height: b.h };
+/** Line style: how a link is known and who saw it. One side wins over kind. */
+export type Sides = "both" | "one";
+
+export function linkStyle(kind: RelationKind, sides: Sides): { tone: "plain" | "warn"; dash?: string; name: string } {
+  if (sides === "one") return { tone: "warn", dash: "6 4", name: "seen from one side" };
+  if (kind === "may_access") return { tone: "plain", dash: "2 4", name: "may access" };
+  if (kind === "inferred") return { tone: "plain", dash: "6 4", name: "inferred" };
+  return { tone: "plain", name: "configured" };
 }
 
-export interface Link {
+export interface MapEdge {
   key: string;
+  /** The ends as the server named the first link; drawing may run either way. */
   from: string;
   to: string;
-  /** The words drawn beside the line; `title` holds every kind. */
+  /** The words shown on hover or selection; `title` holds every kind. */
   label: string;
   title: string;
   kind: RelationKind;
   sides: Sides;
-  /** The polyline, in canvas pixels. */
-  points: Array<[number, number]>;
-  /** The label's box, on the line; `labelLines` are its lines, top to bottom. */
-  labelAt?: { x: number; y: number; w: number; h: number };
-  labelLines: string[];
+  /** Links bundled into this line (or accounts reached, for a line to Other accounts). */
+  count: number;
+  /** SVG path data, in map pixels. */
+  path: string;
+  /**
+   * Where the words sit on hover: on the line, clear of every card. Null when
+   * no spot along the line is clear; the words then follow the pointer.
+   */
+  mid: Pt | null;
+  /** Where the count sits: on the line, clear of cards, other counts and other lines. */
+  badge: Pt;
 }
 
-export interface Layout {
+export interface MapFrame extends Box {
+  title: string;
+  heading: "organization" | "other-accounts";
+}
+
+export interface MapLayout {
   width: number;
   height: number;
   boxes: Map<string, Box>;
-  links: Link[];
-  /** A frame drawn around the organization's accounts. */
-  frame?: Box;
-  /** What to fit in view on open when the whole map does not fit. */
-  fit?: Box;
-  /** Where to centre when even `fit` does not fit at the smallest scale. */
-  focus?: Box;
-  /**
-   * Boxes that must stay in view when the target is larger than the view,
-   * in priority order: the first (a heading) wins when they cannot all fit.
-   */
-  keep?: Box[];
+  edges: MapEdge[];
+  frames: MapFrame[];
+  /** The card the map opens centred on (Focus). */
+  center?: string;
+  /** Left to right, or top to bottom when that fits a narrow view better. */
+  direction?: Direction;
 }
 
-/** The map's viewport, when known: layouts pick the direction that fits it best. */
-export interface View {
-  width: number;
-  height: number;
+/** The way ranks run: columns left to right, or rows top to bottom. */
+export type Direction = "LR" | "TB";
+
+/** Every card is one size, so columns line up and names truncate the same way. */
+export const NODE_W = 288;
+export const NODE_H = 88;
+const NODESEP = 20;
+const RANKSEP = 96;
+
+interface Bundle {
+  key: string;
+  from: string;
+  to: string;
+  label: string;
+  title: string;
+  kind: RelationKind;
+  sides: Sides;
+  count: number;
 }
 
-/** The smallest scale a fitted map is drawn at: below it text stops being readable. */
-export const MIN_SCALE = 0.6;
-/** Clear space kept round a box that must stay in view. */
-const KEEP_MARGIN = 8;
-const FIT_PAD = 24;
+/**
+ * A link's words on the map: the kind, then its count after a dot ("In
+ * subnet · 3"); a count the read capped reads as a lower bound ("Security
+ * group · 2+" for "more than 1"). A link read by several calls keeps each
+ * call's count ("KMS key 2, ECR repository 1").
+ */
+export function mapWords(l: TopologyLink, style: "summary" | "detail", fromType = ""): string {
+  if (Object.values(l.sources ?? {}).filter((n) => n > 0).length > 1) return linkLabel(l, style, fromType);
+  const base = linkLabel({ ...l, count: 1, count_capped: false }, style, fromType);
+  if (l.count_capped) return `${base} · ${fmtNumber(l.count + 1)}+`;
+  return l.count > 1 ? `${base} · ${fmtNumber(l.count)}` : base;
+}
 
-/** The scale at which `box` fits `view`, at most 1 and at least the minimum. */
-export function fitScale(box: { w: number; h: number }, view: View): number {
-  const s = Math.min(1, (view.width - 2 * FIT_PAD) / box.w, (view.height - 2 * FIT_PAD) / box.h);
-  return Math.max(MIN_SCALE, s);
+/**
+ * Links joining the same two cards become one line that names its kinds, so
+ * lines never stack: "Resource share · Transit gateway", or "5 kinds of link"
+ * with every kind in the hover title, and the number of links as its count.
+ */
+export function bundleLinks(links: TopologyLink[], present: Set<string>, style: "summary" | "detail", typeOf: (id: string) => string = () => ""): Bundle[] {
+  const groups = new Map<string, TopologyLink[]>();
+  for (const l of links) {
+    if (l.from === l.to || !present.has(l.from) || !present.has(l.to)) continue;
+    const key = [l.from, l.to].sort().join("\u0000");
+    groups.set(key, [...(groups.get(key) ?? []), l]);
+  }
+  return [...groups].map(([key, group]) => {
+    const words = group.map((l) => mapWords(l, style, typeOf(l.from)));
+    const kinds = new Set(group.map((l) => l.kind));
+    return {
+      key,
+      from: group[0].from,
+      to: group[0].to,
+      label: words.length <= 2 ? words.join(", ") : `${words.length} kinds of link`,
+      title: words.join(", "),
+      kind: kinds.size === 1 ? group[0].kind : "configured",
+      sides: group.some((l) => linkSides(l) === "one") ? "one" : "both",
+      count: group.length,
+    };
+  });
+}
+
+/**
+ * Distance from `root` over the links, ignoring direction. With `signed`,
+ * what points at a node sits on the negative side, so callers of the root
+ * stand left of it and what it calls stands right.
+ */
+export function hopDepth(ids: Set<string>, links: TopologyLink[], root: string, signed = false): Map<string, number> {
+  const depth = new Map<string, number>();
+  if (!ids.has(root)) return depth;
+  depth.set(root, 0);
+  const queue = [root];
+  while (queue.length > 0) {
+    const at = queue.shift() as string;
+    const d = depth.get(at) ?? 0;
+    for (const l of links) {
+      const out = l.from === at ? l.to : null;
+      const back = l.to === at ? l.from : null;
+      const next = out ?? back;
+      if (!next || !ids.has(next) || depth.has(next)) continue;
+      const step = !signed ? 1 : d > 0 ? 1 : d < 0 ? -1 : out ? 1 : -1;
+      depth.set(next, signed ? d + step : d + 1);
+      queue.push(next);
+    }
+  }
+  return depth;
+}
+
+/** Order a line for ranking: lower depth on the left. */
+function orient(b: Bundle, depth: Map<string, number>, sameColumn = false): LayeredEdge {
+  const df = depth.get(b.from);
+  const dt = depth.get(b.to);
+  if (df === undefined || dt === undefined) return { key: b.key, from: b.from, to: b.to };
+  // Equal depth. In Focus (a subnet and its VPC) the link's own direction
+  // ranks them, so it runs left to right between columns. On Accounts the
+  // spokes of one hub stay in one column (`sameColumn`), so the overview
+  // stays narrow enough to read whole; their links are short arcs beside it.
+  if (df === dt) return sameColumn ? { key: b.key, from: b.from, to: b.to, sameRank: true } : { key: b.key, from: b.from, to: b.to };
+  return df < dt ? { key: b.key, from: b.from, to: b.to } : { key: b.key, from: b.to, to: b.from };
+}
+
+interface Routed {
+  bundle: Bundle;
+  points: Pt[];
+  loop: boolean;
+}
+
+const BADGE_R = 10;
+const LABEL_H = 20;
+/** Clear space kept between hover words and any card. */
+const LABEL_MARGIN = 4;
+/** Where along a line its count and words may sit, best first: the middle, then out toward the ends. */
+const SPOTS = [0.5, 0.42, 0.58, 0.34, 0.66, 0.26, 0.74, 0.18, 0.82];
+
+function hits(b: { x: number; y: number; w: number; h: number }, x0: number, y0: number, x1: number, y1: number): boolean {
+  return x0 < b.x + b.w && x1 > b.x && y0 < b.y + b.h && y1 > b.y;
+}
+
+/**
+ * Where words that follow the pointer sit (their top-left, in map pixels):
+ * below and right of the pointer, else the first other corner, a little
+ * further out each round, that covers no card. Nothing clear nearby keeps
+ * the first spot.
+ */
+export function besidePointer(p: { x: number; y: number }, w: number, boxes: { x: number; y: number; w: number; h: number }[]): { x: number; y: number } {
+  const h = 20;
+  const spots = [0, 24, 48, 96].flatMap((d) => [
+    { x: p.x + 12, y: p.y + 16 + d },
+    { x: p.x + 12, y: p.y - 16 - h - d },
+    { x: p.x - 12 - w, y: p.y + 16 + d },
+    { x: p.x - 12 - w, y: p.y - 16 - h - d },
+  ]);
+  const clear = (s: { x: number; y: number }) => !boxes.some((b) => s.x < b.x + b.w && s.x + w > b.x && s.y < b.y + b.h && s.y + h > b.y);
+  return spots.find(clear) ?? spots[0];
+}
+
+/** The label's width in map pixels at the 11 px pill size. */
+export function labelWidth(text: string): number {
+  return Math.ceil(text.length * 6) + 18;
+}
+
+/**
+ * Turn routed lines into drawn edges: the path, a count badge placed where
+ * it covers no card, no other badge and no other line, and the hover words
+ * placed where they cover no card. `across` swaps a label's width and
+ * height, for a layout that is transposed afterwards (top to bottom).
+ */
+function withMarks(routed: Routed[], boxes: Map<string, Box>, across = false): { edges: MapEdge[]; extent: { x1: number; y1: number } } {
+  const cards = [...boxes.values()];
+  const samples = routed.map((r) => Array.from({ length: 25 }, (_, i) => curvePoint(r.points, i / 24, r.loop)));
+  let x1 = 0;
+  let y1 = 0;
+  for (const line of samples) for (const [x, y] of line) {
+    x1 = Math.max(x1, x);
+    y1 = Math.max(y1, y);
+  }
+  const badges: Pt[] = [];
+  const edges = routed.map((r, i) => {
+    const at = (t: number) => curvePoint(r.points, t, r.loop);
+    let badge = at(0.5);
+    if (r.bundle.count > 1) {
+      const clear = (c: Pt) =>
+        !cards.some((b) => hits(b, c[0] - BADGE_R, c[1] - BADGE_R, c[0] + BADGE_R, c[1] + BADGE_R)) &&
+        !badges.some((o) => Math.hypot(o[0] - c[0], o[1] - c[1]) < BADGE_R * 2 + 4) &&
+        !samples.some((line, j) => j !== i && line.some(([x, y]) => Math.hypot(x - c[0], y - c[1]) < BADGE_R + 2));
+      badge = SPOTS.map(at).find(clear) ?? SPOTS.map(at).find((c) => !cards.some((b) => hits(b, c[0] - BADGE_R, c[1] - BADGE_R, c[0] + BADGE_R, c[1] + BADGE_R))) ?? badge;
+      badges.push(badge);
+    }
+    const [w, h] = across ? [LABEL_H, labelWidth(r.bundle.label)] : [labelWidth(r.bundle.label), LABEL_H];
+    // A card's whole box, its links included, is off-limits, with a small margin round it.
+    const m = LABEL_MARGIN;
+    const free = (c: Pt) => !cards.some((b) => hits(b, c[0] - w / 2 - m, c[1] - h / 2 - m, c[0] + w / 2 + m, c[1] + h / 2 + m));
+    const spots = SPOTS.map(at);
+    // The words avoid the count: they sit beside it when both would share the middle.
+    // Words too wide for the gap between two columns sit just above or below the line instead,
+    // still clear of every card (and of its links, such as "Open ›").
+    const nudged = [0, -14, 14, -28, 28, -42, 42].flatMap((dy) => spots.map((c): Pt => (across ? [c[0] + dy, c[1]] : [c[0], c[1] + dy])));
+    const mid =
+      nudged.find((c) => free(c) && (r.bundle.count <= 1 || Math.hypot(c[0] - badge[0], c[1] - badge[1]) > BADGE_R + LABEL_H)) ??
+      nudged.find(free) ??
+      null;
+    const round = (p: Pt): Pt => [Math.round(p[0]), Math.round(p[1])];
+    return { ...r.bundle, path: curvePath(r.points, r.loop), mid: mid && round(mid), badge: round(badge) };
+  });
+  return { edges, extent: { x1, y1 } };
 }
 
 /** The bounding box of boxes. */
@@ -83,211 +262,113 @@ export function bounds(boxes: Box[], id = "bounds"): Box | undefined {
   return { id, x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
 }
 
-/**
- * How to open a map in `view`: the whole map when it fits at the minimum
- * scale or larger, else the layout's `fit` box, else the minimum scale
- * centred on its `focus`. Returns the scale and the scroll offset (in
- * scaled pixels) that put the chosen box in the middle of the view.
- */
-export function fitView(layout: Pick<Layout, "width" | "height" | "fit" | "focus" | "keep">, view: View): { scale: number; left: number; top: number; target: Box } {
-  const whole: Box = { id: "whole", x: 0, y: 0, w: layout.width, h: layout.height };
-  const fits = (b: Box) => Math.min((view.width - 2 * FIT_PAD) / b.w, (view.height - 2 * FIT_PAD) / b.h) >= MIN_SCALE;
-  const target = fits(whole) ? whole : layout.fit && fits(layout.fit) ? layout.fit : (layout.focus ?? layout.fit ?? whole);
-  const scale = fitScale(target, view);
-  // Centre the target with a margin on every side; one wider or taller than
-  // the view starts at its left or top edge with the margin, so its
-  // headings and first cards are never cut.
-  const place = (start: number, size: number, viewSize: number) =>
-    size * scale + 2 * FIT_PAD <= viewSize ? (start + size / 2) * scale - viewSize / 2 : start * scale - FIT_PAD;
-  // When the whole map was too big, keep the named boxes in view as well:
-  // the scroll stays inside the range that shows each with a margin, the
-  // first box (the heading) winning when the range is empty.
-  const keep = target.id === "whole" ? [] : (layout.keep ?? []);
-  const within = (want: number, axis: "x" | "y", viewSize: number) => {
-    let lo = -Infinity;
-    let hi = Infinity;
-    for (const b of keep) {
-      const start = axis === "x" ? b.x : b.y;
-      const size = axis === "x" ? b.w : b.h;
-      const nextLo = (start + size) * scale - viewSize + KEEP_MARGIN;
-      const nextHi = start * scale - KEEP_MARGIN;
-      if (Math.max(lo, nextLo) > Math.min(hi, nextHi)) break;
-      lo = Math.max(lo, nextLo);
-      hi = Math.min(hi, nextHi);
+/** Lay out cards of one size and their bundled lines. */
+/** Swap x and y in every coordinate pair of an SVG path made of M and C commands. */
+function transposePath(d: string): string {
+  const parts = d.split(" ");
+  const out: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    if (/^[A-Z]$/.test(parts[i])) {
+      out.push(parts[i]);
+      continue;
     }
-    return Math.min(Math.max(want, lo), hi);
-  };
-  const left = clampScroll(within(place(target.x, target.w, view.width), "x", view.width), layout.width * scale - view.width);
-  const top = clampScroll(within(place(target.y, target.h, view.height), "y", view.height), layout.height * scale - view.height);
-  return { scale, left, top, target };
+    out.push(parts[i + 1], parts[i]);
+    i++;
+  }
+  return out.join(" ");
 }
-
-
-
-/** Line style: how a link is known and who saw it. One side wins over kind. */
-export type Sides = "both" | "one";
-
-export function linkStyle(kind: RelationKind, sides: Sides): { tone: "plain" | "warn"; dash?: string; name: string } {
-  if (sides === "one") return { tone: "warn", dash: "6 4", name: "seen from one side" };
-  if (kind === "may_access") return { tone: "plain", dash: "2 4", name: "may access" };
-  if (kind === "inferred") return { tone: "plain", dash: "6 4", name: "inferred" };
-  return { tone: "plain", name: "configured" };
-}
-
-/** SVG path data for a polyline. */
-export function pathData(points: Array<[number, number]>): string {
-  return points.map(([x, y], i) => `${i === 0 ? "M" : "L"} ${x} ${y}`).join(" ");
-}
-
-export const LABEL_H = 18;
-
-/** A label's lines: two kinds of link stack, so labels stay narrow. */
-export function labelLines(text: string): string[] {
-  return text.split(" · ");
-}
-
-/** A label's width in canvas pixels at 12 px. */
-export function labelWidth(text: string): number {
-  return Math.ceil(text.length * 6.8) + 14;
-}
-
-type Bundle = Omit<Link, "points" | "labelAt" | "labelLines"> & { sameRank?: boolean };
 
 /**
- * Links joining the same two cards become one line that names its kinds,
- * so lines never stack: "Resource share · Transit gateway", or "5 kinds of
- * link" with every kind in the hover title.
+ * Lay out cards of one size and their bundled lines. Top to bottom is the
+ * left-to-right layout of the same graph with x and y swapped: cards keep
+ * their size, lines leave the bottom of one card and enter the top of the
+ * next, and the grid of cards with no line moves beside the graph.
  */
-function bundle(links: TopologyLink[], present: Set<string>, style: "summary" | "detail", typeOf: (id: string) => string): Bundle[] {
-  const groups = new Map<string, TopologyLink[]>();
-  for (const l of links) {
-    if (l.from === l.to || !present.has(l.from) || !present.has(l.to)) continue;
-    const key = [l.from, l.to].sort().join("\u0000");
-    groups.set(key, [...(groups.get(key) ?? []), l]);
-  }
-  return [...groups].map(([key, group]) => {
-    const words = group.map((l) => linkLabel(l, style, typeOf(l.from)));
-    const kinds = new Set(group.map((l) => l.kind));
-    return {
-      key,
-      from: group[0].from,
-      to: group[0].to,
-      label: words.length <= 2 ? words.join(" · ") : `${words.length} kinds of link`,
-      title: words.join(", "),
-      kind: kinds.size === 1 ? group[0].kind : "configured",
-      sides: group.some((l) => linkSides(l) === "one") ? "one" : "both",
-    };
+function layLines(ids: string[], bundles: Bundle[], depth: Map<string, number> | null, looseColumns: number, direction: Direction = "LR"): MapLayout {
+  const tb = direction === "TB";
+  const ranked = bundles.map((b) => (depth ? orient(b, depth) : { key: b.key, from: b.from, to: b.to }));
+  const [w, h] = tb ? [NODE_H, NODE_W] : [NODE_W, NODE_H];
+  const r = layered(
+    ids.map((id) => ({ id, w, h })),
+    ranked,
+    // Top to bottom, a rank gap is between rows: as tall as the gap between columns needs.
+    { nodesep: tb ? NODESEP * 2 : NODESEP, ranksep: RANKSEP, looseColumns },
+  );
+  const routed: Routed[] = [];
+  bundles.forEach((b) => {
+    const a = r.boxes.get(b.from);
+    const c = r.boxes.get(b.to);
+    if (!a || !c) return;
+    routed.push({ bundle: b, points: routeBetween(a, c, r.waypoints.get(b.key) ?? []), loop: Math.abs(a.x - c.x) < w / 2 });
   });
+  const marked = withMarks(routed, r.boxes, tb);
+  // A line never leaves the map: the map grows to hold its furthest bend.
+  const width = Math.max(r.width, Math.ceil(marked.extent.x1) + 24);
+  const height = Math.max(r.height, Math.ceil(marked.extent.y1) + 24);
+  if (!tb) return { width, height, boxes: r.boxes, edges: marked.edges, frames: [], direction };
+  const edges = marked.edges.map((e) => ({ ...e, path: transposePath(e.path), mid: e.mid && ([e.mid[1], e.mid[0]] as Pt), badge: [e.badge[1], e.badge[0]] as Pt }));
+  const boxes = new Map([...r.boxes].map(([id, b]) => [id, { id, x: b.y, y: b.x, w: b.h, h: b.w }]));
+  return { width: height, height: width, boxes, edges, frames: [], direction };
 }
 
-/** Lay out cards and bundles with dagre and turn the result into a Layout. */
-function lay(
-  cards: DagreNode[],
-  bundles: Bundle[],
-  opts: Parameters<typeof dagreLayout>[2],
-  /** Draw labels on the lines; without, they stay in each line's hover title (phone width). */
-  withLabels = true,
-): Layout & { frames: Map<string, Box> } {
-  const r = dagreLayout(
-    cards,
-    bundles.map((b) => {
-      const lines = labelLines(b.label);
-      return withLabels
-        ? { key: b.key, from: b.from, to: b.to, labelW: Math.max(...lines.map(labelWidth)), labelH: LABEL_H * lines.length, sameRank: b.sameRank }
-        : { key: b.key, from: b.from, to: b.to, labelW: 1, labelH: 1, sameRank: b.sameRank };
-    }),
-    opts,
-  );
-  const links: Link[] = bundles.map((b) => {
-    const e = r.edges.get(b.key);
-    return { ...b, points: e?.points ?? [], labelLines: labelLines(b.label), labelAt: e?.label && withLabels ? { x: e.label.x, y: e.label.y, w: e.label.w, h: e.label.h } : undefined };
+/**
+ * Of laid-out candidates, the one that opens largest in `size`: the first
+ * (left to right) unless another opens clearly larger. With `whole`, a
+ * candidate that would open below that zoom gives way to any that opens
+ * larger, so the map opens whole at a readable size when one layout can.
+ */
+export function pickLayout<T extends MapLayout>(candidates: T[], size: { width: number; height: number }, whole = 0): T {
+  const zoom = (c: T) => openingViewport(c, size).zoom;
+  return candidates.reduce((best, c) => {
+    const [b, z] = [zoom(best), zoom(c)];
+    return z > b * 1.15 || (b < whole && z > b) ? c : best;
   });
-  return { width: r.width, height: r.height, boxes: r.boxes, links, frames: r.frames };
 }
 
 // ---------- Accounts ----------
 
-export const ACCOUNT_W = 232;
-export const ACCOUNT_H = 120;
-const OTHER_W = 288;
-/** Card widths below this map width: narrower, so the accounts fit a phone. */
-const PHONE = 640;
-const ACCOUNT_W_PHONE = 150;
-const OTHER_W_PHONE = 200;
-const OTHER_H = 64;
-const ORG = "frame:organization";
-/** The Other accounts column: one card to dagre, its accounts drawn inside it. */
-const COLUMN = "column:other-accounts";
-const COLUMN_TITLE = 28;
+export const ORG_FRAME = "frame:organization";
+/** Accounts opens whole at this zoom or more whenever one of its layouts can. */
+export const ACCOUNTS_WHOLE_ZOOM = 0.6;
+/** The Other accounts column, a frame its accounts stand in; outward lines end at its side. */
+export const OTHER_COLUMN = "column:other-accounts";
+const FRAME_PAD = 20;
+const FRAME_TITLE = 36;
+const FRAME_GAP = 120;
+/** The space between the organization frame and Other accounts placed under it. */
+const BELOW_GAP = 64;
 const COLUMN_GAP = 16;
 
-export interface AccountsPlan extends Layout {
+export interface AccountsLayout extends MapLayout {
   /** Accounts inside the organization frame: connected, or of the same organization. */
   inside: TopologyNode[];
-  /** Other accounts and what the reads cannot see, in the column beside the frame. */
+  /** Other accounts and what the reads cannot see, in the column right of the frame. */
   outside: TopologyNode[];
-  /** Where the Other accounts heading sits, over the column. */
-  otherHeading?: Box;
 }
 
 /**
  * Connected accounts and those of the same organization sit inside the
- * organization's frame; other accounts and far ends outside it. Lines run
- * left to right, so the accounts we read stand left of what they reach.
+ * organization's frame, the hub in the first column and its spokes after
+ * it. Every other account stands in the Other accounts column on the right;
+ * an account's links to them are one line to that column, counted by how
+ * many accounts it reaches, with each account and link in its hover title.
  */
-export function layoutAccounts(nodes: TopologyNode[], links: TopologyLink[], view?: View): AccountsPlan {
+export function layoutAccounts(nodes: TopologyNode[], links: TopologyLink[], placement: "right" | "below" = "right"): AccountsLayout {
   const isInside = (n: TopologyNode) => n.kind === "account" && (n.label === "connected" || n.label === "same_org");
   const inside = nodes.filter(isInside);
   const insideIds = new Set(inside.map((n) => n.id));
-  // At phone width the cards are narrower, so four accounts fit across at a readable scale.
-  const compact = Boolean(view && view.width > 0 && view.width < PHONE);
-  const aw = compact ? ACCOUNT_W_PHONE : ACCOUNT_W;
-  const ow = compact ? OTHER_W_PHONE : OTHER_W;
-  const size = (n: TopologyNode) =>
-    n.label === "connected" ? { w: aw, h: ACCOUNT_H } : n.label === "same_org" ? { w: aw + 28, h: 72 } : { w: ow, h: n.label === "unknown" ? OTHER_H + 32 : OTHER_H };
-
-  // Every other account stands in one Other accounts column beside the
-  // frame, linked accounts first. dagre places the column as one card.
   const reach = new Map<string, number>();
   for (const l of links) for (const end of [l.from, l.to]) if (!insideIds.has(end)) reach.set(end, (reach.get(end) ?? 0) + 1);
-  const outside = nodes.filter((n) => !isInside(n)).sort((p, q) => (reach.get(q.id) ?? 0) - (reach.get(p.id) ?? 0));
-  const cellH = Math.max(0, ...outside.map((n) => size(n).h));
-  const columnBox = (cols: number) => {
-    const rows = Math.ceil(outside.length / cols);
-    return { w: cols * ow + (cols - 1) * COLUMN_GAP, h: COLUMN_TITLE + rows * cellH + Math.max(0, rows - 1) * COLUMN_GAP };
-  };
+  // Linked accounts first, then by name, so the column reads the same every time.
+  const outside = nodes.filter((n) => !isInside(n)).sort((p, q) => (reach.get(q.id) ?? 0) - (reach.get(p.id) ?? 0) || p.id.localeCompare(q.id));
 
-  // Lines between the organization's accounts stay as they are. An account's
-  // lines to other accounts merge into one line to the column, named by how
-  // many accounts it reaches; the hover lists each account and its links.
-  const present = new Set([...insideIds]);
-  // The lines carry no arrows, so for placement they point away from the
-  // hub: the hub takes the first rank and its spokes the next, as in mock
-  // 24, instead of a long chain across the frame.
+  // The hub takes the first column and its spokes the next: lines point away from it.
   const degree = new Map<string, number>();
   for (const l of links) if (insideIds.has(l.from) && insideIds.has(l.to)) for (const e of [l.from, l.to]) degree.set(e, (degree.get(e) ?? 0) + 1);
-  const hub = inside.find((n) => n.role === "hub")?.id ?? [...degree].sort((p, q) => q[1] - p[1])[0]?.[0];
-  const depth = new Map<string, number>();
-  if (hub) {
-    depth.set(hub, 0);
-    const queue = [hub];
-    while (queue.length > 0) {
-      const at = queue.shift() as string;
-      for (const l of links) {
-        const next = l.from === at ? l.to : l.to === at ? l.from : null;
-        if (next && insideIds.has(next) && !depth.has(next)) {
-          depth.set(next, (depth.get(at) ?? 0) + 1);
-          queue.push(next);
-        }
-      }
-    }
-  }
-  const own = bundle(links, present, "summary", () => "").map((b) => {
-    const df = depth.get(b.from) ?? 99;
-    const dt = depth.get(b.to) ?? 99;
-    if (df === dt) return { ...b, sameRank: true };
-    return df > dt ? { ...b, from: b.to, to: b.from } : b;
-  });
+  const hub = inside.find((n) => n.role === "hub")?.id ?? [...degree].sort((p, q) => q[1] - p[1] || p[0].localeCompare(q[0]))[0]?.[0];
+  const depth = hub ? hopDepth(insideIds, links.filter((l) => insideIds.has(l.from) && insideIds.has(l.to)), hub) : new Map<string, number>();
+  const own = bundleLinks(links, insideIds, "summary");
+
   const outward = new Map<string, TopologyLink[]>();
   for (const l of links) {
     const fromIn = insideIds.has(l.from);
@@ -301,176 +382,362 @@ export function layoutAccounts(nodes: TopologyNode[], links: TopologyLink[], vie
     const far = [...new Set(group.map((l) => (l.from === mine ? l.to : l.from)))];
     const kinds = new Set(group.map((l) => l.kind));
     const detail = far.map((id) => {
-      const words = group.filter((l) => l.from === id || l.to === id).map((l) => linkLabel(l, "summary"));
+      const words = group.filter((l) => l.from === id || l.to === id).map((l) => mapWords(l, "summary"));
       return `${nameOf.get(id) ?? id}: ${words.join(", ")}`;
     });
     return {
-      key: `${mine}\u0000${COLUMN}`,
+      key: `${mine}\u0000${OTHER_COLUMN}`,
       from: mine,
-      to: COLUMN,
-      label: far.length === 1 ? `To 1 other account` : `To ${far.length} other accounts`,
+      to: OTHER_COLUMN,
+      label: far.length === 1 ? "To 1 other account" : `To ${far.length} other accounts`,
       title: detail.join("; "),
       kind: kinds.size === 1 ? group[0].kind : "configured",
       sides: group.some((l) => linkSides(l) === "one") ? "one" : "both",
+      count: far.length,
     };
   });
 
-  const make = (rankdir: "LR" | "TB", cols: number): AccountsPlan => {
-    const cards: DagreNode[] = [
-      ...inside.map((n) => ({ id: n.id, ...size(n), parent: ORG })),
-      ...(outside.length > 0 ? [{ id: COLUMN, ...columnBox(cols) }] : []),
-    ];
-    const plan = lay(cards, [...own, ...merged], { rankdir, nodesep: compact ? 20 : 28, ranksep: compact ? 40 : 48, looseColumns: 1, frameTitle: 32, looseTitle: 0 }, !compact);
-    const frame = plan.frames.get(ORG);
-    const column = plan.boxes.get(COLUMN);
-    plan.boxes.delete(COLUMN);
-    // The column's cards, under its heading, in reading order.
-    if (column) {
-      outside.forEach((n, i) => {
-        const sz = size(n);
-        plan.boxes.set(n.id, {
-          id: n.id,
-          x: column.x + (i % cols) * (ow + COLUMN_GAP),
-          y: column.y + COLUMN_TITLE + Math.floor(i / cols) * (cellH + COLUMN_GAP),
-          w: sz.w,
-          h: sz.h,
-        });
-      });
+  // The column goes to dagre as one small sink after every linked account,
+  // so an outward line from the hub gets waypoints through the spokes'
+  // column gaps; the column itself is placed right of the frame afterwards.
+  const ranked: LayeredEdge[] = own.map((b) => orient(b, depth, true));
+  const sink = merged.length > 0;
+  if (sink) {
+    ranked.push(...merged.map((b) => ({ key: b.key, from: b.from, to: OTHER_COLUMN })));
+    const linkedInside = new Set(ranked.flatMap((e) => [e.from, e.to]).filter((id) => insideIds.has(id)));
+    for (const id of linkedInside) ranked.push({ key: `rank\u0000${id}`, from: id, to: OTHER_COLUMN, hidden: true });
+  }
+  const loose = inside.filter((n) => !ranked.some((e) => !e.hidden && (e.from === n.id || e.to === n.id)));
+  const ranks = new Set(inside.filter((n) => !loose.includes(n)).map((n) => depth.get(n.id) ?? 0)).size;
+  const r = layered(
+    [...inside.map((n) => ({ id: n.id, w: NODE_W, h: NODE_H })), ...(sink ? [{ id: OTHER_COLUMN, w: NODE_W, h: NODE_H }] : [])],
+    ranked,
+    {
+      nodesep: NODESEP + 4,
+      ranksep: RANKSEP,
+      marginx: 24 + FRAME_PAD,
+      marginy: 24 + FRAME_PAD + FRAME_TITLE,
+      // Accounts with no line share the frame in a grid as wide as the linked part.
+      looseColumns: Math.max(ranks, Math.min(4, Math.ceil(Math.sqrt(loose.length)))),
+    },
+  );
+  // One column per hop from the hub: the hub first, all its spokes in the
+  // next column, and so on. dagre orders each column (its y order); the
+  // columns are then set side by side and their cards spaced evenly, and the
+  // accounts with no line go in a grid under them.
+  const boxes = new Map<string, Box>();
+  const looseIds = new Set(loose.map((n) => n.id));
+  const linkedInside = inside.filter((n) => !looseIds.has(n.id) && r.boxes.has(n.id));
+  const maxDepth = Math.max(0, ...linkedInside.map((n) => depth.get(n.id) ?? 0));
+  const columnOf = (id: string) => depth.get(id) ?? Math.min(1, maxDepth);
+  const left = 24 + FRAME_PAD;
+  const top0 = 24 + FRAME_PAD + FRAME_TITLE;
+  const columns = new Map<number, Box[]>();
+  for (const n of linkedInside) {
+    const d = columnOf(n.id);
+    columns.set(d, [...(columns.get(d) ?? []), { ...(r.boxes.get(n.id) as Box) }]);
+  }
+  const tallest = Math.max(0, ...[...columns.values()].map((c) => c.length * NODE_H + (c.length - 1) * (NODESEP + 4)));
+  for (const [d, col] of columns) {
+    col.sort((p, q) => p.y - q.y);
+    const height = col.length * NODE_H + (col.length - 1) * (NODESEP + 4);
+    // Each column centred on the tallest one, so the hub sits level with the middle of its spokes.
+    let y = top0 + (tallest - height) / 2;
+    for (const b of col) {
+      boxes.set(b.id, { ...b, x: left + d * (NODE_W + RANKSEP), y: Math.round(y) });
+      y += NODE_H + NODESEP + 4;
     }
-    const connected = inside.filter((n) => n.label === "connected").map((n) => plan.boxes.get(n.id)).filter((b): b is Box => Boolean(b));
-    const heading = column ? { id: "heading:other", x: column.x, y: column.y, w: Math.min(column.w, 160), h: COLUMN_TITLE } : undefined;
-    const firstCard = outside[0] ? plan.boxes.get(outside[0].id) : undefined;
-    // Fit the frame, the Other accounts heading and its first card, so both headings are in view.
-    const fit = bounds([frame, heading, firstCard].filter((b): b is Box => Boolean(b)), "fit");
-    // The Organization heading first, then the connected accounts: what must stay in view.
-    const orgHeading = frame ? { id: "heading:organization", x: frame.x + 20, y: frame.y + 16, w: 120, h: 12 } : undefined;
-    const focus = bounds(connected, "connected");
-    const keep = [orgHeading, focus].filter((b): b is Box => Boolean(b));
-    return { ...plan, frame, inside, outside, fit, focus, keep, otherHeading: heading };
+  }
+  if (loose.length > 0) {
+    const cols = Math.max(1, Math.min(Math.max(columns.size, Math.min(4, Math.ceil(Math.sqrt(loose.length)))), loose.length));
+    const gridTop = columns.size > 0 ? top0 + tallest + 40 : top0;
+    loose.forEach((n, i) => {
+      boxes.set(n.id, { id: n.id, x: left + (i % cols) * (NODE_W + 20), y: gridTop + Math.floor(i / cols) * (NODE_H + 20), w: NODE_W, h: NODE_H });
+    });
+  }
+  /** Waypoints through the columns strictly between x0 and x1: in each, the gap between two cards nearest the line's height. */
+  const through = (x0: number, x1: number, y0: number, y1: number): Pt[] => {
+    const out: Pt[] = [];
+    for (const [d, col] of [...columns].sort((p, q) => p[0] - q[0])) {
+      const cx = left + d * (NODE_W + RANKSEP) + NODE_W / 2;
+      if (cx <= x0 || cx >= x1) continue;
+      const want = y0 + ((y1 - y0) * (cx - x0)) / Math.max(1, x1 - x0);
+      const placed = col.map((b) => boxes.get(b.id) as Box).sort((p, q) => p.y - q.y);
+      const gaps = [placed[0].y - 12, ...placed.slice(1).map((b, i) => (placed[i].y + placed[i].h + b.y) / 2), placed[placed.length - 1].y + NODE_H + 12];
+      const y = gaps.reduce((best, g) => (Math.abs(g - want) < Math.abs(best - want) ? g : best), gaps[0]);
+      out.push([cx, Math.round(y)]);
+    }
+    return out;
   };
-  if (!view || view.width <= 0 || view.height <= 0) return make("LR", outside.length <= 5 ? 1 : 2);
-  // With the view known, try both directions and one to three columns of
-  // other accounts. Keep one where every connected account fits at a
-  // readable scale, then the one whose fit box (frame, heading, first
-  // card) opens largest; left to right and fewer columns win a tie.
-  const scaleOf = (b: Box | undefined) => (b ? Math.min((view.width - 2 * FIT_PAD) / b.w, (view.height - 2 * FIT_PAD) / b.h) : 0);
-  const options = (["LR", "TB"] as const).flatMap((r) => (compact ? [1] : [1, 2, 3]).filter((c) => c === 1 || outside.length > c).map((c) => make(r, c)));
-  const score = (p: AccountsPlan) => [scaleOf(p.focus) >= MIN_SCALE ? 1 : 0, Math.min(1, scaleOf(p.fit)), scaleOf(p.focus)];
-  return options.reduce((best, p) => {
-    const [a1, a2, a3] = score(best);
-    const [b1, b2, b3] = score(p);
-    return b1 > a1 || (b1 === a1 && (b2 > a2 * 1.02 || (Math.abs(b2 - a2) <= a2 * 0.02 && b3 > a3 * 1.02))) ? p : best;
-  });
-}
+  const inner = bounds([...boxes.values()]);
+  const frames: MapFrame[] = [];
+  let right = 0;
+  let bottom = 0;
+  const frame = inner
+    ? {
+        id: ORG_FRAME,
+        x: inner.x - FRAME_PAD,
+        y: inner.y - FRAME_PAD - FRAME_TITLE,
+        w: inner.w + FRAME_PAD * 2,
+        h: inner.h + FRAME_PAD * 2 + FRAME_TITLE,
+        title: inside.some((n) => n.label === "same_org") ? "Organization" : "Connected accounts",
+        heading: "organization" as const,
+      }
+    : undefined;
+  if (frame) {
+    frames.push(frame);
+    right = frame.x + frame.w;
+    bottom = frame.y + frame.h;
+  }
+  let column: MapFrame | undefined;
+  const below = placement === "below" && frame !== undefined;
+  if (outside.length > 0) {
+    // Right of the frame: one column (two past six accounts). Below it: as many
+    // columns as the frame is wide, so a wide view keeps the whole estate readable.
+    const cols = below ? Math.max(1, Math.floor((frame!.w - FRAME_PAD * 2 + COLUMN_GAP) / (NODE_W + COLUMN_GAP))) : outside.length > 6 ? 2 : 1;
+    const rows = Math.ceil(outside.length / cols);
+    column = {
+      id: OTHER_COLUMN,
+      x: below ? frame!.x : frame ? right + FRAME_GAP : 24,
+      y: below ? frame!.y + frame!.h + BELOW_GAP : frame ? frame.y : 24,
+      w: below ? frame!.w : cols * NODE_W + (cols - 1) * COLUMN_GAP + FRAME_PAD * 2,
+      h: FRAME_TITLE + FRAME_PAD * 2 + rows * NODE_H + (rows - 1) * COLUMN_GAP,
+      title: "Other accounts",
+      heading: "other-accounts",
+    };
+    frames.push(column);
+    outside.forEach((n, i) => {
+      boxes.set(n.id, {
+        id: n.id,
+        x: column!.x + FRAME_PAD + (i % cols) * (NODE_W + COLUMN_GAP),
+        y: column!.y + FRAME_TITLE + FRAME_PAD + Math.floor(i / cols) * (NODE_H + COLUMN_GAP),
+        w: NODE_W,
+        h: NODE_H,
+      });
+    });
+    right = Math.max(right, column.x + column.w);
+    bottom = Math.max(bottom, column.y + column.h);
+  }
 
-/**
- * With the viewport known, lay out both ways and keep the one whose fit box
- * opens at the larger scale; left to right wins a tie, as in the mock-ups.
- */
-function pick<T extends Layout>(make: (rankdir: "LR" | "TB") => T, view?: View, prefer: "LR" | "TB" = "LR"): T {
-  const first = make(prefer);
-  if (!view || view.width <= 0 || view.height <= 0) return first;
-  const second = make(prefer === "LR" ? "TB" : "LR");
-  const score = (p: T) => {
-    const box = p.fit ?? { w: p.width, h: p.height };
-    return Math.min((view.width - 2 * FIT_PAD) / box.w, (view.height - 2 * FIT_PAD) / box.h);
-  };
-  return score(second) > score(first) * 1.05 ? second : first;
+  const routed: Routed[] = [];
+  own.forEach((b) => {
+    const a = boxes.get(b.from);
+    const c = boxes.get(b.to);
+    if (!a || !c) return;
+    const [l, rr] = a.x <= c.x ? [a, c] : [c, a];
+    const via = through(l.x + l.w, rr.x, l.y + l.h / 2, rr.y + rr.h / 2);
+    routed.push({ bundle: b, points: routeBetween(a, c, via), loop: Math.abs(a.x - c.x) < NODE_W / 2 });
+  });
+  if (column && below) {
+    // Below the frame: each account's line leaves its right side, runs down
+    // the gap right of its column (no card is there), out under the frame,
+    // and into the top of Other accounts at its own point, fanned out in the
+    // order the accounts stand.
+    const outgoing = merged.map((b) => ({ b, a: boxes.get(b.from) })).filter((m): m is { b: Bundle; a: Box } => Boolean(m.a));
+    outgoing.sort((p, q) => p.a.x - q.a.x || p.a.y - q.a.y);
+    const lanes = new Map<number, number>();
+    const frameRight = frame!.x + frame!.w;
+    outgoing.forEach(({ b, a }, i) => {
+      const lane = lanes.get(a.x) ?? 0;
+      lanes.set(a.x, lane + 1);
+      const gapX = Math.min(a.x + a.w + RANKSEP / 2, frameRight - 6) + lane * 6;
+      const tx = Math.round(column!.x + FRAME_PAD + ((column!.w - FRAME_PAD * 2) * (i + 0.5)) / outgoing.length);
+      const under = frame!.y + frame!.h + BELOW_GAP / 2;
+      routed.push({
+        bundle: b,
+        points: [
+          [a.x + a.w, a.y + a.h / 2],
+          [gapX, a.y + a.h / 2 + 24],
+          [gapX, under - 12],
+          [tx, column!.y],
+        ],
+        loop: false,
+      });
+    });
+  } else if (column) {
+    // Each account's line ends at its own point on the column's side, fanned
+    // out in the order the accounts stand, so no two lines share a trunk or cross.
+    const outgoing = merged.map((b) => ({ b, a: boxes.get(b.from) })).filter((m): m is { b: Bundle; a: Box } => Boolean(m.a));
+    outgoing.sort((p, q) => p.a.y - q.a.y || p.a.x - q.a.x);
+    const top = column.y + FRAME_TITLE + FRAME_PAD;
+    const span = column.h - FRAME_TITLE - FRAME_PAD * 2;
+    outgoing.forEach(({ b, a }, i) => {
+      const y = Math.round(top + (span * (i + 0.5)) / outgoing.length);
+      // Through each column it crosses level, like every other line, and bends only in the gaps.
+      const via = through(a.x + a.w, frame ? frame.x + frame.w : column.x, a.y + a.h / 2, y)
+        .flatMap(([x, wy]): Pt[] => [
+          [x - NODE_W / 2, wy],
+          [x + NODE_W / 2, wy],
+        ]);
+      routed.push({ bundle: b, points: [[a.x + a.w, a.y + a.h / 2], ...via, [column.x, y]], loop: false });
+    });
+  }
+  const { edges } = withMarks(routed, boxes);
+  return { width: right + 24, height: bottom + 24, boxes, edges, frames, inside, outside };
 }
 
 // ---------- Groups, and the members of one group ----------
 
-export const GROUP_W = 232;
-export const GROUP_H = 88;
-const PILL_H = 28;
-const PILL_W = 160;
-
-export interface GroupsPlan extends Layout {
+export interface GroupsLayout extends MapLayout {
   /** The account's groups, or the opened group's members. */
   cards: TopologyNode[];
-  /** Ends outside them (other accounts, other groups, what cannot be seen), as pills. */
+  /** Ends outside them (other accounts, other groups, what cannot be seen). */
   pills: TopologyNode[];
 }
 
-/** Groups and the pills they link to, top to bottom; groups with no line in a three-column grid under them. */
-export function layoutGroups(
-  nodes: TopologyNode[],
-  links: TopologyLink[],
-  isCard: (n: TopologyNode) => boolean,
-  columns = 3,
-  view?: View,
-  selected?: string | null,
-): GroupsPlan {
+/** Groups and the ends they link to, left to right; groups with no line in a grid under them. */
+export function layoutGroups(nodes: TopologyNode[], links: TopologyLink[], isCard: (n: TopologyNode) => boolean, columns = 3, direction: Direction = "LR"): GroupsLayout {
   const cards = nodes.filter(isCard);
   const pills = nodes.filter((n) => !isCard(n));
-  const sizeOf = (n: TopologyNode) =>
-    !isCard(n) ? { w: PILL_W, h: PILL_H } : n.kind === "group" && n.group === UNGROUPED_ID ? { w: GROUP_W * 2, h: GROUP_H } : { w: GROUP_W, h: GROUP_H };
   const present = new Set(nodes.map((n) => n.id));
-  const bundles = bundle(links, present, "summary", () => "");
-  const make = (rankdir: "LR" | "TB"): GroupsPlan => {
-    const plan = lay(
-      [...pills, ...cards].map((n) => ({ id: n.id, ...sizeOf(n) })),
-      bundles,
-      { rankdir, nodesep: 32, ranksep: 56, looseColumns: columns },
-    );
-    const chosen = selected ? plan.boxes.get(selected) : undefined;
-    return { ...plan, cards, pills, focus: chosen ?? bounds(cards.map((n) => plan.boxes.get(n.id)).filter((b): b is Box => Boolean(b)).slice(0, 1)) };
-  };
-  return pick(make, view, "TB");
+  const plan = layLines(
+    [...cards, ...pills].map((n) => n.id),
+    bundleLinks(links, present, "summary"),
+    null,
+    columns,
+    direction,
+  );
+  return { ...plan, cards, pills };
 }
 
 // ---------- Focus ----------
 
-export const NODE_W = 212;
-export const NODE_H = 60;
+/**
+ * One resource and what is up to three hops from it: what points at it on
+ * its left, what it points at on its right, so the map reads like a request.
+ * `depth` is each node's signed distance from the resource.
+ */
+export function layoutFocus(nodes: TopologyNode[], links: TopologyLink[], ref: string, direction: Direction = "LR"): MapLayout & { depth: Map<string, number> } {
+  const ids = new Set(nodes.map((n) => n.id));
+  const depth = hopDepth(ids, links, ref, true);
+  const types = new Map(nodes.map((n) => [n.id, n.type ?? ""]));
+  const plan = layLines(
+    nodes.map((n) => n.id),
+    bundleLinks(links, ids, "detail", (id) => types.get(id) ?? ""),
+    depth,
+    3,
+    direction,
+  );
+  return { ...plan, depth, center: ids.has(ref) ? ref : undefined };
+}
+
+export type LineState = "active" | "dim" | "idle";
+
+/** Lines touching `lit` are active and the others dim; with nothing lit every line is idle. */
+export function lineStates(edges: MapEdge[], lit: string | null): Map<string, LineState> {
+  return new Map(edges.map((e) => [e.key, !lit ? "idle" : e.from === lit || e.to === lit ? "active" : "dim"]));
+}
+
+// ---------- Opening view ----------
+
+export interface Viewport {
+  x: number;
+  y: number;
+  zoom: number;
+}
+
+/** Clear space round a fitted map. The zoom and download controls sit outside the map's pane, so no side needs more. */
+export const FIT_PAD = { left: 24, right: 24, top: 24, bottom: 24 };
+/** The width the details drawer takes over the map, in pixels; the map keeps its controls clear of it. */
+export const DRAWER_WIDTH = 384;
+/** The height of the bar of map controls above a map; the drawer opens below it, so the controls stay reachable. */
+export const MAP_TOOLBAR_HEIGHT = 45;
+
+/** No map opens smaller than this: 14 px names read at about 10 px. A larger map opens at this zoom and Fit all shows every card. */
+export const READABLE_ZOOM = 0.7;
+/** Accounts is the overview: it opens showing every account down to this zoom. */
+export const ACCOUNTS_READABLE_ZOOM = 0.55;
+
+export type Corner = "top-left" | "top-right" | "bottom-left" | "bottom-right";
 
 /**
- * What points at the resource above it, what it points at below: the
- * picture reads top-down like a request. `depth` is each node's distance
- * from the resource, negative above.
+ * A corner of the pane where a `mini`-sized overlay (the minimap) covers no
+ * card at viewport `v`, keeping `margin` from the pane's edges; null when
+ * every corner would cover one. Bottom-right first, as the reader expects it.
  */
-export function layoutFocus(nodes: TopologyNode[], links: TopologyLink[], ref: string): Layout & { depth: Map<string, number> } {
-  const ids = new Set(nodes.map((n) => n.id));
-  const depth = new Map<string, number>();
-  const queue: string[] = [];
-  if (ids.has(ref)) {
-    depth.set(ref, 0);
-    queue.push(ref);
+export function freeCorner(layout: Pick<MapLayout, "boxes">, v: Viewport, size: { width: number; height: number }, mini: { w: number; h: number }, margin = 12): Corner | null {
+  const corners: Array<[Corner, number, number]> = [
+    ["bottom-right", size.width - margin - mini.w, size.height - margin - mini.h],
+    ["bottom-left", margin, size.height - margin - mini.h],
+    ["top-left", margin, margin],
+    ["top-right", size.width - margin - mini.w, margin],
+  ];
+  const onScreen = [...layout.boxes.values()].map((b) => ({ x: b.x * v.zoom + v.x, y: b.y * v.zoom + v.y, w: b.w * v.zoom, h: b.h * v.zoom }));
+  for (const [name, x, y] of corners) {
+    const r = { x: x - 4, y: y - 4, w: mini.w + 8, h: mini.h + 8 };
+    if (!onScreen.some((b) => b.x < r.x + r.w && r.x < b.x + b.w && b.y < r.y + r.h && r.y < b.y + b.h)) return name;
   }
-  while (queue.length > 0) {
-    const id = queue.shift() as string;
-    const d = depth.get(id) ?? 0;
-    for (const e of links) {
-      if (e.from === id && ids.has(e.to) && !depth.has(e.to)) {
-        depth.set(e.to, d + 1);
-        queue.push(e.to);
-      } else if (e.to === id && ids.has(e.from) && !depth.has(e.from)) {
-        depth.set(e.from, d - 1);
-        queue.push(e.from);
-      }
+  return null;
+}
+
+/**
+ * The viewport that brings a card into the part of the pane a drawer leaves
+ * free (`coveredRight` pixels on the right under a side drawer, or
+ * `coveredBottom` under a phone's bottom sheet), at the same zoom; null when
+ * the card is already fully there.
+ */
+export function revealViewport(box: Box, v: Viewport, size: { width: number; height: number }, coveredRight: number, margin = 16, coveredBottom = 0): Viewport | null {
+  const left = box.x * v.zoom + v.x;
+  const top = box.y * v.zoom + v.y;
+  const w = box.w * v.zoom;
+  const h = box.h * v.zoom;
+  const right = size.width - coveredRight - margin;
+  const bottom = size.height - coveredBottom - margin;
+  // A card wider than the free part sits at its left edge, so its name shows.
+  const insideX = left >= margin && left + w <= right;
+  const insideY = top >= margin && top + h <= bottom;
+  if (insideX && insideY) return null;
+  const x = insideX ? v.x : w > right - margin ? Math.round(margin - box.x * v.zoom) : Math.round((margin + right) / 2 - (box.x + box.w / 2) * v.zoom);
+  const y = insideY ? v.y : Math.round((margin + bottom) / 2 - (box.y + box.h / 2) * v.zoom);
+  return { zoom: v.zoom, x, y };
+}
+/** The smallest zoom a map opens or fits at. */
+export const MIN_FIT_ZOOM = 0.01;
+
+/**
+ * How a map opens in a view of `size`: every card in view, as large as fits
+ * up to full size, centred in the space the controls leave free. Focus
+ * opens the same way: its layout already puts the resource in the middle
+ * of what it reaches, and a map with cards outside the view hides hops
+ * the user asked for.
+ */
+export function openingViewport(
+  layout: Pick<MapLayout, "width" | "height"> & Partial<Pick<MapLayout, "boxes" | "center">>,
+  size: { width: number; height: number },
+  opts: { minZoom?: number; readable?: number } = {},
+): Viewport {
+  const freeW = Math.max(1, size.width - FIT_PAD.left - FIT_PAD.right);
+  const freeH = Math.max(1, size.height - FIT_PAD.top - FIT_PAD.bottom);
+  const fit = Math.min(freeW / Math.max(1, layout.width), freeH / Math.max(1, layout.height));
+  // A level that asks for readable cards opens no smaller than `readable`,
+  // from the map's top-left (its headings and first cards); the rest is a
+  // pan away, and the minimap shows where.
+  if (opts.readable !== undefined && fit < opts.readable) {
+    const z = opts.readable;
+    const centre = layout.center ? layout.boxes?.get(layout.center) : undefined;
+    // Focus opens on its resource, as near the middle of the space the controls leave as the map's edges allow.
+    if (centre) {
+      // As near the middle as the map allows: no empty band beyond the map's own edge on either side.
+      const clamp = (v: number, size: number, free: number, pad: number) => (size * z <= free ? pad + (free - size * z) / 2 : Math.min(pad, Math.max(pad + free - size * z, v)));
+      return {
+        zoom: z,
+        x: Math.round(clamp(FIT_PAD.left + freeW / 2 - (centre.x + centre.w / 2) * z, layout.width, freeW, FIT_PAD.left)),
+        y: Math.round(clamp(FIT_PAD.top + freeH / 2 - (centre.y + centre.h / 2) * z, layout.height, freeH, FIT_PAD.top)),
+      };
     }
+    return { zoom: z, x: FIT_PAD.left, y: FIT_PAD.top };
   }
-  const types = new Map(nodes.map((n) => [n.id, n.type ?? ""]));
-  const plan = lay(
-    nodes.map((n) => ({ id: n.id, w: NODE_W, h: NODE_H })),
-    bundle(links, ids, "detail", (id) => types.get(id) ?? ""),
-    { rankdir: "TB", nodesep: 40, ranksep: 56, looseColumns: 3 },
-  );
-  // Focus opens centred on the resource itself.
-  return { ...plan, depth, focus: plan.boxes.get(ref) };
+  const zoom = Math.max(MIN_FIT_ZOOM, Math.min(1, Math.max(opts.minZoom ?? MIN_FIT_ZOOM, Math.floor(fit * 1000) / 1000)));
+  return {
+    zoom,
+    x: Math.round(FIT_PAD.left + (freeW - layout.width * zoom) / 2),
+    y: Math.round(FIT_PAD.top + (freeH - layout.height * zoom) / 2),
+  };
 }
 
-/** Where a box should sit in view: its centre in the middle of the scroll area. */
-export function centredScroll(
-  box: { x: number; y: number; w: number; h: number },
-  view: { width: number; height: number },
-  content: { width: number; height: number },
-): { left: number; top: number } {
-  const left = clampScroll(box.x + box.w / 2 - view.width / 2, content.width - view.width);
-  const top = clampScroll(box.y + box.h / 2 - view.height / 2, content.height - view.height);
-  return { left, top };
+/** The map's height in a view `width` wide: the map fitted to that width (no smaller than `readable`), between 320 px and `max`. */
+export function canvasHeight(layout: Pick<MapLayout, "width" | "height">, width: number, max: number, readable = 0): number {
+  const zoom = width > 0 ? Math.min(1, Math.max(readable, (width - FIT_PAD.left - FIT_PAD.right) / Math.max(1, layout.width))) : 1;
+  return Math.round(Math.min(max, Math.max(320, layout.height * zoom + FIT_PAD.top + FIT_PAD.bottom)));
 }
 
-function clampScroll(v: number, max: number): number {
-  return Math.round(Math.max(0, Math.min(v, Math.max(0, max))));
-}

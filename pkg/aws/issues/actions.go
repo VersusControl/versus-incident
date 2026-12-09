@@ -49,6 +49,8 @@ type Actions struct {
 	scope     tenancy.OrgScope
 	now       func() time.Time
 	connected ConnectedSetFunc
+	// names reads the accounts' display names, which a search matches.
+	names func(ctx context.Context) map[string]string
 }
 
 // ConnectedSetFunc answers the accounts connected now. ok is false when
@@ -63,6 +65,12 @@ type ActionsOption func(*Actions)
 // accounts connected now.
 func WithConnectedSet(read ConnectedSetFunc) ActionsOption {
 	return func(a *Actions) { a.connected = read }
+}
+
+// WithSearchNames sets the account names a list or report search matches
+// besides the title and the owner.
+func WithSearchNames(names func(ctx context.Context) map[string]string) ActionsOption {
+	return func(a *Actions) { a.names = names }
 }
 
 // NewActions returns the actions over provider's issue store.

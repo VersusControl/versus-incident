@@ -165,7 +165,7 @@ async function saveCapture(page: Page, surface: string, viewport: number, theme:
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line.includes("·"));
-  soft("A5", viewport, theme, `no dot separator in ${surface}/${state}`, dotLines.length === 0, dotLines.slice(0, 4));
+  soft("no-dot-separator", viewport, theme, `no dot separator in ${surface}/${state}`, dotLines.length === 0, dotLines.slice(0, 4));
   const out = capturePath(surface, viewport, theme, state);
   await page.screenshot({ path: out, fullPage: false, animations: "disabled" });
   return out;
@@ -2153,8 +2153,8 @@ for (const viewport of [viewports[0], viewports[2]] as const) {
       await expect(logs.getByText("Waiting for the first log line…", { exact: true })).toBeVisible({ timeout: 8_000 });
       await waitStatus(page, "Live");
       const waitingText = await logs.innerText();
-      soft("A2", viewport.width, theme, "first paint says waiting", waitingText.includes("Waiting for the first log line…"), waitingText.slice(0, 200));
-      soft("A2", viewport.width, theme, "never says selected time", !waitingText.includes("No log lines in the selected time"), waitingText.slice(0, 200));
+      soft("first-paint-waiting", viewport.width, theme, "first paint says waiting", waitingText.includes("Waiting for the first log line…"), waitingText.slice(0, 200));
+      soft("first-paint-waiting", viewport.width, theme, "never says selected time", !waitingText.includes("No log lines in the selected time"), waitingText.slice(0, 200));
       soft("quiet-and-ended", viewport.width, theme, "quiet sentence absent before the heartbeat window", !waitingText.includes("No new log lines yet. The container is quiet."), waitingText.slice(0, 200));
       await saveCapture(page, "kubernetes-live-logs-first-paint", viewport.width, theme, "waiting");
       await expect(logs.getByText("No new log lines yet. The container is quiet.", { exact: true })).toBeVisible({ timeout: 15_000 });
@@ -2170,16 +2170,16 @@ for (const viewport of [viewports[0], viewports[2]] as const) {
       const endedOutput = await logOutput(page).innerText();
       soft("quiet-and-ended", viewport.width, theme, "ended empty state uses ended wording", /ended/i.test(endedOutput) && /No further lines will arrive/i.test(endedOutput), endedOutput.slice(0, 240));
       soft("quiet-and-ended", viewport.width, theme, "ended empty state is not the quiet sentence", !/container is quiet/i.test(endedOutput), endedOutput.slice(0, 240));
-      soft("A4", viewport.width, theme, "ended Pod has no Follow", await drawer(page).getByRole("button", { name: "Follow", exact: true }).count() === 0, await statusText(page));
-      soft("A4", viewport.width, theme, "ended Pod is not Unavailable", (await statusText(page)) !== "Unavailable", await statusText(page));
+      soft("ended-and-stopped", viewport.width, theme, "ended Pod has no Follow", await drawer(page).getByRole("button", { name: "Follow", exact: true }).count() === 0, await statusText(page));
+      soft("ended-and-stopped", viewport.width, theme, "ended Pod is not Unavailable", (await statusText(page)) !== "Unavailable", await statusText(page));
       await saveCapture(page, "kubernetes-live-logs-ended", viewport.width, theme, "ended");
       await closeDrawer(page);
 
       await openPodLogs(page, "limit-pod");
       await waitStatus(page, "Stopped");
-      soft("A4", viewport.width, theme, "limit-stopped reads Stopped", (await statusText(page)) === "Stopped", await statusText(page));
-      soft("A4", viewport.width, theme, "limit-stopped is not Ended", (await statusText(page)) !== "Ended", await statusText(page));
-      soft("A4", viewport.width, theme, "limit-stopped has no Follow", await drawer(page).getByRole("button", { name: "Follow", exact: true }).count() === 0, await statusText(page));
+      soft("ended-and-stopped", viewport.width, theme, "limit-stopped reads Stopped", (await statusText(page)) === "Stopped", await statusText(page));
+      soft("ended-and-stopped", viewport.width, theme, "limit-stopped is not Ended", (await statusText(page)) !== "Ended", await statusText(page));
+      soft("ended-and-stopped", viewport.width, theme, "limit-stopped has no Follow", await drawer(page).getByRole("button", { name: "Follow", exact: true }).count() === 0, await statusText(page));
       await saveCapture(page, "kubernetes-live-logs-ended", viewport.width, theme, "stopped");
     });
 
@@ -2195,33 +2195,33 @@ for (const viewport of [viewports[0], viewports[2]] as const) {
         const style = getComputedStyle(element);
         return { name: style.animationName, duration: style.animationDuration };
       });
-      soft("A5", viewport.width, theme, "Live dot animates", moving.name === "log-dot-pulse", moving);
+      soft("live-dot-and-jump", viewport.width, theme, "Live dot animates", moving.name === "log-dot-pulse", moving);
       await saveCapture(page, "kubernetes-live-logs-live-dot", viewport.width, theme, "animated");
       await page.emulateMedia({ reducedMotion: "reduce", colorScheme: theme });
       const still = await dot.evaluate((element) => {
         const style = getComputedStyle(element);
         return { name: style.animationName, duration: style.animationDuration };
       });
-      soft("A5", viewport.width, theme, "reduced motion stops the dot", still.name === "none", still);
+      soft("live-dot-and-jump", viewport.width, theme, "reduced motion stops the dot", still.name === "none", still);
       await saveCapture(page, "kubernetes-live-logs-live-dot", viewport.width, theme, "reduced-motion");
       await page.emulateMedia({ reducedMotion: "no-preference", colorScheme: theme });
-      soft("A5", viewport.width, theme, "no retained/evicted stats", !/\bretained\b|\bevicted\b/i.test(await fullLogSlot(page).innerText()), "stats");
+      soft("live-dot-and-jump", viewport.width, theme, "no retained/evicted stats", !/\bretained\b|\bevicted\b/i.test(await fullLogSlot(page).innerText()), "stats");
       await closeDrawer(page);
 
       await openPodLogs(page, "scroll-pod");
       const scrolling = podLogs(page);
       const output = logOutput(page);
       await expect.poll(async () => output.locator("[data-log-key]").count(), { timeout: 15_000 }).toBeGreaterThanOrEqual(300);
-      soft("A5", viewport.width, theme, "Jump absent at bottom", await scrolling.getByRole("button", { name: "Jump to latest", exact: true }).count() === 0, "count");
+      soft("live-dot-and-jump", viewport.width, theme, "Jump absent at bottom", await scrolling.getByRole("button", { name: "Jump to latest", exact: true }).count() === 0, "count");
       await output.evaluate((element) => { element.scrollTop = 0; element.dispatchEvent(new Event("scroll", { bubbles: true })); });
       await expect(scrolling.getByRole("button", { name: "Jump to latest", exact: true })).toBeVisible({ timeout: 5_000 });
       await scrolling.locator('summary[aria-label="More log actions"]').click();
       const menuLatest = scrolling.getByRole("button", { name: "Scroll to latest", exact: true });
-      soft("A5", viewport.width, theme, "menu Scroll to latest appears when scrolled up", await menuLatest.count() === 1, "count");
+      soft("live-dot-and-jump", viewport.width, theme, "menu Scroll to latest appears when scrolled up", await menuLatest.count() === 1, "count");
       await saveCapture(page, "kubernetes-live-logs-jump", viewport.width, theme, "scrolled-up");
       await scrolling.getByRole("button", { name: "Jump to latest", exact: true }).click();
       await expect(scrolling.getByRole("button", { name: "Jump to latest", exact: true })).toHaveCount(0, { timeout: 5_000 });
-      soft("A5", viewport.width, theme, "menu Scroll to latest gone at bottom", await scrolling.getByRole("button", { name: "Scroll to latest", exact: true }).count() === 0, "count");
+      soft("live-dot-and-jump", viewport.width, theme, "menu Scroll to latest gone at bottom", await scrolling.getByRole("button", { name: "Scroll to latest", exact: true }).count() === 0, "count");
       await saveCapture(page, "kubernetes-live-logs-jump", viewport.width, theme, "at-bottom");
     });
 
@@ -2244,13 +2244,13 @@ for (const viewport of [viewports[0], viewports[2]] as const) {
       await row.getByRole("button", { name: "Logs for checkout-api", exact: true }).click();
       await expect(fullLogSlot(page)).toBeVisible({ timeout: 5_000 });
       const elapsed = Date.now() - startedAt;
-      soft("A7", viewport.width, theme, "Logs tab paints under 300ms", elapsed < 300, { elapsed, describeStarted, describeFinished });
-      soft("A7", viewport.width, theme, "Logs paint before describe resolves", !describeFinished, { elapsed, describeStarted, describeFinished });
+      soft("logs-first-paint", viewport.width, theme, "Logs tab paints under 300ms", elapsed < 300, { elapsed, describeStarted, describeFinished });
+      soft("logs-first-paint", viewport.width, theme, "Logs paint before describe resolves", !describeFinished, { elapsed, describeStarted, describeFinished });
       await expect(page.locator("[data-resource-preparing]")).toBeVisible({ timeout: 3_000 });
       const preparing = await page.locator("[data-resource-preparing]").innerText();
-      soft("A7", viewport.width, theme, "Preparing names the resource", preparing.includes("checkout-api"), preparing.slice(0, 200));
-      soft("A7", viewport.width, theme, "Preparing names the kind", preparing.includes("Deployment"), preparing.slice(0, 200));
-      soft("A7", viewport.width, theme, "Preparing is not a bare skeleton", await drawer(page).locator(".sk").count() === 0, "skeletons");
+      soft("logs-first-paint", viewport.width, theme, "Preparing names the resource", preparing.includes("checkout-api"), preparing.slice(0, 200));
+      soft("logs-first-paint", viewport.width, theme, "Preparing names the kind", preparing.includes("Deployment"), preparing.slice(0, 200));
+      soft("logs-first-paint", viewport.width, theme, "Preparing is not a bare skeleton", await drawer(page).locator(".sk").count() === 0, "skeletons");
       await saveCapture(page, "kubernetes-live-detail-preparing", viewport.width, theme, "logs-open");
       await expect.poll(() => describeFinished, { timeout: 15_000 }).toBe(true);
       await expect(page.locator("[data-resource-preparing]")).toHaveCount(0, { timeout: 10_000 });
@@ -2262,12 +2262,12 @@ for (const viewport of [viewports[0], viewports[2]] as const) {
         const kindRow = page.locator('[role="listitem"]').filter({ hasText: name }).first();
         await expect(kindRow).toBeVisible({ timeout: 20_000 });
         const actions = await kindRow.locator('[data-row-action="logs"]').count();
-        soft("A7", viewport.width, theme, `${kind} row has no Logs action`, actions === 0, actions);
+        soft("logs-first-paint", viewport.width, theme, `${kind} row has no Logs action`, actions === 0, actions);
       }
       await search.fill(bulkDeployment);
       const streamable = page.locator('[role="listitem"]').filter({ hasText: bulkDeployment }).first();
       await expect(streamable).toBeVisible({ timeout: 20_000 });
-      soft("A7", viewport.width, theme, "Deployment row has a Logs action", await streamable.locator('[data-row-action="logs"]').count() === 1, "count");
+      soft("logs-first-paint", viewport.width, theme, "Deployment row has a Logs action", await streamable.locator('[data-row-action="logs"]').count() === 1, "count");
       await saveCapture(page, "kubernetes-live-workloads-actions", viewport.width, theme, "non-stream-kinds");
     });
 
@@ -2278,8 +2278,8 @@ for (const viewport of [viewports[0], viewports[2]] as const) {
       await drawer(page).locator("#kubernetes-drawer-tab-overview").click();
       await expect(drawer(page).locator(".resource-overview")).toBeVisible({ timeout: 30_000 });
       const panels = await drawer(page).innerText();
-      soft("A8", viewport.width, theme, "no crash section at zero crashes", !/captured crashes/i.test(panels), panels.slice(0, 200));
-      soft("A8", viewport.width, theme, "no crash pager on a single page", await drawer(page).getByRole("navigation", { name: "Captured crash pages", exact: true }).count() === 0, "count");
+      soft("crash-section", viewport.width, theme, "no crash section at zero crashes", !/captured crashes/i.test(panels), panels.slice(0, 200));
+      soft("crash-section", viewport.width, theme, "no crash pager on a single page", await drawer(page).getByRole("navigation", { name: "Captured crash pages", exact: true }).count() === 0, "count");
       await saveCapture(page, "kubernetes-live-detail-crashes", viewport.width, theme, "zero");
     });
 
@@ -2542,7 +2542,7 @@ for (const width of [1440, 390] as const) {
 }
 
 // ===========================================================================
-// SEC-PERM: a caller without infrastructure:view is answered about the
+// A caller without infrastructure:view is answered about the
 // permission, never about the connector.
 //
 // The controller now answers the permission before it looks at whether a
@@ -2561,7 +2561,7 @@ const permissionDenied = { status: 403, error: "infrastructure:view permission i
 
 for (const width of [1440, 390] as const) {
   for (const theme of themes) {
-    test(`SEC-PERM permission answers before the connector ${width} ${theme}`, async ({ browser }) => {
+    test(`permission answers before the connector ${width} ${theme}`, async ({ browser }) => {
       const viewport = viewports.find((item) => item.width === width)!;
       const page = await newPage(browser, viewport, theme);
       await page.route(
@@ -2576,21 +2576,21 @@ for (const width of [1440, 390] as const) {
       const alert = page.getByRole("alert").filter({ hasText: "infrastructure:view permission is required" });
       await expect(alert).toBeVisible({ timeout: 60_000 });
       const mainText = (await page.locator("main").innerText()).replace(/\s+/g, " ");
-      soft("SEC-PERM", width, theme, "the page names the missing permission",
+      soft("permission-first", width, theme, "the page names the missing permission",
         /infrastructure:view permission is required/.test(mainText),
         { main: mainText.slice(0, 260) });
-      soft("SEC-PERM", width, theme, "the answer is not the connector setup card",
+      soft("permission-first", width, theme, "the answer is not the connector setup card",
         (await page.locator("article[aria-labelledby='kubernetes-connector-title']").count()) === 0
           && !/Kubernetes connector is not configured\./.test(mainText),
         { main: mainText.slice(0, 260) });
-      soft("SEC-PERM", width, theme, "the answer carries no connector state or data",
+      soft("permission-first", width, theme, "the answer carries no connector state or data",
         (await page.getByRole("tablist", { name: "Kubernetes views", exact: true }).count()) === 0
           && (await page.locator("[data-sync-health]").count()) === 0
           && (await page.locator("[data-sync-strip]").count()) === 0
           && (await page.locator("[data-sync-age]").count()) === 0
           && !/Cluster sync failed|Showing data from/i.test(mainText),
         { tabs: await page.getByRole("tablist", { name: "Kubernetes views", exact: true }).count(), main: mainText.slice(0, 260) });
-      record("SEC-PERM", width, theme, "evidence class", true, {
+      record("permission-first", width, theme, "evidence class", true, {
         class: "fixture", reason: "403 body is the controller's exact refusal; a community gateway session always holds infrastructure:view",
       });
       await saveCapture(page, "kubernetes-live-permission", width, theme, "denied");

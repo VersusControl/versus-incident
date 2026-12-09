@@ -1,6 +1,6 @@
-// AWS Changes Services filter (A11 §10, task C13) on the real server.
+// AWS Changes Services filter on the real server.
 //
-// The stack is plans/harness-run/tests/aws/aws-changes.sh browser-up with
+// The stack is the harness's aws-changes.sh browser-up with
 // FAKEAWS_CHANGE_SERVICES=1: tests/fakeaws mixes RDS and IAM writes among
 // Config and Athena noise (and, on changes-busy, RDS writes among 5,000 Auto
 // Scaling ones). Every boot starts from empty file storage, so the first test
@@ -9,11 +9,11 @@
 // server sent and the page rendered.
 //
 // Each test runs on the scenario the stack serves (AWS_CHANGES_BROWSER_DIR/
-// scenario) and skips on the others; C13_GREP-style narrowing is Playwright's
-// own --grep. Desktop 1440 only, light and dark (founder scope for C13).
+// scenario) and skips on the others; narrow with Playwright's own --grep.
+// Desktop 1440 only, light and dark.
 //
 // Run: E2E_AWS_CHANGES=1 AWS_CHANGES_BROWSER_DIR=… harness.sh e2e oss
-//      tests/e2e/aws-changes-services-c13.spec.ts --project=chromium
+//      tests/e2e/aws-changes-services.spec.ts --project=chromium
 import { expect, test, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -21,7 +21,7 @@ import { openApp } from "./helpers";
 import { capturePath, harnessResultsDir } from "./support/capture";
 
 // Headless Chromium hides every scroll bar (--hide-scrollbars); a user's
-// browser does not, and QA-518 is about whether the bar shows. Keep it.
+// browser does not, and these tests check whether the panel's bar shows. Keep it.
 test.use({ launchOptions: { ignoreDefaultArgs: ["--hide-scrollbars"] } });
 
 const LIVE = process.env.E2E_AWS_CHANGES === "1";
@@ -30,9 +30,9 @@ test.skip(!LIVE, "needs the aws-changes browser stack (aws-changes.sh browser-up
 const VIEWPORT = { width: 1440, height: 900 } as const;
 const THEMES = ["light", "dark"] as const;
 type Theme = (typeof THEMES)[number];
-// C13_SURFACE names a recheck pass (e.g. c13b-aws-changes) so its images do not
-// overwrite the first pass in local/illustration.
-const SURFACE = process.env.C13_SURFACE?.trim() || "c13-aws-changes";
+// AWS_CHANGES_SERVICES_SURFACE names a recheck pass (e.g.
+// aws-changes-services-recheck) so its images do not overwrite the first pass.
+const SURFACE = process.env.AWS_CHANGES_SERVICES_SURFACE?.trim() || "aws-changes-services";
 const PREFS = "/api/admin/aws/changes/preferences";
 
 function stackScenario(): string {
@@ -68,7 +68,7 @@ function banned(where: string, text: string): string[] {
 }
 
 function record(name: string, data: Record<string, unknown>) {
-  const file = path.join(harnessResultsDir(), "aws-changes-services-c13.jsonl");
+  const file = path.join(harnessResultsDir(), "aws-changes-services.jsonl");
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.appendFileSync(file, JSON.stringify({ test: name, state: STATE, at: new Date().toISOString(), ...data }) + "\n");
 }
@@ -629,7 +629,7 @@ test("2 change persists: reload, sign out and in, second browser, API", async ({
   const secondShot = await shot(other, "dark", `${STATE}-second-browser-rds-config-ecs`);
   const stray = [...watch2.itemServices].filter((s) => !want.includes(s));
   if (stray.length) problems.push(`second browser list carried ${stray.join(", ")}`);
-  // Worst condition (QA-517): a change and an immediate reload, inside the
+  // Worst condition: a change and an immediate reload, inside the
   // 400 ms save debounce. Every PUT the browser sends is counted at the
   // context, so a request from the unloading document is seen too.
   const puts: string[] = [];
@@ -662,16 +662,16 @@ test("2 change persists: reload, sign out and in, second browser, API", async ({
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
       if (method === "PUT" && new URL(url, location.href).pathname === prefsPath) {
-        const log = JSON.parse(localStorage.getItem("c13b.puts") ?? "[]") as Array<{ body: string; keepalive: boolean }>;
+        const log = JSON.parse(localStorage.getItem("services-filter.puts") ?? "[]") as Array<{ body: string; keepalive: boolean }>;
         log.push({ body: String(init?.body ?? ""), keepalive: !!init?.keepalive });
-        localStorage.setItem("c13b.puts", JSON.stringify(log));
+        localStorage.setItem("services-filter.puts", JSON.stringify(log));
       }
       return orig(input, init);
     };
   }, PREFS);
   await tab.goto("/aws/changes");
   await settled(tab);
-  await tab.evaluate(() => localStorage.removeItem("c13b.puts"));
+  await tab.evaluate(() => localStorage.removeItem("services-filter.puts"));
   puts.length = 0;
   await toggle(tab, "Athena");
   await tab.close();
@@ -680,8 +680,8 @@ test("2 change persists: reload, sign out and in, second browser, API", async ({
   const closeKept = !closed.services.includes("athena");
   const closeNet = puts.splice(0);
   const closePuts = (await page.evaluate(() => {
-    const v = localStorage.getItem("c13b.puts");
-    localStorage.removeItem("c13b.puts");
+    const v = localStorage.getItem("services-filter.puts");
+    localStorage.removeItem("services-filter.puts");
     return JSON.parse(v ?? "[]");
   })) as Array<{ body: string; keepalive: boolean }>;
   if (closePuts.length === 1 && !closePuts[0].keepalive) problems.push("tick then tab close: the PUT was not a keepalive request");
@@ -991,7 +991,7 @@ test("7 paging with a filter: no duplicates or skips", async ({ browser }) => {
 // with counts in the thousands; the agent config is the server's own.
 
 test("9c logs list filter still works (fixture patterns)", async ({ browser }) => {
-  test.skip(process.env.C13_LOGS !== "1", "set C13_LOGS=1 on a stack with the agent on");
+  test.skip(process.env.AWS_CHANGES_SERVICES_LOGS !== "1", "set AWS_CHANGES_SERVICES_LOGS=1 on a stack with the agent on");
   test.setTimeout(120_000);
   const problems: string[] = [];
   const results: Record<string, unknown> = {};

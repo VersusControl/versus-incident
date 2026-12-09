@@ -93,7 +93,7 @@ export function SettingsLayout({
           <nav aria-label={navLabel} className="hidden lg:sticky lg:top-6 lg:block lg:self-start">
             {groups.map((g) => (
               <div key={g.group} className="mb-5">
-                <p className="mb-1.5 px-2.5 text-2xs font-medium uppercase tracking-wider text-ink-400">
+                <p className="mb-1.5 px-2.5 text-2xs font-medium uppercase tracking-wider text-ink-300">
                   {g.group}
                 </p>
                 <ul className="space-y-0.5">
@@ -126,7 +126,7 @@ export function SettingsLayout({
 
           <section aria-labelledby="settings-section-title" className="min-w-0 max-w-3xl">
             <header className="mb-5">
-              <p className="text-2xs font-medium uppercase tracking-wider text-ink-400">
+              <p className="text-2xs font-medium uppercase tracking-wider text-ink-300">
                 {active.group}
               </p>
               <div className="mt-1 flex flex-wrap items-center gap-2">

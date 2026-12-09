@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -22,6 +23,9 @@ type policyGrant struct {
 	principal string
 	access    string
 	pattern   string
+	// unjudged is set on a grant to any principal whose statement narrows
+	// the principal with a condition form not read here.
+	unjudged bool
 }
 
 type policyDocument struct {
@@ -130,6 +134,8 @@ var (
 // conditions narrow a wildcard principal to. Every value of the key is
 // read; a key with any value that names no single organization or account
 // (a wildcard, a malformed ID) narrows nothing, so the grant stays open.
+// aws:PrincipalArn narrows to the accounts of its ARNs, only when every
+// ARN names its account exactly (a wildcard may stand in the rest).
 func conditionNarrowing(conditions map[string]json.RawMessage) (orgs, accounts []string) {
 	for operator, block := range conditions {
 		if !narrowingOperator(operator) {
@@ -165,6 +171,16 @@ func conditionNarrowing(conditions map[string]json.RawMessage) (orgs, accounts [
 					found = append(found, match[1])
 				}
 				orgs = appendNew(orgs, found...)
+			case "aws:principalarn":
+				for _, value := range values {
+					account := exactARNAccount(value)
+					if account == "" {
+						found = nil
+						break
+					}
+					found = append(found, account)
+				}
+				accounts = appendNew(accounts, found...)
 			case "aws:principalaccount", "kms:calleraccount":
 				for _, value := range values {
 					if !accountIDPattern.MatchString(value) {
@@ -180,6 +196,57 @@ func conditionNarrowing(conditions map[string]json.RawMessage) (orgs, accounts [
 	sort.Strings(orgs)
 	sort.Strings(accounts)
 	return orgs, accounts
+}
+
+// exactARNAccount is the account an ARN names exactly; "" when the value
+// is not an ARN or its account part is not a 12-digit ID.
+func exactARNAccount(value string) string {
+	if !strings.HasPrefix(value, "arn:") || !accountIDPattern.MatchString(arnAccount(value)) {
+		return ""
+	}
+	return arnAccount(value)
+}
+
+// principalKeys are the condition keys that name who the principal is.
+var principalKeys = map[string]bool{"aws:principalarn": true, "aws:principalaccount": true, "aws:principalorgid": true,
+	"aws:principalorgpaths": true, "kms:calleraccount": true}
+
+// principalConditionUnjudged reports whether a statement's conditions put
+// a principal key under a string or ARN operator that is not read as
+// narrowing (a negated, IfExists or ForAllValues form): the principal may
+// be narrowed, but how is not judged. Null and Bool only test that a key
+// is there and narrow nothing: the trust stays open.
+func principalConditionUnjudged(conditions map[string]json.RawMessage) bool {
+	for operator, block := range conditions {
+		if narrowingOperator(operator) || !unjudgedOperator(operator) {
+			continue
+		}
+		var keys map[string]json.RawMessage
+		if json.Unmarshal(block, &keys) != nil {
+			continue
+		}
+		for key := range keys {
+			if principalKeys[strings.ToLower(key)] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// unjudgedOperator reports a string or ARN operator in a form that may
+// narrow but is not read as narrowing: negated, IfExists, or under
+// ForAllValues.
+func unjudgedOperator(operator string) bool {
+	operator = strings.ToLower(operator)
+	forAll := strings.HasPrefix(operator, "forallvalues:")
+	operator = strings.TrimPrefix(strings.TrimPrefix(operator, "forallvalues:"), "foranyvalue:")
+	ifExists := strings.HasSuffix(operator, "ifexists")
+	operator = strings.TrimSuffix(operator, "ifexists")
+	if !strings.HasPrefix(operator, "string") && !strings.HasPrefix(operator, "arn") {
+		return false
+	}
+	return forAll || ifExists || strings.Contains(operator, "not")
 }
 
 func appendNew(list []string, values ...string) []string {
@@ -421,6 +488,7 @@ func reducePolicy(document, owner, subjectName string, keep func(actions []strin
 			continue
 		}
 		orgs, accounts := conditionNarrowing(statement.Condition)
+		unjudged := len(orgs) == 0 && len(accounts) == 0 && principalConditionUnjudged(statement.Condition)
 		access := accessClass(statement.Action, statement.NotAction)
 		pattern := resourcePattern(statement.Resource, statement.NotResource, subjectName)
 		for _, principal := range statementPrincipals(statement.Principal) {
@@ -440,7 +508,7 @@ func reducePolicy(document, owner, subjectName string, keep func(actions []strin
 				if each == owner {
 					continue
 				}
-				out = append(out, policyGrant{principal: each, access: access, pattern: pattern})
+				out = append(out, policyGrant{principal: each, access: access, pattern: pattern, unjudged: unjudged && each == model.AnyPrincipal})
 			}
 		}
 	}
@@ -467,8 +535,12 @@ func grantRelations(kind model.RelationType, source string, grants []policyGrant
 			Access: grant.access, Pattern: grant.pattern}
 		switch kind {
 		case model.RelationTrusts:
-			// A trust keeps the role it trusts.
+			// A trust keeps the role it trusts, and whether a condition
+			// not judged here narrows an open one.
 			relation.Access, relation.Pattern = "", ""
+			if grant.unjudged {
+				relation.Access = model.AccessConditional
+			}
 		case model.RelationMayAccess:
 			// A resource policy grant keeps the account it lets in, never
 			// the role or user inside it.
@@ -477,4 +549,83 @@ func grantRelations(kind model.RelationType, source string, grants []policyGrant
 		out = append(out, relation)
 	}
 	return out
+}
+
+// anyoneMay reports how a resource policy lets anyone (the wildcard
+// principal) do an action keep accepts: "yes" when an allow statement
+// grants it with no condition, "conditional" when every such statement
+// carries a condition other than one naming an organization or an account
+// (a source address, an endpoint), which we do not judge, and "no" when
+// none does or a condition narrows it to named organizations or accounts.
+func anyoneMay(document string, keep func(actions []string) bool) string {
+	parsed, ok := parsePolicy(document)
+	if !ok {
+		return "no"
+	}
+	answer := "no"
+	for _, statement := range parsed.Statement {
+		if !strings.EqualFold(statement.Effect, "Allow") || len(statement.NotPrincipal) > 0 || !keep(statement.Action) {
+			continue
+		}
+		anyone := false
+		for _, principal := range statementPrincipals(statement.Principal) {
+			anyone = anyone || principal == model.AnyPrincipal
+		}
+		if !anyone {
+			continue
+		}
+		if len(statement.Condition) == 0 {
+			return "yes"
+		}
+		if orgs, accounts := conditionNarrowing(statement.Condition); len(orgs) == 0 && len(accounts) == 0 {
+			answer = "conditional"
+		}
+	}
+	return answer
+}
+
+// pullActions keeps the statements that let a principal pull an image.
+func pullActions(actions []string) bool {
+	for _, action := range actions {
+		switch strings.ToLower(action) {
+		case "*", "ecr:*", "ecr:batchgetimage", "ecr:getdownloadurlforlayer":
+			return true
+		}
+		if strings.HasPrefix(strings.ToLower(action), "ecr:batchget") || strings.HasPrefix(strings.ToLower(action), "ecr:get*") {
+			return true
+		}
+	}
+	return false
+}
+
+// anyoneActions lists, sorted, lower case and comma-separated, the actions
+// a resource policy lets anyone (the wildcard principal) do with no
+// condition naming an organization or an account. "" when it lets anyone
+// do nothing.
+func anyoneActions(document string) string {
+	parsed, ok := parsePolicy(document)
+	if !ok {
+		return ""
+	}
+	var out []string
+	for _, statement := range parsed.Statement {
+		if !strings.EqualFold(statement.Effect, "Allow") || len(statement.NotPrincipal) > 0 {
+			continue
+		}
+		if orgs, accounts := conditionNarrowing(statement.Condition); len(orgs) > 0 || len(accounts) > 0 {
+			continue
+		}
+		if !slices.Contains(statementPrincipals(statement.Principal), model.AnyPrincipal) {
+			continue
+		}
+		for _, action := range statement.Action {
+			out = append(out, strings.ToLower(action))
+		}
+		if len(statement.NotAction) > 0 {
+			// Everything but some actions is more than any list.
+			out = append(out, "*")
+		}
+	}
+	sort.Strings(out)
+	return strings.Join(slices.Compact(out), ",")
 }

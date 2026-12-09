@@ -114,10 +114,12 @@ func TestSchedulerHeatsAHealthyUnitOnAChangeAndCoolsItAnHourLater(t *testing.T) 
 	}
 }
 
-// The daily target slows only inventory and policy reads. Two schedulers
-// run the same account for 13 hours, one far over its target: every
-// health, change, identity and trail unit runs exactly as often in both,
-// and the full inventory and the policy reads run less often.
+// The daily target slows only inventory and policy reads, and the healthy
+// target groups' health read. Two schedulers run the same account for 13
+// hours, one far over its target: every other health, change, identity,
+// trail, Config, support-date and database-event unit runs exactly as
+// often in both, and the full inventory, the policy reads and the target
+// group read run less often.
 func TestDailyTargetLeavesHealthChangesIdentityAndTrailsAlone(t *testing.T) {
 	runDay := func(over bool) map[string]int64 {
 		clock := &fakeClock{now: time.Date(2026, 11, 23, 0, 0, 0, 0, time.UTC)}
@@ -145,10 +147,15 @@ func TestDailyTargetLeavesHealthChangesIdentityAndTrailsAlone(t *testing.T) {
 	slowed := 0
 	for key, runs := range normal {
 		_, service := splitRunKey(key)
-		protected := service == serviceTrails
+		// The daily reads run once in this 13-hour day either way.
+		protected := service == serviceTrails || service == serviceSupportDates || service == serviceDatabaseEvents ||
+			service == serviceFunctionURLs || service == serviceAPIAuth || service == serviceConfig
 		switch SourceOf(service) {
-		case SourceHealth, SourceChanges, SourceIdentity:
-			protected = true
+		case SourceHealth, SourceChanges, SourceIdentity, SourceCredentialReport:
+			// The healthy target groups' read is the one health read the
+			// target may lengthen; the unhealthy groups keep the fast
+			// read (TestHealthyTargetGroupsStretchUnhealthyKeepTheFastRead).
+			protected = service != fastHealthUnit
 		}
 		switch {
 		case protected && stretched[key] != runs:
@@ -213,14 +220,14 @@ func TestCappedFanOutKeepsTheLastGoodRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The bucket list and one bucket's three detail calls: the budget
-	// counts detail calls only, and splits evenly across the three detail
-	// reads of a bucket, one bucket each.
-	if got := h.fake.TotalRequests() - sent; got != 4 {
+	// The bucket list, the account's block and one bucket's three detail
+	// calls: the budget counts detail calls only, and splits evenly across
+	// the three detail reads of a bucket, one bucket each.
+	if got := h.fake.TotalRequests() - sent; got != 5 {
 		t.Fatalf("a budget of 4 sent %d requests", got)
 	}
 	unit := report.Units[0]
-	if unit.Outcome != OutcomeCommitted || unit.ErrorCode != CodeCapped || unit.Calls != 4 {
+	if unit.Outcome != OutcomeCommitted || unit.ErrorCode != CodeCapped || unit.Calls != 5 {
 		t.Fatalf("capped run = %+v", unit)
 	}
 	// The same buckets; one whose detail the budget skipped says so, and
@@ -252,8 +259,8 @@ func TestCappedFanOutKeepsTheLastGoodRead(t *testing.T) {
 	if !counted {
 		t.Fatalf("capped state = %+v", state)
 	}
-	if got := ledger.total(t) - beforeRows; got != 4 {
-		t.Fatalf("the ledger counted %d calls for the capped run, want 4", got)
+	if got := ledger.total(t) - beforeRows; got != 5 {
+		t.Fatalf("the ledger counted %d calls for the capped run, want 5", got)
 	}
 }
 

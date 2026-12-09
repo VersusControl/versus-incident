@@ -2,7 +2,9 @@ package snapshot
 
 import (
 	"context"
+	"net/url"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/aws/catalog"
@@ -73,6 +75,53 @@ type CoverageRow struct {
 	Fix     []string `json:"fix,omitempty"`
 	Hides   string   `json:"hides,omitempty"`
 	CantRun string   `json:"cant_run,omitempty"`
+	// OffIn, on an Off in AWS row, are the Regions where the service is
+	// off, and OnIn those of the same accounts where it read on; Regions
+	// counts the distinct Regions of both. A service on in any Region is
+	// never off for the whole account: the row reads "off in 16 of 18
+	// Regions, on in 2". Across the row's accounts a Region is on when it
+	// is on in any of them, and off only when it is off in every account
+	// that read it.
+	OffIn   []string `json:"off_in,omitempty"`
+	OnIn    []string `json:"on_in,omitempty"`
+	Regions int      `json:"regions,omitempty"`
+	// Causes, on a capped row, say in plain words what fills the reads the
+	// cap stopped, one sentence per Region where it is known.
+	Causes []string `json:"causes,omitempty"`
+	// Budget, on a capped row, says the deployment's daily call budget
+	// limits its reads: CoverageBudgetFloors when the budget is too small
+	// for the health and change-feed reads alone, else CoverageBudget.
+	Budget string `json:"budget,omitempty"`
+}
+
+// Budget codes of a capped Coverage row, and the cause sentences that
+// carry them: the collector writes these words, and the row's code is read
+// from them, so the two never disagree.
+const (
+	CoverageBudget       = "daily_call_budget"
+	CoverageBudgetFloors = "daily_call_budget_floors"
+
+	// BudgetLimitsCause is what a cause adds while the daily call budget
+	// limits the reads; BudgetReachedCause while the budget's backstop
+	// holds them; BudgetFloorsCause when the budget is too small for the
+	// reads that are never held.
+	BudgetLimitsCause  = "the daily call budget limits its reads"
+	BudgetReachedCause = "daily call budget reached; reads resume as older calls age out"
+	BudgetFloorsCause  = "daily call budget too small for the health and change-feed reads alone"
+)
+
+// budgetOf is the budget code the causes carry, the floors' first.
+func budgetOf(causes []string) string {
+	code := ""
+	for _, cause := range causes {
+		switch {
+		case strings.Contains(cause, BudgetFloorsCause):
+			return CoverageBudgetFloors
+		case strings.Contains(cause, BudgetLimitsCause), strings.Contains(cause, BudgetReachedCause):
+			code = CoverageBudget
+		}
+	}
+	return code
 }
 
 // CoverageSummary is the summary card of the coverage page.
@@ -93,8 +142,9 @@ type CoverageSummary struct {
 // the accounts have not turned on (each Region once).
 //
 // NotSet counts the settings AWS answered as not set (no bucket policy, no
-// public access block, no tag set). The collectors do not record those
-// answers yet, so it is null: not counted, never zero.
+// public access block, no tag set) on the last read of every unit in scope
+// that has read. It is null when that is not known: no unit has read yet,
+// or one has not recorded its count since it last read. A known zero is 0.
 type CoverageNotGaps struct {
 	ServicesNotOffered int  `json:"services_not_offered"`
 	RegionsNotEnabled  int  `json:"regions_not_enabled"`
@@ -127,7 +177,8 @@ type CoverageAccount struct {
 // CoverageView is what the stored reads cover: the gaps grouped by outcome
 // and the answers that are not gaps. Accounts are the read states of the
 // accounts in scope and Regions the Regions the scope reads, so every page
-// counts accounts and Regions alike.
+// counts accounts and Regions alike. Notes are about sources that read in
+// full: they are not gaps and raise no warning.
 type CoverageView struct {
 	Accounts []CoverageAccount `json:"accounts"`
 	Regions  []string          `json:"regions"`
@@ -135,7 +186,79 @@ type CoverageView struct {
 	NotRead  []CoverageRow     `json:"not_read"`
 	Capped   []CoverageRow     `json:"capped"`
 	OffInAWS []CoverageRow     `json:"off_in_aws"`
+	Notes    []CoverageNote    `json:"notes"`
 	NotGaps  CoverageNotGaps   `json:"not_gaps"`
+}
+
+// Why a source kept its last judgement instead of judging again.
+const (
+	// KeptInventoryNotCurrent: the inventory the judging rests on did not
+	// read in full on its last run.
+	KeptInventoryNotCurrent = "inventory_not_current"
+	// KeptChangesNotRead: the stored CloudTrail changes could not be read.
+	KeptChangesNotRead = "changes_not_read"
+)
+
+// keptReasonWords are the plain words of each reason a judgement was kept.
+var keptReasonWords = map[string]string{
+	KeptInventoryNotCurrent: "database inventory not current",
+	KeptChangesNotRead:      "CloudTrail changes could not be read",
+}
+
+// Query keys a kept health item carries in its Ref, next to its own.
+const (
+	keptFromKey    = "kept_from"
+	keptBecauseKey = "kept_because"
+	keptSourceKey  = "kept_source"
+)
+
+// KeepJudgement marks a health item a source committed again unchanged,
+// judged at from, because it could not judge again now. Readers of the
+// item see it as before; the coverage read shows the source as read with
+// a note saying the judgement was kept. An item already kept keeps its
+// first time and reason.
+func KeepJudgement(item model.Health, source string, from time.Time, because string) model.Health {
+	values, err := url.ParseQuery(item.Ref)
+	if err != nil {
+		return item
+	}
+	if values.Get(keptFromKey) == "" {
+		values.Set(keptFromKey, from.UTC().Format(time.RFC3339))
+		values.Set(keptBecauseKey, because)
+		values.Set(keptSourceKey, source)
+	}
+	item.Ref = values.Encode()
+	return item
+}
+
+// KeptFrom reads the time a kept health item was judged; ok is false for
+// an item judged on its own run.
+func KeptFrom(item model.Health) (time.Time, bool) {
+	from, _, _, ok := keptOf(item)
+	return from, ok
+}
+
+func keptOf(item model.Health) (from time.Time, because, source string, ok bool) {
+	values, err := url.ParseQuery(item.Ref)
+	if err != nil || values.Get(keptFromKey) == "" {
+		return time.Time{}, "", "", false
+	}
+	from, err = time.Parse(time.RFC3339, values.Get(keptFromKey))
+	if err != nil {
+		return time.Time{}, "", "", false
+	}
+	return from, values.Get(keptBecauseKey), values.Get(keptSourceKey), true
+}
+
+// CoverageNote is a source that read, whose last judgement was kept
+// because something it rests on is not current. KeptFrom is the oldest
+// judgement kept across the accounts; Note says it in plain words.
+type CoverageNote struct {
+	Source   string    `json:"source"`
+	Accounts []string  `json:"accounts"`
+	KeptFrom time.Time `json:"kept_from"`
+	Because  string    `json:"because"`
+	Note     string    `json:"note"`
 }
 
 // WarningLine is the one line a summary card adds when data is incomplete:
@@ -150,7 +273,8 @@ type WarningLine struct {
 // attempted is still on its first read and is not listed on its own; an
 // account with nothing attempted yet is one account row.
 func (store *Store) Coverage(ctx context.Context, scope CoverageScope) (CoverageView, error) {
-	view := CoverageView{NotRead: []CoverageRow{}, Capped: []CoverageRow{}, OffInAWS: []CoverageRow{}, Accounts: []CoverageAccount{}, Regions: []string{}}
+	view := CoverageView{NotRead: []CoverageRow{}, Capped: []CoverageRow{}, OffInAWS: []CoverageRow{}, Notes: []CoverageNote{},
+		Accounts: []CoverageAccount{}, Regions: []string{}}
 	filter := store.inherited(ctx)
 	units, err := store.units(filter, scope.Account, "", "", time.Time{})
 	if err != nil {
@@ -164,6 +288,7 @@ func (store *Store) Coverage(ctx context.Context, scope CoverageScope) (Coverage
 	type group struct {
 		row       CoverageRow
 		accounts  map[string]bool
+		causes    map[string]bool
 		neverRead bool
 		// undated counts gaps with no last good time on a unit that has
 		// read; counted and uncounted count gaps with and without Seen or
@@ -196,6 +321,17 @@ func (store *Store) Coverage(ctx context.Context, scope CoverageScope) (Coverage
 	regionsOff := make(map[string]bool)
 	expected := make(map[string]ScopeAccount)
 	configuredRegions := make(map[string]map[string]bool)
+	// notSet adds up the units' not-set counts; notSetUnknown is set when
+	// a unit that has read has no count.
+	notSet, notSetCounted, notSetUnknown := 0, 0, false
+	// regional are the Regional units whose latest read succeeded, with
+	// the operations each found off in AWS ("" for the whole service): an
+	// Off in AWS row names where it is off and where it is on.
+	type regionalUnit struct {
+		account, source, region string
+		off                     map[string]bool
+	}
+	var regional []regionalUnit
 
 	for _, entry := range scope.Expected {
 		if scope.Account != "" && entry.Account != scope.Account {
@@ -245,18 +381,40 @@ func (store *Store) Coverage(ctx context.Context, scope CoverageScope) (Coverage
 			continue
 		}
 		attempted[account] = true
+		if unitRead {
+			if status.Sync.NotSet == nil {
+				notSetUnknown = true
+			} else {
+				notSet += *status.Sync.NotSet
+				notSetCounted++
+			}
+		}
+		var off map[string]bool
+		if status.Sync.State == model.SyncOK && unitRegion != model.GlobalRegion {
+			off = map[string]bool{}
+			regional = append(regional, regionalUnit{account: account, source: status.Unit.Service, region: unitRegion, off: off})
+		}
 		for _, gap := range gaps {
 			if gap.Reason == model.GapNotEnabled && gap.Operation == "" && status.Sync.ErrorCode == regionDisabledCode {
 				regionsOff[unitRegion] = true
 				continue
 			}
 			outcome := gap.Outcome()
+			if outcome == model.OutcomeOffInAWS && off != nil {
+				off[gap.Operation] = true
+			}
 			if outcome == model.OutcomeNotOffered {
 				notOffered[status.Unit.Service+"/"+unitRegion] = true
 				continue
 			}
 			entry := add(rowKey{source: status.Unit.Service, operation: gap.Operation, reason: gap.Reason}, outcome)
 			entry.accounts[account] = true
+			if gap.Cause != "" {
+				if entry.causes == nil {
+					entry.causes = map[string]bool{}
+				}
+				entry.causes[gap.Cause] = true
+			}
 			if gap.Seen > 0 || gap.Total > 0 {
 				entry.counted++
 				entry.row.Seen += gap.Seen
@@ -340,10 +498,33 @@ func (store *Store) Coverage(ctx context.Context, scope CoverageScope) (Coverage
 			row.Accounts = append(row.Accounts, account)
 		}
 		sort.Strings(row.Accounts)
+		row.Causes = sortedKeys(entry.causes)
+		row.Budget = budgetOf(row.Causes)
+		if len(row.Causes) == 0 {
+			row.Causes = nil
+		}
 		impact := catalog.ImpactFor(row.Source, row.Operation)
 		switch row.Outcome {
 		case model.OutcomeOffInAWS:
 			row.CantRun = impact.CantRun
+			offIn, onIn := map[string]bool{}, map[string]bool{}
+			for _, unit := range regional {
+				if unit.source != row.Source || !entry.accounts[unit.account] {
+					continue
+				}
+				if unit.off[row.Operation] {
+					offIn[unit.region] = true
+				} else {
+					onIn[unit.region] = true
+				}
+			}
+			// Across accounts a Region is on where it is on in any of them,
+			// and off only where it is off in all that read it.
+			for region := range onIn {
+				delete(offIn, region)
+			}
+			row.OffIn, row.OnIn = sortedKeys(offIn), sortedKeys(onIn)
+			row.Regions = len(row.OffIn) + len(row.OnIn)
 		default:
 			row.Hides = impact.Hides
 		}
@@ -385,7 +566,84 @@ func (store *Store) Coverage(ctx context.Context, scope CoverageScope) (Coverage
 	}
 	view.NotGaps.ServicesNotOffered = len(notOffered)
 	view.NotGaps.RegionsNotEnabled = len(regionsOff)
+	if notSetCounted > 0 && !notSetUnknown {
+		view.NotGaps.NotSet = &notSet
+	}
+	notes, err := store.keptNotes(filter, scope, expected, configuredRegions)
+	if err != nil {
+		return view, err
+	}
+	view.Notes = notes
 	return view, nil
+}
+
+// keptNotes groups the kept judgements in scope per source and reason,
+// with the oldest judgement kept, across accounts. Only a source whose
+// latest read succeeded has a note.
+func (store *Store) keptNotes(filter inheritedFilter, scope CoverageScope, expected map[string]ScopeAccount,
+	configuredRegions map[string]map[string]bool) ([]CoverageNote, error) {
+	views, err := store.accountViews(filter, Query{Account: scope.Account})
+	if err != nil {
+		return nil, err
+	}
+	type noteKey struct{ source, because string }
+	groups := map[noteKey]*CoverageNote{}
+	accounts := map[noteKey]map[string]bool{}
+	for _, view := range views {
+		// A note stands only while the source's latest read succeeded; a
+		// failed read is its Not read row alone.
+		current := map[string]bool{}
+		for _, status := range view.units {
+			if status.Sync.State == model.SyncOK {
+				current[status.Unit.Service+"/"+status.Unit.Region] = true
+			}
+		}
+		for _, item := range view.health {
+			from, because, source, ok := keptOf(item)
+			if !ok || source == "" || !current[source+"/"+item.Region] ||
+				scope.Region != "" && item.Region != scope.Region && item.Region != model.GlobalRegion {
+				continue
+			}
+			if scope.ExpectedKnown {
+				if _, ok := expected[item.Account]; !ok {
+					continue
+				}
+				if regions, ok := configuredRegions[item.Account]; ok && item.Region != model.GlobalRegion && !regions[item.Region] {
+					continue
+				}
+			}
+			key := noteKey{source, because}
+			note := groups[key]
+			if note == nil {
+				note = &CoverageNote{Source: source, Because: because, KeptFrom: from}
+				groups[key], accounts[key] = note, map[string]bool{}
+			}
+			if from.Before(note.KeptFrom) {
+				note.KeptFrom = from
+			}
+			accounts[key][item.Account] = true
+		}
+	}
+	out := make([]CoverageNote, 0, len(groups))
+	for key, note := range groups {
+		for account := range accounts[key] {
+			note.Accounts = append(note.Accounts, account)
+		}
+		sort.Strings(note.Accounts)
+		words := keptReasonWords[note.Because]
+		if words == "" {
+			words = "what it rests on is not current"
+		}
+		note.Note = "Judgement kept from " + note.KeptFrom.UTC().Format("2006-01-02 15:04 UTC") + ": " + words + "."
+		out = append(out, *note)
+	}
+	sort.Slice(out, func(left, right int) bool {
+		if out[left].Source != out[right].Source {
+			return out[left].Source < out[right].Source
+		}
+		return out[left].Because < out[right].Because
+	})
+	return out, nil
 }
 
 // Warning is the summary-card warning line for the scope: nil when every

@@ -57,11 +57,11 @@ export function RetryableError({
   return (
     <div
       role="alert"
-      className="flex items-start justify-between gap-3 rounded-card border border-sev-critical/40 bg-sev-critical/10 p-3"
+      className="flex items-start justify-between gap-3 rounded-card border border-sev-critical/40 bg-sev-critical/5 p-3"
     >
       <div className="min-w-0 text-xs">
         {context && <div className="font-medium text-ink-50">{context}</div>}
-        <div className="mt-0.5 break-words text-sev-critical">{msg}</div>
+        <div className="mt-0.5 break-words text-sev-critical-text">{msg}</div>
         {action && <div className="mt-1 break-words text-ink-200">{action}</div>}
       </div>
       <button type="button" className="btn shrink-0" {...busyButtonProps(Boolean(retrying), onRetry)}>

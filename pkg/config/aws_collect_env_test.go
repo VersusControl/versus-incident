@@ -124,3 +124,38 @@ func TestHistoryHorizonWarning(t *testing.T) {
 		t.Fatal("12h of history did not warn")
 	}
 }
+
+// The critical page cap defaults to 5, is read from the file, is
+// overridden by its environment variable, and an out-of-range value fails
+// the load without echoing it.
+func TestAWSIssuesCriticalPageCap(t *testing.T) {
+	directory := t.TempDir()
+	main := filepath.Join(directory, "config.yaml")
+	if err := os.WriteFile(main, []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := loadConfigFromPath(main)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := loaded.Connectors.AWS.Issues.CriticalPages(); got != 5 {
+		t.Fatalf("default cap = %d; want 5", got)
+	}
+	file := "connectors:\n  aws:\n    enable: true\n    issues:\n      critical_page_cap: 3\n"
+	if err := os.WriteFile(filepath.Join(directory, "connectors.yaml"), []byte(file), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if loaded, err = loadConfigFromPath(main); err != nil || loaded.Connectors.AWS.Issues.CriticalPages() != 3 {
+		t.Fatalf("file cap = %+v, %v; want 3", loaded, err)
+	}
+	t.Setenv("VERSUS_CONNECTORS_AWS_ISSUES_CRITICAL_PAGE_CAP", "8")
+	if loaded, err = loadConfigFromPath(main); err != nil || loaded.Connectors.AWS.Issues.CriticalPages() != 8 {
+		t.Fatalf("env cap = %+v, %v; want 8", loaded, err)
+	}
+	for _, value := range []string{"sensitive-value", "-1", "101"} {
+		t.Setenv("VERSUS_CONNECTORS_AWS_ISSUES_CRITICAL_PAGE_CAP", value)
+		if _, err := loadConfigFromPath(main); err == nil || strings.Contains(err.Error(), "sensitive-value") {
+			t.Fatalf("override %q accepted or echoed: %v", value, err)
+		}
+	}
+}

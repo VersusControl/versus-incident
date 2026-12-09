@@ -8,6 +8,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -84,7 +85,7 @@ func expectedAllowActions(t *testing.T) []string {
 	set := fixActionSet(t)
 	base := toSet(keys(set))
 	for _, action := range catalog.OperationFixActions() {
-		if !allowedBy(base, action) {
+		if !allowedBy(base, action) && !optionalWrites[action] && !optionalCalls[action] {
 			set[action] = true
 		}
 	}
@@ -117,11 +118,30 @@ var costServices = map[string]bool{
 	"compute-optimizer":     true,
 }
 
-// postureActions are the non-cost reads behind OptionalData.
+// postureActions are the non-cost reads behind OptionalData, and the one
+// write-level call it allows.
 var postureActions = []string{
 	"securityhub:GetFindings",
+	"securityhub:ListFindingAggregators",
 	"config:SelectResourceConfig",
 	"trustedadvisor:Describe*",
+	"iam:GenerateCredentialReport",
+}
+
+// optionalWrites are the only actions outside the reads that a reader
+// policy may allow, and only behind OptionalData: generating the IAM
+// credential report asks IAM to build the report and changes no identity,
+// key or policy. The read-only guard names the same call.
+var optionalWrites = map[string]bool{
+	"iam:GenerateCredentialReport": true,
+}
+
+// optionalCalls are the reads the collectors make only when an optional
+// data setting is on: the reader policy grants them only behind
+// OptionalData, and the catalog names them as optional reads.
+var optionalCalls = map[string]bool{
+	"securityhub:GetFindings":            true,
+	"securityhub:ListFindingAggregators": true,
 }
 
 // optionalActions are added only when the OptionalData parameter is on: the
@@ -937,10 +957,8 @@ func parseRoleTemplate(t *testing.T, artifact roleArtifact) templatePolicy {
 			if mappingValue(t, statement.node, "Condition") != nil {
 				t.Errorf("statement %q has a Condition; allows and denies here must be unconditional", sid)
 			}
-			if got := scalarOf(t, statement.node, "Resource"); got != "*" {
-				t.Errorf("statement %q Resource = %q, want *", sid, got)
-			}
 			actions := actionStrings(t, statement.node)
+			checkStatementResources(t, sid, effect, actions, resourceStrings(t, statement.node))
 			notActions := notActionStrings(t, statement.node)
 			switch {
 			case len(actions) > 0 && len(notActions) > 0:
@@ -1227,7 +1245,7 @@ type cliStatement struct {
 	Sid       string                       `json:"Sid"`
 	Effect    string                       `json:"Effect"`
 	Action    stringList                   `json:"Action"`
-	Resource  string                       `json:"Resource"`
+	Resource  stringList                   `json:"Resource"`
 	Principal map[string]string            `json:"Principal"`
 	Condition map[string]map[string]string `json:"Condition"`
 }
@@ -1268,6 +1286,7 @@ type templatePolicyStatement struct {
 	effect     string
 	actions    []string
 	notActions []string
+	resources  []string
 	condition  string
 }
 
@@ -1296,6 +1315,7 @@ func roleTemplatePolicyStatements(t *testing.T, artifact roleArtifact) []templat
 				effect:     scalarOf(t, statement.node, "Effect"),
 				actions:    actionStrings(t, statement.node),
 				notActions: notActionStrings(t, statement.node),
+				resources:  resourceStrings(t, statement.node),
 				condition:  statement.condition,
 			})
 		}
@@ -1327,8 +1347,8 @@ func TestCLITrustPolicyMatchesTemplate(t *testing.T) {
 	if len(statement.Action) != 1 || statement.Action[0] != "sts:AssumeRole" {
 		t.Errorf("CLI trust statement Action = %v, want [sts:AssumeRole]", statement.Action)
 	}
-	if statement.Resource != "" {
-		t.Errorf("CLI trust statement has Resource %q; a trust policy names no resource", statement.Resource)
+	if len(statement.Resource) != 0 {
+		t.Errorf("CLI trust statement has Resource %v; a trust policy names no resource", statement.Resource)
 	}
 
 	if len(statement.Principal) != 1 {
@@ -1387,9 +1407,7 @@ func TestCLIPermissionsPolicyMatchesTemplate(t *testing.T) {
 			t.Fatalf("CLI permissions policy declares statement %q twice", statement.Sid)
 		}
 		statements[statement.Sid] = statement
-		if statement.Resource != "*" {
-			t.Errorf("%s Resource = %q, want * as in the template", statement.Sid, statement.Resource)
-		}
+		checkStatementResources(t, statement.Sid, statement.Effect, statement.Action, statement.Resource)
 		if len(statement.Principal) != 0 {
 			t.Errorf("%s carries a Principal; identity policies do not", statement.Sid)
 		}
@@ -1421,17 +1439,22 @@ func TestCLIPermissionsPolicyMatchesTemplate(t *testing.T) {
 		}
 	}
 
-	metadata, ok := statements["MetadataReads"]
-	if !ok {
+	if _, ok := statements["MetadataReads"]; !ok {
 		t.Fatal("CLI permissions policy lacks the MetadataReads statement")
 	}
-	if missing, extra := diffSets(parsed.allow, toSet(metadata.Action)); len(missing) > 0 || len(extra) > 0 {
+	var allowed []string
+	for _, statement := range statements {
+		if statement.Effect == "Allow" {
+			allowed = append(allowed, statement.Action...)
+		}
+	}
+	if missing, extra := diffSets(parsed.allow, toSet(allowed)); len(missing) > 0 || len(extra) > 0 {
 		t.Errorf("CLI allow list differs from the template: missing=%v extra=%v", missing, extra)
 	}
-	if missing, extra := diffSets(toSet(expectedAllowActions(t)), toSet(metadata.Action)); len(missing) > 0 || len(extra) > 0 {
+	if missing, extra := diffSets(toSet(expectedAllowActions(t)), toSet(allowed)); len(missing) > 0 || len(extra) > 0 {
 		t.Errorf("CLI allow list drifted from the catalog list: missing=%v extra=%v", missing, extra)
 	}
-	for _, action := range metadata.Action {
+	for _, action := range allowed {
 		if action == "*" || strings.HasSuffix(action, ":*") {
 			t.Errorf("CLI allow entry %q is too broad; name the actions explicitly", action)
 		}
@@ -1448,7 +1471,7 @@ func TestCLIPermissionsPolicyMatchesTemplate(t *testing.T) {
 	}
 
 	optional := toSet(optionalActions(t))
-	for _, action := range metadata.Action {
+	for _, action := range allowed {
 		if optional[action] {
 			t.Errorf("optional action %q is allowed without opting in; it belongs in optional-data-policy.json", action)
 		}
@@ -1482,8 +1505,8 @@ func TestCLIOptionalDataPolicyMatchesTemplate(t *testing.T) {
 	if statement.Effect != "Allow" {
 		t.Errorf("CLI optional statement Effect = %q, want Allow", statement.Effect)
 	}
-	if statement.Resource != "*" {
-		t.Errorf("CLI optional statement Resource = %q, want *", statement.Resource)
+	if !everyResource(statement.Resource) {
+		t.Errorf("CLI optional statement Resource = %v, want *", statement.Resource)
 	}
 	if missing, extra := diffSets(toSet(optionalActions(t)), toSet(statement.Action)); len(missing) > 0 || len(extra) > 0 {
 		t.Errorf("CLI optional allow list drifted: missing=%v extra=%v", missing, extra)
@@ -1622,7 +1645,9 @@ var readVerbs = []string{"Describe", "Get", "List", "Lookup", "Search", "Select"
 // isReadAction reports whether an IAM action names only reads. apigateway:GET
 // is the HTTP-verb form API Gateway uses for its read calls.
 func isReadAction(action string) bool {
-	if action == "apigateway:GET" {
+	// API Gateway authorises every read as GET; Inspector's account status
+	// is a read IAM lists at the Read access level.
+	if action == "apigateway:GET" || action == "inspector2:BatchGetAccountStatus" {
 		return true
 	}
 	service, operation, ok := strings.Cut(action, ":")
@@ -1641,7 +1666,7 @@ func TestIsReadActionRejectsWrites(t *testing.T) {
 	for _, action := range []string{
 		"ce:GetCostAndUsage", "budgets:ViewBudget", "compute-optimizer:Get*Recommendations",
 		"cost-optimization-hub:ListRecommendations", "ec2:Describe*", "config:SelectResourceConfig",
-		"apigateway:GET", "cloudtrail:LookupEvents", "resource-explorer-2:Search",
+		"apigateway:GET", "cloudtrail:LookupEvents", "resource-explorer-2:Search", "inspector2:BatchGetAccountStatus",
 	} {
 		if !isReadAction(action) {
 			t.Errorf("isReadAction(%q) = false, want true", action)
@@ -1674,7 +1699,7 @@ func TestNoWriteActionIsAllowed(t *testing.T) {
 			}
 			for condition, actions := range parsed.conditionalActions {
 				for action := range actions {
-					if !isReadAction(action) {
+					if !isReadAction(action) && !(condition == optionalGate && optionalWrites[action]) {
 						t.Errorf("%s allows %q behind %s, which is not a read", artifact.template, action, condition)
 					}
 				}
@@ -1692,9 +1717,7 @@ func TestNoWriteActionIsAllowed(t *testing.T) {
 					if statement.effect != "Allow" && statement.effect != "Deny" {
 						t.Errorf("%s/%s statement %q effect = %q; state Allow or Deny explicitly", artifact.terraformDir, document, statement.sid, statement.effect)
 					}
-					if !sameSet(statement.resources, []string{"*"}) {
-						t.Errorf("%s/%s statement %q resources = %v, want [*]", artifact.terraformDir, document, statement.sid, statement.resources)
-					}
+					checkStatementResources(t, artifact.terraformDir+"/"+document+" "+statement.sid, statement.effect, statement.actions, statement.resources)
 					if statement.effect != "Allow" {
 						continue
 					}
@@ -1702,7 +1725,7 @@ func TestNoWriteActionIsAllowed(t *testing.T) {
 						t.Errorf("%s/%s statement %q allows with not_actions, which grants every other action", artifact.terraformDir, document, statement.sid)
 					}
 					for _, action := range statement.actions {
-						if !isReadAction(action) {
+						if !isReadAction(action) && !(document == "optional_data" && optionalWrites[action]) {
 							t.Errorf("%s/%s allows %q, which is not a read", artifact.terraformDir, document, action)
 						}
 					}
@@ -1718,7 +1741,7 @@ func TestNoWriteActionIsAllowed(t *testing.T) {
 					continue
 				}
 				for _, action := range statement.Action {
-					if !isReadAction(action) {
+					if !isReadAction(action) && !(name == "optional-data-policy.json" && optionalWrites[action]) {
 						t.Errorf("%s allows %q, which is not a read", name, action)
 					}
 				}
@@ -1887,6 +1910,8 @@ const sdkServicePrefix = "github.com/aws/aws-sdk-go-v2/service/"
 // sdkToIAMService maps an AWS SDK service package to its IAM prefix where the
 // two differ.
 var sdkToIAMService = map[string]string{
+	"accessanalyzer":            "access-analyzer",
+	"apigatewayv2":              "apigateway",
 	"cloudwatchlogs":            "logs",
 	"configservice":             "config",
 	"elasticloadbalancingv2":    "elasticloadbalancing",
@@ -1896,15 +1921,20 @@ var sdkToIAMService = map[string]string{
 	"sfn":                       "states",
 }
 
-// sdkToIAMAction maps the SDK operations whose IAM action has another name.
-// API Gateway authorises every read as apigateway:GET.
+// sdkToIAMAction maps the SDK operations whose IAM action has another name,
+// keyed by SDK package. API Gateway authorises every read as
+// apigateway:GET, and S3 Control's account settings are S3 actions.
 var sdkToIAMAction = map[string]string{
-	"s3:GetBucketEncryption":  "s3:GetEncryptionConfiguration",
-	"s3:GetPublicAccessBlock": "s3:GetBucketPublicAccessBlock",
-	"s3:ListBuckets":          "s3:ListAllMyBuckets",
+	"s3control:GetPublicAccessBlock": "s3:GetAccountPublicAccessBlock",
+	"s3:GetBucketEncryption":         "s3:GetEncryptionConfiguration",
+	"s3:GetPublicAccessBlock":        "s3:GetBucketPublicAccessBlock",
+	"s3:ListBuckets":                 "s3:ListAllMyBuckets",
 }
 
 func iamAction(sdkService, operation string) string {
+	if mapped, ok := sdkToIAMAction[sdkService+":"+operation]; ok {
+		return mapped
+	}
 	service := sdkService
 	if mapped, ok := sdkToIAMService[sdkService]; ok {
 		service = mapped
@@ -2124,12 +2154,39 @@ func TestReaderAllowsEveryCollectorAndProbeCall(t *testing.T) {
 		terraformDir + "/metadata_reads": toSet(quotedActions(t, blockBody(t, mainTF, `data "aws_iam_policy_document" "metadata_reads"`))),
 	}
 	for _, statement := range readCLIPolicy(t, "permissions-policy.json").Statement {
-		if statement.Sid == "MetadataReads" {
-			sources["cli/permissions-policy.json"] = toSet(statement.Action)
+		if statement.Effect == "Allow" {
+			if sources["cli/permissions-policy.json"] == nil {
+				sources["cli/permissions-policy.json"] = map[string]bool{}
+			}
+			for _, action := range statement.Action {
+				sources["cli/permissions-policy.json"][action] = true
+			}
 		}
 	}
 	fixes := fixActionSet(t)
+	optional := optionalSources(t, parsed, mainTF)
+	operationFixes := toSet(catalog.OperationFixActions())
 	for _, action := range keys(required) {
+		if optionalWrites[action] {
+			// Called only where the policy grants it: behind OptionalData,
+			// with a coverage fix that names it.
+			if !operationFixes[action] {
+				t.Errorf("%s is called by the collectors but no coverage fix names it", action)
+			}
+			checkOptionalGrant(t, optional, sources, action)
+			continue
+		}
+		if optionalCalls[action] {
+			// Read only with its optional data setting on, which the
+			// optional policy grants.
+			checkOptionalGrant(t, optional, sources, action)
+			continue
+		}
+		if action == "sts:GetCallerIdentity" {
+			// AWS answers it for any principal, with no permission:
+			// nothing to grant.
+			continue
+		}
 		if !allowedBy(fixes, action) {
 			t.Errorf("%s is called by the collectors or probes but no catalog or collector fix action covers it", action)
 		}
@@ -2156,17 +2213,27 @@ func TestDetailCallFixesAreRealCallsAndGranted(t *testing.T) {
 		terraformDir + "/metadata_reads": toSet(quotedActions(t, blockBody(t, mainTF, `data "aws_iam_policy_document" "metadata_reads"`))),
 	}
 	for _, statement := range readCLIPolicy(t, "permissions-policy.json").Statement {
-		if statement.Sid == "MetadataReads" {
-			sources["cli/permissions-policy.json"] = toSet(statement.Action)
+		if statement.Effect == "Allow" {
+			if sources["cli/permissions-policy.json"] == nil {
+				sources["cli/permissions-policy.json"] = map[string]bool{}
+			}
+			for _, action := range statement.Action {
+				sources["cli/permissions-policy.json"][action] = true
+			}
 		}
 	}
 	actions := catalog.OperationFixActions()
 	if len(actions) < 10 {
 		t.Fatalf("catalog names %d detail-call fix actions; expected every detail call", len(actions))
 	}
+	optional := optionalSources(t, parsed, mainTF)
 	for _, action := range actions {
 		if !called[action] {
 			t.Errorf("fix action %s is not an action the collectors call", action)
+		}
+		if optionalWrites[action] || optionalCalls[action] {
+			checkOptionalGrant(t, optional, sources, action)
+			continue
 		}
 		for source, allow := range sources {
 			if !allowedBy(allow, action) {
@@ -2175,6 +2242,34 @@ func TestDetailCallFixesAreRealCallsAndGranted(t *testing.T) {
 		}
 		if allowedBy(parsed.deny, action) {
 			t.Errorf("fix action %s is explicitly denied", action)
+		}
+	}
+}
+
+// optionalSources are the opt-in allow lists of versus-reader: the
+// template's OptionalData block, the Terraform optional_data document and
+// the CLI optional-data policy.
+func optionalSources(t *testing.T, parsed templatePolicy, mainTF string) map[string]map[string]bool {
+	t.Helper()
+	return map[string]map[string]bool{
+		templateFile + " " + optionalGate: parsed.conditionalActions[optionalGate],
+		terraformDir + "/optional_data":   toSet(quotedActions(t, blockBody(t, mainTF, `data "aws_iam_policy_document" "optional_data"`))),
+		"cli/optional-data-policy.json":   toSet(readCLIPolicy(t, "optional-data-policy.json").Statement[0].Action),
+	}
+}
+
+// checkOptionalGrant requires an optional write to be granted by every
+// opt-in allow list and by no base one.
+func checkOptionalGrant(t *testing.T, optional, base map[string]map[string]bool, action string) {
+	t.Helper()
+	for source, allow := range optional {
+		if !allow[action] {
+			t.Errorf("%s does not allow %s, which the collectors call when it is granted", source, action)
+		}
+	}
+	for source, allow := range base {
+		if allowedBy(allow, action) {
+			t.Errorf("%s allows %s without opting in; it belongs behind OptionalData", source, action)
 		}
 	}
 }
@@ -2195,5 +2290,215 @@ func TestIAMMatch(t *testing.T) {
 		if got := iamMatch(testCase.pattern, testCase.action); got != testCase.want {
 			t.Errorf("iamMatch(%q, %q) = %v, want %v", testCase.pattern, testCase.action, got, testCase.want)
 		}
+	}
+}
+
+// apiGatewayReadPaths are the API Gateway paths the collectors and probes
+// read, by the SDK input they send. API Gateway authorises apigateway:GET by
+// request path, so the reader policies grant it on these paths only.
+var apiGatewayReadPaths = map[string]string{
+	"apigateway.GetRestApis":  "/restapis",
+	"apigateway.GetResources": "/restapis/{id}/resources",
+	"apigatewayv2.GetApis":    "/apis",
+	"apigatewayv2.GetRoutes":  "/apis/{id}/routes",
+}
+
+// apiGatewayReadResources are the resources every reader policy grants
+// apigateway:GET on. None covers API keys (whose values a GET can return)
+// or stages (which hold stage variables).
+var apiGatewayReadResources = []string{
+	"arn:aws:apigateway:*::/restapis",
+	"arn:aws:apigateway:*::/restapis/*/resources*",
+	"arn:aws:apigateway:*::/apis",
+	"arn:aws:apigateway:*::/apis/*/routes*",
+}
+
+// scopedReadResources are the actions a reader policy grants on named
+// resources only, never on every resource.
+var scopedReadResources = map[string][]string{
+	"apigateway:GET": apiGatewayReadResources,
+}
+
+// apiGatewayPathsNeverRead are API Gateway paths no reader policy may cover:
+// API keys and their values, stages and their variables, and other
+// configuration the collectors do not read.
+var apiGatewayPathsNeverRead = []string{
+	"/apikeys", "/apikeys/k1", "/restapis/a1/stages", "/restapis/a1/stages/prod", "/apis/a1/stages", "/apis/a1/stages/prod",
+	"/restapis/a1/authorizers", "/restapis/a1/deployments", "/usageplans", "/usageplans/u1/keys", "/clientcertificates", "/domainnames",
+	"/apis/a1/authorizers", "/apis/a1/integrations",
+}
+
+func resourceStrings(t *testing.T, statement *yaml.Node) []string {
+	t.Helper()
+	return scalarValues(t, mappingValue(t, statement, "Resource"))
+}
+
+// everyResource reports a statement on every resource.
+func everyResource(resources []string) bool {
+	return len(resources) == 1 && resources[0] == "*"
+}
+
+// checkStatementResources holds a policy statement to its resources: a
+// statement on every resource may not allow a scoped action, and one on
+// named resources is only an allow of one scoped action on exactly its
+// resources.
+func checkStatementResources(t *testing.T, sid, effect string, actions, resources []string) {
+	t.Helper()
+	if everyResource(resources) {
+		if effect != "Allow" {
+			return
+		}
+		for _, action := range actions {
+			if scopedReadResources[action] != nil {
+				t.Errorf("statement %q allows %s on every resource; grant it only on %v", sid, action, scopedReadResources[action])
+			}
+		}
+		return
+	}
+	if effect != "Allow" || len(actions) != 1 || scopedReadResources[actions[0]] == nil {
+		t.Errorf("statement %q has Resource %v; only a scoped read may name resources, and every other statement uses *", sid, resources)
+		return
+	}
+	if !sameSet(resources, scopedReadResources[actions[0]]) {
+		t.Errorf("statement %q grants %s on %v, want %v", sid, actions[0], resources, scopedReadResources[actions[0]])
+	}
+}
+
+// arnMatch reports whether an IAM resource pattern matches an ARN; * matches
+// any run of characters, slashes included.
+func arnMatch(pattern, arn string) bool {
+	expr := "^" + strings.ReplaceAll(regexp.QuoteMeta(pattern), `\*`, ".*") + "$"
+	return regexp.MustCompile(expr).MatchString(arn)
+}
+
+// apiGatewayInput is an API Gateway SDK input type in Go source.
+var apiGatewayInput = regexp.MustCompile(`\b(apigateway|apigatewayv2)\.(Get[A-Za-z]+)Input\b`)
+
+// The API Gateway read is granted on the paths the code reads and nothing
+// else, in every reader artifact: each API Gateway read the collectors and
+// probes send has a known path, each path is covered, and no API key or
+// stage path is.
+func TestAPIGatewayReadsAreScopedToTheCollectorPaths(t *testing.T) {
+	sent := map[string]bool{}
+	for _, dir := range []string{collectDir, filepath.Join("..", "..", "pkg", "aws", "probe")} {
+		names, err := filepath.Glob(filepath.Join(dir, "*.go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range names {
+			if strings.HasSuffix(name, "_test.go") {
+				continue
+			}
+			for _, match := range apiGatewayInput.FindAllStringSubmatch(readArtifact(t, name), -1) {
+				sent[match[1]+"."+match[2]] = true
+			}
+		}
+	}
+	if len(sent) == 0 {
+		t.Fatal("found no API Gateway read in the collectors or probes")
+	}
+	for operation := range sent {
+		if apiGatewayReadPaths[operation] == "" {
+			t.Errorf("the code sends %s; add its path to apiGatewayReadPaths and the reader policies", operation)
+		}
+	}
+	for operation, path := range apiGatewayReadPaths {
+		if !sent[operation] {
+			t.Errorf("apiGatewayReadPaths names %s, which the code no longer sends", operation)
+		}
+		arn := "arn:aws:apigateway:eu-west-1::" + strings.ReplaceAll(path, "{id}", "a1b2c3d4e5")
+		covered := false
+		for _, pattern := range apiGatewayReadResources {
+			covered = covered || arnMatch(pattern, arn)
+		}
+		if !covered {
+			t.Errorf("%s reads %s, which no granted resource covers", operation, arn)
+		}
+	}
+	for _, path := range apiGatewayPathsNeverRead {
+		arn := "arn:aws:apigateway:eu-west-1::" + path
+		for _, pattern := range apiGatewayReadResources {
+			if arnMatch(pattern, arn) {
+				t.Errorf("%s covers %s", pattern, arn)
+			}
+		}
+	}
+
+	type grant struct{ actions, resources []string }
+	artifacts := map[string][]grant{}
+	for _, statement := range templatePolicyStatements(t) {
+		if statement.effect == "Allow" {
+			artifacts["CloudFormation"] = append(artifacts["CloudFormation"], grant{statement.actions, statement.resources})
+		}
+	}
+	for _, statement := range terraformStatements(t, readArtifact(t, terraformDir, "main.tf"), "metadata_reads") {
+		if statement.effect == "Allow" {
+			artifacts["Terraform"] = append(artifacts["Terraform"], grant{statement.actions, statement.resources})
+		}
+	}
+	for name, document := range map[string]cliPolicyDocument{"CLI": readCLIPolicy(t, "permissions-policy.json"), "EKS example": readEKSReaderPolicy(t)} {
+		for _, statement := range document.Statement {
+			checkStatementResources(t, name+" "+statement.Sid, statement.Effect, statement.Action, statement.Resource)
+			if statement.Effect == "Allow" {
+				artifacts[name] = append(artifacts[name], grant{statement.Action, statement.Resource})
+			}
+		}
+	}
+	for _, name := range []string{"CloudFormation", "Terraform", "CLI", "EKS example"} {
+		granted := 0
+		for _, statement := range artifacts[name] {
+			for _, action := range statement.actions {
+				if action != "apigateway:GET" {
+					continue
+				}
+				granted++
+				if !sameSet(statement.resources, apiGatewayReadResources) {
+					t.Errorf("%s grants apigateway:GET on %v, want %v", name, statement.resources, apiGatewayReadResources)
+				}
+			}
+		}
+		if granted != 1 {
+			t.Errorf("%s grants apigateway:GET in %d statements, want exactly 1", name, granted)
+		}
+	}
+}
+
+// eksReaderPolicyFile is the reader policy the EKS example attaches. It is
+// the CLI permissions policy, copied for the example.
+var eksReaderPolicyFile = filepath.Join("..", "..", "examples", "aws", "eks", "iam", "versus-reader-policy.json")
+
+func readEKSReaderPolicy(t *testing.T) cliPolicyDocument {
+	t.Helper()
+	var policy cliPolicyDocument
+	if err := json.Unmarshal([]byte(readArtifact(t, eksReaderPolicyFile)), &policy); err != nil {
+		t.Fatalf("parse %s: %v", eksReaderPolicyFile, err)
+	}
+	return policy
+}
+
+// The EKS example's reader policy is the CLI permissions policy, statement
+// for statement, so a new read added to the policies cannot miss it.
+func TestEKSExampleReaderPolicyMatchesCLIPolicy(t *testing.T) {
+	var example, cli any
+	if err := json.Unmarshal([]byte(readArtifact(t, eksReaderPolicyFile)), &example); err != nil {
+		t.Fatalf("parse %s: %v", eksReaderPolicyFile, err)
+	}
+	if err := json.Unmarshal([]byte(readArtifact(t, cliDir, "permissions-policy.json")), &cli); err != nil {
+		t.Fatalf("parse %s: %v", filepath.Join(cliDir, "permissions-policy.json"), err)
+	}
+	if !reflect.DeepEqual(example, cli) {
+		exampleActions, cliActions := map[string]bool{}, map[string]bool{}
+		for _, statement := range readEKSReaderPolicy(t).Statement {
+			for _, action := range statement.Action {
+				exampleActions[statement.Sid+" "+statement.Effect+" "+action] = true
+			}
+		}
+		for _, statement := range readCLIPolicy(t, "permissions-policy.json").Statement {
+			for _, action := range statement.Action {
+				cliActions[statement.Sid+" "+statement.Effect+" "+action] = true
+			}
+		}
+		missing, extra := diffSets(cliActions, exampleActions)
+		t.Errorf("%s differs from %s: missing %v, extra %v (or a Sid, Resource or order differs)", eksReaderPolicyFile, filepath.Join(cliDir, "permissions-policy.json"), missing, extra)
 	}
 }

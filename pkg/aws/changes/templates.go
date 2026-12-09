@@ -9,7 +9,8 @@ import (
 
 // Field is one identifier a template may read from an event. Path is a dotted
 // path rooted at requestParameters or responseElements; numeric segments
-// index arrays. Only these fields survive normalization.
+// index arrays. Only these fields survive normalization. A field named in
+// fieldClasses keeps only the class of its value, never the value.
 type Field struct {
 	Name string
 	Path string
@@ -93,8 +94,10 @@ var templates = []Template{
 		Fields:         []Field{{"instance", "requestParameters.instanceId"}},
 		ResourceFields: []string{"instance"}},
 	{ID: "ec2.authorize_ingress", EventSource: "ec2.amazonaws.com", EventName: "AuthorizeSecurityGroupIngress",
-		Texts:          []string{"Inbound rule added to security group {group}", "Inbound rule added to a security group"},
-		Fields:         []Field{{"group", "requestParameters.groupId"}},
+		Texts: []string{"Inbound rule added to security group {group}", "Inbound rule added to a security group"},
+		Fields: []Field{{"group", "requestParameters.groupId"}, {"from_port", "requestParameters.ipPermissions.items.0.fromPort"},
+			{"to_port", "requestParameters.ipPermissions.items.0.toPort"}, {"cidr_class", "requestParameters.ipPermissions.items.0.ipRanges.items.0.cidrIp"},
+			{"cidr6_class", "requestParameters.ipPermissions.items.0.ipv6Ranges.items.0.cidrIpv6"}},
 		ResourceFields: []string{"group"}},
 	{ID: "ec2.revoke_ingress", EventSource: "ec2.amazonaws.com", EventName: "RevokeSecurityGroupIngress",
 		Texts:          []string{"Inbound rule removed from security group {group}", "Inbound rule removed from a security group"},
@@ -138,6 +141,45 @@ var templates = []Template{
 		ResourceFields: []string{"database"}},
 	{ID: "rds.failover_cluster", EventSource: "rds.amazonaws.com", EventName: "FailoverDBCluster",
 		Texts:          []string{"Failover started on database cluster {cluster}", "Database cluster failover started"},
+		Fields:         []Field{{"cluster", "requestParameters.dBClusterIdentifier"}},
+		ResourceFields: []string{"cluster"}},
+	{ID: "rds.delete_instance", EventSource: "rds.amazonaws.com", EventName: "DeleteDBInstance",
+		Texts: []string{"Database {database} deleted from cluster {cluster}", "Database {database} deleted", "Database instance deleted"},
+		Fields: []Field{{"database", "requestParameters.dBInstanceIdentifier"}, {"cluster", "responseElements.dBClusterIdentifier"},
+			{"engine", "responseElements.engine"}},
+		ResourceFields: []string{"database", "cluster"}},
+	{ID: "rds.reboot_cluster", EventSource: "rds.amazonaws.com", EventName: "RebootDBCluster",
+		Texts:          []string{"Database cluster {cluster} rebooted", "Database cluster rebooted"},
+		Fields:         []Field{{"cluster", "requestParameters.dBClusterIdentifier"}},
+		ResourceFields: []string{"cluster"}},
+	{ID: "rds.modify_cluster", EventSource: "rds.amazonaws.com", EventName: "ModifyDBCluster",
+		Texts:          []string{"Database cluster {cluster} modified", "Database cluster modified"},
+		Fields:         []Field{{"cluster", "requestParameters.dBClusterIdentifier"}},
+		ResourceFields: []string{"cluster"}},
+	{ID: "rds.start_instance", EventSource: "rds.amazonaws.com", EventName: "StartDBInstance",
+		Texts:          []string{"Database {database} started", "Database instance started"},
+		Fields:         []Field{{"database", "requestParameters.dBInstanceIdentifier"}},
+		ResourceFields: []string{"database"}},
+	{ID: "rds.start_cluster", EventSource: "rds.amazonaws.com", EventName: "StartDBCluster",
+		Texts:          []string{"Database cluster {cluster} started", "Database cluster started"},
+		Fields:         []Field{{"cluster", "requestParameters.dBClusterIdentifier"}},
+		ResourceFields: []string{"cluster"}},
+	{ID: "rds.failover_global_cluster", EventSource: "rds.amazonaws.com", EventName: "FailoverGlobalCluster",
+		Texts: []string{"Global database {global_cluster} failed over to cluster {cluster}", "Global database {global_cluster} failed over",
+			"Global database failover started"},
+		Fields:         []Field{{"global_cluster", "requestParameters.globalClusterIdentifier"}, {"cluster", "requestParameters.targetDbClusterIdentifier"}},
+		ResourceFields: []string{"global_cluster", "cluster"}},
+	{ID: "rds.switchover_global_cluster", EventSource: "rds.amazonaws.com", EventName: "SwitchoverGlobalCluster",
+		Texts: []string{"Global database {global_cluster} switched over to cluster {cluster}", "Global database {global_cluster} switched over",
+			"Global database switchover started"},
+		Fields:         []Field{{"global_cluster", "requestParameters.globalClusterIdentifier"}, {"cluster", "requestParameters.targetDbClusterIdentifier"}},
+		ResourceFields: []string{"global_cluster", "cluster"}},
+	{ID: "rds.promote_read_replica", EventSource: "rds.amazonaws.com", EventName: "PromoteReadReplica",
+		Texts:          []string{"Read replica {database} promoted to a standalone database", "Read replica promoted"},
+		Fields:         []Field{{"database", "requestParameters.dBInstanceIdentifier"}},
+		ResourceFields: []string{"database"}},
+	{ID: "rds.promote_read_replica_cluster", EventSource: "rds.amazonaws.com", EventName: "PromoteReadReplicaDBCluster",
+		Texts:          []string{"Read replica cluster {cluster} promoted to a standalone cluster", "Read replica cluster promoted"},
 		Fields:         []Field{{"cluster", "requestParameters.dBClusterIdentifier"}},
 		ResourceFields: []string{"cluster"}},
 	{ID: "cloudformation.create_stack", EventSource: "cloudformation.amazonaws.com", EventName: "CreateStack",
@@ -216,6 +258,92 @@ var templates = []Template{
 		Texts:          []string{"Cluster {cluster} upgrade to Kubernetes {version} started", "Cluster {cluster} upgrade started", "EKS cluster upgrade started"},
 		Fields:         []Field{{"cluster", "requestParameters.name"}, {"version", "requestParameters.version"}},
 		ResourceFields: []string{"cluster"}},
+	// Sharing opened to everyone: the field says whether it was.
+	{ID: "ec2.modify_snapshot_attribute", EventSource: "ec2.amazonaws.com", EventName: "ModifySnapshotAttribute",
+		Texts:          []string{"Sharing changed on snapshot {snapshot}", "EBS snapshot sharing changed"},
+		Fields:         []Field{{"snapshot", "requestParameters.snapshotId"}, {"group", "requestParameters.createVolumePermission.add.items.0.group"}},
+		ResourceFields: []string{"snapshot"}},
+	{ID: "ec2.modify_image_attribute", EventSource: "ec2.amazonaws.com", EventName: "ModifyImageAttribute",
+		Texts:          []string{"Sharing changed on image {image}", "Machine image sharing changed"},
+		Fields:         []Field{{"image", "requestParameters.imageId"}, {"group", "requestParameters.launchPermission.add.items.0.group"}},
+		ResourceFields: []string{"image"}},
+	{ID: "lambda.add_permission", EventSource: "lambda.amazonaws.com", EventName: "AddPermission20150331v2",
+		Texts:          []string{"Permission added to function {function} for {principal}", "Permission added to function {function}", "Lambda permission added"},
+		Fields:         []Field{{"function", "requestParameters.functionName"}, {"principal", "requestParameters.principal"}},
+		ResourceFields: []string{"function"}},
+	// Detection switched off, and the events that tell who and when.
+	{ID: "cloudtrail.stop_logging", EventSource: "cloudtrail.amazonaws.com", EventName: "StopLogging",
+		Texts:          []string{"Logging stopped on trail {trail}", "CloudTrail logging stopped"},
+		Fields:         []Field{{"trail", "requestParameters.name"}},
+		ResourceFields: []string{"trail"}},
+	{ID: "cloudtrail.start_logging", EventSource: "cloudtrail.amazonaws.com", EventName: "StartLogging",
+		Texts:          []string{"Logging started on trail {trail}", "CloudTrail logging started"},
+		Fields:         []Field{{"trail", "requestParameters.name"}},
+		ResourceFields: []string{"trail"}},
+	{ID: "cloudtrail.delete_trail", EventSource: "cloudtrail.amazonaws.com", EventName: "DeleteTrail",
+		Texts:          []string{"Trail {trail} deleted", "CloudTrail trail deleted"},
+		Fields:         []Field{{"trail", "requestParameters.name"}},
+		ResourceFields: []string{"trail"}},
+	{ID: "cloudtrail.update_trail", EventSource: "cloudtrail.amazonaws.com", EventName: "UpdateTrail",
+		Texts:          []string{"Trail {trail} changed", "CloudTrail trail changed"},
+		Fields:         []Field{{"trail", "requestParameters.name"}},
+		ResourceFields: []string{"trail"}},
+	{ID: "cloudtrail.put_event_selectors", EventSource: "cloudtrail.amazonaws.com", EventName: "PutEventSelectors",
+		Texts:          []string{"Events recorded by trail {trail} changed", "CloudTrail event selection changed"},
+		Fields:         []Field{{"trail", "requestParameters.trailName"}},
+		ResourceFields: []string{"trail"}},
+	{ID: "guardduty.delete_detector", EventSource: "guardduty.amazonaws.com", EventName: "DeleteDetector",
+		Texts:          []string{"GuardDuty detector {detector} deleted", "GuardDuty detector deleted"},
+		Fields:         []Field{{"detector", "requestParameters.detectorId"}},
+		ResourceFields: []string{"detector"}},
+	{ID: "guardduty.update_detector", EventSource: "guardduty.amazonaws.com", EventName: "UpdateDetector",
+		Texts:          []string{"GuardDuty detector {detector} changed", "GuardDuty detector changed"},
+		Fields:         []Field{{"detector", "requestParameters.detectorId"}, {"enable", "requestParameters.enable"}},
+		ResourceFields: []string{"detector"}},
+	{ID: "securityhub.disable", EventSource: "securityhub.amazonaws.com", EventName: "DisableSecurityHub",
+		Texts: []string{"Security Hub disabled"}},
+	{ID: "access-analyzer.delete_analyzer", EventSource: "access-analyzer.amazonaws.com", EventName: "DeleteAnalyzer",
+		Texts:          []string{"Access analyzer {analyzer} deleted", "IAM Access Analyzer analyzer deleted"},
+		Fields:         []Field{{"analyzer", "requestParameters.analyzerName"}},
+		ResourceFields: []string{"analyzer"}},
+	{ID: "config.stop_recorder", EventSource: "config.amazonaws.com", EventName: "StopConfigurationRecorder",
+		Texts:          []string{"Config recorder {recorder} stopped", "AWS Config recording stopped"},
+		Fields:         []Field{{"recorder", "requestParameters.configurationRecorderName"}},
+		ResourceFields: []string{"recorder"}},
+	{ID: "config.delete_recorder", EventSource: "config.amazonaws.com", EventName: "DeleteConfigurationRecorder",
+		Texts:          []string{"Config recorder {recorder} deleted", "AWS Config recorder deleted"},
+		Fields:         []Field{{"recorder", "requestParameters.configurationRecorderName"}},
+		ResourceFields: []string{"recorder"}},
+	{ID: "kms.schedule_key_deletion", EventSource: "kms.amazonaws.com", EventName: "ScheduleKeyDeletion",
+		Texts:          []string{"Key {key} scheduled for deletion in {days} days", "Key {key} scheduled for deletion", "KMS key scheduled for deletion"},
+		Fields:         []Field{{"key", "requestParameters.keyId"}, {"days", "requestParameters.pendingWindowInDays"}},
+		ResourceFields: []string{"key"}},
+	{ID: "kms.cancel_key_deletion", EventSource: "kms.amazonaws.com", EventName: "CancelKeyDeletion",
+		Texts:          []string{"Deletion of key {key} cancelled", "KMS key deletion cancelled"},
+		Fields:         []Field{{"key", "requestParameters.keyId"}},
+		ResourceFields: []string{"key"}},
+	// Persistence: a console password, an access key, a trust or an
+	// administrator policy given to someone.
+	{ID: "iam.create_login_profile", EventSource: "iam.amazonaws.com", EventName: "CreateLoginProfile",
+		Texts:          []string{"Console password created for user {user}", "IAM console password created"},
+		Fields:         []Field{{"user", "requestParameters.userName"}},
+		ResourceFields: []string{"user"}},
+	{ID: "iam.update_login_profile", EventSource: "iam.amazonaws.com", EventName: "UpdateLoginProfile",
+		Texts:          []string{"Console password changed for user {user}", "IAM console password changed"},
+		Fields:         []Field{{"user", "requestParameters.userName"}},
+		ResourceFields: []string{"user"}},
+	{ID: "iam.update_assume_role_policy", EventSource: "iam.amazonaws.com", EventName: "UpdateAssumeRolePolicy",
+		Texts:          []string{"Trust policy changed on role {role}", "IAM role trust policy changed"},
+		Fields:         []Field{{"role", "requestParameters.roleName"}},
+		ResourceFields: []string{"role"}},
+	{ID: "iam.attach_user_policy", EventSource: "iam.amazonaws.com", EventName: "AttachUserPolicy",
+		Texts:          []string{"Policy {policy} attached to user {user}", "Policy attached to user {user}", "IAM policy attached to a user"},
+		Fields:         []Field{{"user", "requestParameters.userName"}, {"policy", "requestParameters.policyArn"}},
+		ResourceFields: []string{"user"}},
+	{ID: "iam.put_user_policy", EventSource: "iam.amazonaws.com", EventName: "PutUserPolicy",
+		Texts:          []string{"Inline policy {policy} changed on user {user}", "Inline policy changed on user {user}", "IAM user policy changed"},
+		Fields:         []Field{{"user", "requestParameters.userName"}, {"policy", "requestParameters.policyName"}},
+		ResourceFields: []string{"user"}},
 }
 
 var templateIndex = func() map[string]Template {
@@ -354,6 +482,12 @@ var serviceNames = map[string][2]string{
 	"apigateway.amazonaws.com":           {"api-gateway", "API Gateway"},
 	"autoscaling.amazonaws.com":          {"auto-scaling", "Auto Scaling"},
 	"cloudformation.amazonaws.com":       {"cloudformation", "CloudFormation"},
+	"cloudtrail.amazonaws.com":           {"cloudtrail", "CloudTrail"},
+	"config.amazonaws.com":               {"config", "Config"},
+	"guardduty.amazonaws.com":            {"guardduty", "GuardDuty"},
+	"access-analyzer.amazonaws.com":      {"access-analyzer", "IAM Access Analyzer"},
+	"securityhub.amazonaws.com":          {"security-hub", "Security Hub"},
+	"kms.amazonaws.com":                  {"kms", "KMS"},
 	"cloudfront.amazonaws.com":           {"cloudfront", "CloudFront"},
 	"dynamodb.amazonaws.com":             {"dynamodb", "DynamoDB"},
 	"ec2.amazonaws.com":                  {"ec2", "EC2"},
@@ -382,20 +516,15 @@ var serviceNames = map[string][2]string{
 var otherServiceLabels = map[string]string{
 	"athena":            "Athena",
 	"backup":            "Backup",
-	"cloudtrail":        "CloudTrail",
 	"codebuild":         "CodeBuild",
 	"codepipeline":      "CodePipeline",
 	"cognito-identity":  "Cognito",
 	"cognito-idp":       "Cognito",
-	"config":            "Config",
 	"ecr":               "ECR",
 	"elasticfilesystem": "EFS",
 	"glue":              "Glue",
-	"guardduty":         "GuardDuty",
-	"kms":               "KMS",
 	"logs":              "CloudWatch Logs",
 	"organizations":     "Organizations",
-	"securityhub":       "Security Hub",
 	"sso":               "IAM Identity Center",
 	"sts":               "STS",
 	"tagging":           "Tagging",
@@ -601,16 +730,45 @@ var ec2Kinds = map[string]string{
 	"eipalloc": "elastic-ip",
 	"tgw":      "transit-gateway",
 	"acl":      "network-acl",
+	"ami":      "image",
+	"snap":     "snapshot",
 }
 
+// EC2HexID reports whether the part of an EC2 ID after its prefix is what
+// AWS issues: 8 lowercase hex digits, or 17 for the longer IDs.
+func EC2HexID(rest string) bool {
+	if len(rest) != 8 && len(rest) != 17 {
+		return false
+	}
+	for _, r := range rest {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// ec2Accountless are the EC2 resource types whose ARN carries no account:
+// a machine image or an EBS snapshot is named by its Region and ID.
+var ec2Accountless = map[string]bool{"image": true, "snapshot": true}
+
+// ec2ARN resolves an EC2 resource ID of the shape AWS issues: a known
+// prefix, a hyphen and 8 or 17 lowercase hex digits. Any other value (a
+// failed call's malformed ID) stays unresolved, so nothing reads it by ID.
 func ec2ARN(id string, scope arnScope) (string, bool) {
 	prefix, rest, found := strings.Cut(id, "-")
-	if !found || rest == "" {
+	if !found || !EC2HexID(rest) {
 		return "", false
 	}
 	kind, ok := ec2Kinds[prefix]
 	if !ok {
 		return "", false
+	}
+	if ec2Accountless[kind] {
+		if !scope.regional() {
+			return "", false
+		}
+		return "arn:" + scope.partition + ":ec2:" + scope.region + "::" + kind + "/" + id, true
 	}
 	return scope.arn("ec2", kind+"/"+id)
 }
@@ -717,14 +875,20 @@ func resolveField(source, field string, fields map[string]string, scope arnScope
 		return AutoScalingGroupARN(scope.partition, scope.region, scope.account, value), true
 	case "rds.amazonaws.com":
 		// RDS stores identifiers in lower case.
-		prefix := "db:"
-		if field == "cluster" {
-			prefix = "cluster:"
-		}
 		if strings.HasPrefix(value, "arn:") {
 			return CanonicalARN(value)
 		}
-		return nameARN("rds", prefix, strings.ToLower(value), scope)
+		switch field {
+		case "cluster":
+			return nameARN("rds", "cluster:", strings.ToLower(value), scope)
+		case "global_cluster":
+			// A global database has no Region: its ARN leaves it empty.
+			if value == "" || strings.ContainsAny(value, "/:") || scope.account == "" {
+				return "", false
+			}
+			return "arn:" + scope.partition + ":rds::" + scope.account + ":global-cluster:" + strings.ToLower(value), true
+		}
+		return nameARN("rds", "db:", strings.ToLower(value), scope)
 	case "cloudformation.amazonaws.com":
 		// A stack ARN embeds a generated ID; by name the canonical form keeps
 		// the ID slot as "*", as for Auto Scaling groups.
@@ -788,6 +952,30 @@ func resolveField(source, field string, fields map[string]string, scope arnScope
 		return nameARN("events", "rule/"+bus+"/", value, scope)
 	case "eks.amazonaws.com":
 		return nameARN("eks", "cluster/", value, scope)
+	case "cloudtrail.amazonaws.com":
+		if strings.HasPrefix(value, "arn:") {
+			return CanonicalARN(value)
+		}
+		return nameARN("cloudtrail", "trail/", value, scope)
+	case "guardduty.amazonaws.com":
+		return nameARN("guardduty", "detector/", value, scope)
+	case "access-analyzer.amazonaws.com":
+		return nameARN("access-analyzer", "analyzer/", value, scope)
+	case "kms.amazonaws.com":
+		if strings.HasPrefix(value, "arn:") {
+			if strings.Contains(value, ":alias/") {
+				return "", false
+			}
+			return CanonicalARN(value)
+		}
+		if strings.HasPrefix(value, "alias/") {
+			return "", false
+		}
+		return nameARN("kms", "key/", value, scope)
+	case "config.amazonaws.com":
+		// A recorder's ARN carries an ID its name does not: the name stays
+		// unresolved.
+		return "", false
 	}
 	if strings.HasPrefix(value, "arn:") {
 		return CanonicalARN(value)

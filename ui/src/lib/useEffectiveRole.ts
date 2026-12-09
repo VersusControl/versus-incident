@@ -45,6 +45,10 @@ export function useEffectiveRole(): EffectiveRoleState {
       return count < 1;
     },
     staleTime: 30_000,
+    // No session (401) or a community binary (403) is an answer, not a
+    // reason to ask again each time a component mounts.
+    retryOnMount: false,
+    refetchOnMount: (query) => query.state.status !== "error",
   });
   const role = session.data?.role ?? null;
   return {
@@ -53,7 +57,10 @@ export function useEffectiveRole(): EffectiveRoleState {
     role,
     isAdmin: isAdminRole(role),
     hasSession: session.isSuccess,
-    loading: org.isPending || (Boolean(orgId) && session.isPending),
+    // Loading only until the first answer: a refetch of an answer with no
+    // data (no org, no session) reads as pending again in react-query, and
+    // must not read as "still loading" here.
+    loading: !org.isFetched || (Boolean(orgId) && !session.isFetched),
     session,
   };
 }

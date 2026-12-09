@@ -220,9 +220,10 @@ func Build(resources []model.Resource, accounts []Account, labels []Label) Graph
 				}
 			}
 			continue
-		case model.TrailType, model.HealthEventType:
-			// A trail is cost evidence and a health event record marks an
-			// unread detail; neither is part of the topology.
+		case model.TrailType, model.HealthEventType, model.SettingType:
+			// A trail is cost evidence, a health event record marks an
+			// unread detail and a setting describes a resource's access;
+			// none is part of the topology.
 			continue
 		case model.ResourcePolicyType:
 			subject := resource.Attributes[model.AttrSubject]
@@ -683,4 +684,41 @@ func contains(list []string, value string) bool {
 		}
 	}
 	return false
+}
+
+// AccountLabeler labels accounts the way Build does, from the same inputs,
+// without building the graph.
+type AccountLabeler struct{ b *builder }
+
+// NewAccountLabeler builds a labeler from the stored organization records
+// (resources of type "organization"; any other resource is ignored), the
+// accounts in Settings and the user's account labels.
+func NewAccountLabeler(organizations []model.Resource, accounts []Account, labels []Label) AccountLabeler {
+	b := &builder{accounts: map[string]Account{}, labels: map[string]Label{}, orgOf: map[string]string{}, orgMgmt: map[string]string{}}
+	for _, account := range accounts {
+		b.accounts[account.ID] = account
+	}
+	for _, label := range labels {
+		b.labels[label.AccountID] = label
+	}
+	for _, resource := range organizations {
+		if resource.Type != "organization" {
+			continue
+		}
+		if id := resource.Attributes[model.AttrOrganizationID]; id != "" {
+			b.orgOf[resource.Account] = id
+			if management := resource.Attributes[model.AttrManagementAccount]; management != "" {
+				b.orgMgmt[id] = management
+			}
+		}
+	}
+	return AccountLabeler{b: b}
+}
+
+// Label names one account: its label and display name.
+func (labeler AccountLabeler) Label(account string) (label, name string) {
+	if labeler.b == nil {
+		return LabelUnknown, ""
+	}
+	return labeler.b.labelFor(account)
 }

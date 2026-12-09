@@ -17,6 +17,10 @@ func init() {
 		"iam:GetRole":                               (*Server).estateGetRole,
 		"iam:ListRoles":                             (*Server).estateListRoles,
 		"iam:GetCredentialReport":                   (*Server).estateCredentialReport,
+		"iam:GenerateCredentialReport":              (*Server).estateGenerateCredentialReport,
+		"iam:ListAttachedRolePolicies":              (*Server).estateAttachedRolePolicies,
+		"iam:ListRolePolicies":                      (*Server).estateRolePolicies,
+		"ec2:DescribeVolumes":                       (*Server).estateVolumes,
 		"organizations:DescribeOrganization":        (*Server).estateDescribeOrganization,
 		"organizations:ListAccounts":                (*Server).estateOrganizationsDenied,
 		"organizations:ListRoots":                   (*Server).estateOrganizationsDenied,
@@ -294,8 +298,14 @@ func EstateCredentialReport(account string, now time.Time) string {
 	lines := []string{strings.Join(credentialReportColumns, ",")}
 	// Root: a password that is enabled, used and changed, and a rotation
 	// column that does not apply.
+	rootKey := noKey
+	if account == EstateShared {
+		// The shared-services root user still has an access key, used
+		// three weeks ago.
+		rootKey = []string{"true", ts(days(1400)), ts(days(21)), EstateHomeRegion, "s3"}
+	}
 	lines = append(lines, row([]string{"<root_account>", "arn:aws:iam::" + account + ":root", ts(days(1500)), "true", ts(days(518)),
-		ts(days(1499)), "not_supported", "true"}, noKey, noKey, noCerts))
+		ts(days(1499)), "not_supported", "true"}, rootKey, noKey, noCerts))
 	if account == EstateWorkloads {
 		// A machine user with no password and a key two years old that was
 		// used yesterday.
@@ -311,6 +321,11 @@ func EstateCredentialReport(account string, now time.Time) string {
 			[]string{"false", ts(days(360)), ts(days(110)), "ap-southeast-1", "sts"}, noCerts))
 		// A console password never used since IAM started tracking.
 		lines = append(lines, row([]string{"break-glass", arn("break-glass"), ts(days(1200)), "true", "no_information", ts(days(1100)), "N/A", "false"},
+			noKey, noKey, noCerts))
+	}
+	if account == EstateData {
+		// A console user with no MFA device who signed in last week.
+		lines = append(lines, row([]string{"analyst", arn("analyst"), ts(days(200)), "true", ts(days(6)), ts(days(150)), "N/A", "false"},
 			noKey, noKey, noCerts))
 	}
 	// A user with no credential at all.
@@ -330,6 +345,98 @@ func (s *Server) estateCredentialReport(writer http.ResponseWriter, call estateC
 	content := base64.StdEncoding.EncodeToString([]byte(EstateCredentialReport(call.account, call.now)))
 	writeXMLBody(writer, queryResult("GetCredentialReport", xmlText("Content", content)+xmlText("ReportFormat", "text/csv")+
 		xmlText("GeneratedTime", iso(call.now.Add(-2*time.Hour)))))
+}
+
+// estateGenerateCredentialReport: the hub's reader policy does not grant
+// generating the report; elsewhere the report is recent and IAM says so.
+func (s *Server) estateGenerateCredentialReport(writer http.ResponseWriter, call estateCall) {
+	if call.account == EstateHub {
+		estateError(writer, call, http.StatusForbidden, "AccessDenied", "User: arn:aws:sts::"+call.account+
+			":assumed-role/versus-reader/versus is not authorized to perform: iam:GenerateCredentialReport")
+		return
+	}
+	writeXMLBody(writer, queryResult("GenerateCredentialReport", xmlText("State", "COMPLETE")+xmlText("Description", "No report generated")))
+}
+
+// estateAttachedRolePolicies lists a role's AWS managed policies.
+func (s *Server) estateAttachedRolePolicies(writer http.ResponseWriter, call estateCall) {
+	name := call.request.params.Get("RoleName")
+	for _, role := range estateRoles(call.account) {
+		if role.name != name {
+			continue
+		}
+		members := ""
+		for _, policy := range role.attached {
+			members += "<member>" + xmlText("PolicyName", policy) + xmlText("PolicyArn", "arn:aws:iam::aws:policy/"+policy) + "</member>"
+		}
+		writeXMLBody(writer, queryResult("ListAttachedRolePolicies", "<AttachedPolicies>"+members+"</AttachedPolicies><IsTruncated>false</IsTruncated>"))
+		return
+	}
+	estateError(writer, call, http.StatusNotFound, "NoSuchEntity", "The role with name "+name+" cannot be found.")
+}
+
+// estateRolePolicies lists a role's inline policies: the estate's roles
+// have none, their permissions come from AWS managed policies alone.
+func (s *Server) estateRolePolicies(writer http.ResponseWriter, call estateCall) {
+	name := call.request.params.Get("RoleName")
+	for _, role := range estateRoles(call.account) {
+		if role.name == name {
+			writeXMLBody(writer, queryResult("ListRolePolicies", "<PolicyNames/><IsTruncated>false</IsTruncated>"))
+			return
+		}
+	}
+	estateError(writer, call, http.StatusNotFound, "NoSuchEntity", "The role with name "+name+" cannot be found.")
+}
+
+// estateVolumes are the detached volumes of each account, as the survey
+// found them: Kubernetes persistent volumes the cluster left behind, gp3
+// and unencrypted. The data account's cluster left twelve over a month
+// ago and one two days ago; the workloads cluster three, all from this
+// week.
+func (s *Server) estateVolumes(writer http.ResponseWriter, call estateCall) {
+	items := ""
+	if call.home() {
+		add := func(cluster string, count int, age time.Duration, offset int) {
+			for index := 0; index < count; index++ {
+				id := "vol-0" + strings.ToLower(estateShort(call.account)) + strings.Repeat("0", 10) + itoa(offset+index+10)
+				items += volumeItem(id, call.region+"a", 100, false, call.now.Add(-age),
+					[][2]string{{"kubernetes.io/cluster/" + cluster, "owned"}, {"kubernetes.io/created-for/pvc/name", "data-" + itoa(index)},
+						{"ebs.csi.aws.com/cluster", "true"}})
+			}
+		}
+		if !availableOnly(call.request) && call.account == EstateData {
+			// An attached volume encrypted with the key pending deletion.
+			items += strings.Replace(strings.Replace(attachedVolumeItem(EstatePendingKeyAttached, call.region+"a", 30, call.now.Add(-days(100)), nil),
+				xmlText("encrypted", "false"), xmlText("encrypted", "true"), 1),
+				"<attachmentSet>", xmlText("kmsKeyId", call.arn("kms", "key/"+EstatePendingKeyID))+"<attachmentSet>", 1)
+		}
+		if !availableOnly(call.request) {
+			// Attached volumes, listed only when the request does not
+			// filter on status=available.
+			for index := 0; index < 4; index++ {
+				items += attachedVolumeItem("vol-1"+strings.ToLower(estateShort(call.account))+strings.Repeat("0", 10)+itoa(index+10), call.region+"a", 50,
+					call.now.Add(-days(90)), [][2]string{{"kubernetes.io/cluster/" + estateClusterName(call.account), "owned"}})
+			}
+		}
+		switch call.account {
+		case EstateData:
+			add("estate-dat", 12, days(40), 0)
+			add("estate-dat", 1, days(2), 50)
+			// One old volume encrypted with the key pending deletion.
+			items += strings.Replace(volumeItem(EstatePendingKeyVolume, call.region+"a", 20, true, call.now.Add(-days(200)), nil),
+				"<attachmentSet/>", xmlText("kmsKeyId", call.arn("kms", "key/"+EstatePendingKeyID))+"<attachmentSet/>", 1)
+		case EstateWorkloads:
+			add("estate-wkl", 3, days(3), 0)
+		}
+	}
+	next := ""
+	if s.activityNow().volumesEndless && !availableOnly(call.request) {
+		next = "more"
+		if call.request.params.Get("NextToken") != "" {
+			items = ""
+		}
+	}
+	writeEC2(writer, "DescribeVolumes", "<volumeSet>"+items+"</volumeSet>", next)
 }
 
 func (s *Server) estateDescribeOrganization(writer http.ResponseWriter, call estateCall) {
@@ -413,7 +520,7 @@ const (
 func (s *Server) estateListKeys(writer http.ResponseWriter, call estateCall) {
 	keys := []any{}
 	if call.account == EstateData && call.home() {
-		for _, id := range []string{estateDataKeyID, estateManagedKeyID} {
+		for _, id := range []string{estateDataKeyID, estateManagedKeyID, EstatePendingKeyID} {
 			keys = append(keys, map[string]any{"KeyId": id, "KeyArn": call.arn("kms", "key/"+id)})
 		}
 	}
@@ -422,17 +529,20 @@ func (s *Server) estateListKeys(writer http.ResponseWriter, call estateCall) {
 
 func (s *Server) estateDescribeKey(writer http.ResponseWriter, call estateCall) {
 	id := jsonString(jsonBody(call.request), "KeyId")
-	if call.account != EstateData || (id != estateDataKeyID && id != estateManagedKeyID) {
+	if call.account != EstateData || (id != estateDataKeyID && id != estateManagedKeyID && id != EstatePendingKeyID) {
 		estateError(writer, call, http.StatusBadRequest, "NotFoundException", "Key '"+call.arn("kms", "key/"+id)+"' does not exist")
 		return
 	}
-	manager, description := "CUSTOMER", "landing bucket encryption"
+	manager, description, state := "CUSTOMER", "landing bucket encryption", "Enabled"
 	if id == estateManagedKeyID {
 		manager, description = "AWS", "Default key that protects my S3 objects when no other key is defined"
 	}
+	if id == EstatePendingKeyID {
+		description, state = "old ingest volumes", "PendingDeletion"
+	}
 	writeJSONBody(writer, mustJSON(map[string]any{"KeyMetadata": map[string]any{
 		"AWSAccountId": call.account, "KeyId": id, "Arn": call.arn("kms", "key/"+id), "CreationDate": epochSeconds(call.now.Add(-days(600))),
-		"Enabled": true, "Description": description, "KeyUsage": "ENCRYPT_DECRYPT", "KeyState": "Enabled", "Origin": "AWS_KMS",
+		"Enabled": state == "Enabled", "Description": description, "KeyUsage": "ENCRYPT_DECRYPT", "KeyState": state, "Origin": "AWS_KMS",
 		"KeyManager": manager, "CustomerMasterKeySpec": "SYMMETRIC_DEFAULT", "KeySpec": "SYMMETRIC_DEFAULT",
 		"EncryptionAlgorithms": []string{"SYMMETRIC_DEFAULT"}, "MultiRegion": false,
 		"CurrentKeyMaterialId": strings.Repeat(id[:8], 8),

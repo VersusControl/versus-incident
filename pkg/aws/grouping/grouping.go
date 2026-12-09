@@ -135,7 +135,7 @@ type Options struct {
 // a policy entry kept beside one.
 func groupable(resource model.Resource) bool {
 	return resource.ARN != "" && resource.Account != "" && resource.Type != model.ResourcePolicyType && resource.Type != model.TrailType &&
-		resource.Type != model.HealthEventType
+		resource.Type != model.HealthEventType && resource.Type != model.SettingType
 }
 
 // placement is where the ladder put one resource.

@@ -10,12 +10,15 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/tenancy"
 )
 
-// AWSCallCount is how many AWS requests the collectors made for one
+// AWSCallCount is how many AWS requests the deployment made for one
 // account, Region and source in one hour. Every request is a CloudTrail
 // management event in the customer's account, so the count is what event
 // priced features (GuardDuty, an extra trail copy, a log pipeline) bill
-// for. Metered is the part AWS bills directly per request; Runs is how many
-// unit runs made the calls.
+// for. The row is the deployment's, not a replica's: every replica adds
+// its runs to the same row, so the daily per-account target is held to the
+// calls of all replicas together, and a restarted or added replica sees
+// what the others already spent. Metered is the part AWS bills directly
+// per request; Runs is how many unit runs, on any replica, made the calls.
 type AWSCallCount struct {
 	AccountID string    `json:"account_id"`
 	Region    string    `json:"region"`
@@ -24,7 +27,8 @@ type AWSCallCount struct {
 	Calls     int64     `json:"calls"`
 	Metered   int64     `json:"metered"`
 	Runs      int64     `json:"runs"`
-	// Peak is the most calls one run made in the hour.
+	// Peak is the most calls one run, on any replica, made in the hour:
+	// what the per-run budget is measured against.
 	Peak int64 `json:"peak"`
 }
 
@@ -69,9 +73,18 @@ type AWSCallCountStore interface {
 	PruneAWSCallCounts(ctx context.Context, scope tenancy.OrgScope, before time.Time) (int64, error)
 }
 
+// AWSCallCountFirstStore answers where an account's call ledger starts:
+// the hour of its oldest row with calls, read through the
+// (org_id, account_id, hour) index. found is false with no row.
+type AWSCallCountFirstStore interface {
+	AWSCallCountFirstHour(ctx context.Context, scope tenancy.OrgScope, account string) (hour time.Time, found bool, err error)
+}
+
 var (
-	_ AWSCallCountStore = (*sqlTables)(nil)
-	_ AWSCallCountStore = (*memoryTables)(nil)
+	_ AWSCallCountStore      = (*sqlTables)(nil)
+	_ AWSCallCountStore      = (*memoryTables)(nil)
+	_ AWSCallCountFirstStore = (*sqlTables)(nil)
+	_ AWSCallCountFirstStore = (*memoryTables)(nil)
 )
 
 // AWSCallCountsOf returns the provider's call ledger, if it has one.
@@ -194,6 +207,35 @@ func (t *sqlTables) AWSCallCounts(ctx context.Context, scope tenancy.OrgScope, q
 	return out, nil
 }
 
+func (t *sqlTables) AWSCallCountFirstHour(ctx context.Context, scope tenancy.OrgScope, account string) (time.Time, bool, error) {
+	db, err := t.tablesDB()
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	scope = inventoryScope(scope)
+	var where sqlWhere
+	where.add(`org_id IN (`+placeholders(len(scope.Read))+`)`, stringArgs(scope.Read)...)
+	where.equal("account_id", account)
+	where.add("calls > 0")
+	rows, err := db.QueryContext(ctx, t.q(`SELECT hour FROM aws_call_counts WHERE `+where.String()+` ORDER BY hour LIMIT 1`), where.args...)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	defer rows.Close()
+	var first tableTimeValue
+	found := false
+	for rows.Next() {
+		if err := rows.Scan(&first); err != nil {
+			return time.Time{}, false, err
+		}
+		found = true
+	}
+	if err := rows.Err(); err != nil {
+		return time.Time{}, false, err
+	}
+	return first.Time, found, nil
+}
+
 func (t *sqlTables) PruneAWSCallCounts(ctx context.Context, scope tenancy.OrgScope, before time.Time) (int64, error) {
 	if before.IsZero() {
 		return 0, nil
@@ -239,6 +281,22 @@ func (t *memoryTables) AddAWSCallCounts(_ context.Context, scope tenancy.OrgScop
 		own[count.key()] = count
 	}
 	return nil
+}
+
+func (t *memoryTables) AWSCallCountFirstHour(_ context.Context, scope tenancy.OrgScope, account string) (time.Time, bool, error) {
+	scope = inventoryScope(scope)
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	var first time.Time
+	found := false
+	for _, org := range scope.Read {
+		for key, count := range t.callCounts[org] {
+			if key.AccountID == account && count.Calls > 0 && (!found || key.Hour.Before(first)) {
+				first, found = key.Hour, true
+			}
+		}
+	}
+	return first, found, nil
 }
 
 func (t *memoryTables) AWSCallCounts(_ context.Context, scope tenancy.OrgScope, query AWSCallCountQuery) ([]AWSCallCount, error) {

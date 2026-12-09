@@ -96,7 +96,9 @@ func TestProbeReportsDeniedWithFixActions(t *testing.T) {
 	if result.Status != StatusDenied || result.ErrorCode != CodeDenied || result.Retryable {
 		t.Fatalf("unexpected denied result: %#v", result)
 	}
-	if len(result.FixActions) != 4 || result.FixActions[0] != "s3:ListAllMyBuckets" {
+	// The S3 row also names the account block, ACL and website reads
+	// the public bucket check needs.
+	if len(result.FixActions) != 7 || result.FixActions[0] != "s3:ListAllMyBuckets" {
 		t.Fatalf("denied result lost its fix actions: %#v", result.FixActions)
 	}
 }
@@ -204,7 +206,8 @@ func TestBuildFixPolicy(t *testing.T) {
 	if statement.Effect != "Allow" || statement.Resource != "*" {
 		t.Fatalf("unexpected statement: %#v", statement)
 	}
-	expected := []string{"dynamodb:DescribeTable", "dynamodb:ListTables", "s3:GetBucketPolicyStatus", "s3:GetBucketPublicAccessBlock", "s3:GetEncryptionConfiguration", "s3:ListAllMyBuckets"}
+	expected := []string{"dynamodb:DescribeTable", "dynamodb:ListTables", "s3:GetAccountPublicAccessBlock", "s3:GetBucketAcl", "s3:GetBucketPolicyStatus",
+		"s3:GetBucketPublicAccessBlock", "s3:GetBucketWebsite", "s3:GetEncryptionConfiguration", "s3:ListAllMyBuckets"}
 	if len(statement.Action) != len(expected) {
 		t.Fatalf("expected %v, got %v", expected, statement.Action)
 	}

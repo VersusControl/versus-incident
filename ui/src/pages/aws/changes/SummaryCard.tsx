@@ -3,6 +3,8 @@ import clsx from "clsx";
 import { AlertTriangle, Copy, Lock } from "lucide-react";
 import { useToast } from "@/components/toastContext";
 import { copyText } from "@/lib/clipboard";
+import { CALLS_PER_DAY_SETTING } from "@/lib/awsEstate";
+import { scrollRailMask, useScrollRail } from "@/lib/useScrollRail";
 import {
   accountName,
   ACTOR_LABEL,
@@ -24,6 +26,7 @@ import {
   serviceFilterLabel,
   stretchSpan,
   topActorLabels,
+  TOO_BUSY_LIMIT,
   warningLine,
   type ChangeItem,
   type ChangesView,
@@ -80,7 +83,7 @@ export function WindowSwitch({
         title="The 7 day window is part of Enterprise"
         onClick={() => onChange("7d")}
         data-locked={locked || undefined}
-        className="inline-flex min-h-7 cursor-not-allowed items-center gap-1 rounded px-3 text-xs font-medium text-ink-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+        className="inline-flex min-h-7 cursor-not-allowed items-center gap-1 rounded px-3 text-xs font-medium text-ink-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
       >
         7d
         <Lock size={10} aria-hidden="true" />
@@ -235,6 +238,12 @@ function WarningDetails({ view }: { view: ChangesView }) {
           ))}
         </ul>
       )}
+      {/* Said once for every too-busy row: the limit is the cycle's page budget, not the daily call budget. */}
+      {stretches.some((g) => g.reason === "too_busy") && (
+        <p className="text-2xs text-ink-300" data-too-busy-limit>
+          Too many events: {TOO_BUSY_LIMIT}
+        </p>
+      )}
       {notEnabled.length > 0 && (
         <ul className={clsx("space-y-1", stretches.length > 0 && "border-t border-ink-500/40 pt-2")}>
           {notEnabled.map((r) => (
@@ -286,6 +295,8 @@ export function ChangesSummaryCard({
   allow7d?: boolean;
 }) {
   const s = view.summary;
+  // One row of numbers at every width: a narrow screen scrolls the row sideways, its hidden end faded as the hint.
+  const rail = useScrollRail<HTMLDivElement>("");
   const warning = warningLine(view, window, custom);
   // Nothing read yet, or the answer on screen is for another span: a number
   // would claim a count, so every number shows a dash. The warning line says
@@ -297,7 +308,7 @@ export function ChangesSummaryCard({
   return (
     <SummaryCard loading={stale}>
       <div className="flex flex-wrap items-start justify-between gap-3 px-4 pt-3">
-        <div className="flex flex-wrap items-end gap-x-8 gap-y-3" data-numbers aria-live="polite">
+        <div className="flex min-w-0 max-w-full flex-wrap items-end gap-x-8 gap-y-3" data-numbers aria-live="polite">
           {noChanges && (
             <div className="self-center pr-6" data-no-changes>
               <p className="text-base text-ink-50">{noChangesText(view, window, custom, services)}</p>
@@ -308,20 +319,34 @@ export function ChangesSummaryCard({
               )}
             </div>
           )}
-          <dl className="flex flex-wrap items-end gap-x-8 gap-y-3">
-            {!noChanges && (
-              <>
-                {/* Every figure in this row counts changes, as the grid's rows do. */}
-                <SummaryNumber k="changes" label="Changes" value={n(s.total)} />
-                <SummaryNumber k="people" label="By people" value={n(s.by_actor_class.person)} />
-                <SummaryNumber k="pipeline" label={ACTOR_LABEL.pipeline} value={n(s.by_actor_class.pipeline)} />
-                <SummaryNumber k="aws_service" label="AWS service" value={n(s.by_actor_class.aws_service)} />
-                {s.by_actor_class.unknown > 0 && <SummaryNumber k="unknown" label="Unknown actor" value={n(s.by_actor_class.unknown)} />}
-              </>
-            )}
-            {(!noChanges || s.errors > 0) && <SummaryNumber k="errors" label="Failed calls" value={n(s.errors)} bad={!blank && s.errors > 0} />}
-            {view.accounts.length > 0 && <SummaryNumber k="accounts" label="Accounts" value={blank ? "—" : accountsFraction(view)} />}
-          </dl>
+          {/* The row scrolls sideways on a narrow screen; then it takes keyboard focus, so the arrows reach every number.
+              The focus ring is drawn on this outer box, outside the edge fade, so the fade never clips it. */}
+          <div className="min-w-0 max-w-full rounded has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-accent" data-numbers-rail-frame>
+          <div
+            ref={rail.ref}
+            className="min-w-0 max-w-full overflow-x-auto pb-1 focus:outline-none"
+            style={{ maskImage: scrollRailMask(rail.edges), WebkitMaskImage: scrollRailMask(rail.edges) }}
+            role="group"
+            aria-label="Change counts"
+            tabIndex={rail.edges.start || rail.edges.end ? 0 : undefined}
+            data-numbers-rail
+          >
+            <dl className="flex flex-nowrap items-end gap-x-6 sm:gap-x-8 [&>*]:shrink-0">
+              {!noChanges && (
+                <>
+                  {/* Every figure in this row counts changes, as the grid's rows do. */}
+                  <SummaryNumber k="changes" label="Changes" value={n(s.total)} />
+                  <SummaryNumber k="people" label="By people" value={n(s.by_actor_class.person)} />
+                  <SummaryNumber k="pipeline" label={ACTOR_LABEL.pipeline} value={n(s.by_actor_class.pipeline)} />
+                  <SummaryNumber k="aws_service" label="AWS service" value={n(s.by_actor_class.aws_service)} />
+                  {s.by_actor_class.unknown > 0 && <SummaryNumber k="unknown" label="Unknown actor" value={n(s.by_actor_class.unknown)} />}
+                </>
+              )}
+              {(!noChanges || s.errors > 0) && <SummaryNumber k="errors" label="Failed calls" value={n(s.errors)} bad={!blank && s.errors > 0} />}
+              {view.accounts.length > 0 && <SummaryNumber k="accounts" label="Accounts" value={blank ? "—" : accountsFraction(view)} />}
+            </dl>
+          </div>
+          </div>
           {stale && (
             <p className="self-end pb-1 text-xs text-ink-300" data-loading-text>
               Loading…
@@ -365,6 +390,11 @@ export function ChangesSummaryCard({
           {warning.reconnect && (
             <Link to="/aws/settings" className="font-semibold text-link hover:underline" data-reconnect>
               Reconnect ›
+            </Link>
+          )}
+          {warning.raiseCalls && (
+            <Link to={CALLS_PER_DAY_SETTING} className="text-link hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent" data-raise-calls>
+              Raise calls per day ›
             </Link>
           )}
           {/* Every warning line opens the coverage view, as on the other AWS pages. */}

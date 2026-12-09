@@ -3,6 +3,7 @@ package collect
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -10,10 +11,14 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/service/health"
 	healthtypes "github.com/aws/aws-sdk-go-v2/service/health/types"
 	"github.com/aws/smithy-go"
+	"github.com/aws/smithy-go/middleware"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 
+	"github.com/VersusControl/versus-incident/pkg/aws/limit"
 	"github.com/VersusControl/versus-incident/pkg/aws/model"
 	"github.com/VersusControl/versus-incident/pkg/awsauth"
 	"github.com/VersusControl/versus-incident/tests/fakeaws"
@@ -38,6 +43,32 @@ func TestErrorCodeIsClosedVocabulary(t *testing.T) {
 	}
 	if transientCode(CodeDenied) || transientCode(CodeNotOnPlan) || !transientCode("throttled") || !transientCode("timeout") {
 		t.Fatal("transient classification wrong")
+	}
+}
+
+// A call that ran out of time is a timeout even when the deadline ended it
+// inside the signer, which wraps it as a signing failure; only a signer
+// that could not load credentials at all, or AWS refusing an expired
+// session (RequestExpired on EC2), is a credentials cause.
+func TestDeadlineInsideTheSignerIsATimeout(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"deadline while loading credentials", &v4.SigningError{Err: fmt.Errorf("failed to retrieve credentials: %w", context.DeadlineExceeded)},
+			awsauth.ErrTimeout.Error()},
+		{"credentials could not load", &v4.SigningError{Err: fmt.Errorf("failed to retrieve credentials: %w", awsauth.ErrNoServerIdentity)},
+			awsauth.ErrNoServerIdentity.Error()},
+		{"credentials could not load before the deadline", errors.Join(context.DeadlineExceeded, awsauth.ErrNoServerIdentity),
+			awsauth.ErrNoServerIdentity.Error()},
+		{"EC2 expired session", &smithy.GenericAPIError{Code: "RequestExpired", Message: "Request has expired."},
+			awsauth.ErrNoServerIdentity.Error()},
+	}
+	for _, c := range cases {
+		if got := errorCode(c.err); got != c.want {
+			t.Errorf("%s: errorCode = %q, want %q", c.name, got, c.want)
+		}
 	}
 }
 
@@ -205,5 +236,87 @@ func TestHealthEventTotalIsUnknownWithMorePages(t *testing.T) {
 	c := &call{unit: model.Unit{Account: productionAccount, Region: model.GlobalRegion, Service: "aws-health"}}
 	if gap := c.capGap("DescribeAffectedEntities", maxHealthEvents, healthEventTotal(&health.DescribeEventsOutput{Events: events, NextToken: aws.String("more")})); gap.Seen != maxHealthEvents || gap.Total != 0 {
 		t.Fatalf("health cap = %+v, want more than %d", gap, maxHealthEvents)
+	}
+}
+
+// Only a reply from AWS ends a throttling pause: a call that ran out of
+// time, was cancelled or never reached AWS says nothing about throttling.
+func TestOnlyAnAWSReplyCountsAsAnswered(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"success", nil, true},
+		{"an error AWS replied with", &smithy.OperationError{ServiceID: "EC2", OperationName: "DescribeVpcs",
+			Err: &smithy.GenericAPIError{Code: "AccessDenied"}}, true},
+		{"a reply AWS sent with no error code", &smithy.OperationError{ServiceID: "EC2", OperationName: "DescribeVpcs",
+			Err: &smithyhttp.ResponseError{Response: &smithyhttp.Response{Response: &http.Response{StatusCode: 500}}, Err: errors.New("bad body")}}, true},
+		{"the call's deadline", &smithy.OperationError{ServiceID: "EC2", OperationName: "DescribeVpcs", Err: context.DeadlineExceeded}, false},
+		{"cancelled", context.Canceled, false},
+		{"a network failure", &smithy.OperationError{ServiceID: "EC2", OperationName: "DescribeVpcs", Err: errors.New("connection refused")}, false},
+	}
+	for _, tc := range cases {
+		if got := answeredByAWS(tc.err); got != tc.want {
+			t.Errorf("%s: answered %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A call waiting out pauses other calls' throttles set gives up once it
+// has waited maxPausedWait in all, without sending: a pass in which AWS
+// throttles everything ends, and a call waiting its turn is not cut short
+// by a fixed number of waits.
+func TestPausedCallGivesUpAfterTheWaitCap(t *testing.T) {
+	limiter := limit.NewManager(1000)
+	other := limiter.Start(productionAccount, testRegion)
+	if err := other.Wait(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	other.Throttled()
+	other.End()
+	var waited time.Duration
+	waits := 0
+	environment := env{account: productionAccount, region: testRegion, limiter: limiter, retries: defaultRetries,
+		sleep: func(_ context.Context, pause time.Duration) error {
+			waits++
+			waited += pause
+			return nil
+		}}
+	sent := false
+	next := middleware.InitializeHandlerFunc(func(context.Context, middleware.InitializeInput) (middleware.InitializeOutput, middleware.Metadata, error) {
+		sent = true
+		return middleware.InitializeOutput{}, middleware.Metadata{}, nil
+	})
+	_, _, err := limitMiddleware{environment: environment}.HandleInitialize(context.Background(), middleware.InitializeInput{}, next)
+	if !isThrottle(err) || sent {
+		t.Fatalf("err = %v, sent = %v; want a throttle and nothing sent", err, sent)
+	}
+	if waited < maxPausedWait-limitBackoffStep || waited > maxPausedWait || waits > maxPauseWaitCount {
+		t.Fatalf("waited %v over %d pauses; want the wait cap of %v (count cap %d)", waited, waits, maxPausedWait, maxPauseWaitCount)
+	}
+}
+
+// limitBackoffStep is the first throttling pause: the last wait before the
+// cap is at most one of them.
+const limitBackoffStep = 2 * time.Second
+
+// AWS spells some error codes in more than one case (EC2's
+// InvalidNetworkInterfaceID.NotFound beside InvalidNetworkInterfaceId.Malformed),
+// so every code the collector tells apart matches in any case.
+func TestErrorCodesMatchInAnyCase(t *testing.T) {
+	apiError := func(code string) error { return &smithy.GenericAPIError{Code: code, Message: "m"} }
+	for code, want := range map[string]string{
+		"accessdenied":          CodeDenied,
+		"UNAUTHORIZEDOPERATION": CodeDenied,
+		"throttlingexception":   codeThrottledWord,
+		"optinrequired":         awsauth.ErrRegionDisabled.Error(),
+	} {
+		if got := errorCode(apiError(code)); got != want {
+			t.Errorf("errorCode(%s) = %q; want %q", code, got, want)
+		}
+	}
+	if !notSetAnswer(apiError("nosuchbucketpolicy")) {
+		t.Error("a not-set answer in another case was taken for a failure")
 	}
 }

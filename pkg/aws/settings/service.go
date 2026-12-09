@@ -18,6 +18,7 @@ import (
 
 	"github.com/VersusControl/versus-incident/pkg/aws/catalog"
 	"github.com/VersusControl/versus-incident/pkg/aws/limit"
+	"github.com/VersusControl/versus-incident/pkg/aws/optin"
 	"github.com/VersusControl/versus-incident/pkg/aws/probe"
 	"github.com/VersusControl/versus-incident/pkg/aws/snapshot"
 	"github.com/VersusControl/versus-incident/pkg/awsauth"
@@ -167,6 +168,16 @@ func WithIdentity(identity IdentityFunc) Option {
 	}
 }
 
+// WithRegionStatus shares the accounts' Region opt-in status with the
+// collectors: a status either of them read serves both.
+func WithRegionStatus(resolver *optin.Resolver) Option {
+	return func(conn *Service) {
+		if resolver != nil {
+			conn.regions = resolver
+		}
+	}
+}
+
 // WithTemplates overrides the role-template destinations.
 func WithTemplates(templates Templates) Option {
 	return func(conn *Service) {
@@ -195,6 +206,9 @@ type Service struct {
 	snapshots  *snapshot.Store
 	// accountAdded runs after a wizard account is connected.
 	accountAdded func(accountID string)
+	// regions holds each account's Region opt-in status, shared with the
+	// collectors so the account is read once for both.
+	regions *optin.Resolver
 	// accountsChanged runs after a wizard account is removed or its
 	// Regions are changed.
 	accountsChanged func()
@@ -257,6 +271,9 @@ func NewService(store *Store, options ...Option) *Service {
 	}
 	for _, option := range options {
 		option(conn)
+	}
+	if conn.regions == nil {
+		conn.regions = optin.NewResolver()
 	}
 	conn.selfTester = NewSelfTester(store, conn.now)
 	return conn
@@ -697,15 +714,29 @@ func (conn *Service) checkAccount(ctx context.Context, account AccountRecord, fo
 		return record, saveErr
 	}
 
+	// A status the collectors read moments ago is used as is; an explicit
+	// recheck reads it again.
+	shareAge := conn.regionStatusShareAge()
+	if forceProbe {
+		shareAge = 0
+	}
 	due := forceProbe || len(record.ProbeResults) == 0 || record.ProbedAt.IsZero() || now.Sub(record.ProbedAt) >= ServiceProbeInterval
 	switch {
 	case len(account.Regions) == 0 && len(record.Regions) == 0:
 		// An account configured with "regions: auto" has no selection yet;
 		// the first healthy check discovers the account's regions so the
-		// table and the budget show real numbers instead of 0 of 0.
-		if discovered, discoverErr := conn.discoverAccountRegions(ctx, account.AccountID, credentials, home); discoverErr == nil && len(discovered) > 0 {
+		// table and the budget show real numbers instead of 0 of 0. The
+		// Region list is saved as soon as it is read, so collection starts
+		// on it while the Regions are looked through for resources.
+		if discovered, readAt, discoverErr := conn.describeRegions(ctx, account.AccountID, credentials, home, shareAge); discoverErr == nil && len(discovered) > 0 {
 			record.Regions = discovered
-			conn.markRegionsRead(&record, now)
+			conn.markRegionsRead(&record, readAt)
+			if saveErr := conn.store.SaveHealth(conn.storageOrg(), record); saveErr != nil {
+				return record, saveErr
+			}
+			found := slices.Clone(discovered)
+			conn.markResources(ctx, account.AccountID, credentials, found)
+			record.Regions = found
 		}
 	case due || optInStale(account.Regions, record, now):
 		// Opt-in status is read again on the probe cadence, and on every
@@ -713,9 +744,9 @@ func (conn *Service) checkAccount(ctx context.Context, account AccountRecord, fo
 		// and auto accounts alike: a Region opted in later becomes expected
 		// and read, and one not enabled is named instead of read as quiet.
 		// A refused lookup keeps what was known.
-		if statuses, optInErr := conn.describeRegions(ctx, account.AccountID, credentials, home); optInErr == nil && len(statuses) > 0 {
+		if statuses, readAt, optInErr := conn.describeRegions(ctx, account.AccountID, credentials, home, shareAge); optInErr == nil && len(statuses) > 0 {
 			record.Regions = keepResourcesFound(statuses, record.Regions)
-			conn.markRegionsRead(&record, now)
+			conn.markRegionsRead(&record, readAt)
 		}
 	}
 
@@ -773,7 +804,7 @@ func (conn *Service) recordRegionStatus(ctx context.Context, org string, account
 	if err != nil {
 		return
 	}
-	statuses, err := conn.describeRegions(ctx, account.AccountID, credentials, home)
+	statuses, readAt, err := conn.describeRegions(ctx, account.AccountID, credentials, home, conn.regionStatusShareAge())
 	if err != nil || len(statuses) == 0 {
 		return
 	}
@@ -783,7 +814,7 @@ func (conn *Service) recordRegionStatus(ctx context.Context, org string, account
 		return
 	}
 	health.Regions = keepResourcesFound(statuses, health.Regions)
-	conn.markRegionsRead(&health, conn.now().UTC())
+	conn.markRegionsRead(&health, readAt)
 	_ = conn.store.SaveHealth(org, health)
 }
 
@@ -824,12 +855,13 @@ func (conn *Service) healthInterval() time.Duration {
 	return DefaultHealthCheckInterval
 }
 
-// markRegionsRead records a successful opt-in read: its status counts as
-// confirmed for two health intervals, so one refused read in between does
-// not turn it unknown, and a Region refused for longer is polled again.
-func (conn *Service) markRegionsRead(record *HealthRecord, now time.Time) {
-	record.RegionsReadAt = now
-	record.RegionsFreshUntil = now.Add(2 * conn.healthInterval())
+// markRegionsRead records a successful opt-in read made at readAt: its
+// status counts as confirmed for two health intervals from then, so one
+// refused read in between does not turn it unknown, and a Region refused
+// for longer is polled again.
+func (conn *Service) markRegionsRead(record *HealthRecord, readAt time.Time) {
+	record.RegionsReadAt = readAt
+	record.RegionsFreshUntil = readAt.Add(2 * conn.healthInterval())
 }
 
 // regionsFresh reports whether the recorded opt-in status is still
@@ -1240,6 +1272,8 @@ func optionalDataView(connector config.AWSConnectorConfig, options Options, acco
 		Config:         count(connector.OptionalData.Config, options.Config),
 		SecurityHub:    count(connector.OptionalData.SecurityHub, options.SecurityHub),
 		TrustedAdvisor: count(connector.OptionalData.TrustedAdvisor, options.TrustedAdvisor),
+		// Only configuration turns it on; the wizard has no control for it.
+		CredentialReport: count(connector.OptionalData.CredentialReport, nil),
 	}
 }
 

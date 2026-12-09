@@ -12,20 +12,52 @@ import (
 
 // sizingDay is the day of the sizing account (1,250 resources, 19 target
 // groups, 3 Regions with resources, 15 Regions off) as the cost plan
-// records it, measured on the default cadences: about 15,500 calls. The
-// plan's first estimate was 14,000; health came in at about 7,600 against
-// 5,000, because each health unit lists what it watches on every run.
-const sizingDay = 15500
+// records it, measured on the default cadences: about 15,900 calls. The
+// plan's first estimate was 14,000; health came in at about 7,200 against
+// 5,000, because each health unit lists what it watches on every run. The
+// reliability checks (certificates, cluster insights and quotas hourly,
+// support dates daily) add about 600; RDS events read hourly in two
+// windows add 159 and take the 432 event reads off the health cadence.
+// Measured with a day of database events: 15,876. The RDS event read is
+// never slowed by the daily target: over the target that keeps 24 to 42
+// calls a day per Region with resources (72 to 126 here) that a stretch
+// of 2 to 8 times would have saved. The exposure reads (network ACLs,
+// listeners, public snapshots and images, database snapshots every six
+// hours; function URLs and API authorization daily; the account's bucket
+// block with every bucket read) add about 400: 16,274 measured. The
+// identity and leftover reads (the credential report every four hours,
+// the roles other accounts may assume daily, detached volumes every six
+// hours in each Region) add about 35: 16,308 measured. The imported
+// findings (GuardDuty, Inspector, Access Analyzer and, as optional data
+// on here, Security Hub: each service's status daily, its findings hourly
+// where it is on, in the 3 Regions with resources) add 303, and their
+// status reads in the Regions that are off 15 more: 16,672 measured.
+// The activity reads add 259, measured 16,931: DescribeKey on the 20
+// customer keys of each of the 3 Regions on the four policy runs a day
+// (20 x 3 x 4 = 240), the Config recorders read daily in the 3 Regions and
+// the trail's status once, in its home Region (3 + 1 = 4), and the Config
+// read in the 15 Regions that are off (15). GetDetector on each status read
+// in the 3 Regions where GuardDuty is on adds 3: 16,934. With no reader
+// role set, the IAM read names the reader with GetCallerIdentity on each
+// of its 24 runs a day (identity 25 -> 49): 16,958 measured. The volumes
+// of a key pending deletion are read only when one is.
+const sizingDay = 16958
 
 // A compressed day of the sizing account on the default cadences: the day
 // lands within 20% of the recorded sizing and under the account's daily
 // target, and no run of any source goes past its per-run budget.
 func TestLargeAccountDayMatchesTheSizingTable(t *testing.T) {
+	// It runs on its own fake clock, store and scheduler, so it can run
+	// beside the other long simulations.
+	t.Parallel()
 	start := time.Date(2026, 11, 23, 0, 0, 0, 0, time.UTC)
 	clock := &fakeClock{now: start}
 	ledger := newLedgerRecorder()
 	h := harnessAt(t, fakeaws.ScenarioSizingLarge, clock, WithCallLedger(ledger.record),
-		WithOptions(func() Options { return Options{CallBudgets: DefaultCallBudgets()} }))
+		WithOptions(func() Options { return Options{CallBudgets: DefaultCallBudgets(), SecurityHub: true} }))
+	// A day of a busy database's events: a backup every half hour, which
+	// RDS keeps out of the filtered read, and a storage autoscaling change.
+	h.fake.SetDBEvents(48, 1, false)
 	regions := append(fakeaws.SizingRegions(), fakeaws.SizingOffRegions()...)
 	tgt := target(productionAccount, regions...)
 	scheduler := NewScheduler(h.collector, func(context.Context) []Target { return []Target{tgt} },

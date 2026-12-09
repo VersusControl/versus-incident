@@ -172,10 +172,11 @@ jobs:
           echo "code=$code aws_emulator=$aws_emulator"
           cat "$plan"
 
-      # Every name in .github/race-shards must be a top-level test of
-      # pkg/kubernetes, in one list only. Reads the test source, compiles
-      # nothing; a failure here fails ci-ok.
-      - name: Kubernetes race shard lists
+      # Every name in .github/race-shards must be a top-level test of the
+      # package its shard splits (pkg/kubernetes or pkg/aws/collect), in one
+      # list only. Reads the test source, compiles nothing; a failure here
+      # fails ci-ok.
+      - name: Race shard lists
         run: bash scripts/ci-tests.sh check-lists
 
   test:
@@ -312,7 +313,7 @@ jobs:
   # Race detector run, split into shards that run in parallel so each one
   # finishes inside its timeout on a default hosted runner. Only the shards
   # whose groups changed run. scripts/ci-tests.sh holds the shard map, the
-  # flags and the Kubernetes test lists' guard; scripts/ci-local.sh runs the
+  # flags and the test lists' guard; scripts/ci-local.sh runs the
   # same script on a laptop. Each shard prints its compile and run times and
   # writes its coverage profile; the coverage job merges them.
   race:
@@ -327,8 +328,8 @@ jobs:
         shard: ${{ fromJSON(needs.changes.outputs.race_shards) }}
     env:
       # The three Kubernetes shards build the same packages, so they share
-      # one build cache.
-      BUILD_CACHE: race-${{ startsWith(matrix.shard, 'kubernetes') && 'kubernetes' || matrix.shard }}
+      # one build cache; so do the AWS shards.
+      BUILD_CACHE: race-${{ startsWith(matrix.shard, 'kubernetes') && 'kubernetes' || startsWith(matrix.shard, 'aws') && 'aws' || matrix.shard }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -382,13 +383,15 @@ jobs:
 
       # Only pushes to main and dev save, so a pull request never changes
       # what other runs restore. The kubernetes shard builds every package
-      # the other two Kubernetes shards build, so it alone saves their cache.
+      # the other two Kubernetes shards build, so it alone saves their cache;
+      # the aws shard does the same for the AWS shards.
       - name: Save Go build cache
         if: >-
           !cancelled() && github.event_name == 'push'
           && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
           && steps.build-cache.outputs.cache-hit != 'true'
           && matrix.shard != 'kubernetes-rbac' && matrix.shard != 'kubernetes-slow'
+          && !startsWith(matrix.shard, 'aws-collect-')
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/go-build

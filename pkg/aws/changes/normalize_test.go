@@ -3,6 +3,7 @@ package changes
 import (
 	"encoding/json"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -82,7 +83,7 @@ func TestNormalizeResolvesCanonicalARNs(t *testing.T) {
 	const account, region = "111122223333", "eu-west-1"
 	cases := []struct {
 		name, source, event string
-		request             map[string]any
+		request, response   map[string]any
 		resources           []string
 		region              string
 		want, unresolved    []string
@@ -90,12 +91,52 @@ func TestNormalizeResolvesCanonicalARNs(t *testing.T) {
 		{name: "auto scaling group by name", source: "autoscaling.amazonaws.com", event: "UpdateAutoScalingGroup",
 			request: map[string]any{"autoScalingGroupName": "web", "desiredCapacity": 6},
 			want:    []string{"arn:aws:autoscaling:eu-west-1:111122223333:autoScalingGroup:*:autoScalingGroupName/web"}},
+		{name: "image shared", source: "ec2.amazonaws.com", event: "ModifyImageAttribute",
+			request: map[string]any{"imageId": "ami-0abc0abc", "launchPermission": map[string]any{"add": map[string]any{"items": []any{map[string]any{"group": "all"}}}}},
+			want:    []string{"arn:aws:ec2:eu-west-1::image/ami-0abc0abc"}},
+		{name: "snapshot shared", source: "ec2.amazonaws.com", event: "ModifySnapshotAttribute",
+			request: map[string]any{"snapshotId": "snap-0abc0abc", "createVolumePermission": map[string]any{"add": map[string]any{"items": []any{map[string]any{"group": "all"}}}}},
+			want:    []string{"arn:aws:ec2:eu-west-1::snapshot/snap-0abc0abc"}},
 		{name: "route table by ID", source: "ec2.amazonaws.com", event: "ReplaceRoute",
-			request: map[string]any{"routeTableId": "rtb-0abc", "destinationCidrBlock": "0.0.0.0/0"},
-			want:    []string{"arn:aws:ec2:eu-west-1:111122223333:route-table/rtb-0abc"}},
+			request: map[string]any{"routeTableId": "rtb-0abc0abc", "destinationCidrBlock": "0.0.0.0/0"},
+			want:    []string{"arn:aws:ec2:eu-west-1:111122223333:route-table/rtb-0abc0abc"}},
 		{name: "database in mixed case", source: "rds.amazonaws.com", event: "ModifyDBInstance",
 			request: map[string]any{"dBInstanceIdentifier": "Orders-DB", "dBInstanceClass": "db.r6g.xlarge"},
 			want:    []string{"arn:aws:rds:eu-west-1:111122223333:db:orders-db"}},
+		{name: "aurora writer deleted", source: "rds.amazonaws.com", event: "DeleteDBInstance",
+			request:  map[string]any{"dBInstanceIdentifier": "payments-db-1", "skipFinalSnapshot": true},
+			response: map[string]any{"dBInstanceIdentifier": "payments-db-1", "dBClusterIdentifier": "payments-db", "dBInstanceStatus": "deleting"},
+			want:     []string{"arn:aws:rds:eu-west-1:111122223333:db:payments-db-1", "arn:aws:rds:eu-west-1:111122223333:cluster:payments-db"}},
+		{name: "standalone database deleted", source: "rds.amazonaws.com", event: "DeleteDBInstance",
+			request:  map[string]any{"dBInstanceIdentifier": "old-db", "skipFinalSnapshot": false, "finalDBSnapshotIdentifier": "old-db-final"},
+			response: map[string]any{"dBInstanceIdentifier": "old-db", "dBInstanceStatus": "deleting"},
+			want:     []string{"arn:aws:rds:eu-west-1:111122223333:db:old-db"}},
+		{name: "aurora cluster reboot", source: "rds.amazonaws.com", event: "RebootDBCluster",
+			request: map[string]any{"dBClusterIdentifier": "Payments-DB"},
+			want:    []string{"arn:aws:rds:eu-west-1:111122223333:cluster:payments-db"}},
+		{name: "aurora cluster modify", source: "rds.amazonaws.com", event: "ModifyDBCluster",
+			request: map[string]any{"dBClusterIdentifier": "payments-db", "applyImmediately": true, "backupRetentionPeriod": 7},
+			want:    []string{"arn:aws:rds:eu-west-1:111122223333:cluster:payments-db"}},
+		{name: "instance start", source: "rds.amazonaws.com", event: "StartDBInstance",
+			request: map[string]any{"dBInstanceIdentifier": "ci-db"},
+			want:    []string{"arn:aws:rds:eu-west-1:111122223333:db:ci-db"}},
+		{name: "cluster start", source: "rds.amazonaws.com", event: "StartDBCluster",
+			request: map[string]any{"dBClusterIdentifier": "payments-db"},
+			want:    []string{"arn:aws:rds:eu-west-1:111122223333:cluster:payments-db"}},
+		{name: "global database failover", source: "rds.amazonaws.com", event: "FailoverGlobalCluster",
+			request: map[string]any{"globalClusterIdentifier": "orders-global", "allowDataLoss": false,
+				"targetDbClusterIdentifier": "arn:aws:rds:eu-west-1:111122223333:cluster:orders-secondary"},
+			want: []string{"arn:aws:rds::111122223333:global-cluster:orders-global", "arn:aws:rds:eu-west-1:111122223333:cluster:orders-secondary"}},
+		{name: "global database switchover", source: "rds.amazonaws.com", event: "SwitchoverGlobalCluster",
+			request: map[string]any{"globalClusterIdentifier": "orders-global",
+				"targetDbClusterIdentifier": "arn:aws:rds:eu-west-1:111122223333:cluster:orders-secondary"},
+			want: []string{"arn:aws:rds::111122223333:global-cluster:orders-global", "arn:aws:rds:eu-west-1:111122223333:cluster:orders-secondary"}},
+		{name: "read replica promote", source: "rds.amazonaws.com", event: "PromoteReadReplica",
+			request: map[string]any{"dBInstanceIdentifier": "orders-replica", "backupRetentionPeriod": 7},
+			want:    []string{"arn:aws:rds:eu-west-1:111122223333:db:orders-replica"}},
+		{name: "read replica cluster promote", source: "rds.amazonaws.com", event: "PromoteReadReplicaDBCluster",
+			request: map[string]any{"dBClusterIdentifier": "orders-replica-cluster"},
+			want:    []string{"arn:aws:rds:eu-west-1:111122223333:cluster:orders-replica-cluster"}},
 		{name: "lambda versioned event with qualifier", source: "lambda.amazonaws.com", event: "UpdateFunctionConfiguration20150331v2",
 			request: map[string]any{"functionName": "api:live", "memorySize": 1024},
 			want:    []string{"arn:aws:lambda:eu-west-1:111122223333:function:api"}},
@@ -115,8 +156,8 @@ func TestNormalizeResolvesCanonicalARNs(t *testing.T) {
 			request: map[string]any{"stackName": "network-prod"},
 			want:    []string{"arn:aws:cloudformation:eu-west-1:111122223333:stack/network-prod/*"}},
 		{name: "generic event resources by ID prefix", source: "ec2.amazonaws.com", event: "CreateRoute",
-			request: map[string]any{"routeTableId": "rtb-1"}, resources: []string{"rtb-1"},
-			want: []string{"arn:aws:ec2:eu-west-1:111122223333:route-table/rtb-1"}},
+			request: map[string]any{"routeTableId": "rtb-00000001"}, resources: []string{"rtb-00000001"},
+			want: []string{"arn:aws:ec2:eu-west-1:111122223333:route-table/rtb-00000001"}},
 		{name: "security group by name is unresolved", source: "ec2.amazonaws.com", event: "AuthorizeSecurityGroupIngress",
 			request: map[string]any{"groupId": "default"}, unresolved: []string{"default"}},
 		{name: "regional resource in the global stream is unresolved", source: "autoscaling.amazonaws.com", event: "UpdateAutoScalingGroup",
@@ -132,7 +173,7 @@ func TestNormalizeResolvesCanonicalARNs(t *testing.T) {
 			}
 			event := Event{ID: "e", Name: tc.event, Source: tc.source, Resources: tc.resources,
 				Raw: raw(t, map[string]any{"userIdentity": map[string]any{"type": "IAMUser", "arn": "arn:aws:iam::111122223333:user/ops"},
-					"requestParameters": tc.request})}
+					"requestParameters": tc.request, "responseElements": tc.response})}
 			change, ok := Normalize(account, eventRegion, event)
 			if !ok {
 				t.Fatal("dropped")
@@ -159,7 +200,7 @@ func TestSummaryNamesTheResourceNotItsARN(t *testing.T) {
 	accountID := regexp.MustCompile(`(^|[^0-9A-Za-z])[0-9]{12}([^0-9A-Za-z]|$)`)
 	cases := []struct {
 		name, source, event string
-		request             map[string]any
+		request, response   map[string]any
 		summary, resource   string
 	}{
 		{name: "register targets", source: "elasticloadbalancing.amazonaws.com", event: "RegisterTargets",
@@ -193,7 +234,7 @@ func TestSummaryNamesTheResourceNotItsARN(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			event := Event{ID: "e", Name: tc.event, Source: tc.source,
 				Raw: raw(t, map[string]any{"userIdentity": map[string]any{"type": "AssumedRole", "arn": "arn:aws:sts::111122223333:assumed-role/lb-controller/session"},
-					"requestParameters": tc.request})}
+					"requestParameters": tc.request, "responseElements": tc.response})}
 			change, ok := Normalize(account, region, event)
 			if !ok {
 				t.Fatal("dropped")
@@ -240,9 +281,9 @@ func TestSecretAndTagFieldsKeepOnlyThatTheyChanged(t *testing.T) {
 			response: map[string]any{"accessKey": map[string]any{"accessKeyId": "AKIA" + "VERSUSHIDDEN0006", "secretAccessKey": canary}},
 			want:     map[string]string{"access_key": SecretSet, "user": "deploy-bot"}},
 		{source: "ec2.amazonaws.com", event: "CreateTags",
-			request: map[string]any{"resourcesSet": map[string]any{"items": []any{map[string]any{"resourceId": "i-0abc"}}},
+			request: map[string]any{"resourcesSet": map[string]any{"items": []any{map[string]any{"resourceId": "i-0abc0abc"}}},
 				"tagSet": map[string]any{"items": []any{map[string]any{"key": "owner", "value": canary}, map[string]any{"key": "team", "value": "payments"}}}},
-			want: map[string]string{"resource": "i-0abc", "tag:owner": model.RedactedValue, "tag:team": model.RedactedValue}},
+			want: map[string]string{"resource": "i-0abc0abc", "tag:owner": model.RedactedValue, "tag:team": model.RedactedValue}},
 		{source: "lambda.amazonaws.com", event: "TagResource20170331v2",
 			request: map[string]any{"resource": "arn:aws:lambda:us-east-1:111122223333:function:api", "tags": map[string]any{"owner": canary}},
 			want:    map[string]string{"function": "arn:aws:lambda:us-east-1:111122223333:function:api", "tag:owner": model.RedactedValue}},
@@ -379,10 +420,10 @@ func TestTagKeysShapedLikeAnEmailOrAccessKeyAreMasked(t *testing.T) {
 	const accessKey = "AKIA" + "VERSUSHIDDEN0007"
 	for _, tc := range []struct {
 		name, source, event string
-		request             map[string]any
+		request, response   map[string]any
 	}{
 		{name: "tag list", source: "ec2.amazonaws.com", event: "CreateTags",
-			request: map[string]any{"resourcesSet": map[string]any{"items": []any{map[string]any{"resourceId": "i-0abc"}}},
+			request: map[string]any{"resourcesSet": map[string]any{"items": []any{map[string]any{"resourceId": "i-0abc0abc"}}},
 				"tagSet": map[string]any{"items": []any{map[string]any{"key": email, "value": "x"}, map[string]any{"key": accessKey, "value": "y"}, map[string]any{"key": "team", "value": "z"}}}}},
 		{name: "tag map", source: "lambda.amazonaws.com", event: "TagResource20170331v2",
 			request: map[string]any{"resource": "arn:aws:lambda:us-east-1:111122223333:function:api", "tags": map[string]any{email: "x", accessKey: "y", "team": "z"}}},
@@ -403,5 +444,270 @@ func TestTagKeysShapedLikeAnEmailOrAccessKeyAreMasked(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A database deletion keeps the engine CloudTrail's response names, so an
+// Aurora member's removal can be told from a standalone database's.
+func TestDatabaseDeletionKeepsItsEngine(t *testing.T) {
+	event := Event{ID: "e", Name: "DeleteDBInstance", Source: "rds.amazonaws.com",
+		Raw: raw(t, map[string]any{"userIdentity": map[string]any{"type": "IAMUser", "arn": "arn:aws:iam::111122223333:user/ops"},
+			"requestParameters": map[string]any{"dBInstanceIdentifier": "payments-db-1", "skipFinalSnapshot": true},
+			"responseElements":  map[string]any{"dBInstanceIdentifier": "payments-db-1", "engine": "aurora-postgresql", "dBInstanceStatus": "deleting"}})}
+	change, ok := Normalize("111122223333", "eu-west-1", event)
+	if !ok || change.Fields["engine"] != "aurora-postgresql" {
+		t.Fatalf("deletion fields = %+v (kept %v); want the engine", change.Fields, ok)
+	}
+}
+
+// An inbound rule keeps whether its source is the whole internet, never the
+// source range itself: an office or partner network is not stored.
+func TestIngressKeepsOnlyTheSourceClass(t *testing.T) {
+	ingress := func(v4, v6 string) model.Change {
+		t.Helper()
+		item := map[string]any{"fromPort": 22, "toPort": 22}
+		if v4 != "" {
+			item["ipRanges"] = map[string]any{"items": []any{map[string]any{"cidrIp": v4}}}
+		}
+		if v6 != "" {
+			item["ipv6Ranges"] = map[string]any{"items": []any{map[string]any{"cidrIpv6": v6}}}
+		}
+		change, ok := Normalize("111122223333", "us-east-1", Event{ID: "e-ingress", Name: "AuthorizeSecurityGroupIngress", Source: "ec2.amazonaws.com",
+			Time: time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC), Raw: raw(t, map[string]any{
+				"userIdentity":      map[string]any{"type": "IAMUser", "arn": "arn:aws:iam::111122223333:user/ops"},
+				"requestParameters": map[string]any{"groupId": "sg-1", "ipPermissions": map[string]any{"items": []any{item}}}})})
+		if !ok {
+			t.Fatal("ingress dropped")
+		}
+		return change
+	}
+	for _, tc := range []struct{ v4, v6, want4, want6 string }{
+		{"0.0.0.0/0", "", CIDRInternet, ""},
+		{"", "::/0", "", CIDRInternet},
+		{"203.0.113.7/32", "2001:db8::/32", CIDROther, CIDROther},
+	} {
+		change := ingress(tc.v4, tc.v6)
+		if change.Fields["cidr_class"] != tc.want4 || change.Fields["cidr6_class"] != tc.want6 {
+			t.Fatalf("fields for %q %q = %v; want classes %q %q", tc.v4, tc.v6, change.Fields, tc.want4, tc.want6)
+		}
+		encoded, _ := json.Marshal(change)
+		for _, source := range []string{"203.0.113", "2001:db8", "0.0.0.0", "::/0"} {
+			if strings.Contains(string(encoded), source) {
+				t.Fatalf("change kept the source range %q: %s", source, encoded)
+			}
+		}
+	}
+}
+
+// A launch names every instance it started: each item of RunInstances'
+// instancesSet, and each instance of an instant CreateFleet, whether
+// CloudTrail renders a list of one as a lone item or as an array. A fleet
+// that launches later names none.
+func TestLaunchNamesEveryInstanceItStarted(t *testing.T) {
+	instance := func(id string) string { return "arn:aws:ec2:us-east-1:111122223333:instance/" + id }
+	for _, tc := range []struct {
+		name     string
+		response map[string]any
+		want     []string
+	}{
+		{"RunInstances", map[string]any{"instancesSet": map[string]any{"items": []any{
+			map[string]any{"instanceId": "i-0aaa0aaa"}, map[string]any{"instanceId": "i-0bbb0bbb"}, map[string]any{"instanceId": "i-0ccc0ccc"}}}},
+			[]string{instance("i-0aaa0aaa"), instance("i-0bbb0bbb"), instance("i-0ccc0ccc")}},
+		{"CreateFleet", map[string]any{"CreateFleetResponse": map[string]any{"fleetId": "fleet-1", "fleetInstanceSet": map[string]any{"item": []any{
+			map[string]any{"instanceIds": map[string]any{"item": []any{"i-0aaa0aaa", "i-0bbb0bbb"}}},
+			map[string]any{"instanceIds": map[string]any{"item": "i-0ccc0ccc"}}}}}},
+			[]string{instance("i-0aaa0aaa"), instance("i-0bbb0bbb"), instance("i-0ccc0ccc")}},
+		{"CreateFleet", map[string]any{"CreateFleetResponse": map[string]any{"fleetId": "fleet-2", "fleetInstanceSet": map[string]any{"item": map[string]any{"instanceIds": map[string]any{"item": "i-0ddd0ddd"}}}}}, []string{instance("i-0ddd0ddd")}},
+		{"CreateFleet", map[string]any{"CreateFleetResponse": map[string]any{"fleetId": "fleet-3"}}, nil},
+	} {
+		change, ok := Normalize("111122223333", "us-east-1", Event{ID: "e", Name: tc.name, Source: "ec2.amazonaws.com",
+			Raw: raw(t, map[string]any{"requestParameters": map[string]any{}, "responseElements": tc.response})})
+		if !ok {
+			t.Fatalf("%s dropped", tc.name)
+		}
+		var instances []string
+		for _, arn := range change.Resources {
+			if strings.Contains(arn, ":instance/") {
+				instances = append(instances, arn)
+			}
+		}
+		if strings.Join(instances, ",") != strings.Join(tc.want, ",") {
+			t.Errorf("%s %v names instances %v; want %v", tc.name, tc.response, instances, tc.want)
+		}
+	}
+}
+
+// An event that changes whether an interface is reachable names, from its
+// request and response, the interface it created (one a service such as
+// ECS created for a Fargate task included), attached, deleted, addressed
+// or changed, the instance it attached to or addressed, and every instance
+// a start started. A name CloudTrail hides, or an address where an
+// instance ID belongs, names nothing.
+func TestInterfaceEventsNameTheirInterfaces(t *testing.T) {
+	arn := func(resource string) string { return "arn:aws:ec2:us-east-1:111122223333:" + resource }
+	eni := arn("network-interface/eni-0123456789abcdef0")
+	for _, tc := range []struct {
+		name              string
+		request, response map[string]any
+		want              []string
+	}{
+		{"CreateNetworkInterface", map[string]any{"subnetId": "subnet-0a1b2c3d"},
+			map[string]any{"networkInterface": map[string]any{"networkInterfaceId": "eni-0123456789abcdef0"}}, []string{eni}},
+		{"AttachNetworkInterface", map[string]any{"networkInterfaceId": "eni-0123456789abcdef0", "instanceId": "i-0a1b2c3d", "deviceIndex": 1}, nil,
+			[]string{eni, arn("instance/i-0a1b2c3d")}},
+		{"DeleteNetworkInterface", map[string]any{"networkInterfaceId": "eni-0123456789abcdef0"}, nil, []string{eni}},
+		{"AssignIpv6Addresses", map[string]any{"networkInterfaceId": "eni-0123456789abcdef0", "ipv6AddressCount": 1}, nil, []string{eni}},
+		{"AssociateAddress", map[string]any{"allocationId": "eipalloc-0a1b2c3d", "networkInterfaceId": "eni-0123456789abcdef0"}, nil, []string{eni}},
+		{"StartInstances", map[string]any{"instancesSet": map[string]any{"items": []any{map[string]any{"instanceId": "i-0a1b2c3d"}, map[string]any{"instanceId": "i-0e1f2a3b"}}}}, nil,
+			[]string{arn("instance/i-0a1b2c3d"), arn("instance/i-0e1f2a3b")}},
+	} {
+		identity := map[string]any{"type": "AWSService", "invokedBy": "ecs.amazonaws.com"}
+		change, ok := Normalize("111122223333", "us-east-1", Event{ID: "e", Name: tc.name, Source: "ec2.amazonaws.com",
+			Raw: raw(t, map[string]any{"userIdentity": identity, "requestParameters": tc.request, "responseElements": tc.response})})
+		if !ok {
+			t.Fatalf("%s dropped", tc.name)
+		}
+		for _, want := range tc.want {
+			if !slices.Contains(change.Resources, want) {
+				t.Errorf("%s names %v; want it to name %s", tc.name, change.Resources, want)
+			}
+		}
+	}
+}
+
+// Only an EC2 ID of the shape AWS issues (its prefix and 8 or 17 lowercase
+// hex digits) becomes an ARN. A failed call's malformed ID stays
+// unresolved, so nothing is read by it.
+func TestMalformedEC2IDsStayUnresolved(t *testing.T) {
+	scope := arnScope{partition: "aws", region: "us-east-1", account: "111122223333"}
+	for id, want := range map[string]string{
+		"eni-0a1b2c3d":                   "arn:aws:ec2:us-east-1:111122223333:network-interface/eni-0a1b2c3d",
+		"eni-0123456789abcdef0":          "arn:aws:ec2:us-east-1:111122223333:network-interface/eni-0123456789abcdef0",
+		"eni-attach-0a1b2c3d":            "",
+		"HIDDEN_DUE_TO_SECURITY_REASONS": "",
+		"100.97.97.146":                  "",
+		"sg-0a1b2c3d":                    "arn:aws:ec2:us-east-1:111122223333:security-group/sg-0a1b2c3d",
+		"eni-zzz":                        "",
+		"eni-0A1B2C3D":                   "",
+		"eni-0a1b2c3":                    "",
+		"eni-0a1b2c3d0":                  "",
+		"sg-0a1b2c3d/../x":               "",
+		"i-0123456789abcdef0123":         "",
+	} {
+		got, ok := ec2ARN(id, scope)
+		if ok != (want != "") || got != want {
+			t.Errorf("ec2ARN(%q) = %q, %v; want %q", id, got, ok, want)
+		}
+	}
+}
+
+// A real attach whose instance CloudTrail hides, and one with an address
+// in the instance's place, name only the interface.
+func TestHiddenAndAddressNamesAreNotResources(t *testing.T) {
+	for _, instance := range []string{"HIDDEN_DUE_TO_SECURITY_REASONS", "100.97.97.146"} {
+		change, ok := Normalize("111122223333", "us-east-1", Event{ID: "e", Name: "AttachNetworkInterface", Source: "ec2.amazonaws.com", Resources: []string{instance},
+			Raw: raw(t, map[string]any{"requestParameters": map[string]any{"networkInterfaceId": "eni-0123456789abcdef0", "instanceId": instance, "deviceIndex": 1}})})
+		if !ok {
+			t.Fatal("attach dropped")
+		}
+		if want := []string{"arn:aws:ec2:us-east-1:111122223333:network-interface/eni-0123456789abcdef0"}; !slices.Equal(change.Resources, want) {
+			t.Errorf("an attach to %s names %v; want only the interface", instance, change.Resources)
+		}
+	}
+}
+
+// AWS answers every dry run with an error. One stored without it (the
+// request's DryRun flag set) is still a dry run: it is kept as failed.
+func TestADryRunIsKeptAsFailed(t *testing.T) {
+	for _, request := range []map[string]any{{"dryRun": true, "subnetId": "subnet-0a1b2c3d"}, {"DryRun": true}} {
+		change, ok := Normalize("111122223333", "us-east-1", Event{ID: "e", Name: "CreateNetworkInterface", Source: "ec2.amazonaws.com",
+			Raw: raw(t, map[string]any{"requestParameters": request})})
+		if !ok || change.ErrorCode != "Client.DryRunOperation" {
+			t.Errorf("a dry run %v stored with error %q; want Client.DryRunOperation", request, change.ErrorCode)
+		}
+	}
+	change, _ := Normalize("111122223333", "us-east-1", Event{ID: "e", Name: "CreateNetworkInterface", Source: "ec2.amazonaws.com",
+		Raw: raw(t, map[string]any{"requestParameters": map[string]any{"dryRun": false}})})
+	if change.ErrorCode != "" {
+		t.Errorf("a real call stored with error %q", change.ErrorCode)
+	}
+}
+
+// A template that reads the event's own fields replaces the change's
+// fields; the mark that an address may have moved with its Elastic IP
+// survives it.
+func TestTheReassignmentMarkSurvivesATemplate(t *testing.T) {
+	key := "ec2.amazonaws.com\x00AssignPrivateIpAddresses"
+	held, had := templateIndex[key]
+	t.Cleanup(func() {
+		if had {
+			templateIndex[key] = held
+		} else {
+			delete(templateIndex, key)
+		}
+	})
+	templateIndex[key] = Template{ID: "ec2.assign_private_ip_addresses", EventSource: "ec2.amazonaws.com", EventName: "AssignPrivateIpAddresses",
+		Texts: []string{"Private address given to interface {interface}", "Private address given"}, Fields: []Field{{"interface", "requestParameters.networkInterfaceId"}},
+		ResourceFields: []string{"interface"}}
+	change, ok := Normalize("111122223333", "us-east-1", Event{ID: "e", Name: "AssignPrivateIpAddresses", Source: "ec2.amazonaws.com",
+		Raw: raw(t, map[string]any{"requestParameters": map[string]any{"networkInterfaceId": "eni-0123456789abcdef0", "allowReassignment": true}})})
+	if !ok || change.Template != "ec2.assign_private_ip_addresses" || change.Fields["interface"] != "eni-0123456789abcdef0" {
+		t.Fatalf("the template did not apply: %+v", change)
+	}
+	if change.Fields[FieldAllowReassignment] != "true" {
+		t.Errorf("fields %v after the template; want the reassignment mark kept", change.Fields)
+	}
+}
+
+// Only EC2's DryRun means "check, change nothing". Another service's call
+// with a member named dryRun and no error from AWS is a real change: it is
+// kept as successful, not as a failed attempt.
+func TestADryRunMemberOutsideEC2IsKeptAsSuccess(t *testing.T) {
+	for _, tc := range []struct{ source, name, member string }{
+		{"kms.amazonaws.com", "PutKeyPolicy", "dryRun"},
+		{"iam.amazonaws.com", "CreateAccessKey", "DryRun"},
+		{"q.amazonaws.com", "SendMessage", "dryRun"},
+	} {
+		change, ok := Normalize("111122223333", "us-east-1", Event{ID: "e", Name: tc.name, Source: tc.source,
+			Raw: raw(t, map[string]any{"requestParameters": map[string]any{tc.member: true, "keyId": "1234abcd-12ab-34cd-56ef-1234567890ab"}})})
+		if !ok || change.ErrorCode != "" || strings.HasPrefix(change.Summary, "Failed attempt") {
+			t.Errorf("%s %s with %s true and no error stored with error %q, summary %q; want a successful change", tc.source, tc.name, tc.member,
+				change.ErrorCode, change.Summary)
+		}
+	}
+	change, _ := Normalize("111122223333", "us-east-1", Event{ID: "e", Name: "PutKeyPolicy", Source: "kms.amazonaws.com",
+		Raw: raw(t, map[string]any{"errorCode": "DryRunOperationException", "requestParameters": map[string]any{"dryRun": true}})})
+	if change.ErrorCode != "DryRunOperationException" {
+		t.Errorf("a call AWS answered with an error stored with error %q; want AWS's", change.ErrorCode)
+	}
+}
+
+// An address assigned to an interface with AllowReassignment may be moved
+// from another interface, with its Elastic IP: the change names the
+// interface and says so. Without it the change says nothing of a move.
+func TestAReassignedPrivateAddressIsMarked(t *testing.T) {
+	const eni = "eni-0123456789abcdef0"
+	for _, tc := range []struct {
+		request map[string]any
+		want    string
+	}{
+		{map[string]any{"networkInterfaceId": eni, "allowReassignment": true}, "true"},
+		{map[string]any{"networkInterfaceId": eni, "AllowReassignment": "true"}, "true"},
+		{map[string]any{"networkInterfaceId": eni, "allowReassignment": false}, ""},
+		{map[string]any{"networkInterfaceId": eni}, ""},
+	} {
+		change, ok := Normalize("111122223333", "us-east-1", Event{ID: "e", Name: "AssignPrivateIpAddresses", Source: "ec2.amazonaws.com",
+			Raw: raw(t, map[string]any{"requestParameters": tc.request})})
+		if !ok || change.Fields[FieldAllowReassignment] != tc.want {
+			t.Errorf("%v marked %q; want %q", tc.request, change.Fields[FieldAllowReassignment], tc.want)
+		}
+		if want := "arn:aws:ec2:us-east-1:111122223333:network-interface/" + eni; !slices.Contains(change.Resources, want) {
+			t.Errorf("%v names %v; want the interface", tc.request, change.Resources)
+		}
+	}
+	change, _ := Normalize("111122223333", "us-east-1", Event{ID: "e", Name: "UnassignPrivateIpAddresses", Source: "ec2.amazonaws.com",
+		Raw: raw(t, map[string]any{"requestParameters": map[string]any{"networkInterfaceId": eni, "allowReassignment": true}})})
+	if change.Fields[FieldAllowReassignment] != "" {
+		t.Errorf("an address taken is marked as moved: %v", change.Fields)
 	}
 }

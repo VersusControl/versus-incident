@@ -381,7 +381,7 @@ func (p *fileProvider) WriteBlob(name string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if err := p.writeBlobRel(rel, data, 0o644); err != nil {
+	if err := p.writeBlobRel(rel, data, blobFileMode(name)); err != nil {
 		if err = blobError(name, err); errors.Is(err, ErrInvalidBlobName) {
 			return err
 		}
@@ -419,6 +419,23 @@ func (p *fileProvider) DeleteBlob(name string) error {
 		return fmt.Errorf("storage: remove blob %s: %w", name, err)
 	}
 	return nil
+}
+
+// SecretBlobPrefix starts the name of a blob that holds a secret. Any blob
+// with a "secret" path segment is one, so a scoped name such as
+// "org/<org>/secret/..." is too: in file mode it is readable by the
+// server's user only.
+const SecretBlobPrefix = "secret/"
+
+// blobFileMode is the permission a blob's file is written with: owner-only
+// for a secret blob, readable by all otherwise.
+func blobFileMode(name string) os.FileMode {
+	for _, segment := range strings.FieldsFunc(name, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if segment == "secret" {
+			return 0o600
+		}
+	}
+	return 0o644
 }
 
 // CreateBlobIfAbsent implements the optional storage.BlobCreator capability
@@ -467,7 +484,7 @@ func (p *fileProvider) CreateBlobIfAbsent(name string, data []byte) (bool, error
 		}
 	}
 	// O_EXCL never opens anything already at the name, a link included.
-	f, err := p.root.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	f, err := p.root.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, blobFileMode(name))
 	if errors.Is(err, os.ErrExist) {
 		if err := p.refuseBlobLink(target); err != nil {
 			return false, blobError(name, err)
@@ -568,7 +585,7 @@ func (p *fileProvider) CompareAndSwapBlob(name string, expected, replacement []b
 		}
 		return true, nil
 	}
-	if err := p.writeBlobRel(target, replacement, 0o644); err != nil {
+	if err := p.writeBlobRel(target, replacement, blobFileMode(name)); err != nil {
 		if err = blobError(name, err); errors.Is(err, ErrInvalidBlobName) {
 			return false, err
 		}

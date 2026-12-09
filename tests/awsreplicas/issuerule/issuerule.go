@@ -6,7 +6,11 @@
 // The firing rule raises a critical reliability issue for the tests/fakeaws
 // collector world's CloudWatch alarm checkout-5xx while it is in ALARM, as it
 // is in the bad-deploy scenario. The listed rule raises a medium issue for
-// every other alarm, only while the test asks for it.
+// every other alarm, only while the test asks for it. The surge rule raises
+// as many critical issues as the test asks for, one per numbered alarm name,
+// and the transient rule raises one critical issue that opens only once a
+// second CloudWatch read confirms it (issues.Transient), both only while the
+// test asks for them.
 //
 // Before it answers, the firing rule reports each evaluation to the test's
 // gate (AWS_ISSUE_RULE_GATE_URL), naming the replica (AWS_ISSUE_RULE_REPLICA).
@@ -22,6 +26,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -34,6 +39,16 @@ const (
 	FiringRuleID = "replica-test.alarm-firing"
 	// ListedRuleID is the medium rule's ID.
 	ListedRuleID = "replica-test.alarm-listed"
+	// SurgeRuleID is the rule that raises the asked-for count of critical
+	// issues.
+	SurgeRuleID = "replica-test.alarm-surge"
+	// TransientRuleID is the critical rule whose finding needs confirming.
+	TransientRuleID = "replica-test.alarm-transient"
+	// SurgeAlarmPrefix starts the name of each surge issue's alarm, which is
+	// numbered from 1.
+	SurgeAlarmPrefix = "surge-"
+	// TransientAlarm is the transient rule's alarm name.
+	TransientAlarm = "transient-target-group"
 	// FiringAlarm is the alarm the firing rule watches.
 	FiringAlarm = "checkout-5xx"
 	// GateEnv names the gate's URL.
@@ -60,14 +75,22 @@ type Answer struct {
 	Note string `json:"note,omitempty"`
 	// Listed turns the listed rule on for this evaluation.
 	Listed bool `json:"listed,omitempty"`
+	// Surge is how many critical surge issues this evaluation finds.
+	Surge int `json:"surge,omitempty"`
+	// Transient turns the transient rule's finding on for this evaluation.
+	Transient bool `json:"transient,omitempty"`
 }
 
-// listed carries the gate's answer from the firing rule to the listed rule,
-// which the evaluator runs after it (rules run in ID order).
-var listed atomic.Bool
+// listed, surge and transient carry the gate's answer from the firing rule
+// to the rules the evaluator runs after it (rules run in ID order).
+var (
+	listed    atomic.Bool
+	surge     atomic.Int64
+	transient atomic.Bool
+)
 
 func init() {
-	for _, rule := range []issues.Rule{firing{}, listedRule{}} {
+	for _, rule := range []issues.Rule{firing{}, listedRule{}, surgeRule{}, transientRule{}} {
 		if err := issues.Default.Register(rule); err != nil {
 			panic("issuerule: " + err.Error())
 		}
@@ -108,6 +131,8 @@ func (firing) Evaluate(view issues.View) []issues.Finding {
 	}
 	answer := ask(Call{Replica: os.Getenv(ReplicaEnv), Account: view.Account(), Findings: len(findings)})
 	listed.Store(answer.Listed)
+	surge.Store(int64(answer.Surge))
+	transient.Store(answer.Transient)
 	if answer.Note != "" {
 		for index := range findings {
 			findings[index].Evidence = append(findings[index].Evidence,
@@ -140,6 +165,58 @@ func (listedRule) Evaluate(view issues.View) []issues.Finding {
 		})
 	}
 	return findings
+}
+
+// region is where the surge and transient alarms are: the fake estate's
+// one Region.
+const region = "us-east-1"
+
+func alarmARN(account, name string) string {
+	return "arn:aws:cloudwatch:" + region + ":" + account + ":alarm:" + name
+}
+
+type surgeRule struct{}
+
+func (surgeRule) ID() string             { return SurgeRuleID }
+func (surgeRule) Kind() issues.Kind      { return issues.KindReliability }
+func (surgeRule) Inputs() []issues.Input { return []issues.Input{{Service: input}} }
+
+func (surgeRule) Evaluate(view issues.View) []issues.Finding {
+	count := int(surge.Load())
+	findings := make([]issues.Finding, 0, count)
+	for index := 1; index <= count; index++ {
+		name := SurgeAlarmPrefix + strconv.Itoa(index)
+		arn := alarmARN(view.Account(), name)
+		findings = append(findings, issues.Finding{
+			Owner: arn, Region: region, Severity: issues.SeverityCritical,
+			Title:    "CloudWatch alarm " + name + " is firing",
+			Evidence: []issues.Evidence{{Text: "Alarm " + name + " is in ALARM", Status: issues.EvidenceProven, Source: "CloudWatch"}},
+			Material: issues.Material{"alarm": arn, "state": "alarm"},
+		})
+	}
+	return findings
+}
+
+// transientRule confirms on the CloudWatch health read, the way a target
+// group or ECS rule confirms on its own health read.
+type transientRule struct{}
+
+func (transientRule) ID() string                    { return TransientRuleID }
+func (transientRule) Kind() issues.Kind             { return issues.KindReliability }
+func (transientRule) Inputs() []issues.Input        { return []issues.Input{{Service: input}} }
+func (transientRule) ConfirmInputs() []issues.Input { return []issues.Input{{Service: input}} }
+
+func (transientRule) Evaluate(view issues.View) []issues.Finding {
+	if !transient.Load() {
+		return nil
+	}
+	arn := alarmARN(view.Account(), TransientAlarm)
+	return []issues.Finding{{
+		Owner: arn, Region: region, Severity: issues.SeverityCritical,
+		Title:    "Target group " + TransientAlarm + " has no healthy targets",
+		Evidence: []issues.Evidence{{Text: "Alarm " + TransientAlarm + " is in ALARM", Status: issues.EvidenceProven, Source: "CloudWatch"}},
+		Material: issues.Material{"alarm": arn, "state": "alarm"},
+	}}
 }
 
 // ask reports one evaluation to the gate and returns its answer; a missing

@@ -24,7 +24,9 @@ import {
 import {
   accountRow,
   firstSyncRunning,
+  credentialReportState,
   gapWords,
+  OPTIONAL_DATA_LABELS,
   optionalDataSummary,
   serviceLabel,
   type AwsAccountRow,
@@ -48,6 +50,7 @@ export function AwsAccountsCard({
 }) {
   const queryClient = useQueryClient();
   const toast = useToast();
+  const credentialReport = credentialReportState(settings.optional_data);
   const [renaming, setRenaming] = useState<{ id: string; value: string } | null>(null);
   const [removing, setRemoving] = useState<AwsAccount | null>(null);
   const now = new Date();
@@ -162,8 +165,13 @@ export function AwsAccountsCard({
         </>
       )}
 
-      <div className="border-t border-ink-500/40 px-4 py-2 text-2xs text-ink-300">
+      <div className="border-t border-ink-500/40 px-4 py-2 text-2xs text-ink-300" data-optional-summary>
         Optional data: {optionalDataSummary(settings.optional_data, settings.accounts.length)}
+        {credentialReport?.hint && (
+          <span className="block" data-credential-report-hint>
+            {OPTIONAL_DATA_LABELS.credential_report}: off; {credentialReport.hint}
+          </span>
+        )}
       </div>
 
       {removing && (

@@ -325,24 +325,40 @@ func TestTopologySearch(t *testing.T) {
 	}
 }
 
-// The coverage answer says the settings AWS answered as not set are not
-// counted yet: null, never zero.
-func TestCoverageNotSetIsNotCounted(t *testing.T) {
-	app, _, _ := estateApp(t, storage.NewMemory(), tenancy.OrgScope{}, estateRead)
-	res, err := app.Test(httptest.NewRequest("GET", "/api/admin/aws/coverage", nil), -1)
-	if err != nil {
+// The coverage answer counts the settings AWS answered as not set: null
+// while no unit has read (unknown, never zero), then the number the units
+// recorded.
+func TestCoverageNotSetCountsAnswers(t *testing.T) {
+	app, mounted, _ := estateApp(t, storage.NewMemory(), tenancy.OrgScope{}, estateRead)
+	notSet := func() string {
+		t.Helper()
+		res, err := app.Test(httptest.NewRequest("GET", "/api/admin/aws/coverage", nil), -1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var coverage struct {
+			NotGaps map[string]json.RawMessage `json:"not_gaps"`
+		}
+		data, _ := io.ReadAll(res.Body)
+		if err := json.Unmarshal(data, &coverage); err != nil {
+			t.Fatal(err)
+		}
+		value, ok := coverage.NotGaps["not_set"]
+		if !ok {
+			t.Fatalf("not_gaps = %s; want a not_set field", data)
+		}
+		return string(value)
+	}
+	if got := notSet(); got != "null" {
+		t.Fatalf("not_set before any read = %s; want null", got)
+	}
+	unit := model.Unit{Account: estateRead, Region: model.GlobalRegion, Service: "s3"}
+	if _, err := mounted.Snapshots.Commit(unit, awssnapshot.Candidate{NotSet: 2}); err != nil {
 		t.Fatal(err)
 	}
-	defer res.Body.Close()
-	var coverage struct {
-		NotGaps map[string]json.RawMessage `json:"not_gaps"`
-	}
-	data, _ := io.ReadAll(res.Body)
-	if err := json.Unmarshal(data, &coverage); err != nil {
-		t.Fatal(err)
-	}
-	if value, ok := coverage.NotGaps["not_set"]; !ok || string(value) != "null" {
-		t.Fatalf("not_gaps = %s; want not_set null", data)
+	if got := notSet(); got != "2" {
+		t.Fatalf("not_set after a read = %s; want 2", got)
 	}
 }
 

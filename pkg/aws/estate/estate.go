@@ -199,14 +199,22 @@ type estateRead struct {
 }
 
 // where names an issue's place in a few plain words: the type and name of
-// the resource it is on ("cluster ci-eks"), else its group, else the
-// account.
+// the resource it is on ("cluster ci-eks"), its stored name first, a
+// bucket by its whole name, the cluster of an EKS insight, the code of a
+// service quota ("quota L-F678F1CE"), else its group, else the account.
 func (read estateRead) where(issue issues.Issue) string {
-	if node, ok := read.nodeIndex[issue.Owner]; ok && node.Type != "" && node.Name != "" {
+	owner := issues.OwnerResource(issue.Owner)
+	if label, ok := issues.QuotaLabel(owner); ok {
+		return label
+	}
+	if node, ok := read.nodeIndex[owner]; ok && node.Type != "" && node.Name != "" {
 		return strings.ReplaceAll(node.Type, "-", " ") + " " + node.Name
 	}
-	if strings.HasPrefix(issue.Owner, "arn:") {
-		parts := strings.SplitN(issue.Owner, ":", 6)
+	if label, ok := issues.BucketLabel(owner); ok {
+		return label
+	}
+	if strings.HasPrefix(owner, "arn:") {
+		parts := strings.SplitN(owner, ":", 6)
 		if len(parts) == 6 {
 			kind := parts[5]
 			if index := strings.IndexAny(kind, "/:"); index >= 0 {
@@ -214,7 +222,7 @@ func (read estateRead) where(issue issues.Issue) string {
 			} else {
 				kind = parts[2]
 			}
-			return strings.ReplaceAll(kind, "-", " ") + " " + model.ResourceID(issue.Owner)
+			return strings.ReplaceAll(kind, "-", " ") + " " + model.ResourceID(owner)
 		}
 	}
 	group := issue.GroupID

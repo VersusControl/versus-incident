@@ -15,6 +15,7 @@ import {
   stagingAccount,
 } from "./awsFixtures";
 import { fmtDayClock } from "@/lib/awsChanges";
+import { costView, coverageView } from "./shared/estateFixtures";
 
 vi.mock("@/lib/api", async (importActual) => {
   const actual = await importActual<typeof import("@/lib/api")>();
@@ -100,14 +101,14 @@ beforeEach(() => {
   vi.mocked(api.updateAwsPrivacy).mockResolvedValue(awsSettings());
 });
 
-function renderPage() {
+function renderPage(url = "/aws/settings") {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, retryDelay: 0, staleTime: Infinity } },
   });
   return render(
     <QueryClientProvider client={client}>
       <ToastProvider>
-        <MemoryRouter>
+        <MemoryRouter initialEntries={[url]}>
           <AwsSettingsPage />
         </MemoryRouter>
       </ToastProvider>
@@ -413,6 +414,45 @@ describe("AWS settings page", () => {
     expect(toggle.disabled).toBe(false);
     expect(toggle.checked).toBe(true);
   });
+
+  describe("IAM credential report (generate)", () => {
+    const HINT = "turn on in configuration (aws.optionalData.credentialReport) and grant iam:GenerateCredentialReport";
+    const row = () => document.querySelector('[data-optional="credential_report"]') as HTMLElement | null;
+    const summary = () => document.querySelector("[data-optional-summary]")?.textContent ?? "";
+
+    it("shows it off with how to turn it on, as text, and no control", async () => {
+      vi.mocked(api.awsSettings).mockResolvedValue(awsSettings({ optional_data: { credential_report: { on: 0, source: "default" } } }));
+      renderPage();
+      await screen.findByText("Accounts");
+      expect(row()?.textContent).toBe(`IAM credential report (generate)off: ${HINT}`);
+      expect(row()?.querySelector("input, button")).toBeNull();
+      expect(screen.queryByLabelText("Read IAM credential report (generate) data")).toBeNull();
+      expect(document.querySelector("[data-credential-report-hint]")?.textContent).toBe(`IAM credential report (generate): off; ${HINT}`);
+      expect(summary()).toContain("Optional data: none on");
+    });
+
+    it("shows it on, from configuration, in the summary with no hint", async () => {
+      const settings = awsSettings({ optional_data: { credential_report: { on: 3, source: "config" } } });
+      vi.mocked(api.awsSettings).mockResolvedValue(settings);
+      renderPage();
+      await screen.findByText("Accounts");
+      expect(row()?.textContent).toContain("From config");
+      expect(row()?.textContent).toContain("on in 3 accounts");
+      expect(row()?.querySelector("input, button")).toBeNull();
+      expect(document.querySelector("[data-credential-report-hint]")).toBeNull();
+      // The fixture has three accounts, so three is all of them.
+      expect(settings.accounts).toHaveLength(3);
+      expect(summary()).toContain("IAM credential report (generate) on in all accounts");
+    });
+
+    it("renders as before when the server does not send the key", async () => {
+      renderPage();
+      await screen.findByText("Accounts");
+      expect(row()).toBeNull();
+      expect(document.querySelector("[data-credential-report-hint]")).toBeNull();
+      expect(summary()).not.toContain("credential report");
+    });
+  });
 });
 
 describe("AWS settings failure states", () => {
@@ -571,5 +611,48 @@ describe("AwsSettingsPage — Accounts card", () => {
     );
     const link = await screen.findByRole("link", { name: "Coverage ›" });
     expect(link.getAttribute("href")).toBe("/aws/coverage");
+  });
+});
+
+describe("AWS settings links from other pages", () => {
+  it("brings a cycle budget's own row into view, not just the card, when a link names it", async () => {
+    const coverage = vi.spyOn(api, "awsCoverage").mockResolvedValue(coverageView());
+    vi.mocked(api.awsCollectionCost).mockResolvedValue(costView());
+    const scrolled: Element[] = [];
+    const original = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = function (this: Element) {
+      scrolled.push(this);
+    };
+    try {
+      renderPage("/aws/settings#budget-findings");
+      await screen.findByText("Budget per cycle");
+      const row = document.getElementById("budget-findings") as HTMLElement;
+      expect(row.getAttribute("data-budget")).toBe("findings");
+      await waitFor(() => expect(scrolled).toEqual([row]));
+      expect(row.hasAttribute("data-hash-target")).toBe(true);
+    } finally {
+      Element.prototype.scrollIntoView = original;
+      coverage.mockRestore();
+    }
+  });
+
+  it("brings the calls-a-day row into view and marks it once the collection cost has loaded", async () => {
+    const coverage = vi.spyOn(api, "awsCoverage").mockResolvedValue(coverageView());
+    vi.mocked(api.awsCollectionCost).mockResolvedValue(costView());
+    const scrolled: Element[] = [];
+    const original = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = function (this: Element) {
+      scrolled.push(this);
+    };
+    try {
+      renderPage("/aws/settings#calls-per-day");
+      await screen.findByText("Budget per cycle");
+      const row = document.getElementById("calls-per-day") as HTMLElement;
+      await waitFor(() => expect(scrolled).toEqual([row]));
+      expect(row.hasAttribute("data-hash-target")).toBe(true);
+    } finally {
+      Element.prototype.scrollIntoView = original;
+      coverage.mockRestore();
+    }
   });
 });

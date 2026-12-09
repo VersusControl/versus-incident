@@ -26,16 +26,22 @@ describe("FreshnessIndicator", () => {
     expect(words(container)).toBe("Disconnected");
   });
 
-  it("tones each state with the severity scale and keeps the dot decorative", () => {
+  // The words sit on the page background, so they use the status-text tones
+  // that keep 4.5:1 there in the light theme; the plain tones fall short.
+  it("tones each state with the page-surface status text and keeps the dot decorative", () => {
     const { container, rerender } = render(<FreshnessIndicator state="live" ageSeconds={3} />);
-    expect(container.querySelector("[data-freshness-state]")?.className).toContain("text-sev-ok");
+    const tokens = () => (container.querySelector("[data-freshness-state]")?.className ?? "").split(/\s+/);
+    expect(tokens()).toContain("text-sev-ok-text");
+    expect(tokens()).not.toContain("text-sev-ok");
     expect(container.querySelector("[aria-hidden='true']")?.className).toContain("bg-sev-ok");
 
     rerender(<FreshnessIndicator state="stale" ageSeconds={90} />);
-    expect(container.querySelector("[data-freshness-state]")?.className).toContain("text-sev-warn");
+    expect(tokens()).toContain("text-sev-warning-text");
+    expect(tokens()).not.toContain("text-sev-warn");
 
     rerender(<FreshnessIndicator state="disconnected" />);
-    expect(container.querySelector("[data-freshness-state]")?.className).toContain("text-sev-critical");
+    expect(tokens()).toContain("text-sev-critical-text");
+    expect(tokens()).not.toContain("text-sev-critical");
   });
 
   it("never leaves the dot alone when the age is unknown", () => {

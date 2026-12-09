@@ -158,6 +158,9 @@ func (s *Server) notOptedInRegions(request awsRequest) []string {
 	if request.scenario == ScenarioRegionNotEnabled || s.scenario == ScenarioRegionNotEnabled {
 		return []string{NotEnabledRegion}
 	}
+	if request.scenario == ScenarioSizingLarge {
+		return SizingOffRegions()
+	}
 	return nil
 }
 

@@ -1,4 +1,4 @@
-{{ if eq .IssueAlert "coverage" }}⚪ Not read{{ else if eq .Severity "critical" }}🔴 Critical{{ else }}🟠 High{{ end }} {{ or .AlertName "AWS issue" }}
+{{ if eq .IssueAlert "coverage" }}⚪ Not read{{ else if eq .IssueAlert "first_read" }}🔵 First read{{ else if eq .Severity "critical" }}🔴 Critical{{ else }}🟠 High{{ end }} {{ or .AlertName "AWS issue" }}
 {{ if .Where }}{{ .Where }}
 {{ end }}{{ if .Reopened }}Why it reopened: {{ .Reopened }}
 {{ end }}{{ range .Evidence }}- {{ . }}

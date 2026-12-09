@@ -13,6 +13,7 @@ import { AccessNotice } from "@/components/AccessDenied";
 import { isForbidden } from "@/lib/access";
 import { SkCard } from "@/components/Skeleton";
 import { useEffectiveRole } from "@/lib/useEffectiveRole";
+import { useScrollToHash } from "@/lib/useScrollToHash";
 import { adminGateState } from "@/lib/role";
 import { ApiError, api, type AwsAccount, type AwsSettings } from "@/lib/api";
 import { awsSettingsAnswer, settingsPollMs, type AwsAnswerTone } from "@/lib/awsSettings";
@@ -24,9 +25,9 @@ import { AwsConnectPanel } from "./AwsConnectPanel";
 
 const ANSWER_TONE: Record<AwsAnswerTone, string> = {
   plain: "text-ink-100",
-  ok: "text-sev-ok",
-  warn: "text-sev-warn",
-  critical: "text-sev-critical",
+  ok: "text-sev-ok-text",
+  warn: "text-sev-warning-text",
+  critical: "text-sev-critical-text",
   muted: "text-ink-300",
 };
 
@@ -99,6 +100,9 @@ export function AwsSettingsPage() {
   const [connect, setConnect] = useState<ConnectState | null>(null);
 
   const data = settings.data;
+  // Links from Coverage and Changes land on a card or row ("#calls-per-day")
+  // that only exists once the settings have loaded.
+  useScrollToHash(data?.enabled === true);
   // The server's capability is authoritative; the role gate removes a
   // signed-in viewer or a session-less operator. The OSS "locked" gate is the
   // gateway-secret operator, who may write when the server says so.

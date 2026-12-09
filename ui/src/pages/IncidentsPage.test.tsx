@@ -490,7 +490,9 @@ describe("IncidentsPage — bounded auto load-more", () => {
     renderPageAt("/incidents?origin=webhook");
 
     // The empty state renders after the FIRST page — no history walk.
-    expect(await screen.findByText("No open incidents")).toBeTruthy();
+    const empty = await screen.findByText("No open incidents");
+    // The words sit outside the wide table, so a phone shows them whole.
+    expect(empty.closest("table")).toBeNull();
     // The list client was called exactly once (offset 0). A settle window makes
     // a runaway second/third fetch observable if the guard regressed.
     await waitFor(() =>

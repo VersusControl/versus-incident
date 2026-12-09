@@ -74,10 +74,33 @@ func pickAWSUnits(orgs []string, units [][]AWSUnitStatus, bounds []map[AWSUnit]a
 		held := candidates[unit]
 		chosen := held[0]
 		chosen.status.Generation = nil
+		var refused *AWSSyncState
 		for _, candidate := range held {
 			if candidate.status.Generation != nil {
 				chosen = candidate
+				if refused != nil {
+					// An earlier organization tried the unit and failed:
+					// its refusal stands, over the later organization's
+					// data, which stays as the last known read with its
+					// own time, as one organization keeps its data after
+					// a failed read.
+					sync := *refused
+					sync.Generation, sync.LastGoodAt = candidate.status.Sync.Generation, candidate.status.Sync.LastGoodAt
+					chosen.status.Sync = sync
+				}
 				break
+			}
+			if refused == nil && candidate.status.Sync.State == AWSSyncFailed {
+				sync := candidate.status.Sync
+				refused = &sync
+			}
+			// With no generation anywhere, a row whose unit was never
+			// attempted gives way to a later organization's attempted
+			// one: a licensed collector that has registered a unit but
+			// not read it yet does not undo the read made before the
+			// licence.
+			if neverAttempted(chosen.status) && !neverAttempted(candidate.status) {
+				chosen = candidate
 			}
 			if !bounds[candidate.position][unit].yieldsAt(asOf) {
 				break
@@ -86,6 +109,12 @@ func pickAWSUnits(orgs []string, units [][]AWSUnitStatus, bounds []map[AWSUnit]a
 		picks[unit] = chosen
 	}
 	return order, picks
+}
+
+// neverAttempted reports whether a unit's row only registers it: pending,
+// never tried.
+func neverAttempted(status AWSUnitStatus) bool {
+	return (status.Sync.State == AWSSyncPending || status.Sync.State == "") && status.Sync.AttemptedAt.IsZero()
 }
 
 // mergeAWSUnits is the unit list the whole read scope sees.

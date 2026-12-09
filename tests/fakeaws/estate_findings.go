@@ -3,6 +3,7 @@ package fakeaws
 import (
 	"encoding/base64"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -10,13 +11,14 @@ import (
 
 // Imported findings and service-side status of the estate: GuardDuty with
 // an EKS attack sequence in the shared-services account, Security Hub's
-// cross-Region duplicate, Inspector on in one account only, no Access
-// Analyzer anywhere, RDS events, ACM certificates, Lambda runtimes and
+// cross-Region duplicate, Inspector on in the shared-services and hub
+// accounts, an Access Analyzer in the data account, RDS events, ACM certificates, Lambda runtimes and
 // function URLs (mostly denied), and Service Quotas.
 
 func init() {
 	registerEstate(map[string]estateHandler{
 		"guardduty:ListDetectors":            (*Server).estateDetectors,
+		"guardduty:GetDetector":              (*Server).estateGetDetector,
 		"guardduty:ListFindings":             (*Server).estateGuardDutyFindingIDs,
 		"guardduty:GetFindings":              (*Server).estateGuardDutyFindings,
 		"securityhub:GetFindings":            (*Server).estateSecurityHubFindings,
@@ -24,6 +26,7 @@ func init() {
 		"inspector2:BatchGetAccountStatus":   (*Server).estateInspectorStatus,
 		"inspector2:ListFindings":            (*Server).estateInspectorFindings,
 		"access-analyzer:ListAnalyzers":      (*Server).estateAnalyzers,
+		"access-analyzer:ListFindings":       (*Server).estateAnalyzerFindings,
 		"rds:DescribeEvents":                 (*Server).estateDBEvents,
 		"acm:ListCertificates":               (*Server).estateCertificates,
 		"acm:DescribeCertificate":            (*Server).estateCertificate,
@@ -34,11 +37,13 @@ func init() {
 	})
 }
 
-// GuardDuty finding identifiers in the shared-services account.
+// GuardDuty finding identifiers in the shared-services account. The
+// archived finding is high but archived: the user's reject in AWS.
 const (
 	EstateAttackSequenceFinding = "0f0e0d0c0b0a09080706050403020100"
 	EstateRuntimeFinding        = "1f1e1d1c1b1a19181716151413121110"
 	estateWorkloadsLowFinding   = "2f2e2d2c2b2a29282726252423222120"
+	EstateArchivedFinding       = "3f3e3d3c3b3a39383736353433323130"
 )
 
 // estateDetector: one detector in the home and the baseline Region, none
@@ -58,13 +63,18 @@ func (s *Server) estateDetectors(writer http.ResponseWriter, call estateCall) {
 	writeRESTJSONBody(writer, mustJSON(map[string]any{"detectorIds": ids}))
 }
 
+func (s *Server) estateGetDetector(writer http.ResponseWriter, call estateCall) {
+	writeRESTJSONBody(writer, mustJSON(map[string]any{"status": "ENABLED", "findingPublishingFrequency": "SIX_HOURS",
+		"createdAt": isoMillis(call.now.Add(-days(300))), "updatedAt": isoMillis(call.now.Add(-days(1)))}))
+}
+
 func (c estateCall) guardDutyIDs() []string {
 	if !c.home() {
 		return []string{}
 	}
 	switch c.account {
 	case EstateShared:
-		return []string{EstateAttackSequenceFinding, EstateRuntimeFinding}
+		return []string{EstateAttackSequenceFinding, EstateRuntimeFinding, EstateArchivedFinding}
 	case EstateWorkloads:
 		return []string{estateWorkloadsLowFinding}
 	}
@@ -76,15 +86,45 @@ func (s *Server) estateGuardDutyFindingIDs(writer http.ResponseWriter, call esta
 		estateError(writer, call, http.StatusBadRequest, "BadRequestException", "The request is rejected because the input detectorId is not owned by the current account.")
 		return
 	}
-	// maxResults pages the IDs; the last page carries an empty token.
+	// maxResults pages the IDs; the last page carries an empty token. The
+	// severity and archived criteria are honoured as GuardDuty does.
 	body := jsonBody(call.request)
-	ids := call.guardDutyIDs()
+	var ids []string
+	for _, id := range call.guardDutyIDs() {
+		if guardDutyMatches(call.guardDutyFinding(id), body) {
+			ids = append(ids, id)
+		}
+	}
 	page, next := estatePage(len(ids), jsonString(body, "nextToken"), jsonInt(body, "maxResults"))
 	out := []string{}
 	for _, index := range page {
 		out = append(out, ids[index])
 	}
 	writeRESTJSONBody(writer, mustJSON(map[string]any{"findingIds": out, "nextToken": next}))
+}
+
+// guardDutyMatches applies a ListFindings request's severity range and
+// archived criteria to one finding.
+func guardDutyMatches(finding map[string]any, body map[string]any) bool {
+	criteria, _ := body["findingCriteria"].(map[string]any)
+	criterion, _ := criteria["criterion"].(map[string]any)
+	severity, _ := finding["severity"].(float64)
+	if condition, ok := criterion["severity"].(map[string]any); ok {
+		if at, ok := condition["greaterThanOrEqual"].(float64); ok && severity < at {
+			return false
+		}
+		if below, ok := condition["lessThan"].(float64); ok && severity >= below {
+			return false
+		}
+	}
+	if condition, ok := criterion["service.archived"].(map[string]any); ok {
+		service, _ := finding["service"].(map[string]any)
+		archived, _ := service["archived"].(bool)
+		if values, ok := condition["equals"].([]any); ok && len(values) > 0 && values[0] != strconv.FormatBool(archived) {
+			return false
+		}
+	}
+	return true
 }
 
 func (c estateCall) guardDutyFinding(id string) map[string]any {
@@ -98,7 +138,7 @@ func (c estateCall) guardDutyFinding(id string) map[string]any {
 	eksResource := map[string]any{
 		"resourceType": "EKSCluster",
 		"eksClusterDetails": map[string]any{"name": cluster, "arn": clusterARN, "vpcId": estateVPC(c.account), "status": "ACTIVE",
-			"tags": []any{map[string]any{"key": "karpenter.sh/discovery", "value": cluster}}, "createdAt": isoMillis(c.now.Add(-days(400)))},
+			"tags": []any{map[string]any{"key": "karpenter.sh/discovery", "value": cluster}}, "createdAt": epochSeconds(c.now.Add(-days(400)))},
 	}
 	switch id {
 	case EstateAttackSequenceFinding:
@@ -139,6 +179,11 @@ func (c estateCall) guardDutyFinding(id string) map[string]any {
 				"context": map[string]any{"toolName": "nsenter", "toolCategory": "Container escape tool"},
 			},
 		}
+	case EstateArchivedFinding:
+		// A real threat type the user archived in GuardDuty after review.
+		base["type"], base["severity"], base["title"] = "CryptoCurrency:EC2/BitcoinTool.B!DNS", 8.0, "An instance queried a domain of a cryptocurrency pool."
+		base["resource"] = map[string]any{"resourceType": "Instance", "instanceDetails": map[string]any{"instanceId": estateNodeID(c.account, 1)}}
+		base["service"] = map[string]any{"serviceName": "guardduty", "detectorId": estateDetector(c), "archived": true, "count": 12, "resourceRole": "TARGET"}
 	default:
 		base["type"], base["severity"], base["title"] = "Recon:EC2/PortProbeUnprotectedPort", 2.0, "Unprotected port on EC2 instance is being probed."
 		base["description"] = "An unprotected port on an instance is being probed by a known scanner."
@@ -215,10 +260,23 @@ func (s *Server) estateGuardDutyFindings(writer http.ResponseWriter, call estate
 	for _, id := range call.guardDutyIDs() {
 		known[id] = true
 	}
+	// Each read is a new sighting of the attack sequence: its count and
+	// last-seen time move, as a finding that keeps happening does.
+	s.mu.Lock()
+	s.findings.updates++
+	sightings := s.findings.updates
+	s.mu.Unlock()
 	findings := []any{}
 	for _, value := range requested {
 		if id, _ := value.(string); known[id] {
-			findings = append(findings, call.guardDutyFinding(id))
+			finding := call.guardDutyFinding(id)
+			if id == EstateAttackSequenceFinding {
+				service, _ := finding["service"].(map[string]any)
+				service["count"] = 2 + sightings
+				service["eventLastSeen"] = isoMillis(call.now.Add(-5*time.Hour + time.Duration(sightings)*time.Minute))
+				finding["updatedAt"] = service["eventLastSeen"]
+			}
+			findings = append(findings, finding)
 		}
 	}
 	writeRESTJSONBody(writer, mustJSON(map[string]any{"findings": findings}))
@@ -391,9 +449,11 @@ func (s *Server) estateFindingAggregators(writer http.ResponseWriter, call estat
 
 // ---- Inspector ----
 
-// inspectorOn: Inspector scans only in the shared-services account's home
-// Region; elsewhere it is not enabled.
-func (c estateCall) inspectorOn() bool { return c.account == EstateShared && c.home() }
+// inspectorOn: Inspector scans in the shared-services and hub accounts'
+// home Region; elsewhere it is not enabled.
+func (c estateCall) inspectorOn() bool {
+	return (c.account == EstateShared || c.account == EstateHub) && c.home()
+}
 
 func (s *Server) estateInspectorStatus(writer http.ResponseWriter, call estateCall) {
 	state := func(on bool) map[string]any {
@@ -416,7 +476,11 @@ func (s *Server) estateInspectorFindings(writer http.ResponseWriter, call estate
 	}
 	criteria, _ := jsonBody(call.request)["filterCriteria"].(map[string]any)
 	findings := []any{}
-	for _, finding := range []map[string]any{call.inspectorPackageFinding(), call.inspectorNetworkFinding()} {
+	estateFindings := []map[string]any{call.inspectorPackageFinding(), call.inspectorNetworkFinding()}
+	if call.account == EstateHub {
+		estateFindings = []map[string]any{call.inspectorBastionFinding()}
+	}
+	for _, finding := range estateFindings {
 		if inspectorMatches(finding, criteria) {
 			findings = append(findings, finding)
 		}
@@ -429,6 +493,23 @@ func (s *Server) estateInspectorFindings(writer http.ResponseWriter, call estate
 // finding has no exploitAvailable) never matches a filter on it.
 var inspectorFilterFields = map[string]string{
 	"findingType": "type", "findingStatus": "status", "severity": "severity", "exploitAvailable": "exploitAvailable", "fixAvailable": "fixAvailable",
+	"resourceType": "resourceType",
+}
+
+// inspectorValue is the finding field a filter reads: the resource type is
+// its first resource's.
+func inspectorValue(finding map[string]any, field string) string {
+	if field == "resourceType" {
+		resources, _ := finding["resources"].([]any)
+		if len(resources) == 0 {
+			return ""
+		}
+		resource, _ := resources[0].(map[string]any)
+		value, _ := resource["type"].(string)
+		return value
+	}
+	value, _ := finding[field].(string)
+	return value
 }
 
 func inspectorMatches(finding map[string]any, criteria map[string]any) bool {
@@ -437,7 +518,7 @@ func inspectorMatches(finding map[string]any, criteria map[string]any) bool {
 		if len(conditions) == 0 {
 			continue
 		}
-		value, _ := finding[field].(string)
+		value := inspectorValue(finding, field)
 		matched := false
 		for _, item := range conditions {
 			condition, _ := item.(map[string]any)
@@ -485,6 +566,23 @@ func (c estateCall) inspectorPackageFinding() map[string]any {
 	}
 }
 
+// EstateBastionVulnerability is the known-exploited vulnerability Inspector
+// finds on the hub's bastion, which the internet reaches on SSH.
+const EstateBastionVulnerability = "CVE-2024-6387"
+
+func (c estateCall) inspectorBastionFinding() map[string]any {
+	return map[string]any{
+		"awsAccountId": c.account, "findingArn": c.arn("inspector2", "finding/"+strings.Repeat("6c", 16)),
+		"type": "PACKAGE_VULNERABILITY", "status": "ACTIVE", "severity": "CRITICAL", "title": EstateBastionVulnerability + " - openssh",
+		"exploitAvailable": "YES", "fixAvailable": "YES", "inspectorScore": 9.8,
+		"firstObservedAt": epochSeconds(c.now.Add(-days(90))), "lastObservedAt": epochSeconds(c.now.Add(-days(1))), "updatedAt": epochSeconds(c.now.Add(-days(1))),
+		"packageVulnerabilityDetails": map[string]any{"vulnerabilityId": EstateBastionVulnerability, "source": "NVD", "vendorSeverity": "CRITICAL",
+			"vulnerablePackages": []any{map[string]any{"name": "openssh-server", "version": "8.7p1", "fixedInVersion": "8.7p1-38", "packageManager": "OS"}}},
+		"resources": []any{map[string]any{"type": "AWS_EC2_INSTANCE", "id": EstateBastion, "partition": "aws", "region": c.region,
+			"details": map[string]any{"awsEc2Instance": map[string]any{"type": "t3.micro", "vpcId": WorldVPC, "platform": "AMAZON_LINUX_2023"}}}},
+	}
+}
+
 // inspectorNetworkFinding has no exploitAvailable field: network
 // reachability findings carry a path instead.
 func (c estateCall) inspectorNetworkFinding() map[string]any {
@@ -510,10 +608,70 @@ func (c estateCall) inspectorNetworkFinding() map[string]any {
 	}
 }
 
-// estateAnalyzers: no account has an IAM Access Analyzer, so there are no
-// external-access findings to read.
-func (s *Server) estateAnalyzers(writer http.ResponseWriter, _ estateCall) {
-	writeRESTJSONBody(writer, mustJSON(map[string]any{"analyzers": []any{}}))
+// estateAnalyzers: only the data account has an IAM Access Analyzer, an
+// account analyzer in its home Region; no other account or Region has one.
+func (s *Server) estateAnalyzers(writer http.ResponseWriter, call estateCall) {
+	analyzers := []any{}
+	if call.account == EstateData && call.home() {
+		analyzers = append(analyzers, map[string]any{"arn": call.estateAnalyzerARN(), "name": "data-account", "type": "ACCOUNT",
+			"status": "ACTIVE", "createdAt": isoMillis(call.now.Add(-days(200)))})
+	}
+	writeRESTJSONBody(writer, mustJSON(map[string]any{"analyzers": analyzers}))
+}
+
+func (c estateCall) estateAnalyzerARN() string {
+	return c.arn("access-analyzer", "analyzer/data-account")
+}
+
+// EstateVpcQueue is the data account's queue whose policy lets "*" in
+// from one VPC: Access Analyzer reports it, not as public.
+const EstateVpcQueue = "dat-vpc-ingest"
+
+// EstateSharedKey is the data account's KMS key Access Analyzer finds
+// shared with an account nobody labelled.
+const EstateSharedKey = "0d0d0d0d-0000-4000-8000-00000000d0d0"
+
+// estateAnalyzerFindings: the public scratch bucket (also the public
+// bucket rule's), a key shared with an outside account, a bucket shared
+// with the organization's management account, and a role a service may
+// assume; one archived finding.
+func (s *Server) estateAnalyzerFindings(writer http.ResponseWriter, call estateCall) {
+	if call.account != EstateData || !call.home() {
+		estateError(writer, call, http.StatusNotFound, "ResourceNotFoundException", "Analyzer not found.")
+		return
+	}
+	finding := func(id, resource, kind string, principal map[string]string, public bool, status string, condition map[string]string) map[string]any {
+		return map[string]any{"id": id, "resource": resource, "resourceType": kind, "principal": principal, "isPublic": public,
+			"action": []string{"s3:GetObject"}, "condition": condition, "status": status,
+			"resourceOwnerAccount": call.account, "createdAt": isoMillis(call.now.Add(-days(30))), "updatedAt": isoMillis(call.now.Add(-time.Hour)),
+			"analyzedAt": isoMillis(call.now.Add(-time.Hour))}
+	}
+	none := map[string]string{}
+	findings := []any{
+		finding("aa-0001", "arn:aws:s3:::"+EstatePublicBucket, "AWS::S3::Bucket", map[string]string{"AWS": "*"}, true, "ACTIVE", none),
+		finding("aa-0002", call.arn("kms", "key/"+EstateSharedKey), "AWS::KMS::Key", map[string]string{"AWS": "arn:aws:iam::" + EstateOutside + ":root"}, false, "ACTIVE", none),
+		finding("aa-0003", "arn:aws:s3:::dat-archive-5d6e7f", "AWS::S3::Bucket", map[string]string{"AWS": EstateManagement}, false, "ACTIVE", none),
+		finding("aa-0004", "arn:aws:iam::"+call.account+":role/dat-glue", "AWS::IAM::Role", map[string]string{"Service": "glue.amazonaws.com"}, false, "ACTIVE", none),
+		finding("aa-0005", "arn:aws:s3:::dat-old-share", "AWS::S3::Bucket", map[string]string{"AWS": EstateOutside}, false, "ARCHIVED", none),
+		// "*" narrowed to the organization: not outside it.
+		finding("aa-0006", "arn:aws:s3:::dat-org-share", "AWS::S3::Bucket", map[string]string{"AWS": "*"}, false, "ACTIVE",
+			map[string]string{"aws:PrincipalOrgID": EstateOrgID}),
+		// "*" narrowed by a source VPC Access Analyzer does not judge.
+		finding("aa-0007", call.arn("sqs", EstateVpcQueue), "AWS::SQS::Queue", map[string]string{"AWS": "*"}, false, "ACTIVE",
+			map[string]string{"aws:SourceVpc": estateVPC(call.account)}),
+	}
+	body := jsonBody(call.request)
+	filter, _ := body["filter"].(map[string]any)
+	statuses, _ := filter["status"].(map[string]any)
+	wanted, _ := statuses["eq"].([]any)
+	out := []any{}
+	for _, item := range findings {
+		status := item.(map[string]any)["status"]
+		if len(wanted) == 0 || slices.Contains(wanted, status) {
+			out = append(out, item)
+		}
+	}
+	writeRESTJSONBody(writer, mustJSON(map[string]any{"findings": out}))
 }
 
 // ---- RDS events ----
@@ -524,8 +682,9 @@ type estateDBEvent struct {
 	ago                         time.Duration
 }
 
-// estateDBEvents: workloads sees backups and a creation; shared services
-// had a failover, a restart and a recovery last week.
+// estateDBEvents: workloads sees backups and a creation; data had a
+// failover two hours ago; shared services had a failover, a restart and a
+// recovery last week.
 func estateDBEvents(account string) []estateDBEvent {
 	switch account {
 	case EstateWorkloads:
@@ -534,6 +693,15 @@ func estateDBEvents(account string) []estateDBEvent {
 			{source: "payments-db", sourceType: "db-cluster", message: "DB cluster created", categories: []string{"creation"}, ago: days(5)},
 			{source: "rds:payments-db-2026-11-21-02-05", sourceType: "db-cluster-snapshot", message: "Creating automated cluster snapshot",
 				categories: []string{"backup"}, ago: days(1)},
+		}
+	case EstateData:
+		// The analytics database failed over two hours ago; the restart
+		// came with it, with no maintenance before it.
+		return []estateDBEvent{
+			{source: "analytics-db", sourceType: "db-instance", message: "Finished DB Instance backup", categories: []string{"backup"}, ago: 9 * time.Hour},
+			{source: "analytics-db", sourceType: "db-instance", message: "Multi-AZ instance failover started.", categories: []string{"failover"}, ago: 2 * time.Hour},
+			{source: "analytics-db", sourceType: "db-instance", message: "DB instance restarted", categories: []string{"availability"}, ago: 2*time.Hour - 3*time.Minute},
+			{source: "analytics-db", sourceType: "db-instance", message: "Multi-AZ instance failover completed.", categories: []string{"failover"}, ago: 2*time.Hour - 4*time.Minute},
 		}
 	case EstateShared:
 		return []estateDBEvent{
@@ -549,20 +717,15 @@ func estateDBEvents(account string) []estateDBEvent {
 }
 
 func (s *Server) estateDBEvents(writer http.ResponseWriter, call estateCall) {
-	members := ""
+	var events []dbEvent
 	if call.home() {
 		for _, event := range estateDBEvents(call.account) {
 			kind := map[string]string{"db-instance": "db", "db-cluster": "cluster", "db-cluster-snapshot": "cluster-snapshot", "db-snapshot": "snapshot"}[event.sourceType]
-			members += "<Event>" + xmlText("SourceIdentifier", event.source) + xmlText("SourceType", event.sourceType) + xmlText("Message", event.message) +
-				"<EventCategories>"
-			for _, category := range event.categories {
-				members += xmlText("EventCategory", category)
-			}
-			members += "</EventCategories>" + xmlText("Date", isoMillis(call.now.Add(-event.ago))) +
-				xmlText("SourceArn", call.arn("rds", kind+":"+event.source)) + "</Event>"
+			events = append(events, dbEvent{source: event.source, sourceType: event.sourceType, arn: call.arn("rds", kind+":"+event.source),
+				message: event.message, categories: event.categories, at: call.now.Add(-event.ago)})
 		}
 	}
-	writeQuery(writer, "DescribeEvents", "<Events>"+members+"</Events>")
+	writeDBEvents(writer, call.request, call.now, events)
 }
 
 // ---- ACM ----
@@ -577,6 +740,9 @@ type estateCert struct {
 	// wildcard adds *.domain as a second name.
 	wildcard bool
 	status   string
+	// imported is a certificate brought from another CA, which ACM does
+	// not renew.
+	imported bool
 	notAfter time.Duration // from now; negative means expired
 	inUseBy  func(estateCall) []string
 }
@@ -595,10 +761,24 @@ func estateCertificates(account string) []estateCert {
 				}},
 			{index: 3, region: EstateGlobalRegion, domain: "old.shop.example.com", status: "EXPIRED", notAfter: -days(60)},
 		}
+	case EstateWorkloads:
+		// A partner API certificate from an outside CA, on the payments
+		// load balancer, that nobody has replaced yet.
+		return []estateCert{{index: 1, region: EstateHomeRegion, domain: "partner-api.shop.example.com", status: "ISSUED", imported: true, notAfter: days(20),
+			inUseBy: func(c estateCall) []string {
+				return []string{c.arn("elasticloadbalancing", "loadbalancer/app/k8s-payments-paymentsa-0a1b2c3d4e/1b2c3d4e5f6a7b8c")}
+			}}}
 	case EstateData:
 		return []estateCert{{index: 1, region: EstateHomeRegion, domain: "ingest.shop.example.com", status: "EXPIRED", notAfter: -days(12)}}
 	}
 	return nil
+}
+
+func (cert estateCert) kind() string {
+	if cert.imported {
+		return "IMPORTED"
+	}
+	return "AMAZON_ISSUED"
 }
 
 func (cert estateCert) names() []string {
@@ -622,7 +802,7 @@ func (s *Server) estateCertificates(writer http.ResponseWriter, call estateCall)
 		summaries = append(summaries, map[string]any{
 			"CertificateArn": call.certificateARN(cert), "DomainName": cert.domain, "SubjectAlternativeNameSummaries": cert.names(),
 			"ExportOption": "DISABLED", "Exported": false,
-			"HasAdditionalSubjectAlternativeNames": false, "Status": cert.status, "Type": "AMAZON_ISSUED", "KeyAlgorithm": "RSA-2048",
+			"HasAdditionalSubjectAlternativeNames": false, "Status": cert.status, "Type": cert.kind(), "KeyAlgorithm": "RSA-2048",
 			"KeyUsages": []string{"DIGITAL_SIGNATURE", "KEY_ENCIPHERMENT"}, "ExtendedKeyUsages": []string{"TLS_WEB_SERVER_AUTHENTICATION"},
 			"InUse": inUse, "RenewalEligibility": map[bool]string{true: "ELIGIBLE", false: "INELIGIBLE"}[inUse],
 			"NotBefore": epochSeconds(call.now.Add(cert.notAfter - days(395))), "NotAfter": epochSeconds(call.now.Add(cert.notAfter)),
@@ -654,7 +834,7 @@ func (s *Server) estateCertificate(writer http.ResponseWriter, call estateCall) 
 			"Serial":                  "0a:1b:2c:3d:4e:5f:6a:7b:8c:9d:0e:1f:2a:3b:4c:5d", "Subject": "CN=" + cert.domain, "Issuer": "Amazon",
 			"CreatedAt": epochSeconds(call.now.Add(cert.notAfter - days(400))), "IssuedAt": epochSeconds(call.now.Add(cert.notAfter - days(395))),
 			"Status": cert.status, "NotBefore": epochSeconds(call.now.Add(cert.notAfter - days(395))), "NotAfter": epochSeconds(call.now.Add(cert.notAfter)),
-			"KeyAlgorithm": "RSA-2048", "SignatureAlgorithm": "SHA256WITHRSA", "InUseBy": inUseBy, "Type": "AMAZON_ISSUED",
+			"KeyAlgorithm": "RSA-2048", "SignatureAlgorithm": "SHA256WITHRSA", "InUseBy": inUseBy, "Type": cert.kind(),
 			"KeyUsages":          []any{map[string]string{"Name": "DIGITAL_SIGNATURE"}, map[string]string{"Name": "KEY_ENCIPHERMENT"}},
 			"ExtendedKeyUsages":  []any{map[string]string{"Name": "TLS_WEB_SERVER_AUTHENTICATION", "OID": "1.3.6.1.5.5.7.3.1"}},
 			"RenewalEligibility": map[bool]string{true: "ELIGIBLE", false: "INELIGIBLE"}[len(inUseBy) > 0],
@@ -803,7 +983,13 @@ func (s *Server) estateServiceQuota(writer http.ResponseWriter, call estateCall)
 				"MetricDimensions": map[string]string{}, "MetricStatisticRecommendation": "Maximum"},
 			"Description": "The maximum number of events that functions can process simultaneously in the current Region."}
 	case "vpc/L-F678F1CE":
-		quota = map[string]any{"ServiceName": "Amazon Virtual Private Cloud (Amazon VPC)", "QuotaName": "VPCs per Region", "Value": 5.0, "Unit": "None",
+		// The hub asked for two more VPCs than the default and uses six
+		// of its seven.
+		value := 5.0
+		if call.account == EstateHub {
+			value = 7
+		}
+		quota = map[string]any{"ServiceName": "Amazon Virtual Private Cloud (Amazon VPC)", "QuotaName": "VPCs per Region", "Value": value, "Unit": "None",
 			"UsageMetric": map[string]any{"MetricNamespace": "AWS/Usage", "MetricName": "ResourceCount",
 				"MetricDimensions":              map[string]string{"Class": "None", "Resource": "vpcsPerRegion", "Service": "EC2", "Type": "Resource"},
 				"MetricStatisticRecommendation": "Maximum"},

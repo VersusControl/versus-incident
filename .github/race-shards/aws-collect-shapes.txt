@@ -1,0 +1,5 @@
+# Top-level tests of package pkg/aws/collect that run in the aws-collect-shapes race shard:
+# the real account shape simulations and the large account's day. One exact name per line.
+# A name may appear in one shard list only; scripts/ci-tests.sh checks this.
+TestRealAccountShapesFitTheDailyTarget
+TestLargeAccountDayMatchesTheSizingTable

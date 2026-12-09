@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"io/fs"
 	"iter"
+	"maps"
 	"math"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -680,6 +682,82 @@ func TestTablesParityChangeFeedMergesOrganizationsOnce(t *testing.T) {
 			t.Fatalf("default counts = %+v pairs = %+v", defaultFeed.Counts, defaultFeed.Pairs)
 		}
 		record("default feed", defaultFeed)
+	})
+}
+
+// A pair's reduced reading is written with its poll and read back on every
+// backend: a poll that could not start (no reading) leaves it as it is, a
+// poll back on the normal cadence clears it, and across the organizations
+// the latest poll's reading is the pair's.
+func TestTablesParityChangePairKeepsItsReading(t *testing.T) {
+	runTablesParity(t, func(t *testing.T, backend tablesBackend, orgs tablesOrgs, record tablesRecorder) {
+		ctx := context.Background()
+		store := changeFeedStore(t, backend)
+		def := tenancy.NewOrgScope(orgs.def)
+		ent := tenancy.NewOrgScope(orgs.ent, orgs.def)
+		poll := func(scope tenancy.OrgScope, minutes int, reading *AWSChangeReading) {
+			at := tablesBase.Add(time.Duration(minutes) * time.Minute)
+			must(store.RecordAWSChangePoll(ctx, scope, AWSChangePoll{Account: tablesAccount, Region: tablesRegion, At: at, HistoryFrom: tablesBase,
+				Covered: []AWSInterval{{tablesBase, at}}, Reading: reading}, nil))
+		}
+		read := func(scope tenancy.OrgScope) AWSChangeReading {
+			state, ok, err := store.AWSChangePairState(ctx, scope, tablesAccount, tablesRegion)
+			if err != nil || !ok {
+				t.Fatalf("pair state = %+v %v %v", state, ok, err)
+			}
+			return state.Reading
+		}
+		poll(def, 10, &AWSChangeReading{Every: 15 * time.Minute, Run: 3})
+		if got := read(def); got != (AWSChangeReading{Every: 15 * time.Minute, Run: 3}) {
+			t.Fatalf("after a widened poll the reading is %+v", got)
+		}
+		poll(def, 20, nil)
+		if got := read(def); got != (AWSChangeReading{Every: 15 * time.Minute, Run: 3}) {
+			t.Fatalf("a poll that could not start changed the reading to %+v", got)
+		}
+		poll(def, 30, &AWSChangeReading{Every: 30 * time.Minute, Run: -2})
+		record("default reading", read(def))
+		// The licensed organization polls later, back on the normal cadence.
+		poll(ent, 40, &AWSChangeReading{Run: -1})
+		if got := read(ent); got != (AWSChangeReading{Run: -1}) {
+			t.Fatalf("the latest poll's reading is not the pair's: %+v", got)
+		}
+		if got := read(def); got != (AWSChangeReading{Every: 30 * time.Minute, Run: -2}) {
+			t.Fatalf("the default organization's own reading is %+v", got)
+		}
+		record("licensed reading", read(ent))
+	})
+}
+
+// A poll gives up coverage an earlier poll claimed too soon: the stretch
+// leaves the coverage, cut out of the intervals it touches, before the
+// poll's own coverage is added, and its label says why; on every backend.
+func TestTablesParityChangePollGivesUpCoverage(t *testing.T) {
+	runTablesParity(t, func(t *testing.T, backend tablesBackend, orgs tablesOrgs, record tablesRecorder) {
+		ctx := context.Background()
+		store := changeFeedStore(t, backend)
+		scope := tenancy.NewOrgScope(orgs.def)
+		at := func(minutes int) time.Time { return tablesBase.Add(time.Duration(minutes) * time.Minute) }
+		must(store.RecordAWSChangePoll(ctx, scope, AWSChangePoll{Account: tablesAccount, Region: tablesRegion, At: at(60), HistoryFrom: tablesBase,
+			Covered: []AWSInterval{{at(0), at(60)}}}, nil))
+		// The poll gives up [40, 60) and reads [40, 50) again in full.
+		must(store.RecordAWSChangePoll(ctx, scope, AWSChangePoll{Account: tablesAccount, Region: tablesRegion, At: at(90), HistoryFrom: tablesBase,
+			Uncovered: []AWSInterval{{at(40), at(60)}}, Covered: []AWSInterval{{at(45), at(50)}}, Read: []AWSInterval{{at(45), at(50)}},
+			Gaps: []AWSChangeGapReason{{From: at(40), To: at(45), Reason: AWSChangeGapTooBusy}}}, nil))
+		feed := must(store.AWSChangeFeed(ctx, scope, AWSChangeFeedQuery{Account: tablesAccount, Region: tablesRegion, Since: tablesBase, Until: at(120)}))
+		var got []string
+		for _, entry := range feed.Coverage {
+			for _, interval := range entry.Intervals {
+				got = append(got, fmt.Sprintf("%s-%s", interval.From.Sub(tablesBase), interval.To.Sub(tablesBase)))
+			}
+		}
+		if strings.Join(got, ",") != "0s-40m0s,45m0s-50m0s" {
+			t.Fatalf("coverage after giving up [40m, 60m) = %v; want 0-40m and the re-read 45-50m", got)
+		}
+		if len(feed.Gaps) != 1 || feed.Gaps[0].Reason != AWSChangeGapTooBusy || !feed.Gaps[0].From.Equal(at(40)) || !feed.Gaps[0].To.Equal(at(45)) {
+			t.Fatalf("labels = %+v; want the unread 40-45m too busy", feed.Gaps)
+		}
+		record("coverage", got)
 	})
 }
 
@@ -1404,6 +1482,36 @@ func TestTablesParityCommitClampsClockSkew(t *testing.T) {
 		units := must(store.AWSUnits(ctx, scope, AWSUnitQuery{}))
 		if len(units) != 1 || units[0].Generation == nil || !units[0].Generation.CommittedAt.Equal(tablesBase) {
 			t.Fatalf("units = %+v", units)
+		}
+	})
+}
+
+// A commit built on a generation it read (ExpectSeq) lands only while that
+// generation is still the current one: after another writer committed in
+// between it is refused and the other writer's generation stays.
+func TestTablesParityCommitOnTheGenerationItReadOnly(t *testing.T) {
+	runTablesParity(t, func(t *testing.T, backend tablesBackend, orgs tablesOrgs, record tablesRecorder) {
+		ctx := context.Background()
+		store := backend.inventory(t)
+		scope := tenancy.NewOrgScope(orgs.ent)
+		unit := AWSUnit{tablesAccount, tablesRegion, "vpc"}
+		read := must(store.CommitAWSUnit(ctx, scope, unit, AWSCandidate{At: tablesBase, Digest: "a", Resources: []AWSResource{{ARN: tablesARN("sg-1"), Type: "security-group"}}}, nil))
+		other := must(store.CommitAWSUnit(ctx, scope, unit, AWSCandidate{At: tablesBase.Add(time.Minute), Digest: "b",
+			Resources: []AWSResource{{ARN: tablesARN("sg-1"), Type: "security-group"}, {ARN: tablesARN("sg-2"), Type: "security-group"}}}, nil))
+		_, err := store.CommitAWSUnit(ctx, scope, unit, AWSCandidate{At: tablesBase.Add(2 * time.Minute), Digest: "c", ExpectSeq: read.Generation.Seq,
+			Resources: []AWSResource{{ARN: tablesARN("sg-1"), Type: "security-group"}}}, nil)
+		record("stale commit", err != nil)
+		if !errors.Is(err, ErrAWSGenerationMoved) {
+			t.Fatalf("a commit on generation %d after %d landed: %v; want ErrAWSGenerationMoved", read.Generation.Seq, other.Generation.Seq, err)
+		}
+		units := must(store.AWSUnits(ctx, scope, AWSUnitQuery{}))
+		if len(units) != 1 || units[0].Generation == nil || units[0].Generation.Seq != other.Generation.Seq {
+			t.Fatalf("units = %+v; want the other writer's generation %d kept", units, other.Generation.Seq)
+		}
+		current := must(store.CommitAWSUnit(ctx, scope, unit, AWSCandidate{At: tablesBase.Add(3 * time.Minute), Digest: "d", ExpectSeq: other.Generation.Seq,
+			Resources: []AWSResource{{ARN: tablesARN("sg-2"), Type: "security-group"}}}, nil))
+		if current.Generation.Seq <= other.Generation.Seq {
+			t.Fatalf("a commit on the current generation = %+v; want a new generation", current)
 		}
 	})
 }
@@ -2822,4 +2930,312 @@ func TestTablesParityAccountViewTakesSyncAndDataFromOneOrganization(t *testing.T
 		}
 		record("history", merged)
 	})
+}
+
+// A unit no organization keeps a generation of (the change poller) is
+// answered by an organization that attempted it, not by one that only
+// registered it: after a licence the licensed collectors register every
+// unit before they read it, and that does not undo the read made before
+// the licence. A unit the licensed organization has attempted is its own,
+// even when that attempt was refused after an earlier good read under the
+// default organization, and a unit nobody attempted stays pending.
+func TestTablesParityRegisteredUnitDoesNotHideAnInheritedRead(t *testing.T) {
+	runTablesParity(t, func(t *testing.T, backend tablesBackend, orgs tablesOrgs, record tablesRecorder) {
+		ctx := context.Background()
+		store := backend.inventory(t)
+		def := tenancy.NewOrgScope(orgs.def)
+		ent := tenancy.NewOrgScope(orgs.ent, orgs.def)
+		poller := AWSUnit{Account: tablesAccount, Region: tablesRegion, Service: "cloudtrail"}
+		events := AWSUnit{Account: tablesAccount, Region: tablesRegion, Service: "rds-events"}
+		untried := AWSUnit{Account: tablesAccount, Region: tablesRegion, Service: "support-dates"}
+		refused := AWSUnit{Account: tablesAccount, Region: tablesRegion, Service: "credential-report"}
+		all := []AWSUnit{poller, events, untried, refused}
+		readAt := func(at time.Time) func(state *AWSSyncState, _ bool) bool {
+			return func(state *AWSSyncState, _ bool) bool {
+				state.State, state.LastGoodAt, state.AttemptedAt = "ok", at, at
+				return true
+			}
+		}
+		mustDo(t, store.RegisterAWSPending(ctx, def, all, nil))
+		mustDo(t, store.UpdateAWSSync(ctx, def, poller, nil, readAt(tablesBase)))
+		mustDo(t, store.UpdateAWSSync(ctx, def, refused, nil, readAt(tablesBase)))
+		mustDo(t, store.RegisterAWSPending(ctx, ent, all, nil))
+		mustDo(t, store.UpdateAWSSync(ctx, ent, events, nil, readAt(tablesBase.Add(time.Hour))))
+		mustDo(t, store.UpdateAWSSync(ctx, ent, refused, nil, func(state *AWSSyncState, _ bool) bool {
+			state.State, state.AttemptedAt, state.ErrorCode = "failed", tablesBase.Add(time.Hour), "denied"
+			return true
+		}))
+		units := must(store.AWSUnits(ctx, ent, AWSUnitQuery{Account: tablesAccount}))
+		got := map[string]string{}
+		for _, unit := range units {
+			got[unit.Unit.Service] = unit.Org + " " + unit.Sync.State
+		}
+		want := map[string]string{"cloudtrail": orgs.def + " ok", "rds-events": orgs.ent + " ok", "support-dates": orgs.ent + " pending",
+			"credential-report": orgs.ent + " failed"}
+		if !maps.Equal(got, want) {
+			t.Fatalf("licensed units = %v; want %v", got, want)
+		}
+		record("units", len(units))
+	})
+}
+
+// Under a licence, a unit the licensed collector tried and was refused
+// reads as refused even though the default organization holds data for
+// it: the licensed failure, its error and its time stand, and the default
+// data stays as the last known read with its own time, as one
+// organization keeps its data after a failed read.
+func TestTablesParityLicensedRefusalStandsOverInheritedData(t *testing.T) {
+	runTablesParity(t, func(t *testing.T, backend tablesBackend, orgs tablesOrgs, record tablesRecorder) {
+		ctx := context.Background()
+		store := backend.inventory(t)
+		def := tenancy.NewOrgScope(orgs.def)
+		ent := tenancy.NewOrgScope(orgs.ent, orgs.def)
+		unit := AWSUnit{Account: tablesAccount, Region: tablesRegion, Service: "ec2"}
+		instance := AWSResource{ARN: "arn:aws:ec2:us-east-1:111122223333:instance/i-1", Account: tablesAccount, Region: tablesRegion, Service: "ec2",
+			Type: "instance", Name: "i-1"}
+		must(store.CommitAWSUnit(ctx, def, unit, AWSCandidate{At: tablesBase, Digest: "digest-a", Resources: []AWSResource{instance}}, nil))
+		refusedAt := tablesBase.Add(time.Hour)
+		mustDo(t, store.RegisterAWSPending(ctx, ent, []AWSUnit{unit}, nil))
+		mustDo(t, store.UpdateAWSSync(ctx, ent, unit, nil, func(state *AWSSyncState, _ bool) bool {
+			state.State, state.AttemptedAt, state.ErrorCode = AWSSyncFailed, refusedAt, "denied"
+			return true
+		}))
+		units := must(store.AWSUnits(ctx, ent, AWSUnitQuery{Account: tablesAccount}))
+		if len(units) != 1 {
+			t.Fatalf("licensed units = %+v; want the one unit", units)
+		}
+		got := units[0]
+		if got.Sync.State != AWSSyncFailed || got.Sync.ErrorCode != "denied" || !got.Sync.AttemptedAt.Equal(refusedAt) ||
+			got.Generation == nil || !got.Generation.CommittedAt.Equal(tablesBase) || !got.Sync.LastGoodAt.Equal(tablesBase) {
+			t.Fatalf("licensed unit = %s %s attempted %v last good %v generation %+v; want failed denied at %v over the default data of %v",
+				got.Sync.State, got.Sync.ErrorCode, got.Sync.AttemptedAt, got.Sync.LastGoodAt, got.Generation, refusedAt, tablesBase)
+		}
+		record("licensed refusal", got.Sync.State+" "+got.Sync.ErrorCode)
+	})
+}
+
+// A unit's not-set count is written by its commit, also when the
+// generation is unchanged, kept by a failed attempt, and unknown (nil) on a
+// unit that never committed; every backend agrees.
+func TestTablesParityUnitNotSetCount(t *testing.T) {
+	runTablesParity(t, func(t *testing.T, backend tablesBackend, orgs tablesOrgs, record tablesRecorder) {
+		ctx := context.Background()
+		store := backend.inventory(t)
+		scope := tenancy.NewOrgScope(orgs.ent)
+		bucket := AWSUnit{tablesAccount, "global", "s3"}
+		notSet := func() *int {
+			t.Helper()
+			units := must(store.AWSUnits(ctx, scope, AWSUnitQuery{Service: "s3"}))
+			if len(units) != 1 {
+				t.Fatalf("units = %+v", units)
+			}
+			return units[0].Sync.NotSet
+		}
+		mustDo(t, store.UpdateAWSSync(ctx, scope, bucket, nil, func(state *AWSSyncState, _ bool) bool {
+			state.State = "pending"
+			return true
+		}))
+		if got := notSet(); got != nil {
+			t.Fatalf("%s: pending unit's count = %d, want unknown", backend.name, *got)
+		}
+		must(store.CommitAWSUnit(ctx, scope, bucket, AWSCandidate{At: tablesBase, Digest: "bucket-1", NotSet: 4}, nil))
+		if got := notSet(); got == nil || *got != 4 {
+			t.Fatalf("%s: committed count = %v, want 4", backend.name, got)
+		}
+		mustDo(t, store.UpdateAWSSync(ctx, scope, bucket, nil, func(state *AWSSyncState, _ bool) bool {
+			state.State, state.ErrorCode, state.AttemptedAt = "failed", "throttled", tablesBase.Add(time.Hour)
+			return true
+		}))
+		if got := notSet(); got == nil || *got != 4 {
+			t.Fatalf("%s: count after a failed attempt = %v, want the kept 4", backend.name, got)
+		}
+		must(store.CommitAWSUnit(ctx, scope, bucket, AWSCandidate{At: tablesBase.Add(2 * time.Hour), Digest: "bucket-1", NotSet: 1}, nil))
+		record("unchanged commit count", notSet())
+		if got := notSet(); got == nil || *got != 1 {
+			t.Fatalf("%s: count after an unchanged commit = %v, want 1", backend.name, got)
+		}
+		if _, err := store.CommitAWSUnit(ctx, scope, bucket, AWSCandidate{At: tablesBase.Add(3 * time.Hour), Digest: "bucket-2", NotSet: -1}, nil); err == nil {
+			t.Fatalf("%s: a negative count was stored", backend.name)
+		}
+	})
+}
+
+// TestFileChangeCountsKeyOnTheCaller builds the local table database the
+// way it was before failure counts keyed on the caller's hash. An empty
+// count table gets the new primary key in place, so two email-named
+// callers' counts of one minute are kept apart; a count table that holds
+// rows fails the open with the named error, as its rows cannot be kept
+// without a data step.
+func TestFileChangeCountsKeyOnTheCaller(t *testing.T) {
+	steps, err := localTablesSchema()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"org_id", "account", "region", "kind", "event_name", "actor", "actor_key", "session_class", "error_code", "minute"}
+	build := func(t *testing.T, withRow bool) string {
+		t.Helper()
+		dir := t.TempDir()
+		db, err := sql.Open("sqlite", "file:"+dir+string(os.PathSeparator)+localTablesFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		// The schema as it was before the counts keyed on the caller.
+		before := slices.Index(localTableMigrations, "migrations/060_aws_change_counts_actor_key.sql")
+		if before < 0 {
+			t.Fatal("the caller key migration is not in the local schema")
+		}
+		if err := applyLocalSchema(context.Background(), db, steps[:before]); err != nil {
+			t.Fatal(err)
+		}
+		if old, err := localPrimaryKeyColumns(context.Background(), db, "aws_change_counts"); err != nil || slices.Contains(old, "actor_key") {
+			t.Fatalf("the old count key = %v, %v; want one without actor_key", old, err)
+		}
+		if withRow {
+			if _, err := db.Exec(`INSERT INTO aws_change_counts (org_id, account, region, kind, event_name, actor, session_class, error_code, minute, events)
+ VALUES ('default', '111122223333', 'us-east-1', 'failure', 'PutRolePolicy', 'arn', '', 'AccessDenied', '2026-11-09T11:00:00.000000Z', 1)`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+	t.Run("empty", func(t *testing.T) {
+		dir := build(t, false)
+		provider, err := NewFile(FileOptions{DataDir: dir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer provider.Close()
+		feeds, ok := AWSChangeFeeds(provider)
+		if !ok {
+			t.Fatal("no change feed store")
+		}
+		minute := time.Date(2026, 11, 9, 11, 0, 0, 0, time.UTC)
+		var counts []AWSChangeCount
+		for _, key := range []string{"caller-a", "caller-b"} {
+			counts = append(counts, AWSChangeCount{Kind: AWSChangeCountFailure, EventName: "PutRolePolicy", Actor: "arn:aws:iam::111122223333:user/masked", ActorKey: key,
+				ErrorCode: "AccessDenied", Minute: minute, Events: 7})
+		}
+		if _, err := feeds.RecordAWSChangePoll(context.Background(), tenancy.DefaultOrgScope(), AWSChangePoll{Account: "111122223333", Region: "us-east-1", At: minute,
+			Counts: counts}, nil); err != nil {
+			t.Fatal(err)
+		}
+		groups, _, err := provider.(AWSDeniedCallStore).AWSDeniedCallGroups(context.Background(), tenancy.DefaultOrgScope(),
+			AWSChangeRowsQuery{Account: "111122223333", Since: minute.Add(-time.Hour), Until: minute.Add(time.Hour)})
+		if err != nil || len(groups) != 2 || groups[0].Calls != 7 || groups[1].Calls != 7 || groups[0].ActorKey == groups[1].ActorKey {
+			t.Fatalf("groups = %+v, %v; want each caller's 7 apart", groups, err)
+		}
+		db, err := sql.Open("sqlite", "file:"+dir+string(os.PathSeparator)+localTablesFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if have, err := localPrimaryKeyColumns(context.Background(), db, "aws_change_counts"); err != nil || !slices.Equal(have, want) {
+			t.Fatalf("count key = %v, %v; want %v", have, err, want)
+		}
+	})
+	t.Run("with rows", func(t *testing.T) {
+		provider, err := NewFile(FileOptions{DataDir: build(t, true)})
+		if err == nil {
+			_ = provider.Close()
+			t.Fatal("a count table keyed the old way, holding rows, opened")
+		}
+		var drift *SchemaOutOfDateError
+		if !errors.As(err, &drift) || drift.Table != "aws_change_counts" || drift.Column != "actor_key" || !drift.Key {
+			t.Fatalf("error = %v; want the count key named out of date", err)
+		}
+	})
+}
+
+// A masked caller with no keyed hash shares its keep only with the other
+// masked rows that have none: its failed attempts past the keep never
+// evict a keyed caller's rows behind the same masked ARN.
+func TestMaskedCallerWithoutAKeyKeepsOthersRows(t *testing.T) {
+	for _, backend := range tablesBackends(t) {
+		t.Run(backend.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := changeFeedStore(t, backend)
+			scope := tenancy.DefaultOrgScope()
+			hour := time.Date(2026, 11, 9, 10, 0, 0, 0, time.UTC)
+			masked := "arn:aws:iam::" + tablesAccount + ":user/masked"
+			denied := func(id, key string, at time.Time) AWSChange {
+				return AWSChange{EventID: id, Account: tablesAccount, Region: tablesRegion, EventTime: at, Service: "iam", EventName: "PutRolePolicy",
+					ActorClass: "person", Actor: masked, ActorKey: key, ActorMasked: true, ErrorCode: "AccessDenied",
+					Detail: json.RawMessage(`{"id":"` + id + `","actor":{"key":"` + key + `"}}`)}
+			}
+			poll := func(changes ...AWSChange) {
+				t.Helper()
+				if _, err := store.RecordAWSChangePoll(ctx, scope, AWSChangePoll{Account: tablesAccount, Region: tablesRegion, At: hour.Add(time.Hour),
+					Changes: changes, FailureKeep: 3, Covered: []AWSInterval{{hour, hour.Add(time.Hour)}}}, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			poll(denied("a1", "caller-a", hour.Add(30*time.Minute)), denied("a2", "caller-a", hour.Add(31*time.Minute)), denied("a3", "caller-a", hour.Add(32*time.Minute)))
+			var keyless []AWSChange
+			for index := range 6 {
+				keyless = append(keyless, denied(fmt.Sprintf("b%d", index), "", hour.Add(time.Duration(index)*time.Minute)))
+			}
+			poll(keyless...)
+			rows, _, err := backend.provider.(AWSChangeRowStore).AWSChangeRows(ctx, scope, AWSChangeRowsQuery{Account: tablesAccount, Failed: true,
+				Since: hour, Until: hour.Add(time.Hour)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			kept := map[string]bool{}
+			for _, row := range rows {
+				kept[row.EventID] = true
+			}
+			if !kept["a1"] || !kept["a2"] || !kept["a3"] || len(rows) != 6 {
+				t.Fatalf("rows = %s; want the keyed caller's a1-a3 and the keyless caller's first 3", feedEventIDs(rows))
+			}
+		})
+	}
+}
+
+// deniedCount is one per-minute count of denied calls from actor.
+func deniedCount(actor, class, api string, minute time.Time, events int64) AWSChangeCount {
+	return AWSChangeCount{Kind: AWSChangeCountFailure, EventName: api, Actor: actor, ErrorCode: "AccessDenied", Minute: minute, Service: "iam",
+		EventSource: "iam.amazonaws.com", ActorClass: class, Events: events}
+}
+
+// The caller read sums a caller's classes: one role's denied calls counted
+// partly as a person at the console and partly as a pipeline reach the
+// burst threshold together. The per-minute read of a caller over its cap
+// keeps its newest minutes.
+func TestDeniedCallerReadsMergeClassesAndKeepTheNewest(t *testing.T) {
+	for _, backend := range tablesBackends(t) {
+		t.Run(backend.name, func(t *testing.T) {
+			ctx := context.Background()
+			store := changeFeedStore(t, backend)
+			scope := tenancy.DefaultOrgScope()
+			hour := time.Date(2026, 11, 9, 10, 0, 0, 0, time.UTC)
+			role := "arn:aws:iam::" + tablesAccount + ":role/split"
+			var counts []AWSChangeCount
+			for index, api := range []string{"CreateUser", "CreateRole", "PutRolePolicy"} {
+				counts = append(counts, deniedCount(role, "person", api, hour.Add(time.Duration(index)*time.Minute), 4))
+			}
+			for index, api := range []string{"AttachRolePolicy", "CreateAccessKey", "DeleteTrail"} {
+				counts = append(counts, deniedCount(role, "pipeline", api, hour.Add(time.Duration(10+index)*time.Minute), 4))
+			}
+			if _, err := store.RecordAWSChangePoll(ctx, scope, AWSChangePoll{Account: tablesAccount, Region: tablesRegion, At: hour.Add(time.Hour),
+				Counts: counts, Covered: []AWSInterval{{hour, hour.Add(time.Hour)}}}, nil); err != nil {
+				t.Fatal(err)
+			}
+			reader := backend.provider.(AWSDeniedCallerStore)
+			query := AWSChangeRowsQuery{Account: tablesAccount, Since: hour, Until: hour.Add(time.Hour)}
+			callers, truncated, err := reader.AWSDeniedCallers(ctx, scope, query, 20, 5)
+			if err != nil || truncated || len(callers) != 1 || callers[0].Calls != 24 || callers[0].APIs != 6 {
+				t.Fatalf("callers = %+v, truncated %v, %v; want the role once, 24 calls across 6 APIs", callers, truncated, err)
+			}
+			minutes, capped, err := reader.AWSDeniedCallMinutes(ctx, scope, query, callers, 3)
+			if err != nil || len(capped) != 1 || len(minutes) != 3 {
+				t.Fatalf("minutes = %+v, capped %+v, %v; want 3 minutes, the role capped", minutes, capped, err)
+			}
+			for index, minute := range minutes {
+				if want := hour.Add(time.Duration(12-index) * time.Minute); !minute.Minute.Equal(want) {
+					t.Fatalf("minute %d = %v; want the newest, %v", index, minute.Minute, want)
+				}
+			}
+		})
+	}
 }

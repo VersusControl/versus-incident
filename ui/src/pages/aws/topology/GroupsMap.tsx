@@ -1,4 +1,5 @@
-import clsx from "clsx";
+import { useCallback, useMemo } from "react";
+import { Info } from "lucide-react";
 import {
   accountDisplay,
   byTypeText,
@@ -11,13 +12,17 @@ import {
   type TopologyNode,
 } from "@/lib/awsEstate";
 import { Canvas, Legend } from "./Canvas";
-import { useMapView } from "./useMapView";
-import { boxStyle, layoutGroups } from "./layout";
+import { READABLE_ZOOM } from "./layout";
+import type { CardInfo } from "./exportMap";
+import { layoutGroups } from "./layout";
+import { NodeShell, Tag } from "./MapNode";
+import { nodeIcon } from "./nodeIcons";
 
 // The Groups level: inside one account, its groups as cards that name the
 // rule that made them, Ungrouped as a card of its own (never hidden), and
-// what the groups link to outside the account as pills above. Opening a
-// group shows its members the same way, with the other groups as pills.
+// what the groups link to outside the account as cards of their own.
+// Opening a group shows its members the same way, with the other groups
+// as outside ends.
 
 function resourcesText(n: TopologyNode): string {
   const r = nodeCount(n, "resources");
@@ -25,40 +30,27 @@ function resourcesText(n: TopologyNode): string {
   return `${countText(r.n, r.state)} ${r.n === 1 && r.state === "read" ? "resource" : "resources"}`;
 }
 
-/** The tier line: Act now in red, else Worth a look in grey; open issues when no tier was read. */
-function TierLine({ n }: { n: TopologyNode }) {
+/** The tier in words: Act now first, else Worth a look; open issues when no tier was read. */
+function tierText(n: TopologyNode): { text: string; tier: "act_now" | "worth_a_look" | "not_read" | "open" } | null {
   const act = nodeCount(n, "act_now");
   const worth = nodeCount(n, "worth_a_look");
   // With neither tier nor the total read, the card is not assessed: never drawn as clear.
-  if (act.state === "not_read" && worth.state === "not_read" && nodeCount(n, "open_issues").state === "not_read") {
-    return (
-      <span className="text-ink-300" data-tier="not_read">
-        issues not read
-      </span>
-    );
-  }
-  if ((act.n ?? 0) > 0) {
-    return (
-      <span className="text-sev-critical" data-tier="act_now">
-        {countText(act.n, act.state)} act now
-      </span>
-    );
-  }
-  if ((worth.n ?? 0) > 0) {
-    return (
-      <span className="text-ink-300" data-tier="worth_a_look">
-        {countText(worth.n, worth.state)} worth a look
-      </span>
-    );
-  }
-  const text = issuesText(n);
-  return text ? <span className="text-ink-300">{text}</span> : null;
-}
-
-function issuesText(n: TopologyNode): string | null {
+  if (act.state === "not_read" && worth.state === "not_read" && nodeCount(n, "open_issues").state === "not_read") return { text: "issues not read", tier: "not_read" };
+  if ((act.n ?? 0) > 0) return { text: `${countText(act.n, act.state)} act now`, tier: "act_now" };
+  if ((worth.n ?? 0) > 0) return { text: `${countText(worth.n, worth.state)} worth a look`, tier: "worth_a_look" };
   const i = nodeCount(n, "open_issues");
   if (i.n === null || i.n === 0) return null;
-  return `${countText(i.n, i.state)} open ${i.n === 1 && i.state === "read" ? "issue" : "issues"}`;
+  return { text: `${countText(i.n, i.state)} open ${i.n === 1 && i.state === "read" ? "issue" : "issues"}`, tier: "open" };
+}
+
+function TierLine({ n }: { n: TopologyNode }) {
+  const t = tierText(n);
+  if (!t) return null;
+  return (
+    <span className={t.tier === "act_now" ? "text-sev-critical-text" : "text-ink-300"} data-tier={t.tier === "open" ? undefined : t.tier}>
+      {t.text}
+    </span>
+  );
 }
 
 /** Changes in 24 h, only when the view counts them (the changes lens); left out then means not read. */
@@ -67,6 +59,12 @@ function changesText(n: TopologyNode, counted: boolean): string | null {
   if (c.state === "not_read") return counted ? "changes not read" : null;
   if (c.n === 0) return null;
   return `${countText(c.n, c.state)} changed in 24 h`;
+}
+
+function dotOf(n: TopologyNode): "critical" | "warn" | null {
+  if ((nodeCount(n, "act_now").n ?? 0) > 0) return "critical";
+  if ((nodeCount(n, "worth_a_look").n ?? 0) > 0 || (nodeCount(n, "open_issues").n ?? 0) > 0) return "warn";
+  return null;
 }
 
 function GroupCard({
@@ -83,104 +81,138 @@ function GroupCard({
   onOpen: (n: TopologyNode) => void;
 }) {
   const changed = changesText(g, changesCounted);
+  const tier = tierText(g);
+  const line = [resourcesText(g), tier?.text, changed].filter(Boolean).join(" · ");
   return (
-    <div
-      className={clsx(
-        "flex h-full w-full min-w-0 flex-col justify-center rounded-card border bg-surface-raised px-4",
-        selected ? "border-accent ring-1 ring-accent" : "border-ink-500/60 hover:border-ink-400",
-      )}
-      data-group={g.group}
-    >
-      <span className="flex min-w-0 items-center gap-2">
+    <NodeShell
+      icon={nodeIcon(g)}
+      title={
         <button
           type="button"
           onClick={() => onSelect(g)}
           aria-pressed={selected}
-          className="min-w-0 truncate text-left text-sm font-semibold text-ink-50 hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+          className="line-clamp-2 rounded text-left [overflow-wrap:anywhere] hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
           title={g.name}
         >
           {g.name}
         </button>
-        <span className="ml-auto max-w-[55%] shrink-0 truncate rounded border border-ink-500 px-1.5 font-mono text-2xs text-ink-200" title={`Made by ${groupRuleText(g)}`} data-rule>
+      }
+      titleText={g.name}
+      tag={
+        <Tag long title={`Made by ${groupRuleText(g)}`} attrs={{ "data-rule": true }}>
           {groupRuleText(g)}
-        </span>
-      </span>
-      <span className="mt-1 flex min-w-0 items-center gap-2 text-xs text-ink-200">
-        <span className="truncate">{resourcesText(g)}</span>
-        <button type="button" className="ml-auto shrink-0 text-link hover:underline" onClick={() => onOpen(g)}>
+        </Tag>
+      }
+      subtitle={
+        <>
+          {resourcesText(g)}
+          {tier && (
+            <>
+              {" · "}
+              <TierLine n={g} />
+            </>
+          )}
+          {changed && <span> · {changed}</span>}
+        </>
+      }
+      subtitleText={line}
+      dot={dotOf(g)}
+      dotLabel={tier?.text}
+      selected={selected}
+      aside={
+        <button type="button" className="text-xs text-link hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-accent" onClick={() => onOpen(g)}>
           Open ›
         </button>
-      </span>
-      <span className="mt-1 min-h-4 truncate text-xs">
-        <TierLine n={g} />
-        {changed && <span className="text-ink-300"> · {changed}</span>}
-      </span>
-    </div>
+      }
+      attrs={{ "data-group": g.group }}
+    />
   );
 }
 
 function UngroupedCard({ g, total, selected, onSelect }: { g: TopologyNode; total: number | null; selected: boolean; onSelect: (n: TopologyNode) => void }) {
   const r = nodeCount(g, "resources");
   const share = total && r.n !== null ? Math.round((r.n / total) * 100) : null;
+  const types = g.by_type && Object.keys(g.by_type).length > 0 ? `: ${byTypeText(g.by_type)}` : "";
+  const tier = tierText(g);
   return (
-    <div
-      className={clsx("flex h-full w-full min-w-0 flex-col justify-center rounded-card border bg-surface-raised px-4", selected ? "border-accent ring-1 ring-accent" : "border-ink-500/60")}
-      data-group={g.group}
-    >
-      <span className="flex min-w-0 items-center gap-2">
-        <span className="text-sm font-semibold text-ink-50">Ungrouped</span>
-        {share !== null && r.state === "read" && <span className="rounded border border-ink-500 px-1.5 font-mono text-2xs text-ink-200">{share}%</span>}
-        <button type="button" className="ml-auto shrink-0 text-xs text-link hover:underline" onClick={() => onSelect(g)}>
+    <NodeShell
+      icon={nodeIcon(g)}
+      title="Ungrouped"
+      titleText="Ungrouped"
+      tag={share !== null && r.state === "read" ? <Tag>{share}%</Tag> : undefined}
+      subtitle={
+        <>
+          {resourcesText(g)}
+          {types}
+          {tier && (
+            <>
+              {" · "}
+              <TierLine n={g} />
+            </>
+          )}
+        </>
+      }
+      subtitleText={`${resourcesText(g)}${g.by_type ? `: ${byTypeText(g.by_type, 20)}` : ""}`}
+      dot={dotOf(g)}
+      dotLabel={tier?.text}
+      selected={selected}
+      aside={
+        <button type="button" className="text-xs text-link hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-accent" onClick={() => onSelect(g)}>
           Move resources ›
         </button>
-      </span>
-      <span className="mt-1 truncate text-xs text-ink-200" title={g.by_type ? byTypeText(g.by_type, 20) : undefined}>
-        {resourcesText(g)}
-        {g.by_type && Object.keys(g.by_type).length > 0 ? `: ${byTypeText(g.by_type)}` : ""}
-      </span>
-      <span className="mt-1 min-h-4 truncate text-xs">
-        <TierLine n={g} />
-      </span>
-    </div>
+      }
+      attrs={{ "data-group": g.group }}
+    />
   );
+}
+
+function issuesText(n: TopologyNode): string | null {
+  const i = nodeCount(n, "open_issues");
+  if (i.n === null || i.n === 0) return null;
+  return `${countText(i.n, i.state)} open ${i.n === 1 && i.state === "read" ? "issue" : "issues"}`;
 }
 
 function MemberCard({ n, onFocus }: { n: TopologyNode; onFocus: (id: string) => void }) {
   const dashed = n.dangling || (n.not_read?.length ?? 0) > 0;
+  const type = resourceTypeWords(n.type ?? "", n.service);
+  const line = dashed ? `${type} · not read: ${n.not_read?.join(", ") ?? ""}` : [type, issuesText(n)].filter(Boolean).join(" · ");
   return (
-    <button
-      type="button"
+    <NodeShell
+      as="button"
       onClick={() => onFocus(n.id)}
-      className={clsx(
-        "flex h-full w-full min-w-0 flex-col justify-center rounded-card border bg-surface-raised px-4 text-left hover:border-ink-400 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent",
-        dashed ? "border-dashed border-ink-400 bg-transparent" : "border-ink-500/60",
-      )}
-      title={`${resourceTypeWords(n.type ?? "", n.service)} ${n.name}`}
-      data-node={n.id}
-    >
-      <span className="truncate text-xs text-ink-300">{resourceTypeWords(n.type ?? "", n.service)}</span>
-      <span className="mt-1 truncate font-mono text-xs text-ink-50">{n.name}</span>
-      <span className="mt-1 min-h-4 truncate text-xs text-ink-300">{dashed ? `not read: ${n.not_read?.join(", ") ?? ""}` : (issuesText(n) ?? "")}</span>
-    </button>
+      icon={nodeIcon(n)}
+      title={<span className="font-mono">{n.name}</span>}
+      titleText={`${type} ${n.name}`}
+      subtitle={line}
+      subtitleText={line}
+      dot={(nodeCount(n, "open_issues").n ?? 0) > 0 ? "warn" : null}
+      dotLabel={issuesText(n) ?? undefined}
+      variant={dashed ? "not_connected" : "default"}
+      attrs={{ "data-node": n.id }}
+    />
   );
 }
 
-function Pill({ n, accountName }: { n: TopologyNode; accountName: (id: string) => string }) {
-  const label = n.kind === "account" ? accountName(n.account ?? n.id) : n.kind === "group" ? n.name : n.name || n.description || "";
-  const suffix = n.kind === "account" ? "account" : n.kind === "group" ? "group" : n.dangling ? "not connected" : "";
+function outsideWords(n: TopologyNode, accountName: (id: string) => string): { title: string; line: string } {
+  if (n.kind === "account") return { title: accountDisplay({ id: n.account ?? n.id, name: accountName(n.account ?? n.id) }), line: "account" };
+  if (n.kind === "group") return { title: n.name, line: "group" };
+  return { title: n.name || n.description || "", line: n.dangling ? n.description || "not connected" : resourceTypeWords(n.type ?? "", n.service) };
+}
+
+function OutsideCard({ n, accountName }: { n: TopologyNode; accountName: (id: string) => string }) {
+  const w = outsideWords(n, accountName);
+  const dashed = n.dangling || (n.kind === "account" && n.label !== "connected") || n.kind === "other";
   return (
-    <span
-      className={clsx(
-        "flex h-full w-full items-center justify-center truncate rounded-full border bg-surface-raised px-3 text-xs",
-        n.kind === "account" && n.label !== "connected" ? "border-dashed border-ink-400" : "border-ink-500",
-        n.dangling && "border-dashed border-ink-400",
-      )}
-      title={n.description || label}
-      data-pill={n.id}
-    >
-      <span className="truncate font-semibold text-ink-50">{n.kind === "account" ? accountDisplay({ id: n.account ?? n.id, name: label }) : label}</span>
-      {suffix && <span className="ml-1 shrink-0 text-ink-300">{suffix}</span>}
-    </span>
+    <NodeShell
+      icon={nodeIcon(n)}
+      title={w.title}
+      titleText={n.description || w.title}
+      subtitle={w.line}
+      subtitleText={w.line}
+      variant={dashed ? "not_connected" : "default"}
+      aside={<Info size={14} className="text-ink-300" aria-hidden="true" />}
+      attrs={{ "data-pill": n.id }}
+    />
   );
 }
 
@@ -194,6 +226,7 @@ export function GroupsMap({
   onOpen,
   onFocus,
   accountName,
+  drawerOpen = false,
 }: {
   /** The lenses the answer was drawn with; "changes" means change counts are expected. */
   lenses?: string[];
@@ -206,10 +239,14 @@ export function GroupsMap({
   onOpen: (n: TopologyNode) => void;
   onFocus: (ref: string) => void;
   accountName: (id: string) => string;
+  /** The details drawer is open over the map's right side: the map's controls move clear of it. */
+  drawerOpen?: boolean;
 }) {
-  const isCard = opened ? (n: TopologyNode) => n.kind === "resource" && n.group === opened : (n: TopologyNode) => n.kind === "group";
-  const [measureRef, view] = useMapView();
-  const plan = layoutGroups(nodes, links, isCard, 3, view, selected);
+  const isCard = useMemo(() => (opened ? (n: TopologyNode) => n.kind === "resource" && n.group === opened : (n: TopologyNode) => n.kind === "group"), [opened]);
+  const plan = useMemo(() => layoutGroups(nodes, links, isCard), [nodes, links, isCard]);
+  const across = useMemo(() => layoutGroups(nodes, links, isCard, 3, "TB"), [nodes, links, isCard]);
+  const byId = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  const cardIds = useMemo(() => new Set(plan.cards.map((n) => n.id)), [plan]);
   const groups = nodes.filter((n) => n.kind === "group");
   // The share needs an exact total: any group not read or capped leaves it unknown.
   const resources = groups.reduce<number | null>((sum, g) => (sum === null || g.resources == null || g.resources_capped ? null : sum + g.resources), 0);
@@ -217,32 +254,46 @@ export function GroupsMap({
   const keys = ["configured"];
   if (links.some((l) => l.kind === "may_access")) keys.push("may_access");
   if (links.some((l) => l.kind === "inferred")) keys.push("inferred");
-  if (plan.links.some((l) => l.sides === "one")) keys.push("one");
+  if (plan.edges.some((l) => l.sides === "one")) keys.push("one");
+  if (plan.pills.some((n) => n.dangling || n.kind === "other")) keys.push("not_connected");
+  const render = useCallback(
+    (id: string) => {
+      const n = byId.get(id);
+      if (!n) return null;
+      if (!cardIds.has(id)) return <OutsideCard n={n} accountName={accountName} />;
+      if (n.kind === "resource") return <MemberCard n={n} onFocus={onFocus} />;
+      if (n.group === UNGROUPED_ID) return <UngroupedCard g={n} total={resources} selected={selected === n.id} onSelect={onSelect} />;
+      return <GroupCard g={n} selected={selected === n.id} changesCounted={changesCounted} onSelect={onSelect} onOpen={onOpen} />;
+    },
+    [byId, cardIds, accountName, onFocus, resources, selected, onSelect, changesCounted, onOpen],
+  );
+  const describe = useCallback(
+    (id: string): CardInfo | undefined => {
+      const n = byId.get(id);
+      if (!n) return undefined;
+      if (!cardIds.has(id)) {
+        const w = outsideWords(n, accountName);
+        return { title: w.title, subtitle: w.line, dashed: n.dangling || n.kind === "other" };
+      }
+      if (n.kind === "resource") return { title: n.name, subtitle: resourceTypeWords(n.type ?? "", n.service), dashed: n.dangling || (n.not_read?.length ?? 0) > 0 };
+      return { title: n.group === UNGROUPED_ID ? "Ungrouped" : n.name, subtitle: [resourcesText(n), tierText(n)?.text].filter(Boolean).join(" · "), accent: selected === n.id };
+    },
+    [byId, cardIds, accountName, selected],
+  );
   return (
-    <div ref={measureRef} className="min-w-0">
-      <Canvas layout={plan} label={opened ? "The group's resources and their links" : "Groups and the links between them"}>
-        {plan.pills.map((p) => {
-          const b = plan.boxes.get(p.id);
-          return b ? (
-            <div key={p.id} className="absolute" style={boxStyle(b)}>
-              <Pill n={p} accountName={accountName} />
-            </div>
-          ) : null;
-        })}
-        {plan.cards.map((n) => {
-          const b = plan.boxes.get(n.id);
-          if (!b) return null;
-          let card: React.ReactNode;
-          if (n.kind === "resource") card = <MemberCard n={n} onFocus={onFocus} />;
-          else if (n.group === UNGROUPED_ID) card = <UngroupedCard g={n} total={resources} selected={selected === n.id} onSelect={onSelect} />;
-          else card = <GroupCard g={n} selected={selected === n.id} changesCounted={changesCounted} onSelect={onSelect} onOpen={onOpen} />;
-          return (
-            <div key={n.id} className="absolute" style={boxStyle(b)}>
-              {card}
-            </div>
-          );
-        })}
-      </Canvas>
+    <div className="min-w-0">
+      <Canvas
+        layout={plan}
+        alternative={across}
+        drawerOpen={drawerOpen}
+        reveal={drawerOpen ? selected : null}
+        readable={READABLE_ZOOM}
+        label={opened ? "The group's resources and their links" : "Groups and the links between them"}
+        renderNode={render}
+        describe={describe}
+        active={selected}
+        fileName={opened ? "aws-topology-group" : "aws-topology-groups"}
+      />
       <Legend keys={keys} />
     </div>
   );

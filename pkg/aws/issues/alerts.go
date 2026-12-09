@@ -36,7 +36,38 @@ const (
 	// AlertCoverage: an input of an open critical or high issue is no
 	// longer read, so the issue can't be confirmed.
 	AlertCoverage AlertKind = "coverage"
+	// AlertFirstRead: an issue found by a first read (an account's first
+	// evaluation, a rule or Region assessed for the first time, a
+	// reconnect). It goes out only in the account's first-read summary,
+	// which pages nobody.
+	AlertFirstRead AlertKind = "first_read"
 )
+
+// FirstReadHoldAtMost bounds how long the first-read summary is held while
+// a connected account is still in its first collection: it goes out this
+// long after the oldest pending account started its first read, or after
+// the oldest issue it holds was found, whichever is earlier, even if that
+// account never finishes. An account still pending after this long no
+// longer holds a summary back.
+const FirstReadHoldAtMost = 30 * time.Minute
+
+// FirstReadSettle is how long the first-read summary waits for the other
+// connected accounts to assess a rule that one account assessed for the
+// first time: a permission granted on every account is picked up by each
+// in its own evaluation, and goes out in one summary. It is counted from
+// the oldest issue the summary holds; the summary goes out earlier once
+// every connected account has assessed each rule it holds.
+const FirstReadSettle = 15 * time.Minute
+
+// firstReadUnsent is the group of a first-read alert recorded and not yet
+// put in a summary. Every such alert due when the summary goes out is put
+// in that one summary, whose group key then names its issues.
+const firstReadUnsent = "first-read"
+
+// DefaultCriticalPageCap is how many critical alerts one evaluation sends
+// on their own, each paging on-call; the rest go out in one critical
+// digest with one page.
+const DefaultCriticalPageCap = 5
 
 // High issues are batched into one digest when more than DigestOver open
 // within DigestWindow.
@@ -57,11 +88,27 @@ const (
 // Details of the alerted events. The alert path tells a coverage notice
 // from an alert on the issue's opening or regress by them.
 const (
-	alertedOpened    = "alert recorded: opened"
-	alertedRegressed = "alert recorded: regressed"
-	alertedDigest    = "alert recorded: in a digest of high issues"
-	alertedCoverage  = "alert recorded: coverage notice"
+	alertedOpened         = "alert recorded: opened"
+	alertedRegressed      = "alert recorded: regressed"
+	alertedDigest         = "alert recorded: in a digest of high issues"
+	alertedCriticalDigest = "alert recorded: in a digest of critical issues"
+	alertedCoverage       = "alert recorded: coverage notice"
+	// alertedFirstRead is followed by " at <severity>": the severity the
+	// summary showed, so a later rise above it still alerts.
+	alertedFirstRead = "alert recorded: in a first-read summary"
 )
+
+// firstReadDetail is the detail of an opening by a first read.
+const firstReadDetail = "existed when first read"
+
+// confirmedLaterDetail is the detail of an opening by a first read that a
+// later read confirmed (a finding that needs a second read to open).
+const confirmedLaterDetail = firstReadDetail + "; confirmed by the next read"
+
+// firstReadOpening reports an opening by a first read.
+func firstReadOpening(event Event) bool {
+	return event.Kind == EventOpened && (event.Detail == firstReadDetail || event.Detail == confirmedLaterDetail)
+}
 
 // AlertMark is what the alert path last recorded on an issue.
 type AlertMark struct {
@@ -126,13 +173,20 @@ type Alert struct {
 	// Group names the digest the alert goes out in; every alert of one
 	// digest carries it, on every attempt.
 	Group string
+	// Partial, on a first-read alert, says which capped reads of the
+	// issue's account have not yet read every item once.
+	Partial []string
 }
 
 // AlertSink sends alerts through the deployment's alert path.
 type AlertSink interface {
 	Send(ctx context.Context, alert Alert) error
-	// SendDigest sends high issues as one message.
+	// SendDigest sends high issues, or the critical issues over the page
+	// cap, as one message with one page.
 	SendDigest(ctx context.Context, alerts []Alert) error
+	// SendFirstRead sends one account's first-read summary: one message
+	// to the channels that pages nobody.
+	SendFirstRead(ctx context.Context, alerts []Alert) error
 }
 
 // UnreadFinder names the inputs of an issue that are not read now.
@@ -155,9 +209,11 @@ type Alerter struct {
 	cause  CauseFinder
 	unread UnreadFinder
 	names  func(ctx context.Context) map[string]string
-	now    func() time.Time
-	logf   func(format string, args ...any)
-	debugf func(format string, args ...any)
+	// pageCap is how many critical alerts one pump sends on their own.
+	pageCap func() int
+	now     func() time.Time
+	logf    func(format string, args ...any)
+	debugf  func(format string, args ...any)
 
 	mu       sync.Mutex
 	failures failureLog
@@ -181,6 +237,17 @@ func WithUnreadFinder(unread UnreadFinder) AlerterOption {
 // WithAccountNames sets the account display names alerts show.
 func WithAccountNames(names func(ctx context.Context) map[string]string) AlerterOption {
 	return func(a *Alerter) { a.names = names }
+}
+
+// WithCriticalPageCap sets how many critical alerts one evaluation sends
+// on their own, read on every pump; the rest go out in one critical digest.
+// A value below 1 uses DefaultCriticalPageCap.
+func WithCriticalPageCap(limit func() int) AlerterOption {
+	return func(a *Alerter) {
+		if limit != nil {
+			a.pageCap = limit
+		}
+	}
 }
 
 // WithAlertClock injects the clock.
@@ -210,7 +277,8 @@ func NewAlerter(provider storage.Provider, scope tenancy.OrgScope, sink AlertSin
 	if sink == nil {
 		return nil, errors.New("issues: an alerter needs a sink")
 	}
-	a := &Alerter{store: store, scope: scope.Normalized(), sink: sink, now: time.Now, logf: func(string, ...any) {}, debugf: logging.Debugf}
+	a := &Alerter{store: store, scope: scope.Normalized(), sink: sink, now: time.Now, logf: func(string, ...any) {}, debugf: logging.Debugf,
+		pageCap: func() int { return DefaultCriticalPageCap }}
 	for _, option := range options {
 		option(a)
 	}
@@ -225,6 +293,12 @@ type plan struct {
 	alert      bool
 	coverage   bool
 	cause      bool
+	// firstRead puts the issue in its account's first-read summary
+	// instead of alerting on it.
+	firstRead bool
+	// summarized is the severity the issue's first-read entry was last
+	// recorded at; empty when none was.
+	summarized Severity
 	unread     []Unread
 	group      string
 }
@@ -233,7 +307,9 @@ type plan struct {
 // recorded alert whose send is due. report names the issues that opened
 // or regressed in it, whose likely cause is looked up whatever their
 // severity; every critical and high issue in the store is checked as well,
-// so an alert a restart cut off is still recorded. An alert is recorded on
+// so an alert a restart cut off is still recorded, and so is every open
+// issue the alert path has never looked at, so a first-read opening whose
+// pump a restart cut off still goes in a summary. An alert is recorded on
 // its issue as pending before it is sent, and stays pending until a send
 // succeeds: a failed send or a crash between the record and the send is
 // sent again on a later pump under the same key.
@@ -264,7 +340,12 @@ func (a *Alerter) Pump(ctx context.Context, report Report) error {
 		// is looked at on every pump: an input that was capped may since
 		// have stopped being read, which changes nothing on the issue.
 		unnoticed := issue.Confirm == CantConfirm && issue.Alerted != nil && issue.Alerted.Noticed.IsZero()
-		if !moved[issue.ID] && !(alertable(issue) && (stale || unnoticed)) {
+		// An open issue the alert path has never looked at was opened by an
+		// evaluation whose pump did not run (its process stopped after the
+		// write): whatever its severity, it may belong in a first-read
+		// summary.
+		unseen := issue.Alerted == nil && issue.State.Active()
+		if !moved[issue.ID] && !unseen && !(alertable(issue) && (stale || unnoticed)) {
 			continue
 		}
 		records, err := a.store.AWSIssueEvents(ctx, a.scope, issue.ID)
@@ -280,8 +361,10 @@ func (a *Alerter) Pump(ctx context.Context, report Report) error {
 			plans = append(plans, p)
 		}
 	}
+	holdOf(report, list, now).apply(plans)
 	a.findUnread(ctx, plans)
 	a.groupHighs(list, plans, now)
+	a.groupCriticals(plans)
 	byID := make(map[string]Issue, len(list))
 	for _, issue := range list {
 		byID[issue.ID] = issue
@@ -289,7 +372,349 @@ func (a *Alerter) Pump(ctx context.Context, report Report) error {
 	for _, recorded := range a.record(ctx, plans, now) {
 		byID[recorded.ID] = recorded
 	}
-	return a.deliver(ctx, byID, now)
+	// The summary's hold is decided again over the issues as recorded, so
+	// the first-read alerts this pump recorded count towards it.
+	recorded := make([]Issue, 0, len(byID))
+	for _, issue := range byID {
+		recorded = append(recorded, issue)
+	}
+	hold := holdOf(report, recorded, now)
+	for key, wait := range hold.waits {
+		a.debugf("aws issues: first-read summary of account %s, begun %s, waits for %s", key.AccountID, key.StartedAt.Format(time.RFC3339), wait)
+	}
+	partial := map[string][]string{}
+	for _, account := range report.Accounts {
+		partial[account.Account] = account.Partial
+	}
+	err = a.deliver(ctx, byID, func(issue Issue, entry PendingAlert) bool { return hold.holds(issue, entry, now) }, partial, now)
+	a.closeEpisodes(ctx, hold, report, now)
+	return err
+}
+
+// firstReadHold is the hold on the first-read summary in one pump.
+type firstReadHold struct {
+	// collecting is set while an account's first collection holds the
+	// summary.
+	collecting bool
+	// episodes are the first-read episodes, by account and start.
+	episodes map[storage.AWSIssueEpisodeKey]storage.AWSIssueEpisode
+	// ready are the open episodes whose summary may go out: settled, or
+	// past their cap. An open episode not in it still holds its issues
+	// and takes the openings of its rules and Regions.
+	ready map[storage.AWSIssueEpisodeKey]bool
+	// waits says, for each open episode not ready, what it waits for.
+	waits map[storage.AWSIssueEpisodeKey]string
+	// holding are the open episodes with issues waiting in the summary.
+	holding map[storage.AWSIssueEpisodeKey]bool
+	// followUps are, by account, the latest open later episode, and
+	// followUp the episodes holding entries of issues whose own episode
+	// has been sent: a capped read's first-pass follow-up.
+	followUps map[string]storage.AWSIssueEpisode
+	followUp  map[storage.AWSIssueEpisodeKey]bool
+	// settled are the open episodes whose own account has settled (or
+	// that are past their cap): they no longer fold new openings, though
+	// their summary may still wait for other accounts.
+	settled map[storage.AWSIssueEpisodeKey]bool
+	// baselineEpisode is the episode each baseline was taken in.
+	baselineEpisode map[storage.AWSIssueBaselineKey]time.Time
+}
+
+// holdOf decides what the first-read summary holds back. Everything is held
+// while a connected account is still in its first collection, at most
+// FirstReadHoldAtMost after the oldest such account started its first read
+// or the oldest issue the summary holds was found. Besides that, each open
+// first-read episode holds its own issues until it is ready (episodeReady),
+// so an episode that is ready goes out even while another is still open.
+// Everything it reads is stored (the collectors' unit states, the episodes
+// and the alerts recorded on the issues), so a restart or another replica
+// decides the same. A source that can't say how far collection has come
+// holds nothing. When it can but the read failed, a summary already held
+// stays held, within the same bound, since nothing new is known about the
+// accounts it waits for; each episode then waits only for its cap.
+func holdOf(report Report, list []Issue, now time.Time) firstReadHold {
+	hold := firstReadHold{episodes: map[storage.AWSIssueEpisodeKey]storage.AWSIssueEpisode{}, ready: map[storage.AWSIssueEpisodeKey]bool{},
+		waits: map[storage.AWSIssueEpisodeKey]string{}, holding: map[storage.AWSIssueEpisodeKey]bool{},
+		followUps: map[string]storage.AWSIssueEpisode{}, followUp: map[storage.AWSIssueEpisodeKey]bool{},
+		settled: map[storage.AWSIssueEpisodeKey]bool{}, baselineEpisode: report.BaselineEpisode}
+	for _, episode := range report.Episodes {
+		hold.episodes[episode.Key()] = episode
+		if episode.Kind == storage.AWSIssueEpisodeLater && episode.SummarySentAt.IsZero() &&
+			episode.StartedAt.After(hold.followUps[episode.AccountID].StartedAt) {
+			hold.followUps[episode.AccountID] = episode
+		}
+	}
+	if !report.CollectionRead && !report.CollectionFailed {
+		for key := range hold.episodes {
+			hold.ready[key], hold.settled[key] = true, true
+		}
+		return hold
+	}
+	var oldest time.Time
+	earlier := func(at time.Time) {
+		if !at.IsZero() && (oldest.IsZero() || at.Before(oldest)) {
+			oldest = at
+		}
+	}
+	pending := false
+	window := map[string]bool{}
+	collecting := map[string]bool{}
+	for _, account := range report.Collection {
+		// An account whose first read has not started counts from when it
+		// was connected, so one that never starts stops holding.
+		started := cmp.Or(account.StartedAt, account.ConnectedAt)
+		if !account.Pending || !started.IsZero() && now.Sub(started) >= FirstReadHoldAtMost {
+			continue
+		}
+		pending = true
+		window[account.Account], collecting[account.Account] = true, true
+		earlier(started)
+	}
+	held := map[storage.AWSIssueEpisodeKey][]Issue{}
+	oldestIn := map[storage.AWSIssueEpisodeKey]time.Time{}
+	for _, issue := range list {
+		if issue.Alerted == nil {
+			continue
+		}
+		for _, entry := range issue.Alerted.Pending {
+			if entry.Kind != AlertFirstRead || entry.Group != firstReadUnsent {
+				continue
+			}
+			window[issue.Account] = true
+			earlier(entry.RecordedAt)
+			if episode, ok := hold.entryEpisode(issue, entry); ok && episode.SummarySentAt.IsZero() {
+				key := episode.Key()
+				held[key] = append(held[key], issue)
+				if own, found := hold.episodeOf(issue); !found || own.Key() != key {
+					hold.followUp[key] = true
+				}
+				if at := oldestIn[key]; at.IsZero() || entry.RecordedAt.Before(at) {
+					oldestIn[key] = entry.RecordedAt
+				}
+			}
+		}
+	}
+	if report.CollectionFailed {
+		pending = len(window) > 0
+	}
+	hold.collecting = pending && (oldest.IsZero() || now.Sub(oldest) < FirstReadHoldAtMost)
+	for key, episode := range hold.episodes {
+		if !episode.SummarySentAt.IsZero() {
+			continue
+		}
+		hold.holding[key] = len(held[key]) > 0
+		if pastCap(episode, oldestIn[key], now) {
+			hold.ready[key], hold.settled[key] = true, true
+			continue
+		}
+		wait := "the collection progress, which could not be read"
+		own := wait
+		if report.CollectionRead {
+			wait = episodeWait(report, episode, held[key], collecting[episode.AccountID], "")
+			own = episodeWait(report, episode, held[key], collecting[episode.AccountID], episode.AccountID)
+		}
+		if hold.followUp[key] {
+			// A follow-up of a capped read's first pass goes out at its
+			// settle, with whatever more the pass finds by then. Whether
+			// the account has settled for other rules does not change:
+			// the first-pass decision is per item.
+			wait = "its settle, as a follow-up of a capped first read"
+		}
+		hold.ready[key], hold.waits[key] = wait == "", wait
+		hold.settled[key] = own == ""
+	}
+	return hold
+}
+
+// pastCap reports whether an open episode has reached its cap. An initial
+// episode is capped only FirstReadHoldAtMost after it began: a slow first
+// collection of a large estate keeps finding what existed when it was
+// connected. A later episode is capped FirstReadSettle after it began or
+// after the oldest issue it holds.
+func pastCap(episode storage.AWSIssueEpisode, oldest, now time.Time) bool {
+	if episode.Kind == storage.AWSIssueEpisodeInitial {
+		return now.Sub(episode.StartedAt) >= FirstReadHoldAtMost
+	}
+	return now.Sub(episode.StartedAt) >= FirstReadSettle || !oldest.IsZero() && now.Sub(oldest) >= FirstReadSettle
+}
+
+// episodeWait reports whether an open episode within its cap is settled:
+// its account's first collection is over, and every connected account has
+// assessed each rule it holds an issue of. An account that can't assess the
+// rule until the user acts (a denied read, an optional setting off) is not
+// waited for when that read was tried inside the episode (refusalCounts).
+// A refusal from before a later episode, such as one a permission granted
+// since has lifted, waits for the account's next read.
+// It answers what the episode still waits for, or "" when it is settled.
+//
+// With only set, it judges that one account alone: whether the episode's
+// own account has settled, which ends its folding.
+func episodeWait(report Report, episode storage.AWSIssueEpisode, issues []Issue, collecting bool, only string) string {
+	if collecting {
+		return "its account's first collection"
+	}
+	for _, issue := range issues {
+		for _, account := range report.Collection {
+			if only != "" && account.Account != only {
+				continue
+			}
+			if report.Assessed[issue.Rule][account.Account] {
+				continue
+			}
+			seen, waits := report.WaitsOnUser[issue.Rule][account.Account]
+			if !waits {
+				return "account " + account.Account + " to assess rule " + issue.Rule
+			}
+			if from := refusalsFrom(report.Episodes, episode, account.Account); seen.Before(from) {
+				return "account " + account.Account + " to try again its refused read for rule " + issue.Rule + ", last tried " +
+					seen.UTC().Format(time.RFC3339) + ", before " + from.UTC().Format(time.RFC3339)
+			}
+		}
+	}
+	return ""
+}
+
+// refusalsFrom is the earliest try of another account's refused read that
+// settles an episode. For a later episode (a grant, a Region or a rule
+// added) it is the episode's start: a refusal tried before it may be one
+// the user has since lifted. For an initial episode it is also the start
+// of the other account's own initial episode when that began earlier:
+// accounts connected one after another under one reader policy refuse
+// their reads in their own first collections, before a later account's
+// episode began, and nothing a user did since lifts them. An account with
+// no initial episode on record (pruned, or connected before episodes
+// existed) has every refusal counted unless it has an open later episode.
+func refusalsFrom(episodes []storage.AWSIssueEpisode, episode storage.AWSIssueEpisode, account string) time.Time {
+	from := episode.StartedAt
+	if episode.Kind != storage.AWSIssueEpisodeInitial {
+		return from
+	}
+	var initial time.Time
+	laterOpen := false
+	for _, other := range episodes {
+		if other.AccountID != account {
+			continue
+		}
+		if other.Kind == storage.AWSIssueEpisodeInitial && other.StartedAt.After(initial) {
+			initial = other.StartedAt
+		}
+		laterOpen = laterOpen || other.Kind == storage.AWSIssueEpisodeLater && other.SummarySentAt.IsZero()
+	}
+	switch {
+	case initial.IsZero() && !laterOpen:
+		return time.Time{}
+	case !initial.IsZero() && initial.Before(from):
+		return initial
+	}
+	return from
+}
+
+// holds reports whether one issue's first-read entry stays out of the
+// summary in this pump: while a first collection holds everything, or
+// while the episode it belongs to is open and not ready. Nothing is held
+// once its entry has waited FirstReadHoldAtMost, and an entry with no
+// episode (recorded before episodes existed) waits only for a collection.
+func (hold firstReadHold) holds(issue Issue, entry PendingAlert, now time.Time) bool {
+	if now.Sub(entry.RecordedAt) >= FirstReadHoldAtMost {
+		return false
+	}
+	if hold.collecting {
+		return true
+	}
+	episode, ok := hold.entryEpisode(issue, entry)
+	return ok && episode.SummarySentAt.IsZero() && !hold.ready[episode.Key()]
+}
+
+// entryEpisode is the episode a first-read entry goes out with: its
+// issue's own episode while that is unsent, otherwise the account's open
+// later episode begun by the time the entry was recorded. A capped read's
+// first pass finds items after the account's summary went out; they go in
+// that follow-up.
+func (hold firstReadHold) entryEpisode(issue Issue, entry PendingAlert) (storage.AWSIssueEpisode, bool) {
+	episode, ok := hold.episodeOf(issue)
+	if ok && episode.SummarySentAt.IsZero() {
+		return episode, true
+	}
+	if later, found := hold.followUps[issue.Account]; found && !entry.RecordedAt.Before(later.StartedAt) {
+		return later, true
+	}
+	return episode, ok
+}
+
+// folds reports whether an episode takes the openings of its rules and
+// Regions: open, and its own account not yet settled nor the episode past
+// its cap. Once its account has settled a new opening there alerts, even
+// while its summary still waits for other accounts. Settled is read from
+// stored state (unit states, baselines), so every replica, a restarted one
+// too, decides the same.
+func (hold firstReadHold) folds(episode storage.AWSIssueEpisode) bool {
+	return episode.SummarySentAt.IsZero() && !hold.settled[episode.Key()]
+}
+
+// episodeOf is the first-read episode the issue's rule and Region were
+// first assessed in. A Region assessed only through account-wide reads has
+// no baseline of its own and takes the account's. None for a baseline
+// taken before episodes existed, which counts as sent.
+func (hold firstReadHold) episodeOf(issue Issue) (storage.AWSIssueEpisode, bool) {
+	key := storage.AWSIssueBaselineKey{AccountID: issue.Account, Rule: issue.Rule, Region: issue.Region}
+	started, ok := hold.baselineEpisode[key]
+	if !ok {
+		key.Region = ""
+		started, ok = hold.baselineEpisode[key]
+	}
+	if !ok {
+		return storage.AWSIssueEpisode{}, false
+	}
+	episode, ok := hold.episodes[storage.AWSIssueEpisodeKey{AccountID: issue.Account, StartedAt: started.UTC()}]
+	return episode, ok
+}
+
+// apply folds an issue that opens into the first-read summary when the
+// episode its rule and Region were first assessed in still holds its
+// issues: open, not settled and within its cap. It was there when first
+// read; it goes in the summary, and nobody is alerted or paged. Any other
+// opening alerts and pages as usual, under the critical cap, whatever else
+// the summary holds: the decision is per rule and Region, so one Region's
+// first read never quiets another, and an episode past its cap quiets
+// nothing.
+func (hold firstReadHold) apply(plans []*plan) {
+	for _, p := range plans {
+		if !p.alert || p.transition.Kind != EventOpened {
+			continue
+		}
+		if episode, ok := hold.episodeOf(p.issue); ok && hold.folds(episode) {
+			p.alert, p.firstRead = false, p.issue.State.Active()
+		}
+	}
+}
+
+// closeEpisodes records each open episode that is ready as sent: its
+// issues were released in this pump, or it had none. Each is ready on its
+// own, whatever other episodes still hold, but one whose issues another
+// account's first collection still holds is not recorded as sent until
+// they go: its summary has not gone out, and the first reads of its
+// account that come in meanwhile still join it. A later first read opens
+// a new episode. A failed write is retried on the next pump, which finds
+// the episode still open and ready.
+func (a *Alerter) closeEpisodes(ctx context.Context, hold firstReadHold, report Report, now time.Time) {
+	for _, episode := range report.Episodes {
+		if !episode.SummarySentAt.IsZero() || !hold.ready[episode.Key()] || hold.collecting && hold.holding[episode.Key()] {
+			continue
+		}
+		episode.SummarySentAt = now
+		batch := storage.AWSIssueBatch{AccountID: episode.AccountID, Episodes: []storage.AWSIssueEpisode{episode}}
+		if err := a.store.WriteAWSIssues(ctx, a.scope, batch); err != nil {
+			a.fail("record", fmt.Errorf("%w: %w", errAlertRecord, err), now)
+			return
+		}
+	}
+}
+
+// unsentFirstRead reports an issue still waiting in a first-read summary
+// that has not been sent.
+func unsentFirstRead(issue Issue) bool {
+	return issue.Alerted != nil && slices.ContainsFunc(issue.Alerted.Pending, func(entry PendingAlert) bool {
+		return entry.Kind == AlertFirstRead && entry.Group == firstReadUnsent
+	})
 }
 
 // alertable is an issue the alert path sends: open and critical or high.
@@ -319,24 +744,50 @@ func decide(issue Issue, events []Event) *plan {
 	if last >= 0 {
 		p.transition = events[last]
 		alerted, noticed := false, false
+		var summarized Severity
 		for _, event := range events[last+1:] {
 			if event.Kind != EventAlerted {
 				continue
 			}
-			if event.Detail == alertedCoverage {
+			switch {
+			case event.Detail == alertedCoverage:
 				noticed = true
-			} else {
+			case strings.HasPrefix(event.Detail, alertedFirstRead):
+				_, severity, _ := strings.Cut(event.Detail, " at ")
+				p.summarized = Severity(severity)
+				if at := Severity(severity); at.Rank() > summarized.Rank() {
+					summarized = at
+				}
+				if summarized == "" {
+					summarized = SeverityCritical
+				}
+			default:
 				alerted = true
 			}
 		}
 		if !alerted && p.transition.Kind == EventOpened && alertedBeforeDisconnect(events[:last]) {
 			alerted = true
 		}
-		p.alert = alertable(issue) && !alerted
+		switch {
+		case alerted:
+		case summarized != "" && unsentFirstRead(issue):
+			// Its first-read summary has not gone out yet: the summary
+			// shows it at the severity it has when it is sent, so a rise
+			// before then is part of the first read and alerts nobody.
+			p.firstRead = issue.State.Active()
+		case summarized != "":
+			// A first-read summary showed it; it alerts only once its
+			// severity rises above what the summary showed.
+			p.alert = alertable(issue) && issue.Severity.Rank() > summarized.Rank()
+		case firstReadOpening(p.transition):
+			p.firstRead = issue.State.Active()
+		default:
+			p.alert = alertable(issue)
+		}
 		p.coverage = alertable(issue) && issue.Confirm == CantConfirm && !noticed
 		p.cause = issue.Cause == nil || issue.Cause.Checked.Before(p.transition.At)
 	}
-	if !p.alert && !p.coverage && !p.cause && issue.Alerted != nil && issue.Alerted.Version == issue.Version {
+	if !p.alert && !p.coverage && !p.cause && !p.firstRead && issue.Alerted != nil && issue.Alerted.Version == issue.Version {
 		return nil
 	}
 	return p
@@ -422,6 +873,43 @@ func (a *Alerter) groupHighs(list []Issue, plans []*plan, now time.Time) {
 	}
 }
 
+// groupCriticals keeps at most the page cap of this pump's critical alerts
+// on their own, in account and issue order, and batches the rest into one
+// critical digest that pages once.
+func (a *Alerter) groupCriticals(plans []*plan) {
+	limit := a.pageCap()
+	if limit < 1 {
+		limit = DefaultCriticalPageCap
+	}
+	var criticals []*plan
+	for _, p := range plans {
+		if p.alert && p.group == "" && p.issue.Severity == SeverityCritical {
+			criticals = append(criticals, p)
+		}
+	}
+	if len(criticals) <= limit {
+		return
+	}
+	rest := criticals[limit:]
+	keys := make([]string, 0, len(rest))
+	for _, p := range rest {
+		keys = append(keys, p.issue.ID+":"+transitionKey(p.transition))
+	}
+	sort.Strings(keys)
+	sum := sha256.Sum256([]byte(strings.Join(keys, "\n")))
+	group := "critical-digest:" + hex.EncodeToString(sum[:16])
+	for _, p := range rest {
+		p.group = group
+	}
+}
+
+// firstReadKey names an issue's place in a first-read summary, apart from
+// any later alert on the same opening (a severity rise), so each is
+// claimed and settled on its own.
+func firstReadKey(transition Event) string {
+	return "first-read:" + transitionKey(transition)
+}
+
 // transitionKey names an opening or regress: every alert about it carries
 // the same key.
 func transitionKey(transition Event) string {
@@ -447,7 +935,7 @@ func (a *Alerter) record(ctx context.Context, plans []*plan, now time.Time) []Is
 			}
 		}
 		current := before.Alerted != nil && before.Alerted.Version == before.Version
-		if !p.alert && !p.coverage && !looked && current {
+		if !p.alert && !p.coverage && !p.firstRead && !looked && current {
 			// Nothing to record, and the mark is up to date.
 			continue
 		}
@@ -462,6 +950,8 @@ func (a *Alerter) record(ctx context.Context, plans []*plan, now time.Time) []Is
 			mark.At, mark.Noticed = now, time.Time{}
 			detail := alertedOpened
 			switch {
+			case strings.HasPrefix(p.group, "critical-digest:"):
+				detail = alertedCriticalDigest
 			case p.group != "":
 				detail = alertedDigest
 			case p.transition.Kind == EventRegressed:
@@ -473,6 +963,23 @@ func (a *Alerter) record(ctx context.Context, plans []*plan, now time.Time) []Is
 				entry.Kind, entry.Detail = AlertRegressed, p.transition.Detail
 			}
 			mark.Pending = append(mark.Pending, entry)
+		}
+		if p.firstRead {
+			key := firstReadKey(p.transition)
+			waiting := slices.ContainsFunc(mark.Pending, func(entry PendingAlert) bool { return entry.Key == key })
+			// The event says when the issue joined the held summary, and at
+			// what severity: an issue still waiting at the same severity
+			// records nothing more, however often it is read.
+			if !waiting || before.Severity != p.summarized {
+				events = append(events, Event{IssueID: before.ID, At: now, Kind: EventAlerted, Actor: EvaluatorActor,
+					Detail: alertedFirstRead + " at " + string(before.Severity)})
+			}
+			// An issue already waiting in the held summary is in it once,
+			// at the severity it shows when the summary goes out.
+			if !waiting {
+				mark.Pending = append(mark.Pending, PendingAlert{Kind: AlertFirstRead, Key: key, Group: firstReadUnsent,
+					RecordedAt: now, NextAt: now})
+			}
 		}
 		if p.coverage {
 			mark.Noticed = now
@@ -510,11 +1017,12 @@ type sending struct {
 }
 
 // deliver sends every pending alert whose send is due: alone, or with the
-// rest of its digest. A send that succeeds takes the alert off the issue;
+// rest of its digest. Every first-read alert not yet in a summary goes in
+// one summary, unless the summary is held. A send that succeeds takes the alert off the issue;
 // one that fails is tried again after a backoff; one recorded more than
 // GiveUpAfter ago is given up with one warning. A rejected issue's pending
 // alerts are dropped unsent.
-func (a *Alerter) deliver(ctx context.Context, byID map[string]Issue, now time.Time) error {
+func (a *Alerter) deliver(ctx context.Context, byID map[string]Issue, holds func(Issue, PendingAlert) bool, partial map[string][]string, now time.Time) error {
 	var names map[string]string
 	var due []*sending
 	dropped := map[string]bool{}
@@ -539,16 +1047,21 @@ func (a *Alerter) deliver(ctx context.Context, byID map[string]Issue, now time.T
 				dropped[id] = true
 				gaveUp++
 				gaveUpError = cmpOr(entry.LastError, gaveUpError)
+			case entry.Kind == AlertFirstRead && entry.Group == firstReadUnsent && holds(issue, entry):
 			case !entry.NextAt.After(now):
 				if names == nil && a.names != nil {
 					names = a.names(ctx)
 				}
 				alert := Alert{Kind: entry.Kind, Issue: issue, Detail: entry.Detail, Key: entry.Key, AccountName: names[issue.Account],
 					Unread: entry.Unread, Group: entry.Group}
+				if entry.Kind == AlertFirstRead {
+					alert.Partial = partial[issue.Account]
+				}
 				due = append(due, &sending{issue: id, key: entry.Key, alert: alert})
 			}
 		}
 	}
+	summarize(due)
 	due = a.claim(ctx, byID, due, now)
 	var firstErr error
 	groups := map[string][]*sending{}
@@ -571,7 +1084,11 @@ func (a *Alerter) deliver(ctx context.Context, byID map[string]Issue, now time.T
 			alerts = append(alerts, item.alert)
 		}
 		sort.Slice(alerts, func(left, right int) bool { return alerts[left].Issue.ID < alerts[right].Issue.ID })
-		err := a.sink.SendDigest(ctx, alerts)
+		send := a.sink.SendDigest
+		if alerts[0].Kind == AlertFirstRead {
+			send = a.sink.SendFirstRead
+		}
+		err := send(ctx, alerts)
 		firstErr = cmp.Or(firstErr, err)
 		for _, item := range members {
 			item.err = err
@@ -604,18 +1121,42 @@ func (a *Alerter) deliver(ctx context.Context, byID map[string]Issue, now time.T
 	return nil
 }
 
+// summarize puts every due first-read alert not yet in a summary in one
+// summary, whose group key names its issues: every account whose first
+// read finished in the window goes out in one message.
+func summarize(due []*sending) {
+	var keys []string
+	for _, item := range due {
+		if item.alert.Kind == AlertFirstRead && item.alert.Group == firstReadUnsent {
+			keys = append(keys, item.issue+":"+item.key)
+		}
+	}
+	if len(keys) == 0 {
+		return
+	}
+	sort.Strings(keys)
+	sum := sha256.Sum256([]byte(strings.Join(keys, "\n")))
+	group := firstReadUnsent + ":" + hex.EncodeToString(sum[:16])
+	for _, item := range due {
+		if item.alert.Kind == AlertFirstRead && item.alert.Group == firstReadUnsent {
+			item.alert.Group = group
+		}
+	}
+}
+
 // claim takes the due alerts of each issue for this pump before any is
 // sent: it moves their next try a RetryAfter ahead under
-// compare-and-swap. Only the writer that wins sends, so two pumps that
+// compare-and-swap, and stores the summary a first-read alert went into,
+// so a retry sends the same summary under the same key. Only the writer that wins sends, so two pumps that
 // see the same pending alert never both send it; a crash after the claim
 // leaves it pending for the next try.
 func (a *Alerter) claim(ctx context.Context, byID map[string]Issue, due []*sending, now time.Time) []*sending {
-	keys := map[string]map[string]bool{}
+	keys := map[string]map[string]string{}
 	for _, item := range due {
 		if keys[item.issue] == nil {
-			keys[item.issue] = map[string]bool{}
+			keys[item.issue] = map[string]string{}
 		}
-		keys[item.issue][item.key] = true
+		keys[item.issue][item.key] = item.alert.Group
 	}
 	won := map[string]bool{}
 	for id, claimed := range keys {
@@ -624,8 +1165,8 @@ func (a *Alerter) claim(ctx context.Context, byID map[string]Issue, due []*sendi
 		mark := *before.Alerted
 		mark.Pending = slices.Clone(before.Alerted.Pending)
 		for index := range mark.Pending {
-			if claimed[mark.Pending[index].Key] {
-				mark.Pending[index].NextAt = now.Add(RetryAfter)
+			if group, ok := claimed[mark.Pending[index].Key]; ok {
+				mark.Pending[index].NextAt, mark.Pending[index].Group = now.Add(RetryAfter), group
 			}
 		}
 		after.Version, after.UpdatedAt = before.Version+1, now
@@ -846,9 +1387,59 @@ func AlertWhere(alert Alert) string {
 	return strings.Join(parts, " · ")
 }
 
+// insightOwnerSep joins an EKS cluster's ARN and an insight ID in the
+// owner key of an insight issue.
+const insightOwnerSep = "/insight/"
+
+// OwnerResource is the resource an owner key is on: the cluster for an EKS
+// insight, whose key is the cluster's ARN and the insight's ID; the owner
+// itself otherwise.
+func OwnerResource(owner string) string {
+	if cluster, _, ok := strings.Cut(owner, insightOwnerSep); ok && strings.HasPrefix(cluster, "arn:") {
+		return cluster
+	}
+	return owner
+}
+
+// QuotaLabel names a service quota owner ("quota L-F678F1CE"): its key is a
+// Service Quotas ARN of the account, the Region and the quota code, and the
+// account and Region are shown beside it.
+func QuotaLabel(owner string) (string, bool) {
+	parts := strings.SplitN(owner, ":", 6)
+	if len(parts) < 6 || parts[0] != "arn" || parts[2] != "servicequotas" {
+		return "", false
+	}
+	_, code, ok := strings.Cut(parts[5], "/")
+	if !ok || code == "" {
+		return "", false
+	}
+	return "quota " + code, true
+}
+
+// BucketLabel names an S3 bucket owner ("bucket <name>"). A bucket's ARN
+// (arn:<partition>:s3:::<name>) holds no Region, account or type: the
+// resource part is the name itself, kept whole, so a name holding "/",
+// "//" or ":" is quoted exactly.
+func BucketLabel(owner string) (string, bool) {
+	parts := strings.SplitN(owner, ":", 6)
+	if len(parts) < 6 || parts[0] != "arn" || parts[2] != "s3" || parts[3] != "" || parts[4] != "" || parts[5] == "" {
+		return "", false
+	}
+	return "bucket " + parts[5], true
+}
+
 // OwnerLabel names an owner the way the pages do: the resource type and
-// name of an ARN ("cluster ci-eks"), or the key itself.
+// name of an ARN ("cluster ci-eks"), a bucket by its whole name, the
+// cluster of an EKS insight, the code of a service quota, or the key
+// itself.
 func OwnerLabel(owner string) string {
+	owner = OwnerResource(owner)
+	if label, ok := QuotaLabel(owner); ok {
+		return label
+	}
+	if label, ok := BucketLabel(owner); ok {
+		return label
+	}
 	if !strings.HasPrefix(owner, "arn:") {
 		return owner
 	}
@@ -878,6 +1469,22 @@ func EvidenceWord(status EvidenceStatus) string {
 		return "Not read"
 	}
 	return "Assumed"
+}
+
+// UnreadWords say why a source is not read and what fixes it, for a
+// coverage notice. Only a denied base read reads as a permission removed,
+// to be added back: an optional read whose setting is off or whose
+// optional permission was never granted gives the catalog's cause and fix.
+// fix is empty when there is nothing for the user to do.
+func UnreadWords(unread Unread) (cause, fix string) {
+	if optional, ok := catalog.OptionalReadFor(unread.Source, unread.Operation); ok && unread.Reason == model.GapDenied {
+		return optional.Cause, "To fix: " + optional.Fix
+	}
+	cause = ReasonWords(unread.Reason)
+	if unread.Reason == model.GapDenied && len(unread.Fix) > 0 {
+		fix = "Add " + strings.Join(unread.Fix, ", ") + " back to the Versus read role"
+	}
+	return cause, fix
 }
 
 // ReasonWords say why a source is not read, for a coverage notice.

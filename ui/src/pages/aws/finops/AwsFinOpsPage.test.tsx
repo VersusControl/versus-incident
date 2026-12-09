@@ -405,7 +405,7 @@ describe("export actions", () => {
   });
 });
 
-describe("C6 fields", () => {
+describe("scope bar, regions, cost-only rows and drill-down", () => {
   it("fills the scope bar from scope_options and sends lists", async () => {
     // jsdom has no layout; the listbox scrolls its active option into view.
     Element.prototype.scrollIntoView = vi.fn();
@@ -525,7 +525,7 @@ describe("estimates and finality", () => {
   });
 });
 
-describe("C4/C5 fields", () => {
+describe("suspect changes, savings and dismissals", () => {
   it("ranks suspects: the first highlighted, the rest as Possible rows", async () => {
     renderState("09b-finops-why");
     await screen.findByText("ECS service checkout-api updated to task definition :42");

@@ -2,8 +2,15 @@ package issues
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
+	"regexp"
+	"slices"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/aws/snapshot"
@@ -28,6 +35,11 @@ type Filter struct {
 	Group    string `json:"group,omitempty"`
 	// Region keeps the issues in one Region and the account-wide ones.
 	Region string `json:"region,omitempty"`
+	// Tier keeps the issues of one queue tier: act_now or worth_a_look.
+	Tier string `json:"tier,omitempty"`
+	// Query keeps the issues whose title, owner or account name holds it,
+	// ignoring case. The summary is counted without it.
+	Query string `json:"q,omitempty"`
 }
 
 // ErrInvalidFilter is a filter value that is not one the store knows.
@@ -58,12 +70,93 @@ func CoverageFromView(view snapshot.CoverageView) CoverageRead {
 }
 
 // Page is the Issues page: the summary every reader shows, the warning
-// line, the issues the filter lists and the rejected count.
+// line, one page of the issues the filter lists and the rejected count.
+// Total is how many issues the filter lists over every page: every filter
+// applied, state and search included, whatever the cursor. NextCursor
+// reads the next page; nil on the last one.
 type Page struct {
 	Summary       Summary               `json:"summary"`
 	Warning       *snapshot.WarningLine `json:"warning"`
 	Items         []Issue               `json:"items"`
+	Total         int                   `json:"total"`
 	RejectedCount int                   `json:"rejected_count"`
+	NextCursor    *string               `json:"next_cursor"`
+}
+
+// Issues list paging: a page holds DefaultPageLimit issues unless the
+// request asks for between 1 and MaxPageLimit.
+const (
+	DefaultPageLimit = 50
+	MaxPageLimit     = 200
+)
+
+// Paging is one page request: how many issues, and the cursor of the page
+// before (empty for the first).
+type Paging struct {
+	Limit  int
+	Cursor string
+}
+
+// Paging errors.
+var (
+	ErrInvalidLimit  = errors.New("issues: limit must be between 1 and 200")
+	ErrInvalidCursor = errors.New("issues: the cursor is not one this list gave")
+)
+
+// cursorVersion starts every cursor, so a later format can tell its own.
+const cursorVersion = "1"
+
+// EncodeCursor is the cursor after an issue in queue order: its severity,
+// when it opened and its ID, bound to the filter that listed it.
+func EncodeCursor(filter Filter, issue Issue) string {
+	text := strings.Join([]string{cursorVersion, filterPrint(filter), string(issue.Severity), strconv.FormatInt(issue.OpenedAt.UTC().UnixMicro(), 10), issue.ID}, "|")
+	return base64.RawURLEncoding.EncodeToString([]byte(text))
+}
+
+// filterPrint names a filter in a cursor, so a cursor read with other
+// filters or another search is refused instead of skipping issues.
+func filterPrint(filter Filter) string {
+	filter.Query = strings.ToLower(strings.TrimSpace(filter.Query))
+	sum := sha256.Sum256([]byte(strings.Join([]string{filter.Kind, filter.Severity, filter.Account, filter.State, filter.Group, filter.Region,
+		filter.Tier, filter.Query}, "\x00")))
+	return hex.EncodeToString(sum[:8])
+}
+
+// decodeCursor reads a cursor given with filter; empty is the first page.
+func decodeCursor(filter Filter, cursor string) (*storage.AWSIssueCursor, error) {
+	if cursor == "" {
+		return nil, nil
+	}
+	if len(cursor) > 256 {
+		return nil, ErrInvalidCursor
+	}
+	data, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil {
+		return nil, ErrInvalidCursor
+	}
+	parts := strings.Split(string(data), "|")
+	if len(parts) != 5 || parts[0] != cursorVersion || parts[1] != filterPrint(filter) || !Severity(parts[2]).Valid() {
+		return nil, ErrInvalidCursor
+	}
+	micros, err := strconv.ParseInt(parts[3], 10, 64)
+	if err != nil || micros <= 0 {
+		return nil, ErrInvalidCursor
+	}
+	after := &storage.AWSIssueCursor{Severity: parts[2], OpenedAt: time.UnixMicro(micros).UTC(), ID: parts[4]}
+	if !storage.ValidAWSIssueQuery(storage.AWSIssueQuery{QueueOrder: true, After: after}) {
+		return nil, ErrInvalidCursor
+	}
+	return after, nil
+}
+
+// ValidPaging refuses a limit, or a cursor that this filter's list did not
+// give, before anything is read. A zero limit is the default.
+func ValidPaging(filter Filter, paging Paging) error {
+	if paging.Limit < 0 || paging.Limit > MaxPageLimit {
+		return ErrInvalidLimit
+	}
+	_, err := decodeCursor(filter, paging.Cursor)
+	return err
 }
 
 // Selected reads the issues a filter selects, State aside: the set the
@@ -81,13 +174,22 @@ func (a *Actions) Selected(ctx context.Context, filter Filter) ([]Issue, error) 
 	return list, err
 }
 
-// filterQuery is the store query of a filter, its state aside.
+// filterQuery is the store query of a filter, its state aside. A search
+// matches titles and owners here; readQuery adds the accounts it matches
+// by name.
 func filterQuery(filter Filter) (storage.AWSIssueQuery, error) {
 	if filter.State != "" && !validState(filter.State) {
 		return storage.AWSIssueQuery{}, ErrInvalidFilter
 	}
-	return storage.AWSIssueQuery{Kind: filter.Kind, Severity: filter.Severity, AccountID: filter.Account, GroupID: filter.Group, Region: filter.Region}, nil
+	if filter.Region != "" && !regionPattern.MatchString(filter.Region) {
+		return storage.AWSIssueQuery{}, ErrInvalidFilter
+	}
+	return storage.AWSIssueQuery{Kind: filter.Kind, Severity: filter.Severity, AccountID: filter.Account, GroupID: filter.Group, Region: filter.Region,
+		Tier: filter.Tier, Search: strings.TrimSpace(filter.Query)}, nil
 }
+
+// regionPattern is an AWS Region name, or the global pseudo-Region.
+var regionPattern = regexp.MustCompile(`^([a-z]{2}(-gov|-iso[a-z]*)?-[a-z]+-[0-9]|global)$`)
 
 // readQuery is the store query of a filter, its state aside, limited to
 // the accounts connected now when the Actions know them: an issue of an
@@ -95,8 +197,20 @@ func filterQuery(filter Filter) (storage.AWSIssueQuery, error) {
 // the evaluator resolves it.
 func (a *Actions) readQuery(ctx context.Context, filter Filter) (storage.AWSIssueQuery, error) {
 	query, err := filterQuery(filter)
-	if err != nil || a.connected == nil {
+	if err != nil {
 		return query, err
+	}
+	if query.Search != "" && a.names != nil {
+		needle := strings.ToLower(query.Search)
+		for account, name := range a.names(ctx) {
+			if name != "" && strings.Contains(strings.ToLower(name), needle) {
+				query.SearchAccounts = append(query.SearchAccounts, account)
+			}
+		}
+		sort.Strings(query.SearchAccounts)
+	}
+	if a.connected == nil {
+		return query, nil
 	}
 	set, ok := a.connected(ctx)
 	if !ok {
@@ -137,14 +251,33 @@ func listedStates(state string) []string {
 // summaryOf counts, in the store, the issues a filter selects, its state
 // aside: the summary every reader shows, without reading the issues.
 func (a *Actions) summaryOf(ctx context.Context, query storage.AWSIssueQuery, coverage CoverageRead) (Summary, error) {
-	counts, err := a.store.AWSIssueCounts(ctx, a.scope, query)
-	if errors.Is(err, storage.ErrInvalidAWSIssue) {
-		return Summary{}, ErrInvalidFilter
-	}
+	query.Search, query.SearchAccounts = "", nil
+	counts, err := a.counts(ctx, query)
 	if err != nil {
 		return Summary{}, err
 	}
 	return SummarizeCounts(counts, Coverage{AccountsRead: coverage.AccountsRead, AccountsTotal: coverage.AccountsTotal}), nil
+}
+
+// counts counts, in the store, the issues a query selects per state,
+// severity and tier.
+func (a *Actions) counts(ctx context.Context, query storage.AWSIssueQuery) ([]storage.AWSIssueCount, error) {
+	counts, err := a.store.AWSIssueCounts(ctx, a.scope, query)
+	if errors.Is(err, storage.ErrInvalidAWSIssue) {
+		return nil, ErrInvalidFilter
+	}
+	return counts, err
+}
+
+// listedCount adds up the counts in the states a state filter lists.
+func listedCount(counts []storage.AWSIssueCount, state string) int {
+	states, total := listedStates(state), 0
+	for _, count := range counts {
+		if slices.Contains(states, count.State) {
+			total += count.Count
+		}
+	}
+	return total
 }
 
 // Summary counts, in the store, the issues a filter selects, its state
@@ -212,23 +345,54 @@ func (a *Actions) queued(ctx context.Context, query storage.AWSIssueQuery) ([]Is
 	return out, nil
 }
 
-// Page reads the Issues page: the summary is counted in the store, and
-// only the issues the state filter lists are read.
-func (a *Actions) Page(ctx context.Context, filter Filter, coverage CoverageRead) (Page, error) {
+// Page reads one page of the Issues page: the summary is counted in the
+// store over everything the filter selects, and only one page of the
+// issues the state filter lists is read, in queue order, after the
+// paging's cursor. Every state pages, resolved included.
+func (a *Actions) Page(ctx context.Context, filter Filter, coverage CoverageRead, paging Paging) (Page, error) {
+	if err := ValidPaging(filter, paging); err != nil {
+		return Page{}, err
+	}
+	after, _ := decodeCursor(filter, paging.Cursor)
+	limit := paging.Limit
+	if limit == 0 {
+		limit = DefaultPageLimit
+	}
 	query, err := a.readQuery(ctx, filter)
 	if err != nil {
 		return Page{}, err
 	}
-	summary, err := a.summaryOf(ctx, query, coverage)
+	// The summary counts every state with no search, so without a search
+	// the same counts give the total; a search counts once more, over the
+	// listed states with the list's own filters.
+	unsearched := query
+	unsearched.Search, unsearched.SearchAccounts = "", nil
+	counts, err := a.counts(ctx, unsearched)
 	if err != nil {
 		return Page{}, err
 	}
+	summary := SummarizeCounts(counts, Coverage{AccountsRead: coverage.AccountsRead, AccountsTotal: coverage.AccountsTotal})
 	query.States = listedStates(filter.State)
+	total := listedCount(counts, filter.State)
+	if query.Search != "" {
+		searched, err := a.counts(ctx, query)
+		if err != nil {
+			return Page{}, err
+		}
+		total = listedCount(searched, filter.State)
+	}
+	query.After, query.Limit = after, limit+1
 	items, err := a.queued(ctx, query)
 	if err != nil {
 		return Page{}, err
 	}
-	return Page{Summary: summary, Warning: coverage.Warning(), Items: items, RejectedCount: summary.RejectedCount}, nil
+	page := Page{Summary: summary, Warning: coverage.Warning(), Items: items, Total: total, RejectedCount: summary.RejectedCount}
+	if len(items) > limit {
+		page.Items = items[:limit]
+		next := EncodeCursor(filter, page.Items[limit-1])
+		page.NextCursor = &next
+	}
+	return page, nil
 }
 
 // Report reads the report: the summary and the row count are counted in
@@ -250,6 +414,12 @@ func (a *Actions) Report(ctx context.Context, filter Filter, coverage CoverageRe
 		return IssueReport{}, err
 	}
 	summary := SummarizeCounts(counts, Coverage{AccountsRead: coverage.AccountsRead, AccountsTotal: coverage.AccountsTotal})
+	if query.Search != "" {
+		// The search narrows the rows, not the summary every reader shows.
+		if summary, err = a.summaryOf(ctx, query, coverage); err != nil {
+			return IssueReport{}, err
+		}
+	}
 	rows := 0
 	for _, count := range counts {
 		state := State(count.State)
@@ -311,7 +481,8 @@ func Listed(selected []Issue, state string) []Issue {
 // BuildPage is the Issues page over the selected issues.
 func BuildPage(selected []Issue, filter Filter, coverage CoverageRead) Page {
 	summary := Summarize(selected, Coverage{AccountsRead: coverage.AccountsRead, AccountsTotal: coverage.AccountsTotal})
-	return Page{Summary: summary, Warning: coverage.Warning(), Items: Listed(selected, filter.State), RejectedCount: summary.RejectedCount}
+	items := Listed(selected, filter.State)
+	return Page{Summary: summary, Warning: coverage.Warning(), Items: items, Total: len(items), RejectedCount: summary.RejectedCount}
 }
 
 // sortQueue orders the queue: most severe first, then the newest problem,
@@ -352,6 +523,10 @@ type ReportRow struct {
 	// Rejection is the reason, who and when (Rejected rows). The reason
 	// is user-written plain text.
 	Rejection *Rejection `json:"rejection,omitempty"`
+	// Where and AccountName place the row as the list does; set by the
+	// caller that can read the estate.
+	Where       string `json:"where,omitempty"`
+	AccountName string `json:"account_name,omitempty"`
 }
 
 // ReportSections are the report's three sections.
@@ -459,6 +634,15 @@ func reportRow(issue Issue) ReportRow {
 type AccountNotAssessed struct {
 	Account     string        `json:"account"`
 	NotAssessed []NotAssessed `json:"not_assessed"`
+	// Notes are what assessed rules left unjudged on purpose, one line
+	// each (Noter). They name no permission to add.
+	Notes []RuleNote `json:"notes,omitempty"`
+}
+
+// RuleNote is one line a rule says about items it does not judge.
+type RuleNote struct {
+	Rule string `json:"rule"`
+	Note string `json:"note"`
 }
 
 // NotAssessedNow says, at read time, which rules cannot be assessed where:
@@ -486,19 +670,33 @@ func NotAssessedNow(ctx context.Context, source Source, rules *Registry, account
 		if err != nil {
 			return nil, err
 		}
-		var missing []NotAssessed
+		missing := []NotAssessed{}
+		var notes []RuleNote
 		for _, rule := range rules.Rules() {
-			assessment, inputs := Assess(rule, view)
-			outcome := RuleOutcome{Rule: rule.ID(), Assessment: assessment, Missing: inputs, Regions: map[string]Assessed{}}
+			whole := AssessWhere(rule, view, "")
+			outcome := RuleOutcome{Rule: rule.ID(), Assessment: whole.Assessment, Missing: whole.Missing, Needs: whole.Needs, Add: whole.Add, Fix: whole.Fix,
+				Regions: map[string]Assessed{}}
 			for _, region := range view.Regions() {
-				assessed, inputs := AssessIn(rule, view, region)
-				outcome.Regions[region] = Assessed{Assessment: assessed, Missing: inputs}
+				outcome.Regions[region] = AssessWhere(rule, view, region)
 			}
 			missing = append(missing, notAssessed(outcome)...)
+			if noter, ok := rule.(Noter); ok && whole.Assessment != AssessNotAssessed {
+				for _, note := range noter.Notes(view) {
+					notes = append(notes, RuleNote{Rule: rule.ID(), Note: note})
+				}
+			}
 		}
-		if len(missing) > 0 {
-			out = append(out, AccountNotAssessed{Account: account, NotAssessed: missing})
+		if len(missing) > 0 || len(notes) > 0 {
+			out = append(out, AccountNotAssessed{Account: account, NotAssessed: missing, Notes: notes})
 		}
 	}
 	return out, nil
+}
+
+// Place is where an issue is, in the words Overview uses: Where is the
+// short place ("cluster ci-eks", "group checkout", "the account") and
+// AccountName the account's display name when one is known.
+type Place struct {
+	Where       string `json:"where"`
+	AccountName string `json:"account_name,omitempty"`
 }

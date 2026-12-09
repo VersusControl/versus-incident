@@ -141,6 +141,8 @@ func TestPostgresCallCountQueriesUseIndexes(t *testing.T) {
 			[]any{"call-plan", ledgerAccount, since}},
 		"every account": {`SELECT account_id, region, source, hour, calls FROM aws_call_counts WHERE org_id IN ($1) AND hour >= $2`,
 			[]any{"call-plan", since}},
+		"an account's first hour": {`SELECT hour FROM aws_call_counts WHERE org_id IN ($1) AND account_id = $2 AND calls > 0 ORDER BY hour LIMIT 1`,
+			[]any{"call-plan", ledgerAccount}},
 	} {
 		plan := explainTables(t, p, tc.statement, tc.args, true)
 		if strings.Contains(plan, "Seq Scan") || !strings.Contains(plan, "aws_call_counts_") {
@@ -170,5 +172,39 @@ func TestTablesParityAWSCallCountPeak(t *testing.T) {
 		if err := store.AddAWSCallCounts(ctx, licensed, []AWSCallCount{{AccountID: ledgerAccount, Region: "eu-south-2", Source: "elbv2", Hour: hour, Calls: 3, Runs: 1, Peak: 4}}); !errors.Is(err, ErrInvalidAWSCallCount) {
 			t.Fatalf("a peak above the calls = %v", err)
 		}
+	})
+}
+
+// Where an account's ledger starts, on every backend and across the
+// organizations a read merges: its oldest hour with calls.
+func TestTablesParityAWSCallCountFirstHour(t *testing.T) {
+	runTablesParity(t, func(t *testing.T, backend tablesBackend, orgs tablesOrgs, record tablesRecorder) {
+		store, ok := AWSCallCountsOf(backend.provider)
+		if !ok {
+			t.Fatalf("%s provider has no call ledger", backend.name)
+		}
+		first, ok := store.(AWSCallCountFirstStore)
+		if !ok {
+			t.Fatalf("%s call ledger cannot say where an account starts", backend.name)
+		}
+		ctx := context.Background()
+		archive := tenancy.OrgScope{Write: orgs.def}
+		licensed := tenancy.OrgScope{Write: orgs.ent, Read: []string{orgs.ent, orgs.def}}
+		hour := time.Date(2026, 11, 23, 9, 0, 0, 0, time.UTC)
+		mustDo(t, store.AddAWSCallCounts(ctx, licensed, []AWSCallCount{
+			{AccountID: ledgerAccount, Region: "eu-south-2", Source: "elbv2", Hour: hour, Calls: 21, Runs: 1},
+			{AccountID: ledgerAccount, Region: "eu-south-2", Source: "sqs", Hour: hour.Add(-5 * time.Hour), Calls: 0, Runs: 0},
+		}))
+		mustDo(t, store.AddAWSCallCounts(ctx, archive, []AWSCallCount{
+			{AccountID: ledgerAccount, Region: "eu-south-2", Source: "elbv2", Hour: hour.Add(-3 * time.Hour), Calls: 5, Runs: 1},
+		}))
+		got, found, err := first.AWSCallCountFirstHour(ctx, licensed, ledgerAccount)
+		if err != nil || !found || !got.Equal(hour.Add(-3*time.Hour)) {
+			t.Fatalf("first hour = %s, %v, %v; want the archive's %s (an hour of no calls left out)", got, found, err, hour.Add(-3*time.Hour))
+		}
+		if _, found, err := first.AWSCallCountFirstHour(ctx, licensed, ledgerOther); err != nil || found {
+			t.Fatalf("an account with no row: found %v, %v", found, err)
+		}
+		record("first hour", got.UTC().Format(time.RFC3339))
 	})
 }

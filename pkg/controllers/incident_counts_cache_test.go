@@ -354,16 +354,3 @@ func TestListReadPastTheLimitAnswersRetryable503(t *testing.T) {
 		t.Fatalf("timed-out list body = %v; want no incidents and retryable", out)
 	}
 }
-
-// eventually waits until cond holds, failing only at a hang guard a passing
-// test never comes near.
-func eventually(t *testing.T, what string, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(60 * time.Second)
-	for pause := time.Millisecond; !cond(); pause = min(2*pause, 10*time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("hang guard reached: %s", what)
-		}
-		time.Sleep(pause) // testlint:allow poll pause of the wait helper; a background settings read has no notification
-	}
-}

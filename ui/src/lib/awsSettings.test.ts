@@ -399,6 +399,10 @@ describe("label maps", () => {
 
   it("names the collector-only services properly", () => {
     expect(serviceLabel("appregistry")).toBe("AppRegistry");
+    expect(serviceLabel("guardduty")).toBe("GuardDuty");
+    expect(serviceLabel("inspector")).toBe("Inspector");
+    expect(serviceLabel("access-analyzer")).toBe("IAM Access Analyzer");
+    expect(serviceLabel("security-hub")).toBe("Security Hub");
     expect(serviceLabel("tagging")).toBe("Tagging");
     expect(serviceLabel("vpc")).toBe("VPC");
     expect(AWS_SERVICE_TOTAL).toBe(24);
@@ -429,10 +433,12 @@ describe("label maps", () => {
     expect(gapWords("capped")).toBe("Not all read");
     expect(gapWords({ reason: "capped" })).toBe("Not all read");
     expect(gapWords({ reason: "capped", seen: 28, total: 35 })).toBe("28 of 35 read");
-    expect(gapWords({ reason: "capped", seen: 28, total: 0 })).toBe("more than 28, not all read");
-    expect(gapWords({ reason: "capped", seen: 28, total: 20 })).toBe("more than 28, not all read");
-    expect(gapWords({ reason: "capped", seen: 500 })).toBe("more than 500, not all read");
-    expect(gapWords({ reason: "capped", seen: 0, total: 35 })).toBe("Not all read");
+    expect(gapWords({ reason: "capped", seen: 28, total: 0 })).toBe("28+ read");
+    expect(gapWords({ reason: "capped", seen: 28, total: 20 })).toBe("28+ read");
+    expect(gapWords({ reason: "capped", seen: 500 })).toBe("500+ read");
+    expect(gapWords({ reason: "capped", seen: 0, total: 35 })).toBe("0+ read");
+    expect(gapWords({ reason: "capped", seen: 3000 })).toBe("3,000+ read");
+    expect(gapWords({ reason: "capped", seen: 1200, total: 3500 })).toBe("1,200 of 3,500 read");
     expect(gapWords({ reason: "throttled", seen: 3, total: 5 })).toBe("Not checked: AWS throttled, retrying");
   });
 
@@ -474,7 +480,7 @@ describe("label maps", () => {
       ],
     });
     const row = (name: string) => progress.rows.find((r) => r.service === name);
-    expect(row("lambda")).toMatchObject({ kind: "read", word: "Read", gaps: ["more than 50, not all read"] });
+    expect(row("lambda")).toMatchObject({ kind: "read", word: "Read", gaps: ["50+ read"] });
     expect(row("rds")).toMatchObject({ kind: "read", word: "Read", gaps: ["Not checked"] });
     expect(row("ec2")).toMatchObject({ kind: "ready", word: "Ready", gaps: [] });
     expect(row("ecs")).toMatchObject({ kind: "read", word: "Read", gaps: ["Not checked: AWS throttled, retrying"] });

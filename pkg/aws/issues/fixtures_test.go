@@ -3,11 +3,15 @@ package issues
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/aws/model"
+	"github.com/VersusControl/versus-incident/pkg/storage"
+	"github.com/VersusControl/versus-incident/pkg/tenancy"
 )
 
 // testRule finds every s3 resource whose state is "public". Its material
@@ -58,13 +62,17 @@ type fakeSource struct {
 	buckets  map[string][]model.Resource
 	reads    map[string]map[ReadKey]Read
 	readAt   map[string]time.Time
-	clock    func() time.Time
-	err      error
+	gaps     map[string][]model.Gap
+	// checked is when each unit was last tried, as the source's clock
+	// read when a test recorded its read or gap.
+	checked map[string]map[ReadKey]time.Time
+	clock   func() time.Time
+	err     error
 }
 
 func newFakeSource(accounts ...string) *fakeSource {
 	source := &fakeSource{accounts: accounts, buckets: map[string][]model.Resource{}, reads: map[string]map[ReadKey]Read{},
-		readAt: map[string]time.Time{}, clock: func() time.Time { return start }}
+		readAt: map[string]time.Time{}, checked: map[string]map[ReadKey]time.Time{}, clock: func() time.Time { return start }}
 	for _, account := range accounts {
 		source.reads[account] = map[ReadKey]Read{{Service: "s3", Region: "eu-west-1"}: ReadOK}
 	}
@@ -80,7 +88,36 @@ func (source *fakeSource) Accounts(context.Context) ([]string, error) {
 func (source *fakeSource) View(_ context.Context, account string) (View, error) {
 	source.mu.Lock()
 	defer source.mu.Unlock()
-	return NewView(ViewData{Account: account, AsOf: source.readAt[account], Resources: source.buckets[account], Reads: source.reads[account]}), nil
+	// Every unit was read when the buckets were last read.
+	readAt := map[ReadKey]time.Time{}
+	if at := source.readAt[account]; !at.IsZero() {
+		for key := range source.reads[account] {
+			readAt[key] = at
+		}
+	}
+	return NewView(ViewData{Account: account, AsOf: source.readAt[account], Resources: source.buckets[account], Reads: source.reads[account],
+		ReadAt: readAt, CheckedAt: maps.Clone(source.checked[account]), Gaps: slices.Clone(source.gaps[account])}), nil
+}
+
+// gap records why a read of the account's has no answer.
+func (source *fakeSource) gap(account string, gap model.Gap) {
+	source.mu.Lock()
+	defer source.mu.Unlock()
+	if source.gaps == nil {
+		source.gaps = map[string][]model.Gap{}
+	}
+	gap.Account = account
+	source.gaps[account] = append(source.gaps[account], gap)
+	source.check(account, gap.Service, gap.Region)
+}
+
+// check records that the account's read of service in region was tried
+// now. The caller holds source.mu.
+func (source *fakeSource) check(account, service, region string) {
+	if source.checked[account] == nil {
+		source.checked[account] = map[ReadKey]time.Time{}
+	}
+	source.checked[account][ReadKey{Service: service, Region: region}] = source.clock()
 }
 
 // public sets the account's public buckets in eu-west-1; seen is a
@@ -119,6 +156,7 @@ func (source *fakeSource) read(account, service, region string, read Read) {
 	source.mu.Lock()
 	defer source.mu.Unlock()
 	source.reads[account][ReadKey{Service: service, Region: region}] = read
+	source.check(account, service, region)
 }
 
 // hangGuard bounds how long a test waits for an event that should come at
@@ -185,4 +223,32 @@ func connectedOnly(accounts []string) []ConnectedAccount {
 		out = append(out, ConnectedAccount{Account: account})
 	}
 	return out
+}
+
+// testRegions are the Regions the tests read.
+var testRegions = []string{"", "eu-west-1", "us-east-1", "eu-west-2", "eu-west-3", "eu-central-1", "ap-south-1", "sa-east-1"}
+
+// assessedBefore records that the test rule was already assessed on the
+// accounts, everywhere the tests read, an hour before the test starts. The
+// first evaluation is then not a first read: what it finds opens and
+// alerts like any later finding, instead of going into a first-read
+// summary.
+func assessedBefore(t *testing.T, provider storage.Provider, scope tenancy.OrgScope, rules *Registry, accounts ...string) {
+	t.Helper()
+	store, ok := storage.AWSIssuesOf(provider)
+	if !ok {
+		t.Fatal("provider has no issue store")
+	}
+	for _, account := range accounts {
+		batch := storage.AWSIssueBatch{AccountID: account}
+		for _, rule := range rules.IDs() {
+			for _, region := range testRegions {
+				batch.Baselines = append(batch.Baselines, storage.AWSIssueBaseline{AccountID: account, Rule: rule, Region: region,
+					FirstAssessedAt: start.Add(-time.Hour)})
+			}
+		}
+		if err := store.WriteAWSIssues(context.Background(), scope, batch); err != nil {
+			t.Fatal(err)
+		}
+	}
 }

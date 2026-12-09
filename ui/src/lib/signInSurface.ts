@@ -11,7 +11,7 @@
 //   - OSS/community (unlicensed): the gateway secret IS the sign-in. There is
 //     no built-in admin and no SSO, so the gateway-secret form is the only path.
 export interface SignInSurface {
-  // Built-in default-admin username/password form (enterprise-only, G1).
+  // Built-in default-admin username/password form (enterprise-only).
   showLocalAdmin: boolean;
   // One button per enabled SSO connection (enterprise-only).
   showSso: boolean;

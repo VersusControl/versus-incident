@@ -1,4 +1,7 @@
+import { useEffect, useRef } from "react";
+import { DRAWER_WIDTH, MAP_TOOLBAR_HEIGHT } from "./layout";
 import { useSearchParams } from "react-router-dom";
+import { X } from "lucide-react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import clsx from "clsx";
 import { SkCard } from "@/components/Skeleton";
@@ -10,7 +13,7 @@ import {
   DEFAULT_LENSES,
   fmtNumber,
   groupRuleText,
-  nodeCount,
+  accountCount,
   notReadBadge,
   resourceTypeWords,
   TOPOLOGY_LENSES,
@@ -84,29 +87,32 @@ function useTopologyParams() {
   };
 }
 
+/** The lenses as one segmented control; several can be on, at least one always is. */
 function LensBar({ lenses, onChange }: { lenses: TopologyLens[]; onChange: (l: TopologyLens[]) => void }) {
   return (
-    <span className="inline-flex flex-wrap items-center gap-1.5" data-lenses>
+    <span className="inline-flex min-w-0 items-center gap-1.5" data-lenses>
       <span aria-hidden="true">Lens</span>
-      {TOPOLOGY_LENSES.map((l) => {
-        const on = lenses.includes(l.id);
-        return (
-          <button
-            key={l.id}
-            type="button"
-            aria-pressed={on}
-            // At least one lens stays on, so the map always says which links it draws.
-            disabled={on && lenses.length === 1}
-            onClick={() => onChange(on ? lenses.filter((x) => x !== l.id) : [...lenses, l.id])}
-            className={clsx(
-              "min-h-7 rounded-control border px-3 text-xs font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-accent",
-              on ? "border-accent bg-accent-subtle text-ink-50" : "border-ink-500 text-ink-300 hover:text-ink-100",
-            )}
-          >
-            {l.label}
-          </button>
-        );
-      })}
+      <span role="group" aria-label="Lens" className="inline-flex flex-wrap rounded-control border border-ink-500 bg-surface-raised p-0.5">
+        {TOPOLOGY_LENSES.map((l) => {
+          const on = lenses.includes(l.id);
+          return (
+            <button
+              key={l.id}
+              type="button"
+              aria-pressed={on}
+              // At least one lens stays on, so the map always says which links it draws.
+              disabled={on && lenses.length === 1}
+              onClick={() => onChange(on ? lenses.filter((x) => x !== l.id) : [...lenses, l.id])}
+              className={clsx(
+                "min-h-6 whitespace-nowrap rounded px-2.5 text-xs font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-accent",
+                on ? "bg-accent-subtle text-ink-50" : "text-ink-300 hover:text-ink-100",
+              )}
+            >
+              {l.label}
+            </button>
+          );
+        })}
+      </span>
     </span>
   );
 }
@@ -122,12 +128,64 @@ function MapListSwitch({ list, onChange }: { list: boolean; onChange: (list: boo
             type="button"
             aria-pressed={on}
             onClick={() => onChange(v === "List")}
-            className={clsx("min-h-6 rounded px-2.5 text-xs font-medium", on ? "bg-accent-subtle text-ink-50" : "text-ink-300 hover:text-ink-100")}
+            className={clsx(
+              "min-h-6 rounded px-2.5 text-xs font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-accent",
+              on ? "bg-accent-subtle text-ink-50" : "text-ink-300 hover:text-ink-100",
+            )}
           >
             {v}
           </button>
         );
       })}
+    </div>
+  );
+}
+
+/**
+ * A card's details in a drawer over the right side of the map: it opens
+ * when a card is chosen and closes with its button or Escape (unless the
+ * key belongs to a field or a list inside it), and the map keeps its width.
+ */
+function DetailsDrawer({ title, top, onClose, children }: { title: string; top: number; onClose: () => void; children: React.ReactNode }) {
+  const close = useRef<HTMLButtonElement>(null);
+  // Opening moves focus into the drawer; closing returns it to the card (or row) that opened it.
+  useEffect(() => {
+    const opener = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
+    close.current?.focus();
+    return () => {
+      if (opener?.isConnected) opener.focus();
+    };
+  }, []);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      const t = e.target as HTMLElement | null;
+      if (t?.closest("input, textarea, select, [role=listbox], [aria-expanded=true]")) return;
+      onClose();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [onClose]);
+  return (
+    // A phone gets a bottom sheet over the lower 60% of the map, so the chosen card stays visible above it;
+    // a wider view a drawer on the right, below the bar of map controls.
+    <div
+      className="pointer-events-none absolute inset-x-0 bottom-0 z-overlay flex h-[60%] items-end p-2 sm:left-auto sm:right-0 sm:top-[var(--drawer-top)] sm:h-auto sm:w-full sm:max-w-[var(--drawer-width)] sm:items-start sm:justify-end sm:p-3"
+      style={{ "--drawer-top": `${top}px`, "--drawer-width": `${DRAWER_WIDTH}px` } as React.CSSProperties}
+      data-drawer
+    >
+      <div
+        role="dialog"
+        aria-modal="false"
+        aria-label={title}
+        className="pointer-events-auto relative max-h-full w-full overflow-y-auto rounded-card shadow-overlay"
+        data-drawer-panel
+      >
+        <button ref={close} type="button" className="btn-icon absolute right-2 top-2 z-10" aria-label="Close details" title="Close (Esc)" onClick={onClose}>
+          <X size={14} aria-hidden="true" />
+        </button>
+        {children}
+      </div>
     </div>
   );
 }
@@ -161,14 +219,19 @@ function Empty({ text, notRead = false }: { text: string; notRead?: boolean }) {
   );
 }
 
+/**
+ * The List view. On a phone the second column (type, rule or resources)
+ * moves under the name instead of running off the card; from the small
+ * breakpoint up it is a column of its own.
+ */
 function ListTable({ head, rows }: { head: string[]; rows: Array<{ key: string; cells: React.ReactNode[]; onClick?: () => void; dashed?: boolean }> }) {
   return (
     <div className="overflow-x-auto" data-list>
-      <table className="w-full min-w-[32rem] text-sm">
+      <table className="w-full text-sm sm:min-w-[32rem]">
         <thead>
           <tr className="text-2xs uppercase tracking-wider text-ink-300">
             {head.map((h, i) => (
-              <th key={h} className={clsx("px-4 py-2 font-medium", i === 0 ? "text-left" : "text-right")}>
+              <th key={h} className={clsx("px-4 py-2 font-medium", i === 0 ? "text-left" : "text-right", i === 1 && "hidden sm:table-cell")}>
                 {h}
               </th>
             ))}
@@ -178,8 +241,26 @@ function ListTable({ head, rows }: { head: string[]; rows: Array<{ key: string; 
           {rows.map((r) => (
             <tr key={r.key} className={clsx("border-t border-ink-500/40", r.onClick && "cursor-pointer hover:bg-ink-600/30", r.dashed && "text-ink-300")} onClick={r.onClick}>
               {r.cells.map((c, i) => (
-                <td key={i} className={clsx("max-w-[18rem] truncate px-4 py-2", i === 0 ? "text-left text-ink-50" : "text-right font-mono text-xs tabular-nums text-ink-100")}>
-                  {c}
+                <td
+                  key={i}
+                  className={clsx(
+                    "px-4 py-2",
+                    i === 0 ? "max-w-[18rem] text-left text-ink-50" : "max-w-[18rem] truncate text-right font-mono text-xs tabular-nums text-ink-100",
+                    i === 1 && "hidden sm:table-cell",
+                  )}
+                >
+                  {i === 0 ? (
+                    <>
+                      <span className="block truncate">{c}</span>
+                      {r.cells.length > 1 && (
+                        <span className="block truncate text-xs text-ink-300 sm:hidden" data-list-second>
+                          {r.cells[1]}
+                        </span>
+                      )}
+                    </>
+                  ) : (
+                    c
+                  )}
                 </td>
               ))}
             </tr>
@@ -196,8 +277,9 @@ function arnAccount(ref: string): string {
   return /^[0-9]{12}$/.test(account) ? account : "";
 }
 
+/** A list cell for an account's count; a partly read account's counts are lower bounds, as on the map. */
 function countCell(n: TopologyNode, field: "resources" | "open_issues"): string {
-  const c = nodeCount(n, field);
+  const c = accountCount(n, field);
   return c.state === "not_read" ? "not read" : countText(c.n, c.state);
 }
 
@@ -252,6 +334,7 @@ export function AwsTopologyPage() {
   };
   let body: React.ReactNode;
   let panel: React.ReactNode = null;
+  let panelTitle = "";
   if (needsRef) {
     body = <Empty text="Open a resource from a group or an issue to see what it connects to." />;
   } else if (noAccountToRead) {
@@ -294,7 +377,7 @@ export function AwsTopologyPage() {
       );
     else
       body = (
-        <section className="card min-w-0" data-level="accounts">
+        <section className="card min-w-0 overflow-hidden" data-level="accounts">
           <AccountsMap nodes={view.nodes} links={view.links} canWrite={known.canWrite} onOpen={(id) => set({ level: "groups", account: id, sel: null, group: null })} />
         </section>
       );
@@ -321,7 +404,7 @@ export function AwsTopologyPage() {
           />
         </section>
       ) : (
-        <section className="card min-w-0" data-level="groups">
+        <section className="card min-w-0 overflow-hidden" data-level="groups">
           <GroupsMap
             nodes={view.nodes}
             links={view.links}
@@ -332,9 +415,11 @@ export function AwsTopologyPage() {
             onOpen={(n) => set({ group: n.group ?? null, sel: null, account: account || null, level: "groups" })}
             onFocus={focusOn}
             accountName={accountName}
+            drawerOpen={Boolean(selected)}
           />
         </section>
       );
+      if (selected && account) panelTitle = `Group ${selected.name}`;
       if (selected && account) panel = <GroupPanel key={selected.id} account={account} region={p.region || undefined} group={selected} groups={groups} canWrite={known.canWrite} />;
     }
   } else if (view.level === "focus") {
@@ -356,7 +441,7 @@ export function AwsTopologyPage() {
           />
         </section>
       ) : (
-        <section className="card min-w-0" data-level="focus">
+        <section className="card min-w-0 overflow-hidden" data-level="focus">
           <FocusMap
             nodes={view.nodes}
             links={view.links}
@@ -366,10 +451,13 @@ export function AwsTopologyPage() {
             hops={p.hops}
             onHops={(h) => set({ hops: h === 2 ? null : String(h) })}
             accountName={accountName}
+            drawerOpen={Boolean(p.selected)}
           />
         </section>
       );
-      if (node && !node.dangling && node.kind !== "other") panel = <FocusPanel node={node} nodes={view.nodes} links={view.links} accountName={accountName} />;
+      // Details open only for a card the user chose; the map opens with the drawer closed.
+      if (p.selected && node && !node.dangling && node.kind !== "other") panelTitle = `${node.name}, ${resourceTypeWords(node.type ?? node.kind, node.service)}`;
+      if (p.selected && node && !node.dangling && node.kind !== "other") panel = <FocusPanel node={node} nodes={view.nodes} links={view.links} accountName={accountName} />;
     }
   } else {
     body = <Empty text="Nothing to show" />;
@@ -389,9 +477,15 @@ export function AwsTopologyPage() {
         <MapListSwitch list={p.list} onChange={(l) => set({ view: l ? "list" : isPhoneWidth() ? "map" : null })} />
         <ResourceSearch account={level === "accounts" ? undefined : account} region={p.region} accountName={accountName} />
       </ScopeBar>
-      <div className={clsx("grid min-w-0 gap-4", panel && "xl:grid-cols-[minmax(0,1fr)_23rem]")}>
-        <div className="min-w-0">{body}</div>
-        {panel}
+      {/* The details drawer lies over the map's right side, so the map keeps the full width. */}
+      <div className="relative min-w-0">
+        {body}
+        {panel && (
+          // Keyed by the card, so choosing another card moves focus into its details and back to it on close.
+          <DetailsDrawer key={p.selected ?? ""} title={panelTitle} top={p.list ? 0 : MAP_TOOLBAR_HEIGHT} onClose={() => set({ sel: null })}>
+            {panel}
+          </DetailsDrawer>
+        )}
       </div>
     </AwsPage>
   );

@@ -371,3 +371,25 @@ func TestUnreadPolicyShowsOnTheNode(t *testing.T) {
 		t.Fatalf("not read = %v", notRead)
 	}
 }
+
+// The labeler names accounts as the graph does: connected, the management
+// account of a connected account's organization, user-labelled, an AWS
+// service account, or unknown.
+func TestAccountLabelerMatchesTheGraph(t *testing.T) {
+	organizations := []model.Resource{{ARN: "arn:aws:organizations::111111111111:organization/o-abc", Type: "organization", Account: "111111111111",
+		Attributes: map[string]string{model.AttrOrganizationID: "o-abc", model.AttrManagementAccount: "999999999999"}}}
+	accounts := []Account{{ID: "111111111111", Name: "prod", Connected: true}}
+	labels := []Label{{AccountID: "222222222222", Label: LabelKnown, Name: "vendor"}}
+	labeler := NewAccountLabeler(organizations, accounts, labels)
+	for account, want := range map[string]string{
+		"111111111111": LabelConnected, "999999999999": LabelSameOrg, "222222222222": LabelKnown,
+		"127311923021": LabelKnown, "333333333333": LabelUnknown,
+	} {
+		if got, _ := labeler.Label(account); got != want {
+			t.Errorf("account %s: label %q, want %q", account, got, want)
+		}
+	}
+	if _, name := labeler.Label("222222222222"); name != "vendor" {
+		t.Errorf("a user's label name is kept, got %q", name)
+	}
+}

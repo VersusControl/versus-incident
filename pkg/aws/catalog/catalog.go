@@ -214,8 +214,9 @@ var services = []Service{
 		DisplayName: "S3",
 		Operation:   "ListBuckets",
 		Scope:       ScopeGlobalHome,
-		FixActions:  []string{"s3:ListAllMyBuckets", "s3:GetBucketPolicyStatus", "s3:GetBucketPublicAccessBlock", "s3:GetEncryptionConfiguration"},
-		DenySafe:    true,
+		FixActions: []string{"s3:ListAllMyBuckets", "s3:GetBucketPolicyStatus", "s3:GetBucketPublicAccessBlock", "s3:GetEncryptionConfiguration",
+			"s3:GetAccountPublicAccessBlock", "s3:GetBucketAcl", "s3:GetBucketWebsite"},
+		DenySafe: true,
 	},
 	{
 		ID:          "sns",

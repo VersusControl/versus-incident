@@ -146,7 +146,8 @@ type FeedGap struct {
 	To                time.Time `json:"to"`
 	Reason            string    `json:"reason"`
 	MissingPermission *string   `json:"missing_permission"`
-	// EventsPerHour is the event rate of a too_busy stretch, when known.
+	// EventsPerHour is the event rate of a too_busy or daily_call_budget
+	// stretch, when known.
 	EventsPerHour *int64 `json:"events_per_hour,omitempty"`
 
 	// confirmedOff marks a stretch of a region Settings recorded as not

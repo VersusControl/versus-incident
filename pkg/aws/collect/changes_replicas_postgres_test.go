@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,10 +28,13 @@ import (
 // the server ends no longer counts as holding it. They skip unless
 // TEST_POSTGRES_DSN names an isolated database (harness.sh pgtest).
 
-// replicaFeedTables are the AWS tables a run empties first, so it starts
-// from no data even when the database was used before.
-const replicaFeedTables = `TRUNCATE aws_account_epochs, aws_sync_units, aws_unit_generations, aws_resources,
- aws_health, aws_security_flags, aws_changes, aws_change_coverage, aws_change_counts, aws_change_gaps, aws_change_pairs`
+// replicaOrg is an organization of one test's own, so its rows and its
+// lock keys never meet another test's, or another package's run on the
+// same database, and it starts from no data without emptying shared
+// tables.
+func replicaOrg() tenancy.OrgScope {
+	return tenancy.NewOrgScope("collect-" + strconv.FormatInt(time.Now().UnixNano(), 36))
+}
 
 func postgresReplicaProvider(t *testing.T) storage.Provider {
 	t.Helper()
@@ -144,24 +148,13 @@ type pgReplica struct {
 	counter   *lookupCounter
 }
 
-func newPGReplica(t *testing.T, fake *fakeaws.Server, shared *inFlight) *pgReplica {
+func newPGReplica(t *testing.T, fake *fakeaws.Server, shared *inFlight, scope tenancy.OrgScope) *pgReplica {
 	t.Helper()
 	provider := postgresReplicaProvider(t)
-	store := snapshot.New(provider, tenancy.DefaultOrgScope())
+	store := snapshot.New(provider, scope)
 	counter := &lookupCounter{next: fake.HTTPClient().Transport, shared: shared}
 	collector := New(store, limit.NewManager(1000), WithHTTPClient(&http.Client{Transport: counter}), WithSleep(noSleep), WithRetries(0))
 	return &pgReplica{provider: provider, store: store, collector: collector, counter: counter}
-}
-
-func emptyFeedTables(t *testing.T, provider storage.Provider) {
-	t.Helper()
-	accessor, ok := provider.(storage.SQLAccessor)
-	if !ok {
-		t.Fatal("postgres provider has no SQL accessor")
-	}
-	if _, err := accessor.DB().Exec(replicaFeedTables); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func outcomeOf(t *testing.T, report Report, region string) Outcome {
@@ -183,9 +176,9 @@ func outcomeOf(t *testing.T, report Report, region string) Outcome {
 // other replica can take it.
 func TestPostgresPairLockSkipsTheOtherReplica(t *testing.T) {
 	fake := fakeaws.New(t, fakeaws.ScenarioBadDeploy)
-	holder := newPGReplica(t, fake, nil)
-	other := newPGReplica(t, fake, nil)
-	emptyFeedTables(t, holder.provider)
+	scope := replicaOrg()
+	holder := newPGReplica(t, fake, nil, scope)
+	other := newPGReplica(t, fake, nil, scope)
 	ctx := context.Background()
 
 	unlock, acquired, err := holder.store.LockChangePair(ctx, productionAccount, testRegion)
@@ -232,10 +225,12 @@ func TestPostgresPairLockSkipsTheOtherReplica(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, region := range []string{testRegion, model.GlobalRegion} {
-		if got := outcomeOf(t, report, region); got != OutcomeCommitted {
-			t.Fatalf("released %s pair outcome = %s, want committed", region, got)
-		}
+	if got := outcomeOf(t, report, testRegion); got != OutcomeCommitted {
+		t.Fatalf("released us-east-1 pair outcome = %s, want committed", got)
+	}
+	// The us-east-1 poll read the global stream too.
+	if global, err := holder.store.Checkpoint(productionAccount, model.GlobalRegion); err != nil || len(global.Covered) == 0 {
+		t.Fatalf("global stream after the us-east-1 poll = %+v, %v; want covered", global, err)
 	}
 	if other.counter.lookups.Load() <= globalLookups {
 		t.Fatal("the released pair sent no LookupEvents")
@@ -256,12 +251,18 @@ func TestPostgresPairLockSkipsTheOtherReplica(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer admin.Close()
-	result, err := admin.Exec(`SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND granted AND pid <> pg_backend_pid()`)
-	if err != nil {
+	// Only the session holding this test's pair lock, in this database,
+	// is ended: never another test's or another package's.
+	key := holder.store.ChangeLockKey(productionAccount, testRegion)
+	var ended int
+	if err := admin.QueryRow(`SELECT COUNT(*) FROM (SELECT pg_terminate_backend(l.pid) FROM pg_locks l
+ JOIN pg_database d ON d.oid = l.database
+ WHERE l.locktype = 'advisory' AND l.granted AND d.datname = current_database() AND l.objsubid = 1
+ AND l.classid::bigint = ($1::bigint >> 32) AND l.objid::bigint = ($1::bigint & 4294967295) AND l.pid <> pg_backend_pid()) ended`, key).Scan(&ended); err != nil {
 		t.Fatal(err)
 	}
-	if n, _ := result.RowsAffected(); n == 0 {
-		t.Fatal("no advisory lock session to end")
+	if ended != 1 {
+		t.Fatalf("ended %d sessions holding the pair lock; want exactly the holder's", ended)
 	}
 	eventually(t, "the holder to stop reporting the lock after its session ended", func() bool {
 		return !holder.store.ChangePairLockHeld(ctx, productionAccount, testRegion)
@@ -283,9 +284,9 @@ func TestPostgresPairLockSkipsTheOtherReplica(t *testing.T) {
 func TestPostgresReplicasStartingTogetherPollEachPairOnce(t *testing.T) {
 	fake := fakeaws.New(t, fakeaws.ScenarioBadDeploy)
 	shared := &inFlight{}
-	first := newPGReplica(t, fake, shared)
-	second := newPGReplica(t, fake, shared)
-	emptyFeedTables(t, first.provider)
+	scope := replicaOrg()
+	first := newPGReplica(t, fake, shared, scope)
+	second := newPGReplica(t, fake, shared, scope)
 	ctx := context.Background()
 	const rounds = 6
 	for round := range rounds {
@@ -313,19 +314,22 @@ func TestPostgresReplicasStartingTogetherPollEachPairOnce(t *testing.T) {
 				t.Fatalf("round %d replica %d: %v", round, index, err)
 			}
 		}
-		for _, region := range []string{testRegion, model.GlobalRegion} {
-			committed, skipped := 0, 0
-			for _, report := range reports {
-				switch outcomeOf(t, report, region) {
-				case OutcomeCommitted:
-					committed++
-				case OutcomeSkipped:
-					skipped++
-				}
+		// The us-east-1 poll reads the global stream too: one replica
+		// polls it, and the global stream's unit reads nothing on either.
+		committed, skipped := 0, 0
+		for _, report := range reports {
+			switch outcomeOf(t, report, testRegion) {
+			case OutcomeCommitted:
+				committed++
+			case OutcomeSkipped:
+				skipped++
 			}
-			if committed != 1 || skipped != 1 {
-				t.Errorf("round %d pair %s: committed=%d skipped=%d, want exactly one poller", round, region, committed, skipped)
+			if got := outcomeOf(t, report, model.GlobalRegion); got != OutcomeSkipped {
+				t.Errorf("round %d: the global stream unit = %s; want read by the us-east-1 poll", round, got)
 			}
+		}
+		if committed != 1 || skipped != 1 {
+			t.Errorf("round %d us-east-1 poll: committed=%d skipped=%d, want exactly one poller", round, committed, skipped)
 		}
 		statuses, err := first.store.Sync(ctx, snapshot.Query{Account: productionAccount})
 		if err != nil {
@@ -378,13 +382,11 @@ func TestPostgresReplicasPollEachPairOncePerInterval(t *testing.T) {
 			}
 			fake.SetClock(clock)
 			replicas := make([]*pgReplica, 2)
+			scope := replicaOrg()
 			for index := range replicas {
 				provider := postgresReplicaProvider(t)
-				if index == 0 {
-					emptyFeedTables(t, provider)
-				}
 				// One clock for the store and the collector, as in a server.
-				store := snapshot.New(provider, tenancy.DefaultOrgScope(), snapshot.WithClock(clock))
+				store := snapshot.New(provider, scope, snapshot.WithClock(clock))
 				counter := &lookupCounter{next: fake.HTTPClient().Transport}
 				collector := New(store, limit.NewManager(1000), WithHTTPClient(&http.Client{Transport: counter}), WithSleep(noSleep), WithRetries(0),
 					WithClock(clock), WithOptions(func() Options { return Options{ChangesInterval: interval} }))
@@ -409,23 +411,64 @@ func TestPostgresReplicasPollEachPairOncePerInterval(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				for _, region := range []string{testRegion, model.GlobalRegion} {
-					if outcomeOf(t, report, region) == OutcomeCommitted {
-						committed[region]++
-					}
+				if outcomeOf(t, report, testRegion) == OutcomeCommitted {
+					committed[testRegion]++
 				}
 			}
 			lookups := replicas[0].counter.lookups.Load() + replicas[1].counter.lookups.Load()
 			t.Logf("offset %.1f: polls per pair over %d intervals = %v; LookupEvents a=%d b=%d", offset, intervals, committed,
 				replicas[0].counter.lookups.Load(), replicas[1].counter.lookups.Load())
-			for _, region := range []string{testRegion, model.GlobalRegion} {
-				if got := committed[region]; got < intervals || got > intervals+1 {
-					t.Errorf("pair %s polled %d times over %d intervals by two replicas, want %d or %d", region, got, intervals, intervals, intervals+1)
-				}
+			// The us-east-1 poll reads the global stream too.
+			if got := committed[testRegion]; got < intervals || got > intervals+1 {
+				t.Errorf("us-east-1 (with the global stream) polled %d times over %d intervals by two replicas, want %d or %d", got, intervals, intervals, intervals+1)
 			}
 			if lookups == 0 {
 				t.Error("no LookupEvents were sent; the schedule proves nothing")
 			}
 		})
 	}
+}
+
+// On Postgres too, with us-east-1 read, one batch reads its CloudTrail
+// pages once, in the us-east-1 poll, which records both pairs.
+func TestPostgresGlobalStreamReadsUSEast1ForBothPairs(t *testing.T) {
+	provider := postgresReplicaProvider(t)
+	h := newHarness(t, fakeaws.ScenarioBadDeploy)
+	store := snapshot.New(refusalSignal{feedProvider: provider.(feedProvider), refused: func() {}}, replicaOrg())
+	collector := New(store, h.limiter, WithHTTPClient(h.fake.HTTPClient()), WithSleep(noSleep), WithRetries(0), WithUnitWorkers(4))
+	report, err := collector.Sync(context.Background(), target(productionAccount, "us-east-1"), KindChanges)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := outcomeOf(t, report, "us-east-1"); got != OutcomeCommitted {
+		t.Errorf("us-east-1 poll = %s; want read", got)
+	}
+	if got := outcomeOf(t, report, model.GlobalRegion); got != OutcomeSkipped {
+		t.Errorf("global stream unit = %s; want read by the us-east-1 poll", got)
+	}
+	for _, region := range []string{model.GlobalRegion, "us-east-1"} {
+		statuses, err := store.Sync(context.Background(), snapshot.Query{Account: productionAccount, Region: region, Service: snapshot.ChangeService})
+		if err != nil || len(statuses) != 1 || statuses[0].Sync.AttemptedAt.IsZero() || statuses[0].Sync.ErrorCode != "" {
+			t.Fatalf("%s change state = %+v, %v; want read in this batch", region, statuses, err)
+		}
+	}
+}
+
+// refusalSignal passes a Postgres provider's session locks through and
+// calls refused when one is refused.
+type refusalSignal struct {
+	feedProvider
+	refused func()
+}
+
+func (locks refusalSignal) TryLockSession(ctx context.Context, key int64) (func(), bool, error) {
+	unlock, acquired, err := locks.feedProvider.(storage.SessionLocker).TryLockSession(ctx, key)
+	if err == nil && !acquired {
+		locks.refused()
+	}
+	return unlock, acquired, err
+}
+
+func (locks refusalSignal) SessionLockHeld(ctx context.Context, key int64) (bool, error) {
+	return locks.feedProvider.(storage.SessionLockVerifier).SessionLockHeld(ctx, key)
 }

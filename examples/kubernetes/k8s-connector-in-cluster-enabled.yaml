@@ -183,6 +183,7 @@ data:
           security_hub: false
           config: false
           trusted_advisor: false
+          credential_report: false
         health_check_interval: "5m"
         collect:
           enable: true
@@ -225,6 +226,8 @@ data:
           report:
             timezone: "UTC"
             slack_summary: false
+        issues:
+          critical_page_cap: 5
 ---
 # Source: versus-incident/templates/kubernetes-reader-rbac.yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -353,7 +356,7 @@ spec:
         app.kubernetes.io/name: versus-incident
         app.kubernetes.io/instance: versus-incident
       annotations:
-        checksum/config: 00c27f871938563c78842fec58d8831d413f8ea1fb05112c7515f079f293efbd
+        checksum/config: 6d4bcb09d68f8a98fc45cc4703f521d26dfa097324d4f0503c4d4874a6fbb43d
         checksum/secret: 630c88abef1708505c5a56a7306cd2c3f113328feb0fbd2d6d2a839acea45cc4
     spec:
       serviceAccountName: versus-incident

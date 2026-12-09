@@ -348,7 +348,7 @@ function SecretForm({
           </div>
         </div>
       </div>
-      {/* Built-in default-admin login (G1). Shown only on a licensed binary —
+      {/* Built-in default-admin login. Shown only on a licensed binary —
           community 403s /deployment so `enterprise` stays false and this never
           renders. It is the pre-SSO bootstrap path: the operator signs in
           directly as the built-in admin to configure the first SSO connection.
@@ -396,7 +396,7 @@ function SecretForm({
   );
 }
 
-// LocalAdminLoginForm — the built-in default-admin (non-SSO) sign-in form (G1).
+// LocalAdminLoginForm — the built-in default-admin (non-SSO) sign-in form.
 // It posts username + password to POST /enterprise/api/auth/local/login with
 // credentials: "same-origin" (so the Set-Cookie session is honoured) and, on
 // success, opens the console as that owner session. It mirrors the server's

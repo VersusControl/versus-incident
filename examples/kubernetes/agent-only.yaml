@@ -237,6 +237,7 @@ data:
           security_hub: false
           config: false
           trusted_advisor: false
+          credential_report: false
         health_check_interval: "5m"
         collect:
           enable: true
@@ -279,6 +280,8 @@ data:
           report:
             timezone: "UTC"
             slack_summary: false
+        issues:
+          critical_page_cap: 5
   tools.yaml: |
     tools:
       tool_timeout: "20s"
@@ -366,7 +369,7 @@ spec:
         app.kubernetes.io/name: versus-incident
         app.kubernetes.io/instance: versus-incident
       annotations:
-        checksum/config: b9cfe8e253fea9270edd13a927612a7965f59f296f55ce828a1defd8eee6dcfe
+        checksum/config: 8205b135621a4aafc90534254d625ecc4ca6d559527f024a136cabc4d16036c0
         checksum/secret: 19d852262216b388e326cb8e115ba00d25d7462612c4fb3907ac16ca96dc2bcd
     spec:
       serviceAccountName: versus-incident

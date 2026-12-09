@@ -27,9 +27,12 @@ const (
 // meteredAPIs are the AWS APIs, by SDK service ID, that bill every request
 // on their own bill, and the price of one request.
 var meteredAPIs = map[string]float64{
-	"S3":  PriceS3RequestUSD,
-	"KMS": PriceKMSRequestUSD,
-	"SQS": PriceSQSRequestUSD,
+	"S3": PriceS3RequestUSD,
+	// The account's Block Public Access is read through S3 Control; it is
+	// counted at the S3 request price so the estimate never runs low.
+	"S3 Control": PriceS3RequestUSD,
+	"KMS":        PriceKMSRequestUSD,
+	"SQS":        PriceSQSRequestUSD,
 }
 
 // Metered reports whether a request to an API, named by its SDK service ID

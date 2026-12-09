@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -18,8 +19,10 @@ import (
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/aws/grouping"
+	"github.com/VersusControl/versus-incident/pkg/aws/issues"
 	"github.com/VersusControl/versus-incident/pkg/aws/model"
 	"github.com/VersusControl/versus-incident/pkg/aws/snapshot"
+	"github.com/VersusControl/versus-incident/pkg/awsauth"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 	"github.com/VersusControl/versus-incident/tests/fakeaws"
 )
@@ -993,6 +996,276 @@ func TestSkippedAffectedEntitiesReadAsNotRead(t *testing.T) {
 	for _, resource := range listed.Resources {
 		if resource.Type == model.HealthEventType {
 			t.Fatalf("the event record is listed as inventory: %+v", resource)
+		}
+	}
+}
+
+// timeoutOnce fails the first CloudTrail DescribeTrails request with a
+// timeout, as one slow answer from a far Region does.
+type timeoutOnce struct {
+	next   http.RoundTripper
+	mu     sync.Mutex
+	failed bool
+}
+
+func (once *timeoutOnce) RoundTrip(request *http.Request) (*http.Response, error) {
+	if strings.HasSuffix(request.Header.Get("X-Amz-Target"), ".DescribeTrails") {
+		once.mu.Lock()
+		first := !once.failed
+		once.failed = true
+		once.mu.Unlock()
+		if first {
+			return nil, context.DeadlineExceeded
+		}
+	}
+	return once.next.RoundTrip(request)
+}
+
+// A unit whose very first read times out holds its account's first read,
+// and so the first-read summary: it is tried again within about a minute,
+// not on its kind's 15-minute backoff, and the account's first read is
+// over as soon as that retry reads. A unit that has read before keeps its
+// kind's backoff.
+func TestFirstReadTimeoutRetriesSoon(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 12, 2, 14, 57, 53, 0, time.UTC)}
+	h := harnessAt(t, fakeaws.ScenarioBadDeploy, clock)
+	transport := &timeoutOnce{next: h.fake.HTTPClient().Transport}
+	h.collector.httpClient = &http.Client{Transport: transport}
+	tgt := target(productionAccount)
+	scheduler := NewScheduler(h.collector, func(context.Context) []Target { return []Target{tgt} }, func() Intervals { return Intervals{} }, nil,
+		WithSchedulerClock(clock.Now))
+	trails := model.Unit{Account: productionAccount, Region: testRegion, Service: serviceTrails}
+	state := func() model.SyncState {
+		t.Helper()
+		statuses, err := h.store.Sync(context.Background(), snapshot.Query{Account: productionAccount, Region: testRegion, Service: serviceTrails})
+		if err != nil || len(statuses) != 1 {
+			t.Fatalf("trails state = %+v, %v", statuses, err)
+		}
+		return statuses[0].Sync
+	}
+	scheduler.RunDue(context.Background())
+	failedAt := clock.Now()
+	if first := state(); first.ErrorCode != awsauth.ErrTimeout.Error() || !first.LastGoodAt.IsZero() {
+		t.Fatalf("the first trails read = %+v; want a timeout with nothing read", first)
+	}
+	var readAt time.Time
+	for step := 0; step < 30 && readAt.IsZero(); step++ {
+		clock.Advance(schedulerTick)
+		scheduler.RunDue(context.Background())
+		if sync := state(); !sync.LastGoodAt.IsZero() {
+			readAt = clock.Now()
+		}
+	}
+	if readAt.IsZero() || readAt.Sub(failedAt) > time.Minute {
+		t.Fatalf("the timed-out first read was read again at %s, %s after it failed; want within a minute", readAt, readAt.Sub(failedAt))
+	}
+	collection, err := issues.NewSnapshotSource(h.store).Collection(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, account := range collection {
+		if account.Account == productionAccount && account.Pending {
+			t.Fatalf("after the retry the account's first read is still pending: %+v", account)
+		}
+	}
+	if got := retryBackoff(trails, 1, Intervals{}, 24*time.Hour); got != FeedFallbackInterval {
+		t.Fatalf("a unit that has read before waits %s after a failure; want its kind's %s", got, FeedFallbackInterval)
+	}
+	if got := retryBackoff(trails, 1, Intervals{}, 24*time.Hour, true); got != 30*time.Second {
+		t.Fatalf("a never-read unit waits %s after its first failure; want 30s", got)
+	}
+}
+
+// targetHealthCounter counts DescribeTargetHealth requests.
+type targetHealthCounter struct {
+	next  http.RoundTripper
+	count atomic.Int64
+}
+
+func (counter *targetHealthCounter) RoundTrip(request *http.Request) (*http.Response, error) {
+	if request.Body != nil {
+		body, err := io.ReadAll(request.Body)
+		if err != nil {
+			return nil, err
+		}
+		_ = request.Body.Close()
+		if strings.Contains(string(body), "Action=DescribeTargetHealth") {
+			counter.count.Add(1)
+		}
+		request.Body = io.NopCloser(bytes.NewReader(body))
+	}
+	return counter.next.RoundTrip(request)
+}
+
+// A Region with 47 target groups, one of them unhealthy for days: the
+// health unit runs on the fast cadence, and each fast run reads again only
+// the unhealthy group; every group is read on the normal ten-minute
+// cadence, which is also where a group that turns unhealthy joins the
+// fast reads. The day's projection prices the fast runs by what they read.
+func TestFastHealthRunsReadOnlyTheUnhealthyTargetGroups(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 12, 2, 15, 0, 0, 0, time.UTC)}
+	h := harnessAt(t, fakeaws.ScenarioBadDeploy, clock)
+	h.fake.SetTargetGroups(47, 3)
+	counter := &targetHealthCounter{next: h.fake.HTTPClient().Transport}
+	h.collector.httpClient = &http.Client{Transport: counter}
+	tgt := target(productionAccount)
+	scheduler := NewScheduler(h.collector, func(context.Context) []Target { return []Target{tgt} }, func() Intervals { return Intervals{} }, nil,
+		WithSchedulerClock(clock.Now))
+	run := func(minutes int) int64 {
+		before := counter.count.Load()
+		for step := 0; step < minutes*6; step++ {
+			scheduler.RunDue(context.Background())
+			clock.Advance(schedulerTick)
+		}
+		return counter.count.Load() - before
+	}
+	run(10) // the first read, and the unit turning hot
+	elbv2 := model.Unit{Account: productionAccount, Region: testRegion, Service: "elbv2"}
+	if cadence := scheduler.Cadence(elbv2); !cadence.Hot {
+		t.Fatalf("elbv2 cadence = %+v; want the fast cadence with a target group unhealthy", cadence)
+	}
+	// An hour on the fast cadence: 6 full reads of 47 groups, and the
+	// other 24 runs read the one unhealthy group.
+	if reads := run(60); reads > 6*47+30 || reads < 6*47 {
+		t.Fatalf("an hour on the fast cadence read target health %d times; want every group every ten minutes and only the unhealthy one in between (about %d)", reads, 6*47+24)
+	}
+	// A group that turns unhealthy joins the fast reads after the next
+	// full read.
+	h.fake.SetTargetGroups(47, 3, 9)
+	run(12)
+	if reads := run(10); reads > 47+2*5 || reads < 47+2*4 {
+		t.Fatalf("ten minutes after a second group turned unhealthy read target health %d times; want one full read and both groups on each fast run", reads)
+	}
+	scheduler.mu.Lock()
+	defer scheduler.mu.Unlock()
+	state := scheduler.units[elbv2.Key()]
+	if state == nil || !state.partialMeasured || state.partialCalls > 6 {
+		t.Fatalf("elbv2 state = %+v; want the fast runs measured at a few calls each", state)
+	}
+	// The projection prices the fast spell by those runs: priced as full
+	// reads it would cost about 144 runs of 49 calls more.
+	quiet := map[string]bool{}
+	priced, _ := scheduler.projectDay(productionAccount, Intervals{}, StretchPlan{Quiet: 1, Healthy: 1, Rotation: 1, Inventory: 1}, quiet, clock.Now())
+	measured := *state
+	state.partialCalls, state.partialMeasured = 0, false
+	full, _ := scheduler.projectDay(productionAccount, Intervals{}, StretchPlan{Quiet: 1, Healthy: 1, Rotation: 1, Inventory: 1}, quiet, clock.Now())
+	*state = measured
+	if full-priced < 100*40 {
+		t.Fatalf("projected day %.0f with the fast runs priced by what they read, %.0f priced as full reads; want the fast spell thousands of calls cheaper", priced, full)
+	}
+}
+
+// With the healthy target groups stretched, a run 12 minutes after the
+// last full read still reads only the unhealthy group: the full read
+// waits for the stretched interval.
+func TestStretchedTargetGroupsWaitForTheStretchedFullRead(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 12, 2, 15, 0, 0, 0, time.UTC)}
+	h := harnessAt(t, fakeaws.ScenarioBadDeploy, clock)
+	h.fake.SetTargetGroups(47, 3)
+	counter := &targetHealthCounter{next: h.fake.HTTPClient().Transport}
+	h.collector.httpClient = &http.Client{Transport: counter}
+	elbv2 := model.Unit{Account: productionAccount, Region: testRegion, Service: "elbv2"}
+	sync := func(stretch int) int64 {
+		t.Helper()
+		tgt := target(productionAccount)
+		tgt.healthStretch = stretch
+		before := counter.count.Load()
+		if _, err := h.collector.sync(context.Background(), tgt, []Kind{KindHealth}, map[string]bool{elbv2.Key(): true}); err != nil {
+			t.Fatal(err)
+		}
+		return counter.count.Load() - before
+	}
+	if reads := sync(2); reads != 47 {
+		t.Fatalf("the first read read %d groups; want all 47", reads)
+	}
+	clock.Advance(12 * time.Minute)
+	if reads := sync(2); reads != 1 {
+		t.Fatalf("12 minutes on, with the healthy groups stretched to 20, the run read %d groups; want only the unhealthy one", reads)
+	}
+	clock.Advance(9 * time.Minute)
+	if reads := sync(2); reads != 47 {
+		t.Fatalf("21 minutes after the full read, the run read %d groups; want all 47 again", reads)
+	}
+}
+
+// A target group a load balancer change names keeps the fast read: after
+// a DeregisterTargets on a healthy group (CloudTrail's request parameters
+// carry its ARN as targetGroupArn), the next fast run reads that group as
+// well as the unhealthy one, and no other.
+func TestChangedTargetGroupIsReadOnTheFastRun(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 12, 2, 15, 0, 0, 0, time.UTC)}
+	h := harnessAt(t, fakeaws.ScenarioChangesQuiet, clock)
+	h.fake.SetTargetGroups(47, 3)
+	counter := &targetHealthCounter{next: h.fake.HTTPClient().Transport}
+	h.collector.httpClient = &http.Client{Transport: counter}
+	elbv2 := model.Unit{Account: productionAccount, Region: testRegion, Service: "elbv2"}
+	health := func() int64 {
+		t.Helper()
+		before := counter.count.Load()
+		if _, err := h.collector.sync(context.Background(), target(productionAccount), []Kind{KindHealth}, map[string]bool{elbv2.Key(): true}); err != nil {
+			t.Fatal(err)
+		}
+		return counter.count.Load() - before
+	}
+	if reads := health(); reads != 47 {
+		t.Fatalf("the full read read %d groups; want 47", reads)
+	}
+	clock.Advance(2 * time.Minute)
+	if reads := health(); reads != 1 {
+		t.Fatalf("a fast run with nothing changed read %d groups; want the unhealthy one", reads)
+	}
+	group := fakeaws.TargetGroupARN(productionAccount, testRegion, 7)
+	h.fake.AddEvent(fakeaws.Event{Account: productionAccount, Region: testRegion, Name: "DeregisterTargets", Source: "elasticloadbalancing.amazonaws.com",
+		At: clock.Now().Add(-time.Minute), Principal: "arn:aws:iam::" + productionAccount + ":role/aws-load-balancer-controller",
+		RequestParameters: map[string]any{"targetGroupArn": group, "targets": []any{map[string]any{"id": "10.0.1.21", "port": 80}}}})
+	mustSync(t, h, target(productionAccount), KindChanges)
+	clock.Advance(2 * time.Minute)
+	if reads := health(); reads != 2 {
+		t.Fatalf("a fast run after a change named a healthy group read %d groups; want it and the unhealthy one", reads)
+	}
+}
+
+// A health unit hot within the last day projects its spell of fast runs at
+// what a fast run reads: the estimate its full read reports until a fast
+// run has run, then the fast runs' average; never at a full read's cost. A
+// spell still running counts in full; one that ended counts as long as it
+// ran.
+func TestProjectionPricesTheFastSpellByTheFastRuns(t *testing.T) {
+	now := time.Date(2026, 12, 2, 15, 0, 0, 0, time.UTC)
+	scheduler := NewScheduler(nil, nil, func() Intervals { return Intervals{} }, nil)
+	unit := model.Unit{Account: productionAccount, Region: "ap-southeast-5", Service: "elbv2"}
+	project := func(state unitState) float64 {
+		t.Helper()
+		scheduler.units = map[string]*unitState{unit.Key(): &state}
+		day, ok := scheduler.projectDay(productionAccount, Intervals{}, StretchPlan{Quiet: 1, Healthy: 1, Rotation: 1, Inventory: 1}, nil, now)
+		if !ok {
+			t.Fatal("nothing projected")
+		}
+		return day
+	}
+	hot := unitState{last: now, calls: 49, measured: true, hotSince: now.Add(-time.Hour), hotUntil: now.Add(time.Hour)}
+	// 144 full reads of 49 calls, and 6 h of fast runs: 180 runs, 36 of
+	// which are the full reads.
+	full := 144*49.0 + (180-36)*49.0
+	estimated := hot
+	estimated.partialCalls = 9
+	measured := hot
+	measured.partialCalls, measured.partialMeasured = 7, true
+	for _, tc := range []struct {
+		name  string
+		state unitState
+		want  float64
+	}{
+		{"no fast run known", hot, full},
+		{"estimated by the full read", estimated, 144*49 + (180-36)*9},
+		{"measured fast runs", measured, 144*49 + (180-36)*7},
+		// A spell of two hours that ended: two hours of fast runs a day,
+		// 60 runs, 12 of which are the full reads.
+		{"a two-hour spell that ended", unitState{last: now, calls: 49, measured: true, hotSince: now.Add(-3 * time.Hour), hotUntil: now.Add(-time.Hour)},
+			144*49 + (60-12)*49.0},
+	} {
+		if got := project(tc.state); math.Abs(got-tc.want) > 1 {
+			t.Errorf("%s: projected %.0f; want %.0f", tc.name, got, tc.want)
 		}
 	}
 }

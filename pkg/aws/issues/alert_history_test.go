@@ -179,6 +179,7 @@ func TestScriptedHistorySendsEachAlertOnce(t *testing.T) {
 			scope := newScope("history")
 			sink := &failingOnce{failAt: 60, tries: map[string][]int{}, delivered: map[string]int{}}
 			lines := &logLines{}
+			assessedBefore(t, backend.provider, scope, registry, flowAccount)
 			alerter, err := NewAlerter(backend.provider, scope, sink, WithAlertClock(now.Now),
 				WithUnreadFinder(NewUnreadFinder(source, registry)), WithAlertLogger(lines.logf))
 			if err != nil {

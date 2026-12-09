@@ -120,6 +120,7 @@ func ClassifyActor(identity Identity, userAgent string) model.Actor {
 	case "AWSService":
 		actor.PrincipalARN = identity.InvokedBy
 	}
+	actor.Key = model.PrincipalKey(actor.PrincipalARN)
 	actor.PrincipalARN = MaskPrincipal(actor.PrincipalARN)
 	via := onBehalfServices[identity.InvokedBy]
 	actor.Via = via

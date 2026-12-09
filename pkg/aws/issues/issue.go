@@ -53,6 +53,17 @@ func (severity Severity) Rank() int {
 	return 0
 }
 
+// OneStepUp is the severity one step higher; critical stays critical.
+func (severity Severity) OneStepUp() Severity {
+	switch severity {
+	case SeverityLow:
+		return SeverityMedium
+	case SeverityMedium:
+		return SeverityHigh
+	}
+	return SeverityCritical
+}
+
 // Valid reports whether severity is one of the four severities.
 func (severity Severity) Valid() bool { return severity.Rank() > 0 }
 
@@ -118,6 +129,10 @@ type Evidence struct {
 	Reason string    `json:"reason,omitempty"`
 	Source string    `json:"source,omitempty"`
 	AsOf   time.Time `json:"as_of,omitzero"`
+	// Raise marks a link that raised the issue's severity from a
+	// change-feed event. While the change read is partial the stored
+	// issue keeps such links and the severity they gave it.
+	Raise bool `json:"raise,omitempty"`
 }
 
 // Step is one thing the user does: a console path or a command they run.

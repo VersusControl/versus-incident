@@ -96,7 +96,8 @@ func TestCoverageGroupsGapsAcrossAccounts(t *testing.T) {
 	if !ok || off.Outcome != model.OutcomeOffInAWS || off.CantRun == "" || off.Hides != "" {
 		t.Fatalf("off in AWS row = %+v", off)
 	}
-	if view.NotGaps != (CoverageNotGaps{ServicesNotOffered: 1, RegionsNotEnabled: 2}) {
+	// The committed units found no setting not set: a known zero.
+	if view.NotGaps.ServicesNotOffered != 1 || view.NotGaps.RegionsNotEnabled != 2 || view.NotGaps.NotSet == nil || *view.NotGaps.NotSet != 0 {
 		t.Fatalf("not gaps = %+v", view.NotGaps)
 	}
 	if _, listed := findRow(view.NotRead, "sqs", ""); listed {
@@ -344,5 +345,210 @@ func TestScopeRegionsCountsEachRegionOnce(t *testing.T) {
 	scope.Account, scope.Region = "123400000002", "us-east-1"
 	if got := scopeRegions(scope); strings.Join(got, ",") != "us-east-1" {
 		t.Fatalf("filtered regions = %v", got)
+	}
+}
+
+// A source that read but kept its last judgement, because what the
+// judging rests on is not current, reads as read: a note says when the
+// judgement it kept was made and why, and no warning is raised. A failed
+// read of the same source is still a Not read row.
+func TestKeptJudgementIsANoteNotAGap(t *testing.T) {
+	store := coverageStore(t)
+	ctx := context.Background()
+	account := coverageAccounts[0]
+	unit := model.Unit{Account: account, Region: region, Service: "rds-events"}
+	judgedAt := time.Date(2026, 11, 22, 8, 0, 0, 0, time.UTC)
+	fact := model.DatabaseEventFact{Kind: "failover", Class: "unplanned", At: judgedAt.Add(-time.Hour)}
+	item := fact.Health(account, region, model.ARN("aws", "rds", region, account, "db:orders"), "Failed over with no planned cause")
+	kept := KeepJudgement(item, unit.Service, judgedAt, KeptInventoryNotCurrent)
+	if again := KeepJudgement(kept, unit.Service, judgedAt.Add(time.Hour), KeptChangesNotRead); again.Ref != kept.Ref {
+		t.Fatalf("keeping a kept item again changed it: %q, was %q", again.Ref, kept.Ref)
+	}
+	if read, ok := model.DatabaseEventFactOf(kept); !ok || read != (model.DatabaseEventFact{Kind: fact.Kind, Class: fact.Class, At: fact.At}) {
+		t.Fatalf("kept item reads as %+v, %v; want the same fact", read, ok)
+	}
+	if _, err := store.Commit(unit, Candidate{Health: []model.Health{kept}}); err != nil {
+		t.Fatal(err)
+	}
+
+	view, err := store.Coverage(ctx, CoverageScope{Account: account})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(view.NotRead) != 0 || view.Summary.NotRead != 0 {
+		t.Fatalf("kept judgement: not read %+v; want none", view.NotRead)
+	}
+	want := CoverageNote{Source: "rds-events", Accounts: []string{account}, KeptFrom: judgedAt, Because: KeptInventoryNotCurrent,
+		Note: "Judgement kept from 2026-11-22 08:00 UTC: database inventory not current."}
+	if len(view.Notes) != 1 || !view.Notes[0].KeptFrom.Equal(want.KeptFrom) || view.Notes[0].Note != want.Note ||
+		view.Notes[0].Source != want.Source || !slices.Equal(view.Notes[0].Accounts, want.Accounts) || view.Notes[0].Because != want.Because {
+		t.Fatalf("notes = %+v; want %+v", view.Notes, want)
+	}
+	if line, err := store.Warning(ctx, CoverageScope{Account: account}); err != nil || line != nil {
+		t.Fatalf("warning = %+v, %v; want none", line, err)
+	}
+	if other, err := store.Coverage(ctx, CoverageScope{Account: coverageAccounts[1]}); err != nil || len(other.Notes) != 0 {
+		t.Fatalf("another account's notes = %+v, %v; want none", other.Notes, err)
+	}
+
+	// The events read itself fails: that is a Not read row and a warning,
+	// and no note.
+	if err := store.RecordFailure(unit, "denied"); err != nil {
+		t.Fatal(err)
+	}
+	view, err = store.Coverage(ctx, CoverageScope{Account: account})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row, ok := findRow(view.NotRead, "rds-events", ""); !ok || row.Reason != model.GapDenied || len(view.Notes) != 0 {
+		t.Fatalf("failed events read: not read %+v, notes %+v; want a denied rds-events row and no note", view.NotRead, view.Notes)
+	}
+	if line, err := store.Warning(ctx, CoverageScope{Account: account}); err != nil || line == nil || line.NotRead != 1 {
+		t.Fatalf("failed events read: warning %+v, %v; want one source not read", line, err)
+	}
+}
+
+// The not-set count has three states: unknown (null) before any unit has
+// read, the sum of the units' counts once they have (a known zero is 0),
+// and unknown again while a unit that has read has no count recorded. A
+// failed read keeps the count of the read it keeps.
+func TestCoverageCountsNotSetAnswers(t *testing.T) {
+	store := coverageStore(t)
+	ctx := context.Background()
+	notSet := func() *int {
+		t.Helper()
+		view, err := store.Coverage(ctx, CoverageScope{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return view.NotGaps.NotSet
+	}
+	if got := notSet(); got != nil {
+		t.Fatalf("not set before any read = %d, want unknown", *got)
+	}
+	s3 := model.Unit{Account: coverageAccounts[0], Region: model.GlobalRegion, Service: "s3"}
+	vpc := model.Unit{Account: coverageAccounts[0], Region: region, Service: "vpc"}
+	if _, err := store.Commit(vpc, Candidate{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := notSet(); got == nil || *got != 0 {
+		t.Fatalf("not set after a read that found none = %v, want 0", got)
+	}
+	if _, err := store.Commit(s3, Candidate{NotSet: 3}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordFailure(s3, "throttled"); err != nil {
+		t.Fatal(err)
+	}
+	if got := notSet(); got == nil || *got != 3 {
+		t.Fatalf("not set = %v, want the 3 the kept read found", got)
+	}
+	// A unit that has read but holds no count (written before counts were
+	// kept) makes the total unknown, never a short number.
+	sqs := storage.AWSUnit{Account: coverageAccounts[1], Region: region, Service: "sqs"}
+	if err := store.inventory.UpdateAWSSync(ctx, store.scope, sqs, nil, func(state *storage.AWSSyncState, _ bool) bool {
+		state.State, state.LastGoodAt, state.AttemptedAt = string(model.SyncOK), time.Now(), time.Now()
+		state.NotSet = nil
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := notSet(); got != nil {
+		t.Fatalf("not set with an uncounted unit = %d, want unknown", *got)
+	}
+}
+
+// A detection service AWS has on in the Regions that hold the workloads
+// and off in the rest is never off for the whole account: its Off in AWS
+// row names the Regions where it is off and those where it read on
+// ("off in 16 of 18 Regions, on in 2"), so it can't contradict an issue
+// the service raised in a Region where it is on. A service off in every
+// Region names no Region on. The shape is a real account's: 18 Regions,
+// GuardDuty on in two, Inspector on (and capped) in one, Access Analyzer
+// in none.
+func TestCoverageOffInAWSNamesItsRegions(t *testing.T) {
+	store := coverageStore(t)
+	account := coverageAccounts[0]
+	regions := []string{"ap-northeast-1", "ap-northeast-2", "ap-northeast-3", "ap-south-1", "ap-southeast-1", "ap-southeast-2", "ap-southeast-5",
+		"ca-central-1", "eu-central-1", "eu-north-1", "eu-west-1", "eu-west-2", "eu-west-3", "sa-east-1", "us-east-1", "us-east-2", "us-west-1", "us-west-2"}
+	guardDutyOn := map[string]bool{"ap-southeast-1": true, "ap-southeast-5": true}
+	off := model.Gap{Reason: model.GapNotEnabled}
+	var guardDutyOff []string
+	for _, name := range regions {
+		if guardDutyOn[name] {
+			mustCommit(t, store, model.Unit{Account: account, Region: name, Service: "guardduty"})
+		} else {
+			mustCommit(t, store, model.Unit{Account: account, Region: name, Service: "guardduty"}, off)
+			guardDutyOff = append(guardDutyOff, name)
+		}
+		if name == "ap-southeast-5" {
+			mustCommit(t, store, model.Unit{Account: account, Region: name, Service: "inspector"},
+				model.Gap{Reason: model.GapCapped, Operation: "ListFindings", Seen: 4900})
+		} else {
+			mustCommit(t, store, model.Unit{Account: account, Region: name, Service: "inspector"}, off)
+		}
+		mustCommit(t, store, model.Unit{Account: account, Region: name, Service: "access-analyzer"}, off)
+	}
+	view, err := store.Coverage(context.Background(), CoverageScope{Expected: []ScopeAccount{{Account: account, Regions: regions}}, ExpectedKnown: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	guardDuty, ok := findRow(view.OffInAWS, "guardduty", "")
+	if !ok || !slices.Equal(guardDuty.OffIn, guardDutyOff) || !slices.Equal(guardDuty.OnIn, []string{"ap-southeast-1", "ap-southeast-5"}) || guardDuty.Regions != 18 {
+		t.Fatalf("guardduty row = %+v; want off in 16 of 18 Regions, on in ap-southeast-1 and ap-southeast-5", guardDuty)
+	}
+	inspector, ok := findRow(view.OffInAWS, "inspector", "")
+	if !ok || len(inspector.OffIn) != 17 || !slices.Equal(inspector.OnIn, []string{"ap-southeast-5"}) || inspector.Regions != 18 {
+		t.Fatalf("inspector row = %+v; want off in 17 of 18 Regions, on in ap-southeast-5", inspector)
+	}
+	if capped, ok := findRow(view.Capped, "inspector", "ListFindings"); !ok || capped.Seen != 4900 {
+		t.Fatalf("inspector capped row = %+v; want 4,900 read", capped)
+	}
+	analyzer, ok := findRow(view.OffInAWS, "access-analyzer", "")
+	if !ok || len(analyzer.OffIn) != 18 || len(analyzer.OnIn) != 0 || analyzer.Regions != 18 {
+		t.Fatalf("access analyzer row = %+v; want off in every one of the 18 Regions", analyzer)
+	}
+}
+
+// Across accounts, an Off in AWS row counts each Region once: on where the
+// service is on in any account, off only where it is off in every account
+// that read it.
+func TestCoverageOffInAWSRegionsAcrossAccounts(t *testing.T) {
+	store := coverageStore(t)
+	off := model.Gap{Reason: model.GapNotEnabled}
+	first, second := coverageAccounts[0], coverageAccounts[1]
+	mustCommit(t, store, model.Unit{Account: first, Region: "eu-west-1", Service: "guardduty"})
+	mustCommit(t, store, model.Unit{Account: first, Region: "eu-west-2", Service: "guardduty"}, off)
+	mustCommit(t, store, model.Unit{Account: second, Region: "eu-west-1", Service: "guardduty"}, off)
+	mustCommit(t, store, model.Unit{Account: second, Region: "eu-west-2", Service: "guardduty"}, off)
+	view, err := store.Coverage(context.Background(), CoverageScope{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, ok := findRow(view.OffInAWS, "guardduty", "")
+	if !ok || !slices.Equal(row.OnIn, []string{"eu-west-1"}) || !slices.Equal(row.OffIn, []string{"eu-west-2"}) || row.Regions != 2 ||
+		!slices.Equal(row.Accounts, []string{first, second}) {
+		t.Fatalf("guardduty row = %+v; want on in eu-west-1, off in eu-west-2, 2 Regions", row)
+	}
+}
+
+// A capped row's budget code comes from its causes: the floors' code when
+// any cause says the budget is too small for the floors, the budget's when
+// one says the budget limits or holds the reads, and none for a flood.
+func TestCoverageRowBudgetCodeFollowsItsCauses(t *testing.T) {
+	flood := "Most changes in eu-west-1 are denied CreateLogStream calls from one role (node)"
+	for _, test := range []struct {
+		name   string
+		causes []string
+		want   string
+	}{
+		{"a flood alone", []string{flood}, ""},
+		{"the budget limits the reads", []string{flood + "; " + BudgetLimitsCause}, CoverageBudget},
+		{"the backstop holds the reads", []string{"Writes in us-west-2 fill its polls; " + BudgetReachedCause, flood}, CoverageBudget},
+		{"the floors alone are over", []string{flood + "; " + BudgetLimitsCause, "Writes in us-west-2 fill its polls; " + BudgetFloorsCause}, CoverageBudgetFloors},
+	} {
+		if got := budgetOf(test.causes); got != test.want {
+			t.Errorf("%s: budget code %q; want %q", test.name, got, test.want)
+		}
 	}
 }

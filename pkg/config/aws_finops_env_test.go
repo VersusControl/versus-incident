@@ -65,6 +65,31 @@ func TestCostExplorerSwitchEnvironmentOverride(t *testing.T) {
 	}
 }
 
+// The credential report switch is off by default, read from the
+// connectors file, and follows the same env pattern.
+func TestCredentialReportSwitch(t *testing.T) {
+	main := emptyConfigDir(t)
+	connectors := filepath.Join(filepath.Dir(main), "connectors.yaml")
+	if err := os.WriteFile(connectors, []byte("connectors:\n  aws:\n    enable: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("VERSUS_CONNECTORS_AWS_OPTIONAL_DATA_CREDENTIAL_REPORT", "")
+	loaded, err := loadConfigFromPath(main)
+	if err != nil || loaded.Connectors.AWS.OptionalData.CredentialReport {
+		t.Fatalf("default: %v; want off", err)
+	}
+	if err := os.WriteFile(connectors, []byte("connectors:\n  aws:\n    enable: true\n    optional_data:\n      credential_report: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if loaded, err = loadConfigFromPath(main); err != nil || !loaded.Connectors.AWS.OptionalData.CredentialReport {
+		t.Fatalf("file on: %v", err)
+	}
+	t.Setenv("VERSUS_CONNECTORS_AWS_OPTIONAL_DATA_CREDENTIAL_REPORT", "false")
+	if loaded, err = loadConfigFromPath(main); err != nil || loaded.Connectors.AWS.OptionalData.CredentialReport {
+		t.Fatalf("env off: %v", err)
+	}
+}
+
 // TestHelmChartCostExplorerSwitch renders the chart's switch both ways.
 func TestHelmChartCostExplorerSwitch(t *testing.T) {
 	for want, scenario := range map[bool]string{

@@ -81,6 +81,14 @@ const AwsIssuesPage = lazyPage(
   () => import("./pages/aws/issues/AwsIssuesPage"),
   "AwsIssuesPage",
 );
+const AwsIssuePage = lazyPage(
+  () => import("./pages/aws/issues/AwsIssuePage"),
+  "AwsIssuePage",
+);
+const IssuesReportPage = lazyPage(
+  () => import("./pages/aws/issues/IssuesReportPage"),
+  "IssuesReportPage",
+);
 const AwsFinOpsPage = lazyPage(
   () => import("./pages/aws/finops/AwsFinOpsPage"),
   "AwsFinOpsPage",
@@ -147,6 +155,7 @@ export default function App() {
       <Routes>
         {/* Print layout: no app shell, light only. */}
         <Route path="/aws/finops/report" element={<FinOpsReportPage />} />
+        <Route path="/aws/issues/report" element={<IssuesReportPage />} />
         <Route element={<AppShell />}>
           <Route index element={<LandingRedirect />} />
 
@@ -171,6 +180,7 @@ export default function App() {
           <Route path="/aws/finops/increases/:id" element={<FinOpsIncreasePage />} />
           <Route path="/aws/overview" element={<AwsOverviewPage />} />
           <Route path="/aws/issues" element={<AwsIssuesPage />} />
+          <Route path="/aws/issues/:id" element={<AwsIssuePage />} />
           <Route path="/aws/topology" element={<AwsTopologyPage />} />
           <Route path="/aws/coverage" element={<AwsCoveragePage />} />
           {AWS_REDIRECTS.map(([from, to]) => (
@@ -214,6 +224,7 @@ export default function App() {
           {/* Legacy redirects (old IA → new homes) */}
           <Route path="/dashboard" element={<Navigate to="/now" replace />} />
           <Route path="/status" element={<Navigate to="/agent" replace />} />
+          <Route path="/kubernetes" element={<Navigate to="/agent/kubernetes" replace />} />
           <Route
             path="/agent/patterns"
             element={<Navigate to="/agent/logs" replace />}

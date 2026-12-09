@@ -46,7 +46,7 @@ describe("AWS Overview", () => {
     expect(number("act_now").querySelector("a")?.getAttribute("href")).toBe("/aws/issues?tier=act_now");
     expect(number("worth_a_look").querySelector("a")?.getAttribute("href")).toBe("/aws/issues?tier=worth_a_look");
     expect(number("resources").textContent).toContain("3,000");
-    expect(number("resources").querySelector("[data-count-prefix]")).toBeNull();
+    expect(number("resources").querySelector("[data-count-label]")).toBeNull();
     expect(number("grouped").textContent).toContain("62%");
     expect(number("people_changes").textContent).toContain("4");
     // The act-now count is not repeated in a heading, chip or sentence.
@@ -128,11 +128,11 @@ describe("AWS Overview", () => {
     expect(row.getAttribute("data-state")).toBe("not_read");
     expect(row.textContent).toContain("Not read: access denied");
     expect(row.textContent).not.toMatch(/\b0\b/);
-    expect(number("resources").textContent).toContain("more than");
-    expect(number("resources").textContent).toContain("not all read");
+    expect(number("resources").querySelector('[aria-hidden="true"]')?.textContent).toBe("3,000+");
+    expect(number("resources").textContent).not.toMatch(/more than|not all read/);
   });
 
-  it("reads a partly read account's resources as more than N, not all read", async () => {
+  it("reads a partly read account's resources as N+", async () => {
     const base = overviewView();
     vi.mocked(api.awsOverview).mockResolvedValue(
       overviewView({ accounts: base.accounts.map((a) => (a.id === PROD ? { ...a, read: "partial" } : a)) }),
@@ -140,9 +140,8 @@ describe("AWS Overview", () => {
     page();
     await screen.findByText("Needs attention");
     const cell = document.querySelector(`[data-account="${PROD}"] [data-resources]`) as HTMLElement;
-    expect(cell.textContent).toBe("more than 1,200not all read");
-    // Two lines: the bound, then the words, so the cell never spills.
-    expect(cell.querySelectorAll("span.block")).toHaveLength(2);
+    expect(cell.querySelector('[aria-hidden="true"]')?.textContent).toBe("1,200+");
+    expect(cell.querySelector("[data-count-label]")?.getAttribute("title")).toBe("at least 1,200");
   });
 
   it("shows a dash, not zero, on every count the server did not read", async () => {
@@ -167,7 +166,7 @@ describe("AWS Overview", () => {
     expect(screen.getByText("Not read: the change history could not be read")).toBeTruthy();
   });
 
-  it("reads capped counts as more than N, not all read", async () => {
+  it("reads capped counts as N+, named in full for screen readers", async () => {
     vi.mocked(api.awsOverview).mockResolvedValue(
       overviewView({ summary: { ...overviewView().summary, resources_capped: true, people_changes_capped: true } }),
     );
@@ -175,8 +174,9 @@ describe("AWS Overview", () => {
     await screen.findByText("Needs attention");
     for (const k of ["resources", "people_changes"]) {
       expect(number(k).getAttribute("data-state")).toBe("capped");
-      expect(number(k).querySelector("[data-count-prefix]")?.textContent).toBe("more than");
-      expect(number(k).querySelector("[data-count-suffix]")?.textContent).toBe("not all read");
+      expect(number(k).querySelector('[aria-hidden="true"]')?.textContent).toMatch(/^[\d,]+\+$/);
+      expect(number(k).querySelector(".sr-only")?.textContent).toMatch(/^at least [\d,]+$/);
+      expect(number(k).textContent).not.toMatch(/more than|not all read/);
     }
   });
 
@@ -333,7 +333,7 @@ describe("AWS Overview grouped share and not-read reasons", () => {
 });
 
 describe("AWS Overview counts over accounts not all read", () => {
-  it("reads capped tier counts and a capped share as more than N, not all read, in the grey style", async () => {
+  it("reads capped tier counts as N+ and a capped share as the bare percent, in the number style", async () => {
     const base = overviewView();
     vi.mocked(api.awsOverview).mockResolvedValue(
       overviewView({
@@ -344,13 +344,14 @@ describe("AWS Overview counts over accounts not all read", () => {
     await screen.findByText("Needs attention");
     const n = (k: string) => document.querySelector(`[data-number="${k}"]`) as HTMLElement;
     expect(n("act_now").getAttribute("data-state")).toBe("capped");
-    expect(n("act_now").textContent).not.toMatch(/^Act now0$/);
-    expect(n("act_now").querySelector("dd")?.className).toContain("text-ink-300");
-    expect(n("worth_a_look").textContent).toContain("more than");
-    expect(n("worth_a_look").textContent).toContain("not all read");
+    expect(n("act_now").querySelector('[aria-hidden="true"]')?.textContent).toBe("0+");
+    expect(n("act_now").querySelector("dd")?.className).toContain("text-ink-50");
+    expect(n("worth_a_look").querySelector('[aria-hidden="true"]')?.textContent).toBe("2+");
     expect(n("grouped").getAttribute("data-state")).toBe("capped");
-    expect(n("grouped").textContent).toContain("62%");
-    expect(n("grouped").textContent).toContain("not all read");
+    expect(n("grouped").querySelector('[aria-hidden="true"]')?.textContent).toBe("62%");
+    for (const k of ["act_now", "worth_a_look", "grouped"]) {
+      expect(n(k).querySelector('[aria-hidden="true"]')?.textContent, k).not.toMatch(/more than|not all read/);
+    }
   });
 
   it("keeps an exact 0 when nothing is capped", async () => {
@@ -363,6 +364,41 @@ describe("AWS Overview counts over accounts not all read", () => {
     expect(act.querySelector("dd")?.textContent).toBe("0");
   });
 
+  it("reads a partly read account's open issues as N+, named in full, never an exact count", async () => {
+    const base = overviewView();
+    vi.mocked(api.awsOverview).mockResolvedValue(
+      overviewView({
+        accounts: base.accounts.map((a) =>
+          a.id === PROD ? { ...a, read: "partial", open_issues: 4 } : a.id === DATA ? { ...a, read: "partial", not_read_reason: "first_read_in_progress", open_issues: 0 } : a,
+        ),
+      }),
+    );
+    page();
+    await screen.findByText("Needs attention");
+    const prod = document.querySelector(`[data-account="${PROD}"] [data-issues]`) as HTMLElement;
+    expect(prod.querySelector('[aria-hidden="true"]')?.textContent).toBe("4+");
+    expect(prod.querySelector(".sr-only")?.textContent).toBe("at least 4");
+    expect(screen.getByRole("link", { name: "at least 4" }).getAttribute("href")).toBe(`/aws/issues?account=${PROD}`);
+    // An account in its first read never shows an exact 0.
+    const data = document.querySelector(`[data-account="${DATA}"] [data-issues]`) as HTMLElement;
+    expect(data.querySelector('[aria-hidden="true"]')?.textContent).toBe("0+");
+    // A fully read account keeps its exact count.
+    expect(document.querySelector(`[data-account="${NETWORK}"] [data-issues]`)?.textContent).toBe("1");
+  });
+
+  it("names a capped Grouped share in its tooltip and for screen readers, not on screen", async () => {
+    const base = overviewView();
+    vi.mocked(api.awsOverview).mockResolvedValue(overviewView({ summary: { ...base.summary, grouped_share: 76, grouped_share_capped: true } }));
+    page();
+    await screen.findByText("Needs attention");
+    const grouped = document.querySelector('[data-number="grouped"]') as HTMLElement;
+    expect(grouped.querySelector('[aria-hidden="true"]')?.textContent).toBe("76%");
+    const named = grouped.querySelector("[data-count-label]") as HTMLElement;
+    expect(named.getAttribute("title")).toBe("76%, from accounts not all read");
+    expect(named.querySelector(".sr-only")?.textContent).toBe("76%, from accounts not all read");
+    expect(screen.getByRole("link", { name: "76%, from accounts not all read" }).getAttribute("href")).toBe("/aws/topology?level=groups");
+  });
+
   it("shows an account in its first read with lower-bound counts and the reason", async () => {
     const base = overviewView();
     vi.mocked(api.awsOverview).mockResolvedValue(
@@ -372,7 +408,7 @@ describe("AWS Overview counts over accounts not all read", () => {
     await screen.findByText("Needs attention");
     const row = document.querySelector(`[data-account="${DATA}"]`) as HTMLElement;
     expect(row.querySelector("[data-partial-reason]")?.textContent).toBe("First read in progress");
-    expect(row.querySelector("[data-resources]")?.textContent).toBe("more than 900not all read");
+    expect(row.querySelector("[data-resources] [aria-hidden=\"true\"]")?.textContent).toBe("900+");
   });
 
   it("counts the Regions the scope reads", async () => {
@@ -405,13 +441,14 @@ describe("AWS Overview at phone width", () => {
     expect(document.querySelector('[data-account="123400000005"]')?.textContent).toContain("Read role could not be assumed");
   });
 
-  it("keeps 'not all read' on one line under its bound", async () => {
+  it("draws a partly read account's resources as one short figure with no words under it", async () => {
     vi.mocked(api.awsOverview).mockResolvedValue(overviewView({ accounts: overviewView().accounts.map((a) => ({ ...a, read: "partial" })) }));
     page();
     await screen.findByText("Needs attention");
-    const suffix = document.querySelector(`[data-account="${PROD}"] [data-resources] span:last-child`) as HTMLElement;
-    expect(suffix.textContent).toBe("not all read");
-    expect(suffix.className).toContain("whitespace-nowrap");
+    const cell = document.querySelector(`[data-account="${PROD}"] [data-resources]`) as HTMLElement;
+    expect(cell.querySelector('[aria-hidden="true"]')?.textContent).toBe("1,200+");
+    expect(cell.querySelector(".sr-only")?.textContent).toBe("at least 1,200");
+    expect(cell.querySelectorAll("span.block")).toHaveLength(0);
   });
 });
 

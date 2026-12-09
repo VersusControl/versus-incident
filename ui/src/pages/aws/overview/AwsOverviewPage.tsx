@@ -7,6 +7,7 @@ import { SkCard } from "@/components/Skeleton";
 import { useRetryUnlessForbidden } from "@/lib/access";
 import { api } from "@/lib/api";
 import {
+  accountCount,
   countWords,
   fmtNumber,
   readState,
@@ -23,7 +24,7 @@ import {
 import { AwsOff, AwsPage, NoAccounts, PageError, ScopeBar } from "../shared/AwsPage";
 import { ResourceSearch } from "../shared/ResourceSearch";
 import { useAwsAccounts } from "../shared/useAwsAccounts";
-import { CoverageWarningLine, SummaryCard, SummaryNumber } from "../shared/SummaryCard";
+import { CountFigure, CoverageWarningLine, SummaryCard, SummaryNumber } from "../shared/SummaryCard";
 
 // AWS / Overview: summary data only. One summary card holds the numbers,
 // each linking to the page that owns it; then the issues that need
@@ -85,7 +86,7 @@ function Summary({ view }: { view: OverviewView }) {
             words={
               s.grouped_share != null
                 ? s.grouped_share_capped
-                  ? { value: sharePercent(s.grouped_share), suffix: "not all read", state: "capped" }
+                  ? { value: sharePercent(s.grouped_share), label: `${sharePercent(s.grouped_share)}, from accounts not all read`, state: "capped" }
                   : { value: sharePercent(s.grouped_share), state: "read" }
                 : s.resources === 0
                   ? { value: "—", state: "read" }
@@ -161,18 +162,10 @@ function NeedsAttention({ view, accountName }: { view: OverviewView; accountName
   );
 }
 
-/** A count that may be a lower bound: "more than 75" over a grey "not all read", on two lines so it never spills. */
-function LowerBound({ n, capped }: { n: number | null; capped: boolean }) {
-  const w = countWords(n, readState(n, capped));
-  if (w.state !== "capped" || !w.prefix) return <>{w.value}</>;
-  return (
-    <>
-      <span className="block whitespace-nowrap">
-        {w.prefix} {w.value}
-      </span>
-      <span className="block whitespace-nowrap font-sans text-2xs text-ink-300">{w.suffix}</span>
-    </>
-  );
+/** An account's count; a lower bound reads "75+", spoken "at least 75". */
+function AccountFigure({ a, field }: { a: OverviewAccount; field: "resources" | "open_issues" }) {
+  const c = accountCount(a, field);
+  return <CountFigure words={countWords(c.n, c.state)} />;
 }
 
 /** "Hub, transit gateway"; the detail alone when the role is not known. */
@@ -210,7 +203,7 @@ function AccountRow({ a }: { a: OverviewAccount }) {
       ) : (
         <>
           <td className="px-2 py-2.5 text-right font-mono text-xs tabular-nums text-ink-100" data-resources>
-            <LowerBound n={a.resources} capped={a.resources_capped || a.read === "partial"} />
+            <AccountFigure a={a} field="resources" />
           </td>
           <td className="py-2.5 pl-2 pr-4 text-right font-mono text-xs tabular-nums text-ink-100">
             {a.open_issues == null ? (
@@ -218,8 +211,8 @@ function AccountRow({ a }: { a: OverviewAccount }) {
                 —
               </span>
             ) : (
-              <Link to={`/aws/issues?account=${a.id}`} className="hover:underline">
-                {fmtNumber(a.open_issues)}
+              <Link to={`/aws/issues?account=${a.id}`} className="hover:underline" data-issues>
+                <AccountFigure a={a} field="open_issues" />
               </Link>
             )}
           </td>

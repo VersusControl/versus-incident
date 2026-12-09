@@ -664,28 +664,6 @@ export function IncidentsPage() {
                 </thead>
                 <tbody>
                   {isLoading && <SkRows rows={8} cols={COLS} />}
-                  {!isLoading && filtered.length === 0 && (
-                    <tr>
-                      <td colSpan={COLS}>
-                        <EmptyState
-                          title={
-                            status === "open"
-                              ? "No open incidents"
-                              : "No incidents"
-                          }
-                          hint={
-                            q
-                              ? "Try clearing the search."
-                              : status === "open"
-                                ? "Nothing needs attention right now."
-                                : status !== "all"
-                                  ? "Try a different status filter."
-                                  : "Once an alert fires, it'll show up here."
-                          }
-                        />
-                      </td>
-                    </tr>
-                  )}
                   {!isLoading &&
                     pg.pageItems.map((i, idx) => (
                       <IncidentRow
@@ -705,6 +683,28 @@ export function IncidentsPage() {
                 </tbody>
               </table>
             </div>
+            {/* Outside the table's scroll area, so the words fit the card on a phone
+                instead of centring across the table's full width. */}
+            {!isLoading && filtered.length === 0 && (
+              <div className="border-t border-ink-600 px-4 text-center" data-testid="incidents-empty">
+                <EmptyState
+                  title={
+                    status === "open"
+                      ? "No open incidents"
+                      : "No incidents"
+                  }
+                  hint={
+                    q
+                      ? "Try clearing the search."
+                      : status === "open"
+                        ? "Nothing needs attention right now."
+                        : status !== "all"
+                          ? "Try a different status filter."
+                          : "Once an alert fires, it'll show up here."
+                  }
+                />
+              </div>
+            )}
             <Pagination state={pg} />
             {(isFetchingNextPage || hasNextPage) && (
               <div

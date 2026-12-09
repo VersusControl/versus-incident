@@ -15,8 +15,10 @@
         "cost-optimization-hub:ListRecommendations",
         "compute-optimizer:GetEC2InstanceRecommendations",
         "securityhub:GetFindings",
+        "securityhub:ListFindingAggregators",
         "config:SelectResourceConfig",
-        "trustedadvisor:Describe*"
+        "trustedadvisor:Describe*",
+        "iam:GenerateCredentialReport"
       ]
     }
   ]

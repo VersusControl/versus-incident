@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"sort"
@@ -25,6 +26,64 @@ func tablesPostgres(t *testing.T) *postgresProvider {
 	}
 	t.Cleanup(func() { _ = provider.Close() })
 	return provider.(*postgresProvider)
+}
+
+// lockWatch holds test locks and reads which backends wait on them, on a
+// pool of its own, so a test watching for a lock wait never waits for a
+// connection of the store's pool, however small its configured cap. Its two
+// connections are the test transaction holding a lock and the reads that
+// watch who waits on it.
+type lockWatch struct{ db *sql.DB }
+
+func newLockWatch(t *testing.T) lockWatch {
+	t.Helper()
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_DSN not set: isolated Postgres required")
+	}
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.SetMaxOpenConns(2)
+	t.Cleanup(func() { _ = db.Close() })
+	return lockWatch{db: db}
+}
+
+// hold begins a transaction on the watch's pool and returns it with its
+// backend's process ID, the ID other backends' lock waits name.
+func (w lockWatch) hold(t *testing.T) (*sql.Tx, int) {
+	t.Helper()
+	tx, err := w.db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback() })
+	var pid int
+	if err := tx.QueryRowContext(t.Context(), `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	return tx, pid
+}
+
+// waiting counts the backends whose lock wait ends with pid's transaction:
+// blocked by it directly, or, behind, blocked by a backend that is. The
+// read has its own deadline, so a stuck read fails the test instead of
+// hanging it.
+func (w lockWatch) waiting(t *testing.T, pid int, behind bool) int {
+	t.Helper()
+	statement := `SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))`
+	if behind {
+		statement = `SELECT count(*) FROM pg_stat_activity a WHERE EXISTS (SELECT 1 FROM pg_stat_activity h
+ WHERE $1 = ANY(pg_blocking_pids(h.pid)) AND h.pid = ANY(pg_blocking_pids(a.pid)))`
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), scaledTimeout(hangGuard))
+	defer cancel()
+	var count int
+	if err := w.db.QueryRowContext(ctx, statement, pid).Scan(&count); err != nil {
+		t.Fatalf("read lock waiters: %v", err)
+	}
+	return count
 }
 
 // explainTables returns the plan of one store statement. forceIndex turns
@@ -526,10 +585,10 @@ func TestPostgresSweepWaitsForThePollOnTheSameAccount(t *testing.T) {
 		Covered: []AWSInterval{{From: at.Add(-4 * time.Hour), To: at}}}, nil); err != nil {
 		t.Fatal(err)
 	}
-	poll, err := p.db.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// The poll's lock and the wait check use a pool of their own, so the
+	// sweep has the store's pool to itself at any configured cap.
+	watch := newLockWatch(t)
+	poll, pollPID := watch.hold(t)
 	if _, err := poll.ExecContext(ctx, `SELECT epoch FROM aws_account_epochs WHERE org_id = $1 AND account = $2 FOR UPDATE`, scope.Write, "111122223333"); err != nil {
 		t.Fatal(err)
 	}
@@ -542,12 +601,7 @@ func TestPostgresSweepWaitsForThePollOnTheSameAccount(t *testing.T) {
 	// The sweep reaches Postgres and waits there on the poll's account
 	// lock: that wait, not a pause, is the event the test needs.
 	eventually(t, "the sweep to wait on the account lock the poll holds", func() bool {
-		var waiting int
-		if err := p.db.QueryRowContext(ctx, `SELECT count(*) FROM pg_stat_activity
- WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%aws_account_epochs%'`).Scan(&waiting); err != nil {
-			t.Fatalf("read lock waiters: %v", err)
-		}
-		return waiting > 0
+		return watch.waiting(t, pollPID, false) > 0
 	})
 	select {
 	case err := <-done:

@@ -2,6 +2,8 @@ package collect
 
 import (
 	"context"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -11,6 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/rds"
 
 	"github.com/VersusControl/versus-incident/pkg/aws/model"
+	"github.com/VersusControl/versus-incident/pkg/aws/snapshot"
 )
 
 // collectELB lists load balancers, target groups and target health. Target
@@ -29,8 +32,10 @@ func collectELB(ctx context.Context, c *call) (result, error) {
 		options.APIOptions = append(options.APIOptions, stack...)
 	})
 	balancers := make(map[string]int)
+	lists := 0
 	var marker *string
 	for {
+		lists++
 		page, err := api.DescribeLoadBalancers(ctx, &elasticloadbalancingv2.DescribeLoadBalancersInput{PageSize: aws.Int32(400), Marker: marker})
 		if err != nil {
 			return out, err
@@ -47,6 +52,14 @@ func collectELB(ctx context.Context, c *call) (result, error) {
 				model.AttrScheme:  string(balancer.Scheme),
 				model.AttrDNSName: deref(balancer.DNSName),
 				model.AttrVPC:     deref(balancer.VpcId),
+			}
+			switch balancer.IpAddressType {
+			case elbtypes.IpAddressTypeDualstack:
+				resource.Attributes[model.AttrIPv6] = "yes"
+			case elbtypes.IpAddressTypeDualstackWithoutPublicIpv4:
+				// AWS gives it no public IPv4 address: IPv6 clients only.
+				resource.Attributes[model.AttrIPv6] = "yes"
+				resource.Attributes[model.AttrPublicIP] = "no"
 			}
 			if vpc := deref(balancer.VpcId); vpc != "" {
 				resource.Relations = append(resource.Relations, model.Relation{Type: model.RelationInVPC, Target: c.ec2ARN("vpc", vpc)})
@@ -70,9 +83,23 @@ func collectELB(ctx context.Context, c *call) (result, error) {
 		}
 	}
 
+	// On the fast cadence (sooner than the normal health interval after the
+	// last full read) only the target groups that made the unit fast are
+	// read again: those unhealthy on the last read, new ones, and those a
+	// change named since. The rest keep their last answer until the next
+	// full read, which also finds a group that turned unhealthy.
+	partial := !c.fullReadAt.IsZero() && c.now.Sub(c.fullReadAt) < c.healthInterval
+	var stored map[string]model.Resource
+	var changed map[string]bool
+	if partial {
+		stored = c.storedResources(ctx)
+		changed = c.changedTargetGroups(ctx)
+	}
+	c.fullRead = !partial
 	var groups []elbtypes.TargetGroup
 	marker = nil
 	for {
+		lists++
 		page, err := api.DescribeTargetGroups(ctx, &elasticloadbalancingv2.DescribeTargetGroupsInput{PageSize: aws.Int32(400), Marker: marker})
 		if err != nil {
 			return out, err
@@ -86,6 +113,9 @@ func collectELB(ctx context.Context, c *call) (result, error) {
 		arn := deref(group.TargetGroupArn)
 		resource := c.newResource(arn, "target-group", deref(group.TargetGroupName), "")
 		resource.Attributes = map[string]string{model.AttrID: lastSegment(arn, ":")}
+		if group.Port != nil {
+			resource.Attributes[model.AttrPort] = strconv.Itoa(int(*group.Port))
+		}
 		if vpc := deref(group.VpcId); vpc != "" {
 			resource.Relations = append(resource.Relations, model.Relation{Type: model.RelationInVPC, Target: c.ec2ARN("vpc", vpc)})
 		}
@@ -93,6 +123,21 @@ func collectELB(ctx context.Context, c *call) (result, error) {
 			if position, ok := balancers[balancer]; ok {
 				out.resources[position].Relations = append(out.resources[position].Relations, model.Relation{Type: model.RelationRoutesTo, Target: arn})
 			}
+		}
+		if held, ok := stored[arn]; ok && held.State != "unhealthy" && held.State != "" && !changed[arn] && !changed[deref(group.TargetGroupName)] {
+			resource.State = held.State
+			for _, key := range []string{model.AttrTargetStates, model.AttrTargets} {
+				if value := held.Attributes[key]; value != "" {
+					resource.Attributes[key] = value
+				}
+			}
+			for _, relation := range held.Relations {
+				if relation.Type == model.RelationRoutesTo {
+					resource.Relations = append(resource.Relations, relation)
+				}
+			}
+			out.resources = append(out.resources, resource)
+			continue
 		}
 		if index >= maxTargetGroupHealth {
 			if index == maxTargetGroupHealth {
@@ -108,28 +153,37 @@ func collectELB(ctx context.Context, c *call) (result, error) {
 			out.resources = append(out.resources, resource)
 			continue
 		}
-		total, unhealthy := 0, 0
-		reason := ""
+		var targets []targetState
 		for _, description := range health.TargetHealthDescriptions {
 			if description.Target == nil {
 				continue
 			}
-			total++
 			target := deref(description.Target.Id)
 			switch group.TargetType {
 			case elbtypes.TargetTypeEnumInstance:
 				target = c.ec2ARN("instance", target)
 			}
 			resource.Relations = append(resource.Relations, model.Relation{Type: model.RelationRoutesTo, Target: target})
-			if description.TargetHealth == nil {
-				continue
+			entry := targetState{id: deref(description.Target.Id), state: "unknown"}
+			if port := description.Target.Port; port != nil {
+				entry.id += ":" + strconv.Itoa(int(*port))
 			}
-			if description.TargetHealth.State == elbtypes.TargetHealthStateEnumUnhealthy {
+			if description.TargetHealth != nil {
+				entry.state, entry.reason = string(description.TargetHealth.State), string(description.TargetHealth.Reason)
+			}
+			targets = append(targets, entry)
+		}
+		total, unhealthy, reason := len(targets), 0, ""
+		for _, target := range targets {
+			if target.state == string(elbtypes.TargetHealthStateEnumUnhealthy) {
 				unhealthy++
 				if reason == "" {
-					reason = string(description.TargetHealth.Reason)
+					reason = target.reason
 				}
 			}
+		}
+		if total > 0 {
+			resource.Attributes[model.AttrTargetStates], resource.Attributes[model.AttrTargets] = targetAttributes(targets)
 		}
 		state := "healthy"
 		if total == 0 {
@@ -149,8 +203,86 @@ func collectELB(ctx context.Context, c *call) (result, error) {
 		}
 		resource.State = state
 		out.resources = append(out.resources, resource)
+		if state == "unhealthy" {
+			c.partialCalls++
+		}
+	}
+	if c.fullRead {
+		c.partialCalls += lists
+	} else {
+		c.partialCalls = 0
 	}
 	return out, nil
+}
+
+// changedTargetGroups are the target groups (by ARN and name) a stored
+// change of the unit's Region named since the last full read.
+func (c *call) changedTargetGroups(ctx context.Context) map[string]bool {
+	out := map[string]bool{}
+	if c.changes == nil {
+		return out
+	}
+	stored, err := c.changes(ctx, snapshot.Query{Account: c.unit.Account, Region: c.unit.Region}, c.fullReadAt.Add(-trailLateDelivery), c.now)
+	if err != nil {
+		return out
+	}
+	for _, change := range stored.Changes {
+		if change.EventSource != "elasticloadbalancing.amazonaws.com" {
+			continue
+		}
+		for _, values := range [][]string{change.Resources, change.Unresolved} {
+			for _, value := range values {
+				out[value] = true
+			}
+		}
+		for _, value := range change.Fields {
+			out[value] = true
+		}
+	}
+	return out
+}
+
+// targetState is one target of a target group and its health.
+type targetState struct {
+	id, state, reason string
+}
+
+// targetAttributes are a target group's target counts by state, over every
+// target, and the list of up to model.MaxTargetsListed targets, unhealthy
+// first, then by state and ID, so the same targets always store the same.
+func targetAttributes(targets []targetState) (counts, listed string) {
+	byState := map[string]int{}
+	for _, target := range targets {
+		byState[target.state]++
+	}
+	states := make([]string, 0, len(byState))
+	for state := range byState {
+		states = append(states, state)
+	}
+	sort.Strings(states)
+	parts := make([]string, 0, len(states))
+	for _, state := range states {
+		parts = append(parts, state+"="+strconv.Itoa(byState[state]))
+	}
+	ordered := slices.Clone(targets)
+	sort.SliceStable(ordered, func(left, right int) bool {
+		leftBad, rightBad := ordered[left].state == "unhealthy", ordered[right].state == "unhealthy"
+		if leftBad != rightBad {
+			return leftBad
+		}
+		if ordered[left].state != ordered[right].state {
+			return ordered[left].state < ordered[right].state
+		}
+		return ordered[left].id < ordered[right].id
+	})
+	if len(ordered) > model.MaxTargetsListed {
+		ordered = ordered[:model.MaxTargetsListed]
+	}
+	entries := make([]string, 0, len(ordered))
+	for _, target := range ordered {
+		entries = append(entries, strings.TrimSpace(target.id+" "+target.state+" "+target.reason))
+	}
+	return strings.Join(parts, ","), strings.Join(entries, "; ")
 }
 
 // plainReason renders an ELB reason code such as Target.ResponseCodeMismatch
@@ -173,8 +305,8 @@ func splitCamel(value string) []string {
 	return append(words, value[start:])
 }
 
-// collectRDS lists database instances and clusters, plus database events
-// from the last hour as health signals.
+// collectRDS lists database instances and clusters. Their events are read
+// by the database-events unit, on its own cadence.
 func collectRDS(ctx context.Context, c *call) (result, error) {
 	var out result
 	endpoint, client, stack, err := c.env.endpoint("rds", c.endpointRegion)
@@ -202,6 +334,12 @@ func collectRDS(ctx context.Context, c *call) (result, error) {
 				model.AttrEngine: deref(instance.Engine),
 				model.AttrSize:   deref(instance.DBInstanceClass),
 				model.AttrZone:   deref(instance.AvailabilityZone),
+
+				model.AttrEngineVersion:     deref(instance.EngineVersion),
+				model.AttrMaintenanceWindow: deref(instance.PreferredMaintenanceWindow),
+			}
+			if key := c.keyARN(deref(instance.KmsKeyId)); key != "" {
+				resource.Attributes[model.AttrKMSKey] = key
 			}
 			if cluster := deref(instance.DBClusterIdentifier); cluster != "" {
 				resource.Relations = append(resource.Relations, model.Relation{Type: model.RelationMemberOf, Target: c.arn("rds", "cluster:"+cluster)})
@@ -229,6 +367,13 @@ func collectRDS(ctx context.Context, c *call) (result, error) {
 				}
 			}
 			c.applyTags(&resource, tags)
+			resource.Attributes[model.AttrPublic] = "no"
+			if derefBool(instance.PubliclyAccessible) {
+				resource.Attributes[model.AttrPublic] = "yes"
+			}
+			if instance.Endpoint != nil && instance.Endpoint.Port != nil {
+				resource.Attributes[model.AttrPort] = strconv.Itoa(int(*instance.Endpoint.Port))
+			}
 			if derefBool(instance.PubliclyAccessible) {
 				out.flags = append(out.flags, c.flag(arn, model.FlagPublicExposure, "Database is publicly accessible"))
 			}
@@ -256,7 +401,8 @@ func collectRDS(ctx context.Context, c *call) (result, error) {
 			arn := deref(cluster.DBClusterArn)
 			id := deref(cluster.DBClusterIdentifier)
 			resource := c.newResource(arn, "db-cluster", id, deref(cluster.Status))
-			resource.Attributes = map[string]string{model.AttrID: id, model.AttrEngine: deref(cluster.Engine)}
+			resource.Attributes = map[string]string{model.AttrID: id, model.AttrEngine: deref(cluster.Engine), model.AttrEngineVersion: deref(cluster.EngineVersion),
+				model.AttrMaintenanceWindow: deref(cluster.PreferredMaintenanceWindow), model.AttrGlobalCluster: deref(cluster.GlobalClusterIdentifier)}
 			tags := make(map[string]string, len(cluster.TagList))
 			for _, tag := range cluster.TagList {
 				if key := deref(tag.Key); key != "" {
@@ -274,29 +420,5 @@ func collectRDS(ctx context.Context, c *call) (result, error) {
 		}
 	}
 
-	start := c.now.Add(-c.eventWindow())
-	events, err := api.DescribeEvents(ctx, &rds.DescribeEventsInput{StartTime: &start, MaxRecords: aws.Int32(100)})
-	if err != nil {
-		out.gaps = append(out.gaps, c.detailGap("DescribeEvents", err))
-		return out, nil
-	}
-	for _, event := range events.Events {
-		arn := deref(event.SourceArn)
-		if arn == "" {
-			continue
-		}
-		categories := append([]string(nil), event.EventCategories...)
-		status := model.HealthWarning
-		for _, category := range categories {
-			if category == "failure" || category == "failover" {
-				status = model.HealthCritical
-			}
-		}
-		summary := "Database event"
-		if len(categories) > 0 {
-			summary = "Database event: " + strings.Join(categories, ", ")
-		}
-		out.health = append(out.health, c.healthItem(arn, model.SourceDatabaseEvent, status, summary, derefTime(event.Date), ""))
-	}
 	return out, nil
 }

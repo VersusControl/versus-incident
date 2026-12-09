@@ -49,15 +49,15 @@ export function fmtNumber(n: number | null | undefined): string {
 }
 
 /**
- * A count with what it stands on. Capped reads "more than N, not all read";
- * not read is a dash, never a zero.
+ * A count with what it stands on. A capped count is a lower bound and reads
+ * "14+", drawn like any other number; the page's one warning line says the
+ * data is incomplete. Not read is a dash, never a zero.
  */
 export interface CountWords {
-  /** Small words before the number ("more than"). */
-  prefix?: string;
+  /** The figure as drawn: "14", "14+", "76%", "—". */
   value: string;
-  /** Small words after the number ("not all read"). */
-  suffix?: string;
+  /** What a screen reader and the tooltip say when the figure alone is short of it: "at least 14". */
+  label?: string;
   state: ReadState;
 }
 
@@ -66,18 +66,16 @@ export function countWords(n: number | null | undefined, state: ReadState): Coun
     return { value: "—", state: "not_read" };
   }
   if (state === "capped") {
-    // A capped read with nothing counted has no number to stand on.
-    if (n <= 0) return { value: "Not all read", state };
-    return { prefix: "more than", value: fmtNumber(n), suffix: "not all read", state };
+    const value = fmtNumber(n);
+    return { value: `${value}+`, label: `at least ${value}`, state };
   }
   return { value: fmtNumber(n), state };
 }
 
-/** The same words on one line, for rows and tooltips. */
+/** The same figure as text, for rows and tooltips: "14", "14+", "not read". */
 export function countText(n: number | null | undefined, state: ReadState): string {
   const w = countWords(n, state);
-  if (w.state === "not_read") return "not read";
-  return [w.prefix, w.value, w.suffix].filter(Boolean).join(" ").replace(" not all read", ", not all read");
+  return w.state === "not_read" ? "not read" : w.value;
 }
 
 /** "network and prod", "network, prod and data", "all 4 accounts". */
@@ -95,7 +93,7 @@ export type IssueTier = "act_now" | "worth_a_look";
 /** How much of an account was read: in full, partly (counts are lower bounds), or not at all. */
 export type AccountRead = "read" | "partial" | "not_read";
 
-/** The Overview's numbers. Null was not read; `*_capped` is "more than N, not all read". */
+/** The Overview's numbers. Null was not read; a `*_capped` count is a lower bound, "N+". */
 export interface OverviewSummary {
   accounts_read: number;
   accounts_total: number;
@@ -478,7 +476,7 @@ const TYPE_WORDS: Record<string, [string, string]> = {
  * A link's words. Matched by name or address, a DNS or origin link reads
  * "Hostname matches"; otherwise the call that read it names it, then its
  * type, then the type in words. A summed link carries its count; a capped
- * count reads "more than".
+ * count reads "N+".
  */
 export function linkLabel(
   link: { type: string; count: number; count_capped?: boolean; source?: string; sources?: Record<string, number>; kind?: RelationKind },
@@ -492,9 +490,9 @@ export function linkLabel(
     const words = parts
       .map(([src, n]) => [SOURCE_WORDS[src]?.[at] ?? src, n] as const)
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .map(([w, n]) => `${w} ${fmtNumber(n)}`)
+      .map(([w, n]) => `${w} ${countText(n, link.count_capped ? "capped" : "read")}`)
       .join(", ");
-    return link.count_capped ? `${words}, not all read` : words;
+    return words;
   }
   if (parts.length === 1 && !link.source) link = { ...link, source: parts[0][0] };
   let base: string;
@@ -505,7 +503,7 @@ export function linkLabel(
   } else {
     base = (link.source && SOURCE_WORDS[link.source]?.[at]) || TYPE_WORDS[link.type]?.[at] || relationWords(link.type);
   }
-  if (link.count_capped) return `${base}, more than ${fmtNumber(link.count)}`;
+  if (link.count_capped) return `${base} ${countText(link.count, "capped")}`;
   return link.count > 1 ? `${base} ${fmtNumber(link.count)}` : base;
 }
 
@@ -569,6 +567,30 @@ export function nodeCount(
   return { n: v ?? null, state: readState(v, capped) };
 }
 
+/** The counts an account carries, on the Overview table and on a topology account node alike. */
+export interface AccountCounts {
+  read?: AccountRead;
+  resources?: number | null;
+  resources_capped?: boolean;
+  open_issues?: number | null;
+  open_issues_capped?: boolean;
+  act_now?: number | null;
+  act_now_capped?: boolean;
+  worth_a_look?: number | null;
+  worth_a_look_capped?: boolean;
+}
+
+/**
+ * An account's count with its state. Every count of a partly read account is
+ * a lower bound ("900+", "3+"), whatever its own capped flag says, so the
+ * Overview table, the map card, its dot and the list view agree.
+ */
+export function accountCount(a: AccountCounts, field: "resources" | "open_issues" | "act_now" | "worth_a_look"): { n: number | null; state: ReadState } {
+  const v = a[field] ?? null;
+  const state = readState(v, a[`${field}_capped`]);
+  return { n: v, state: state === "read" && a.read === "partial" ? "capped" : state };
+}
+
 // ---------- Coverage ----------
 
 export type ReadOutcome = "not_read" | "capped" | "off_in_aws" | "not_offered";
@@ -587,8 +609,27 @@ export interface CoverageRow {
   fix?: string[];
   hides?: string;
   cant_run?: string;
+  /**
+   * On an Off in AWS row: the Regions where the service is off, those of the
+   * same accounts where it is on, and how many Regions that is in all. Left
+   * out by older servers, and on rows with no Regions (a global service).
+   */
+  off_in?: string[];
+  on_in?: string[];
+  regions?: number;
   /** A display title for the source and operation, when the server sends one. */
   title?: string;
+  /**
+   * On a capped row: one plain sentence per busy Region saying what fills the
+   * reads the cap stopped. Left out when none is known.
+   */
+  causes?: string[];
+  /**
+   * Set when the daily call budget limits the row's reads:
+   * `daily_call_budget_floors` when it is too small for the health and
+   * change-feed reads alone.
+   */
+  budget?: "daily_call_budget" | "daily_call_budget_floors" | string;
 }
 
 export interface CoverageSummary {
@@ -601,10 +642,29 @@ export interface CoverageSummary {
 }
 
 export interface CoverageNotGaps {
-  /** Not read yet by the server: always null. */
+  /**
+   * Settings the read found not set. Null: the source was to be read but
+   * the count is not known, shown as unknown. 0: known, none. Left out: an
+   * older server that does not count them.
+   */
   not_set?: number | null;
   services_not_offered: number;
   regions_not_enabled: number;
+}
+
+/**
+ * A judgement a check kept from an earlier read because what it rests on
+ * is not current now. Not a gap: it never counts toward the warning line.
+ */
+export interface CoverageNote {
+  source: string;
+  accounts: string[];
+  /** When the kept judgement was made. */
+  kept_from: string;
+  /** inventory_not_current or changes_not_read. */
+  because: string;
+  /** The server's sentence, plain text. */
+  note: string;
 }
 
 export interface CoverageView {
@@ -617,6 +677,164 @@ export interface CoverageView {
   capped: CoverageRow[];
   off_in_aws: CoverageRow[];
   not_gaps: CoverageNotGaps;
+  /** Kept judgements; absent on older servers, [] when there are none. */
+  notes?: CoverageNote[];
+  /** Reads running slower than their normal cadence now; absent on older servers. */
+  slowed_reads?: SlowedRead[];
+}
+
+/** Why a read runs slower than normal. */
+export type SlowedWhy = "quiet_region" | "daily_target" | "daily_call_budget";
+
+/**
+ * A read running slower than its normal cadence: a quiet Region read less
+ * often, or a read slowed to keep the daily call target.
+ */
+export interface SlowedRead {
+  account: string;
+  /** Set for a quiet Region. */
+  region?: string;
+  /** The read the daily target slowed ("inventory", "policies", a unit). */
+  service?: string;
+  /** How often it runs now; 0 while it waits for the daily call budget. */
+  interval_seconds: number;
+  /** How often a quiet Region's change feed polls. */
+  changes_seconds?: number;
+  why: SlowedWhy | string;
+}
+
+/** An interval in human units: "45 s", "20 min", "24 h", "1 h 30 min". */
+export function fmtEvery(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.round(s / 60)} min`;
+  const h = Math.floor(s / 3600);
+  const m = Math.round((s % 3600) / 60);
+  return m === 0 ? `${h} h` : `${h} h ${m} min`;
+}
+
+/** One line of the slower reads: the Regions it is about, if any, and the words. */
+export interface SlowedLine {
+  key: string;
+  regions: string[];
+  text: string;
+}
+
+/** Names that stay capitalised inside a sentence although they look like plain words. */
+const PROPER_SOURCE_WORDS = new Set(["Lambda", "Inspector", "Kinesis"]);
+
+/**
+ * A source's words inside a sentence: "Findings" reads "findings", while
+ * "API authorization", "Auto Scaling" and "Lambda" keep their capitals.
+ */
+export function sourceInSentence(words: string): string {
+  const [first, ...rest] = words.split(" ");
+  if (!/^[A-Z][a-z]+(-[a-z]+)*$/.test(first) || PROPER_SOURCE_WORDS.has(first)) return words;
+  if (rest.some((w) => /^[A-Z][a-z]/.test(w))) return words;
+  return [first.charAt(0).toLowerCase() + first.slice(1), ...rest].join(" ");
+}
+
+/**
+ * Slowed reads by account, in the order the server sent the accounts.
+ * Quiet Regions that run at the same pace share one line ("eu-west-3,
+ * sa-east-1: quiet, read every 24 h, change poll every 20 min"). Reads the
+ * daily call budget holds share one line per state: "Waiting for the daily
+ * call budget: API authorization, findings" and "Slowed to every 20 min by
+ * the daily call budget: load balancers".
+ */
+export function slowedByAccount(reads: readonly SlowedRead[]): Array<{ account: string; lines: SlowedLine[] }> {
+  const accounts = new Map<string, SlowedLine[]>();
+  // The reads each daily-call-budget line names, by line key, joined once every read is placed.
+  const budgetItems = new Map<string, { line: SlowedLine; lead: string; items: string[] }>();
+  for (const read of reads) {
+    const lines = accounts.get(read.account) ?? [];
+    accounts.set(read.account, lines);
+    const every = fmtEvery(read.interval_seconds);
+    if (read.why === "quiet_region" && read.region) {
+      const poll = read.changes_seconds && read.changes_seconds > 0 ? `, change poll every ${fmtEvery(read.changes_seconds)}` : "";
+      const text = `quiet, read every ${every}${poll}`;
+      const key = `quiet:${text}`;
+      const same = lines.find((l) => l.key === key);
+      if (same) same.regions.push(read.region);
+      else lines.push({ key, regions: [read.region], text });
+      continue;
+    }
+    const what = read.service ? sourceWords(read.service) : "Reads";
+    if (read.why === "daily_call_budget") {
+      const waiting = read.interval_seconds <= 0;
+      const key = `daily_call_budget:${read.account}:${waiting ? "waiting" : every}`;
+      const item = `${sourceInSentence(what)}${read.region ? ` in ${read.region}` : ""}`;
+      const group = budgetItems.get(key);
+      if (group) {
+        group.items.push(item);
+        continue;
+      }
+      const line: SlowedLine = { key, regions: [], text: "" };
+      lines.push(line);
+      budgetItems.set(key, {
+        line,
+        lead: waiting ? "Waiting for the daily call budget" : `Slowed to every ${every} by the daily call budget`,
+        items: [item],
+      });
+      continue;
+    }
+    const why = read.why === "daily_target" ? " to stay within the daily call target" : "";
+    lines.push({
+      key: `${read.why}:${read.service ?? ""}:${read.region ?? ""}`,
+      regions: read.region ? [read.region] : [],
+      text: `${what} slowed to every ${every}${why}`,
+    });
+  }
+  for (const { line, lead, items } of budgetItems.values()) line.text = `${lead}: ${items.join(", ")}`;
+  return [...accounts].map(([account, lines]) => ({ account, lines }));
+}
+
+/** Where Settings shows the daily call budget, the calls-a-day row of Collection cost. */
+export const CALLS_PER_DAY_SETTING = "/aws/settings#calls-per-day";
+
+/**
+ * The cycle budget each Coverage source spends, where Settings can't say:
+ * the change feed, identity and findings units. Others come from the
+ * server's `coverage_sources` on a reached budget.
+ */
+const BUDGET_OF_COVERAGE_SOURCE: Record<string, string> = {
+  cloudtrail: "changes",
+  "cloudtrail-catch-up": "changes",
+  iam: "identity",
+  "role-use": "identity",
+  "credential-report": "credential_report",
+  guardduty: "findings",
+  inspector: "findings",
+  inspector2: "findings",
+  "access-analyzer": "findings",
+  accessanalyzer: "findings",
+  "security-hub": "findings",
+  securityhub: "findings",
+};
+
+/** The id of a budget's row in Settings: "budget-changes", "budget-credential-report". */
+export function budgetRowId(source: string): string {
+  return `budget-${source.replace(/_/g, "-")}`;
+}
+
+/**
+ * Where "Budget in Settings ›" lands for a Coverage row: the row of the
+ * budget that capped it, or the Collection cost card when no budget is known.
+ */
+export function budgetSettingLink(source: string, budgets: readonly Pick<CostBudget, "source" | "coverage_sources">[] = []): string {
+  const reached = budgets.find((b) => b.source !== "calls_per_day" && (b.coverage_sources ?? []).includes(source))?.source;
+  const budget = reached ?? BUDGET_OF_COVERAGE_SOURCE[source];
+  return `/aws/settings#${budget ? budgetRowId(budget) : "collection-cost"}`;
+}
+
+/** True when the daily call budget limits a Coverage row's reads, or is too small for its floor reads. */
+export function dailyBudgetLimits(row: Pick<CoverageRow, "budget">): boolean {
+  return row.budget === "daily_call_budget" || row.budget === "daily_call_budget_floors";
+}
+
+/** True when the daily call budget slowed or holds any read of the account. */
+export function dailyBudgetHolds(reads: readonly SlowedRead[], account: string): boolean {
+  return reads.some((r) => r.account === account && r.why === "daily_call_budget");
 }
 
 /** The row whose source is a whole account that could not be read. */
@@ -637,10 +855,32 @@ export function notReadLine(row: CoverageRow, names: readonly string[], total: n
   return `${counted}${reason} in ${where}`;
 }
 
-/** A capped row's muted line: "more than 3,000, not all read". */
+/**
+ * An Off in AWS row's Regions: "Off in 16 of 18 Regions" when it is on in
+ * some, "Off in all 18 Regions" when on in none, with the Regions it is on
+ * in. Null when the server sent no Region detail, so the row keeps its
+ * account-only wording.
+ */
+export function offRegions(row: CoverageRow): { lead: string; onIn: string[] } | null {
+  const onIn = row.on_in ?? [];
+  const regions = row.regions && row.regions > 0 ? row.regions : (row.off_in?.length ?? 0) + onIn.length;
+  if (regions === 0) return null;
+  const off = row.off_in?.length ?? regions - onIn.length;
+  if (onIn.length === 0) {
+    return { lead: regions === 1 ? "Off in the one Region read" : `Off in all ${fmtNumber(regions)} Regions`, onIn };
+  }
+  return { lead: `Off in ${fmtNumber(off)} of ${fmtNumber(regions)} ${regions === 1 ? "Region" : "Regions"}`, onIn };
+}
+
+/**
+ * A capped row's muted line. The zero rule, shared with Settings' gapWords:
+ * a count that was sent reads as a lower bound, "3,000+ read" and "0+ read"
+ * alike; "Not all read" only when no usable count was sent.
+ */
 export function cappedLine(row: CoverageRow): string {
-  const seen = row.seen ?? 0;
-  const words = seen > 0 ? `More than ${fmtNumber(seen)}, not all read` : "Not all read";
+  const seen = row.seen;
+  const sent = typeof seen === "number" && Number.isFinite(seen) && seen >= 0;
+  const words = sent ? `${countText(seen, "capped")} read` : "Not all read";
   return row.detail ? `${words}, ${row.detail}` : words;
 }
 
@@ -655,7 +895,9 @@ export function notGapsText(n: CoverageNotGaps): { text: string; parts: number }
   const add = (v: number | undefined, one: string, many: string) => {
     if (v && v > 0) parts.push(`${fmtNumber(v)} ${v === 1 ? one : many}`);
   };
-  add(n.not_set ?? undefined, "setting not set", "settings not set");
+  // Unknown is said, never shown as none; only a known zero (or no count at all) is left out.
+  if (n.not_set === null) parts.push("Not set: unknown");
+  else add(n.not_set, "setting not set", "settings not set");
   add(n.services_not_offered, "service not offered", "services not offered");
   add(n.regions_not_enabled, "Region not turned on", "Regions not turned on");
   return { text: parts.join(", "), parts: parts.length };
@@ -689,6 +931,16 @@ export interface CostAccountSource {
   metered: number;
 }
 
+/** One account's calls in the last 24 hours of a read the cost card names on its own. */
+export interface CostRead {
+  account: string;
+  /** certificates, eks_insights, service_quotas, support_dates, rds_events … */
+  read: string;
+  /** The budget source its calls also count under. */
+  source: string;
+  calls: number;
+}
+
 export interface CostBudget {
   source: string;
   limit: number;
@@ -698,6 +950,28 @@ export interface CostBudget {
   reached: boolean;
   /** The coverage sources (unit services) this budget covers, to match the Capped row. */
   coverage_sources: string[];
+  /** Calls a day only: the one-time first-read calls the cap leaves out. */
+  not_counted?: number;
+  /** Calls a day only: the budget is slowing reads of the account nearest it; absent on older servers. */
+  limits?: boolean;
+  /**
+   * Calls a day only: each account against its own target. The budget's
+   * `limit` is one account's target and `used`/`reached` the account nearest it.
+   */
+  accounts?: CostBudgetAccount[];
+}
+
+/** One account's calls a day against its own target. `budget` is set exactly when `reached` is. */
+export interface CostBudgetAccount {
+  account: string;
+  limit: number;
+  used: number;
+  not_counted?: number;
+  reached: boolean;
+  /** The budget is slowing this account's reads, also when `reached`; absent on older servers. */
+  limits?: boolean;
+  /** The same codes Coverage rows carry: `daily_call_budget` or `daily_call_budget_floors`. */
+  budget?: string;
 }
 
 export interface CostOptional {
@@ -720,9 +994,82 @@ export interface CollectionCostView {
   /** Accounts the daily target slowed down. */
   stretched_accounts: number;
   by_account_source: CostAccountSource[];
+  /** Named reads, by account; absent on older servers. */
+  reads?: CostRead[];
   budgets: CostBudget[];
   optional_off: CostOptional[];
   ledger_incomplete: boolean;
+  /** Per account, the plan its reads run at and why; absent on older servers. */
+  plans?: CostPlan[] | null;
+}
+
+/** How much slower each kind of read runs than normal; 1 is normal speed. */
+export interface CostPlanLevel {
+  quiet?: number;
+  healthy_target_groups?: number;
+  rotation?: number;
+  inventory?: number;
+}
+
+/** One account's read plan: how slowed its reads are and why. */
+export interface CostPlan {
+  account: string;
+  plan?: CostPlanLevel | null;
+  projected_calls_per_day?: number;
+  target?: number;
+  reason?: string;
+  /** The reads were watched for less than a day; the projected day explains the plan. */
+  first_day?: boolean;
+  observed_seconds?: number;
+}
+
+/** The plan entry of one account, or undefined when the server sent none. */
+export function costPlanFor(view: Pick<CollectionCostView, "plans">, account: string): CostPlan | undefined {
+  const plans = Array.isArray(view.plans) ? view.plans : [];
+  return plans.find((p) => p && p.account === account);
+}
+
+const PLAN_READ_LABEL: Array<[keyof CostPlanLevel, string]> = [
+  ["quiet", "quiet reads"],
+  ["healthy_target_groups", "healthy target groups"],
+  ["rotation", "rotation"],
+  ["inventory", "inventory"],
+];
+
+/** The slowed reads of a plan, "inventory ×8"; empty when every read runs at normal speed. */
+export function costPlanSlowdowns(plan: CostPlanLevel | null | undefined): string[] {
+  if (!plan) return [];
+  return PLAN_READ_LABEL.flatMap(([key, label]) => {
+    const factor = plan[key];
+    return typeof factor === "number" && Number.isFinite(factor) && factor > 1 ? [`${label} ×${fmtNumber(factor)}`] : [];
+  });
+}
+
+export const COST_PLAN_REASON: Record<string, string> = {
+  within_target: "Within the daily target",
+  daily_target: "Slowed to fit the daily target",
+  held: "Kept slowed until well under the target",
+  over_target: "Over the target at the most slowed plan",
+  ledger_over_target: "Last 24 hours over the target",
+  measuring: "Measuring reads",
+};
+
+/** The words for a plan reason; null for a reason this UI does not know. */
+export function costPlanReason(reason: string | null | undefined): string | null {
+  if (!reason || !Object.prototype.hasOwnProperty.call(COST_PLAN_REASON, reason)) return null;
+  return COST_PLAN_REASON[reason];
+}
+
+/**
+ * "projected 21,000/day" while an account is in its first day, else null.
+ * A plan still measuring its reads has no projection yet, and a projection of
+ * zero or less says nothing, so neither gets a line.
+ */
+export function costPlanProjected(plan: CostPlan | undefined): string | null {
+  if (!plan?.first_day || plan.reason === "measuring") return null;
+  const n = plan.projected_calls_per_day;
+  if (typeof n !== "number" || !Number.isFinite(n) || n <= 0) return null;
+  return `projected ${fmtNumber(n)}/day`;
 }
 
 /** Budget sources in the server's display order. */
@@ -738,6 +1085,37 @@ export const COST_SOURCE_LABEL: Record<string, string> = {
   credential_report: "Credential report",
   findings: "Findings",
 };
+
+/** The named reads on the cost card. */
+export const COST_READ_LABEL: Record<string, string> = {
+  certificates: "Certificates",
+  eks_insights: "EKS cluster insights",
+  service_quotas: "Service quotas",
+  support_dates: "End-of-support dates",
+  rds_events: "Database events",
+  network_acls: "Network ACLs",
+  listeners: "Load balancer listeners",
+  function_urls: "Function URLs",
+  api_auth: "API authorization",
+  public_images: "Public snapshots and images",
+  rds_snapshots: "Database snapshot sharing",
+  role_use: "Role last use",
+  detached_volumes: "Detached volumes",
+  guardduty: "GuardDuty findings",
+  inspector: "Inspector findings",
+  access_analyzer: "Access Analyzer findings",
+  security_hub: "Security Hub findings",
+};
+
+/** A named read in words; a key the page does not know still reads plainly. */
+export function costReadLabel(read: string): string {
+  return COST_READ_LABEL[read] ?? (read.trim() ? humanise(read) : "Other read");
+}
+
+/** A budget source in words; an unknown one still reads plainly. */
+export function costSourceLabel(source: string): string {
+  return COST_SOURCE_LABEL[source] ?? (source.trim() ? humanise(source) : "Other");
+}
 
 /** What each source reads, for its column's tooltip. */
 export const COST_SOURCE_HINT: Record<string, string> = {
@@ -953,6 +1331,8 @@ const SOURCE_WORDS_TITLE: Record<string, string> = {
   cloudformation: "CloudFormation",
   "aws-health": "AWS Health",
   health: "AWS Health",
+  "change-rereads": "Re-reads after changes",
+  "health-reads": "Health reads",
   vpc: "VPC",
   "auto-scaling": "Auto Scaling",
   lambda: "Lambda",
@@ -983,6 +1363,24 @@ const SOURCE_WORDS_TITLE: Record<string, string> = {
   guardduty: "GuardDuty",
   securityhub: "Security Hub",
   config: "AWS Config",
+  acm: "Certificates",
+  "eks-insights": "EKS cluster insights",
+  "service-quotas": "Service Quotas",
+  "support-dates": "End-of-support dates",
+  "rds-events": "Database events",
+  "network-acls": "Network ACLs",
+  "elb-listeners": "Load balancer listeners",
+  "lambda-urls": "Function URLs",
+  "api-gateway-auth": "API authorization",
+  "public-images": "Public snapshots and images",
+  "rds-snapshots": "Database snapshot sharing",
+  "credential-report": "IAM credential report",
+  "role-use": "Role last use",
+  "ebs-volumes": "Detached volumes",
+  // The imported security findings, one unit per service.
+  inspector: "Inspector",
+  "access-analyzer": "IAM Access Analyzer",
+  "security-hub": "Security Hub",
   // Operations.
   ListAssociatedResources: "AppRegistry resources",
   ListFunctionUrlConfigs: "Function URL auth",
@@ -1013,6 +1411,45 @@ const SOURCE_WORDS_TITLE: Record<string, string> = {
   ListNodegroups: "EKS node groups",
   DescribeNodegroup: "EKS node group",
   "eks:logging": "EKS control plane logs",
+  "acm:ListCertificates": "Certificate list",
+  "acm:DescribeCertificate": "Certificate details",
+  "eks-insights:ListInsights": "EKS cluster insights",
+  "eks-insights:DescribeInsight": "EKS insight details",
+  "service-quotas:GetServiceQuota": "Service quota limits",
+  "support-dates:DescribeDBMajorEngineVersions": "Database version support dates",
+  "support-dates:DescribeClusterVersions": "Kubernetes version support dates",
+  "rds-events:DescribeEvents": "Database event history",
+  "s3:GetBucketAcl": "Bucket ACL",
+  "s3:GetBucketWebsite": "Bucket website",
+  "s3:GetAccountPublicAccessBlock": "Account public access block",
+  "network-acls:DescribeNetworkAcls": "Network ACLs",
+  "elb-listeners:DescribeListeners": "Load balancer listeners",
+  "lambda-urls:ListFunctionUrlConfigs": "Function URL auth",
+  "api-gateway-auth:GetApis": "HTTP APIs",
+  "api-gateway-auth:GetRoutes": "HTTP API route authorization",
+  "api-gateway-auth:GetResources": "REST API method authorization",
+  "rds-snapshots:DescribeDBSnapshotAttributes": "Database snapshot sharing",
+  "rds-snapshots:DescribeDBClusterSnapshotAttributes": "Database cluster snapshot sharing",
+  "credential-report:GenerateCredentialReport": "IAM credential report (generate)",
+  "credential-report:GetCredentialReport": "IAM credential report",
+  "role-use:GetRole": "Role last use",
+  "role-use:ListAttachedRolePolicies": "Role administrator policies",
+  "ebs-volumes:DescribeVolumes": "Detached volumes",
+  "guardduty:ListDetectors": "GuardDuty detectors",
+  "guardduty:GetDetector": "GuardDuty detector status",
+  "trails:GetTrailStatus": "Trail logging status",
+  "kms:DescribeKey": "KMS key state",
+  "role-use:GetUserPolicy": "User inline policies",
+  "iam:GetUserPolicy": "User inline policies",
+  "config:DescribeConfigurationRecorderStatus": "Config recorder status",
+  "guardduty:ListFindings": "GuardDuty findings",
+  "guardduty:GetFindings": "GuardDuty finding details",
+  "inspector:BatchGetAccountStatus": "Inspector status",
+  "inspector:ListFindings": "Inspector findings",
+  "access-analyzer:ListAnalyzers": "Access Analyzer analyzers",
+  "access-analyzer:ListFindings": "Access Analyzer findings",
+  "security-hub:ListFindingAggregators": "Security Hub finding aggregation",
+  "security-hub:GetFindings": "Security Hub findings",
   "ec2:flowlogs": "VPC flow logs",
 };
 

@@ -1042,12 +1042,16 @@ func (m *memoryProvider) CommitAWSUnit(_ context.Context, scope tenancy.OrgScope
 			current = index
 		}
 	}
+	if candidate.ExpectSeq != 0 && (current < 0 || entry.generations[current].row.Seq != candidate.ExpectSeq) {
+		return AWSCommit{}, ErrAWSGenerationMoved
+	}
 	at := rows.at
 	if current >= 0 && entry.generations[current].from.After(at) {
 		at = entry.generations[current].from
 	}
 	commitState := func(seq uint64) {
-		entry.sync = AWSSyncState{State: AWSSyncOK, Generation: seq, LastGoodAt: at, AttemptedAt: at, VerifiedAt: at, Gaps: cloneTableJSON(rows.gaps)}
+		entry.sync = AWSSyncState{State: AWSSyncOK, Generation: seq, LastGoodAt: at, AttemptedAt: at, VerifiedAt: at, Gaps: cloneTableJSON(rows.gaps),
+			NotSet: countOf(rows.notSet)}
 	}
 	if current >= 0 && entry.generations[current].row.Digest == candidate.Digest {
 		entry.generations[current].row.VerifiedAt = at
@@ -1105,6 +1109,7 @@ func (m *memoryProvider) accountViewLocked(scope tenancy.OrgScope, account strin
 		entry := m.units[key]
 		status := AWSUnitStatus{Org: key.org, Unit: key.unit, Sync: entry.sync}
 		status.Sync.Gaps = cloneTableJSON(status.Sync.Gaps)
+		status.Sync.NotSet = cloneCount(status.Sync.NotSet)
 		for _, version := range entry.generations {
 			if version.at(asOf) {
 				generation := version.row

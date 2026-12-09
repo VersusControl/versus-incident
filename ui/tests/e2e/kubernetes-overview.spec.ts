@@ -8630,7 +8630,7 @@ test.describe("Resource detail drawer and workload log streaming acceptance", ()
     await expect(detail.getByLabel("Workload log output")).toContainText("replaying wal segment 41");
     await assertCleanAndSave("resource-detail-statefulset-logs-840-dark-previous.png", { x: 600, y: 0, width: 840, height: 900 });
 
-    // 4. CrashJournal on Timeline tab (verifying R1 neutral summary when baseline limitations present)
+    // 4. CrashJournal on Timeline tab (verifying the neutral summary when baseline limitations are present)
     await page.goto("/agent/kubernetes?view=timeline");
     const crashJournal = page.getByRole("region", { name: "Captured crash evidence", exact: true });
     await expect(crashJournal).toBeVisible();

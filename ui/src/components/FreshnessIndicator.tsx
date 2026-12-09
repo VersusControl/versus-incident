@@ -29,12 +29,12 @@ function label(state: FreshnessState, ageSeconds: number | undefined): string {
 
 function tone(state: FreshnessState) {
   if (state === "disconnected") {
-    return { ink: "text-sev-critical", dot: "bg-sev-critical" };
+    return { ink: "text-sev-critical-text", dot: "bg-sev-critical" };
   }
   if (state === "stale") {
-    return { ink: "text-sev-warn", dot: "bg-sev-warn" };
+    return { ink: "text-sev-warning-text", dot: "bg-sev-warn" };
   }
-  return { ink: "text-sev-ok", dot: "bg-sev-ok" };
+  return { ink: "text-sev-ok-text", dot: "bg-sev-ok" };
 }
 
 export function FreshnessIndicator({

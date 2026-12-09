@@ -5,7 +5,7 @@ import { ExternalLink, Lock } from "lucide-react";
 
 export function ReadOnlyNotice({ docsUrl }: { docsUrl?: string }) {
   return (
-    <p className="mb-4 flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs text-ink-400">
+    <p className="mb-4 flex flex-wrap items-center gap-x-2 gap-y-1 text-2xs text-ink-300">
       <Lock size={11} aria-hidden className="shrink-0" />
       Edit{" "}
       <code className="rounded bg-ink-700 px-1 py-0.5 font-mono text-ink-200">config/config.yaml</code>
@@ -49,7 +49,7 @@ export function ReadOnlyCard({
 export function KV({ k, v }: { k: string; v: string }) {
   return (
     <div>
-      <div className="text-2xs uppercase tracking-wider text-ink-400">{k}</div>
+      <div className="text-2xs uppercase tracking-wider text-ink-300">{k}</div>
       <div className="mt-0.5 break-words font-mono text-xs text-ink-100">{v}</div>
     </div>
   );
@@ -58,7 +58,7 @@ export function KV({ k, v }: { k: string; v: string }) {
 export function SecretField({ k, configured }: { k: string; configured: boolean }) {
   return (
     <div>
-      <div className="text-2xs uppercase tracking-wider text-ink-400">{k}</div>
+      <div className="text-2xs uppercase tracking-wider text-ink-300">{k}</div>
       <div className="mt-0.5 flex items-center gap-1.5 text-xs">
         <Lock size={11} className="text-ink-400" aria-hidden />
         {configured ? <span className="pill pill-good">Configured</span> : <span className="pill">Not set</span>}

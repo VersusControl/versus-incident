@@ -16,10 +16,15 @@ import (
 // while the other runs.
 func TestPostgresInventoryReadersAndFencedSavesShareTheSavePool(t *testing.T) {
 	const clusters, readers, rounds, readsEach, captureCount = 4, 32, 3, 20, 200
+	total := postgresPositiveOption(0, "POSTGRES_MAX_OPEN_CONNS", defaultPostgresMaxOpenConns)
+	saves := historySaveConnections(total)
+	if saves == 0 {
+		t.Skipf("POSTGRES_MAX_OPEN_CONNS=%d is under four: the store keeps no save pool apart from the shared one", total)
+	}
 	dsn := worstCaseDatabase(t)
 	p := worstCaseProvider(t, dsn, PostgresOptions{})
-	if p.historySaveDB == nil || p.historySaveDB.Stats().MaxOpenConnections != 4 {
-		t.Fatal("the history save pool is not the default four connections")
+	if p.historySaveDB == nil || p.historySaveDB.Stats().MaxOpenConnections != saves {
+		t.Fatalf("the history save pool is not the %d connections a total of %d gives", saves, total)
 	}
 	leases := make([][]byte, clusters)
 	leaseKey := func(c int) string { return fmt.Sprintf("kubernetes/inventory-lease/readers-%d", c) }

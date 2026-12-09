@@ -170,16 +170,21 @@ func (c *onFirstRequest) Do(req *http.Request) (*http.Response, error) {
 }
 
 // endReplicaLockSession ends the database session that holds the replica
-// lock, as an idle-session timeout or a dropped connection would.
+// lock, as an idle-session timeout or a dropped connection would. The lock
+// key is one constant, and pg_locks lists every database on the server, so
+// only the holder in this test's own database is ended: never a concurrent
+// run's session in another database.
 func endReplicaLockSession(t *testing.T, provider storage.Provider) {
 	t.Helper()
 	key := uint64(replicaLockKey)
 	var ended int
-	err := provider.(storage.SQLAccessor).DB().QueryRow(`SELECT count(pg_terminate_backend(pid)) FROM pg_locks
-		WHERE locktype = 'advisory' AND granted AND classid::bigint = $1 AND objid::bigint = $2 AND objsubid = 1`,
+	err := provider.(storage.SQLAccessor).DB().QueryRow(`SELECT count(pg_terminate_backend(l.pid)) FROM pg_locks l
+		JOIN pg_database d ON d.oid = l.database
+		WHERE l.locktype = 'advisory' AND l.granted AND d.datname = current_database()
+		AND l.classid::bigint = $1 AND l.objid::bigint = $2 AND l.objsubid = 1 AND l.pid <> pg_backend_pid()`,
 		int64(uint32(key>>32)), int64(uint32(key))).Scan(&ended)
 	if err != nil || ended != 1 {
-		t.Errorf("end the replica lock session: %d ended, err %v", ended, err)
+		t.Errorf("end the replica lock session: %d ended, want exactly the holder in this database; err %v", ended, err)
 	}
 }
 

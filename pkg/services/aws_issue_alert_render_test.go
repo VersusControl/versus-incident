@@ -157,3 +157,54 @@ func TestAWSIssueAlertApostrophesRenderAsTyped(t *testing.T) {
 		}
 	}
 }
+
+// A coverage notice takes its cause and fix from why the source is not
+// read. A credential report Versus may not generate (the optional setting
+// off, or its optional permission never granted: both leave the same
+// denied GenerateCredentialReport) says the report is missing or expired
+// and gives the optional setting and policy as the fix, on every channel;
+// it never says a permission was removed or should be added back. A base
+// read that is now denied still does.
+func TestAWSCoverageNoticeCauseFollowsTheGap(t *testing.T) {
+	loadAgentTestConfig(t)
+	issue := awsAttackIssue()
+	issue.Severity, issue.Title = issues.SeverityHigh, "Access key of user svc-reporting is over 1 year old and still in use"
+	lastGood := time.Date(2026, 11, 30, 7, 0, 0, 0, time.UTC)
+	optional := issues.Alert{Kind: issues.AlertCoverage, Issue: issue, Key: "coverage:1", AccountName: "prod",
+		Unread: []issues.Unread{{Source: "credential-report", Operation: "GenerateCredentialReport", Reason: model.GapDenied,
+			LastGoodAt: lastGood, Fix: []string{"iam:GenerateCredentialReport"}}}}
+	revoked := issues.Alert{Kind: issues.AlertCoverage, Issue: issue, Key: "coverage:2", AccountName: "prod",
+		Unread: []issues.Unread{{Source: "credential-report", Reason: model.GapDenied, LastGoodAt: lastGood,
+			Fix: []string{"iam:GetCredentialReport"}}}}
+	for name, tc := range map[string]struct {
+		alert     issues.Alert
+		want, not []string
+	}{
+		"optional read": {optional, []string{
+			"Versus can no longer read credential-report: the IAM credential report is missing or expired",
+			"turn on optional data credential report", "iam:GenerateCredentialReport from the optional policy",
+			"aws iam generate-credential-report", issue.Title,
+		}, []string{"permission removed", "back to the Versus read role"}},
+		"base read revoked": {revoked, []string{
+			"Versus can no longer read credential-report: permission removed",
+			"Add iam:GetCredentialReport back to the Versus read role", issue.Title,
+		}, []string{"optional"}},
+	} {
+		content := awsIssueContent(tc.alert, "https://versus.example")
+		for _, channel := range slices.Sorted(maps.Keys(channelTemplates)) {
+			t.Run(name+"/"+channel, func(t *testing.T) {
+				message := html.UnescapeString(renderFor(t, channel, content))
+				for _, want := range tc.want {
+					if !strings.Contains(message, want) {
+						t.Fatalf("notice misses %q:\n%s", want, message)
+					}
+				}
+				for _, not := range tc.not {
+					if strings.Contains(message, not) {
+						t.Fatalf("notice says %q:\n%s", not, message)
+					}
+				}
+			})
+		}
+	}
+}

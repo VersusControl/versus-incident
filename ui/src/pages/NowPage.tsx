@@ -438,7 +438,9 @@ export function NowPage() {
           <KpiTile
             label="Agent"
             value={agentValue}
-            loading={config.isPending || status.isPending}
+            // The liveness read runs only while the agent is on: a turned-off agent has its answer
+            // ("off") as soon as the config is read, never a skeleton waiting on a read that never runs.
+            loading={config.isPending || (config.data?.enable === true && status.isPending)}
             to="/agent"
             icon={Bot}
             tone={agentTone}

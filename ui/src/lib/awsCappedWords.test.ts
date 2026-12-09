@@ -2,33 +2,46 @@ import { describe, expect, it } from "vitest";
 import type { AwsGap } from "@/lib/api";
 import { gapWords, syncProgress } from "@/lib/awsSettings";
 
-// Counts the server may send for a capped read, including the missing,
-// zero and malformed ones a stored unit from an older build can carry.
-const CAPPED: AwsGap[] = [
+// Counts the server may send for a capped read, including the missing and
+// malformed ones a stored unit from an older build can carry. The rule: a
+// count that was sent reads as a lower bound ("0+ read", "28+ read");
+// "Not all read" only when no usable count was sent.
+const NO_COUNT: AwsGap[] = [
   { reason: "capped" },
-  { reason: "capped", seen: 0 },
-  { reason: "capped", seen: 0, total: 0 },
-  { reason: "capped", seen: 0, total: 140 },
   { reason: "capped", seen: -3 },
   { reason: "capped", seen: Number.NaN },
   { reason: "capped", seen: null as unknown as number },
   { reason: "capped", total: 140 },
 ];
+const ZERO_COUNT: AwsGap[] = [
+  { reason: "capped", seen: 0 },
+  { reason: "capped", seen: 0, total: 0 },
+  { reason: "capped", seen: 0, total: 140 },
+];
+const CAPPED: AwsGap[] = [...NO_COUNT, ...ZERO_COUNT];
 
 describe("capped read wording", () => {
-  it("never prints a zero, negative or missing count", () => {
-    for (const gap of [...CAPPED, "capped"] as Array<string | AwsGap>) {
-      const words = gapWords(gap);
-      expect(words, JSON.stringify(gap)).toBe("Not all read");
-      expect(words).not.toMatch(/more than\s*(0|-|NaN|null|undefined)/);
+  it("says Not all read only when no usable count was sent", () => {
+    for (const gap of [...NO_COUNT, "capped"] as Array<string | AwsGap>) {
+      expect(gapWords(gap), JSON.stringify(gap)).toBe("Not all read");
     }
   });
 
-  it("prints the count read when there is one", () => {
-    expect(gapWords({ reason: "capped", seen: 1 })).toBe("more than 1, not all read");
-    expect(gapWords({ reason: "capped", seen: 100, total: 0 })).toBe("more than 100, not all read");
-    expect(gapWords({ reason: "capped", seen: 100 })).toBe("more than 100, not all read");
-    expect(gapWords({ reason: "capped", seen: 100, total: Number.NaN })).toBe("more than 100, not all read");
+  it("reads a sent zero as a lower bound, never an exact zero or a bad number", () => {
+    for (const gap of ZERO_COUNT) {
+      const words = gapWords(gap);
+      expect(words, JSON.stringify(gap)).toBe("0+ read");
+      expect(words).not.toMatch(/(-|NaN|null|undefined)\+/);
+    }
+  });
+
+  it("prints the count read when there is one, as N+, never the old words", () => {
+    expect(gapWords({ reason: "capped", seen: 1 })).toBe("1+ read");
+    expect(gapWords({ reason: "capped", seen: 100, total: 0 })).toBe("100+ read");
+    expect(gapWords({ reason: "capped", seen: 100 })).toBe("100+ read");
+    expect(gapWords({ reason: "capped", seen: 100, total: Number.NaN })).toBe("100+ read");
+    expect(gapWords({ reason: "capped", seen: 3000 })).toBe("3,000+ read");
+    expect(gapWords({ reason: "capped", seen: 3000 })).not.toMatch(/more than|not all read/i);
   });
 
   it("prints the count read out of the total when both are known", () => {
@@ -53,7 +66,9 @@ describe("capped read wording", () => {
       })),
     });
     for (const row of progress.rows) {
-      expect(row).toMatchObject({ kind: "read", word: "Read", gaps: ["Not all read"] });
+      expect(row).toMatchObject({ kind: "read", word: "Read" });
+      expect(row.gaps).toHaveLength(1);
+      expect(row.gaps[0]).toMatch(/^(Not all read|0\+ read)$/);
     }
     expect(progress.label).toBe(`${CAPPED.length} of ${CAPPED.length} ready`);
   });

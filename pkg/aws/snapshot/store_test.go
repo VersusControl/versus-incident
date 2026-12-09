@@ -479,3 +479,37 @@ func TestRelationRowsFromBeforeKindsReadAsConfigured(t *testing.T) {
 		t.Fatalf("grant round trip = %+v", back.Relations)
 	}
 }
+
+// A unit read before a licence was applied counts as read under it: the
+// licensed store sees the generation it inherits from default, while a
+// unit nobody read has none.
+func TestHasGenerationSeesInheritedReads(t *testing.T) {
+	provider := storage.NewMemory()
+	community := New(provider, tenancy.DefaultOrgScope())
+	unit := model.Unit{Account: "123400000001", Region: "eu-west-1", Service: "trails"}
+	if _, err := community.Commit(unit, Candidate{}); err != nil {
+		t.Fatal(err)
+	}
+	licensed := New(provider, tenancy.NewOrgScope("acme", tenancy.DefaultOrgID))
+	if !licensed.HasGeneration(unit) {
+		t.Fatal("the licensed store does not see the unit read under default")
+	}
+	never := model.Unit{Account: unit.Account, Region: unit.Region, Service: "sqs"}
+	if licensed.HasGeneration(never) || community.HasGeneration(never) {
+		t.Fatal("a unit nobody read has a generation")
+	}
+}
+
+// A store with nothing behind it (nil, or no inventory) has no generation
+// of any unit, and says so with an error rather than "never read".
+func TestAStoreWithNoStorageHasNoGeneration(t *testing.T) {
+	unit := model.Unit{Account: "111122223333", Region: "us-east-1", Service: "vpc"}
+	for name, store := range map[string]*Store{"nil": nil, "no inventory": {}} {
+		if store.HasGeneration(unit) {
+			t.Errorf("%s store: has a generation", name)
+		}
+		if known, err := store.GenerationKnown(unit); known || !errors.Is(err, ErrNoStorage) {
+			t.Errorf("%s store: known %v, %v; want ErrNoStorage", name, known, err)
+		}
+	}
+}

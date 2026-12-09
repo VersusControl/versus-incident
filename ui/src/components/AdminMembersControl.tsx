@@ -124,7 +124,7 @@ export function AdminMembersControl() {
     },
     onError: (err) => {
       // The no-lockout refusal (422 no_other_admin) is surfaced IN THE DOM on
-      // the card (G3) as well as the toast — keep the dialog open so the in-card
+      // the card as well as the toast — keep the dialog open so the in-card
       // message and the dialog error both explain the block.
       toast.push({
         title: "Couldn't disable the default admin",
@@ -267,7 +267,7 @@ export function AdminMembersControl() {
 // BootstrapAdminCard — the "default admin user" panel. It reports whether the
 // built-in default admin is configured and offers the no-lockout disable
 // action only when the server says it is safe (can_disable). The server's
-// no-lockout refusal (422 no_other_admin) is surfaced IN THE DOM here (G3), not
+// no-lockout refusal (422 no_other_admin) is surfaced IN THE DOM here, not
 // only as a toast. A disabled admin can be re-enabled (owner break-glass).
 function BootstrapAdminCard({
   query,

@@ -149,37 +149,37 @@ func (b *fakeFinOpsBackend) DrillDown(context.Context, string, string) error {
 	return &cost.Error{Code: cost.CodeDenied}
 }
 
-// countingStore observes what a page render asks the decision store for, so
+// decisionCountingStore observes what a page render asks the decision store for, so
 // a test can tell a read of the stored increases apart from a fresh
 // detection (which only the sync path runs, and which persists).
-type countingStore struct {
+type decisionCountingStore struct {
 	finops.Store
 	mu    sync.Mutex
 	lists int
 	puts  int
 }
 
-func (c *countingStore) ListIncreases(ctx context.Context) ([]finops.IncreaseRecord, error) {
+func (c *decisionCountingStore) ListIncreases(ctx context.Context) ([]finops.IncreaseRecord, error) {
 	c.mu.Lock()
 	c.lists++
 	c.mu.Unlock()
 	return c.Store.ListIncreases(ctx)
 }
 
-func (c *countingStore) PutIncrease(ctx context.Context, r finops.IncreaseRecord) error {
+func (c *decisionCountingStore) PutIncrease(ctx context.Context, r finops.IncreaseRecord) error {
 	c.mu.Lock()
 	c.puts++
 	c.mu.Unlock()
 	return c.Store.PutIncrease(ctx, r)
 }
 
-func (c *countingStore) counts() (lists, puts int) {
+func (c *decisionCountingStore) counts() (lists, puts int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.lists, c.puts
 }
 
-func (c *countingStore) reset() {
+func (c *decisionCountingStore) reset() {
 	c.mu.Lock()
 	c.lists, c.puts = 0, 0
 	c.mu.Unlock()
@@ -191,7 +191,7 @@ func (c *countingStore) reset() {
 func finopsBackend(t *testing.T) *fakeFinOpsBackend {
 	t.Helper()
 	src, cfg := loadStory(t)
-	st := &countingStore{Store: cost.NewStore(storagefix.Provider(t), tenancy.DefaultOrgScope())}
+	st := &decisionCountingStore{Store: cost.NewStore(storagefix.Provider(t), tenancy.DefaultOrgScope())}
 	b := &fakeFinOpsBackend{src: src, store: st, cfg: cfg}
 	if _, err := b.Service().SyncIncreases(context.Background()); err != nil {
 		t.Fatalf("sync increases: %v", err)
@@ -349,7 +349,7 @@ func TestFinOpsDisabledAnswersEnabledFalse(t *testing.T) {
 func TestFinOpsRenderReadsStoredIncreases(t *testing.T) {
 	backend := finopsBackend(t)
 	app, _ := finopsApp(t, backend, finopsViewer, false)
-	st := backend.store.(*countingStore)
+	st := backend.store.(*decisionCountingStore)
 	stored, err := st.Store.ListIncreases(context.Background())
 	if err != nil {
 		t.Fatal(err)

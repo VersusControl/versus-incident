@@ -52,7 +52,7 @@ export function AwsFirstSync({ sync, name }: { sync: AwsAccountSync; name: strin
                   />
                   {r.word}
                 </span>
-                {r.detail && <span className="whitespace-nowrap text-ink-400">{r.detail}</span>}
+                {r.detail && <span className="whitespace-nowrap text-ink-300">{r.detail}</span>}
                 {r.gaps.length > 0 && <span className="whitespace-nowrap text-ink-300">{r.gaps.join(" · ")}</span>}
               </li>
             );

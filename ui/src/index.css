@@ -176,7 +176,7 @@ body {
   color: rgb(var(--ink-50));
 }
 
-/* Global keyboard focus visibility — one rule, whole app (audit A1). */
+/* Global keyboard focus visibility — one rule, whole app. */
 *:focus-visible {
   outline: 2px solid rgb(var(--accent));
   outline-offset: 2px;
@@ -552,5 +552,12 @@ body {
   .scroll-visible {
     scrollbar-width: thin;
     scrollbar-color: rgb(var(--ink-400)) rgb(var(--ink-600) / 0.35);
+  }
+}
+
+@layer utilities {
+  /* The card or row a link landed on, marked for a moment (useScrollToHash). */
+  [data-hash-target] {
+    @apply ring-2 ring-accent;
   }
 }

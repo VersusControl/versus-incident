@@ -2,6 +2,8 @@ package collect
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,6 +12,7 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/aws/changes"
 	"github.com/VersusControl/versus-incident/pkg/aws/model"
 	"github.com/VersusControl/versus-incident/pkg/aws/snapshot"
+	"github.com/VersusControl/versus-incident/pkg/awsauth"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 	"github.com/VersusControl/versus-incident/pkg/tenancy"
 	"github.com/VersusControl/versus-incident/tests/fakeaws"
@@ -142,40 +145,50 @@ func TestFastLocalClockNeverClaimsPastAWSTime(t *testing.T) {
 	}
 }
 
-// An event delivered later than twice the overlap is missed by the next
-// poll; with a longer overlap it is caught and counted as a late arrival.
-func TestLateEventCountedAndCaughtWithLongerOverlap(t *testing.T) {
+// Polls between sweeps read only from shortly before the newest event, so
+// an event CloudTrail delivers late is read by the next sweep: one up to 35
+// minutes late is caught, and stored once although later polls read its
+// stretch again. One later than the sweep reaches is missed, unless a
+// longer overlap reaches it.
+func TestLateEventCaughtByTheNextSweepAndStoredOnce(t *testing.T) {
 	const lateID = "00000000-0000-0000-0000-0000000000d1"
 	for _, tc := range []struct {
 		overlap time.Duration
+		late    time.Duration
 		caught  bool
-	}{{15 * time.Minute, false}, {30 * time.Minute, true}} {
+	}{{0, 35 * time.Minute, true}, {0, 70 * time.Minute, false}, {60 * time.Minute, 70 * time.Minute, true}} {
 		h := newHarness(t, fakeaws.ScenarioBadDeploy)
 		first := time.Now().UTC().Truncate(time.Minute)
 		at := first
 		h.fake.SetClock(func() time.Time { return at })
+		collector := New(h.store, h.limiter, WithHTTPClient(h.fake.HTTPClient()), WithSleep(noSleep), WithRetries(0),
+			WithClock(func() time.Time { return at }), WithOptions(func() Options { return Options{ChangeOverlap: tc.overlap} }))
 		poll := func() {
 			t.Helper()
-			collector := New(h.store, h.limiter, WithHTTPClient(h.fake.HTTPClient()), WithSleep(noSleep), WithRetries(0),
-				WithClock(func() time.Time { return at }), WithOptions(func() Options { return Options{ChangeOverlap: tc.overlap} }))
 			if report, err := collector.Sync(context.Background(), target(productionAccount), KindChanges); err != nil || report.Failed() != 0 {
 				t.Fatalf("poll = %+v, %v", report, err)
 			}
 		}
 		poll()
-		h.fake.AddLateEvent(lateID, "PutRule", "events.amazonaws.com", first.Add(-35*time.Minute))
-		at = first.Add(5 * time.Minute)
-		poll()
-		window, err := h.store.Changes(context.Background(), snapshot.Query{Account: productionAccount, Region: testRegion}, first.Add(-time.Hour), first)
+		// Delivered now, tc.late after it happened.
+		h.fake.AddLateEvent(lateID, "PutRule", "events.amazonaws.com", first.Add(-tc.late))
+		// Half an hour of polls: two sweeps and the steady polls between.
+		for step := 1; step <= 6; step++ {
+			at = first.Add(time.Duration(step) * 5 * time.Minute)
+			poll()
+		}
+		window, err := h.store.Changes(context.Background(), snapshot.Query{Account: productionAccount, Region: testRegion}, first.Add(-2*time.Hour), at)
 		if err != nil {
 			t.Fatal(err)
 		}
-		caught := false
+		stored := 0
 		for _, change := range window.Changes {
-			caught = caught || change.ID == lateID
+			if change.ID == lateID {
+				stored++
+			}
 		}
-		if caught != tc.caught {
-			t.Fatalf("overlap %s: late event caught %v", tc.overlap, caught)
+		if want := map[bool]int{true: 1, false: 0}[tc.caught]; stored != want {
+			t.Fatalf("overlap %s, %s late: stored %d times, want %d", tc.overlap, tc.late, stored, want)
 		}
 		feed := snapshot.NewChangeFeed(h.store, snapshot.WithFeedClock(func() time.Time { return at }))
 		answer, err := feed.Answer(context.Background(), snapshot.FeedRequest{})
@@ -183,7 +196,7 @@ func TestLateEventCountedAndCaughtWithLongerOverlap(t *testing.T) {
 			t.Fatal(err)
 		}
 		if want := map[bool]int64{true: 1, false: 0}[tc.caught]; answer.Sync.LateArrivals != want {
-			t.Fatalf("overlap %s: late arrivals %d, want %d", tc.overlap, answer.Sync.LateArrivals, want)
+			t.Fatalf("overlap %s, %s late: late arrivals %d, want %d", tc.overlap, tc.late, answer.Sync.LateArrivals, want)
 		}
 	}
 }
@@ -404,11 +417,13 @@ func TestPollErrorReasonsNeverGuessARegionOff(t *testing.T) {
 	}
 }
 
-// A disabled opt-in region answers UnrecognizedClientException. With the
-// account's identity check healthy that is a region that is not enabled
-// (a real gap until Settings records it, then confirmed for the whole
-// stretch); with the check failing it is a credential failure. Inventory
-// units follow the same rule.
+// A disabled opt-in region answers UnrecognizedClientException, but so does
+// an enabled one that refuses the token. With the account's identity check
+// passing or not known, the account's opt-in status (DescribeRegions lists
+// the Region as not opted in) is what makes it a Region that is not
+// enabled (a real gap until Settings records it, then confirmed for the
+// whole stretch); with the check failing it is a credential failure.
+// Inventory units follow the same rule.
 func TestUnrecognizedClientLabelledByAccountHealth(t *testing.T) {
 	regions := []string{testRegion, fakeaws.NotEnabledRegion}
 	for _, tc := range []struct {
@@ -471,6 +486,244 @@ func TestUnrecognizedClientLabelledByAccountHealth(t *testing.T) {
 			if entry.Region == fakeaws.NotEnabledRegion && entry.State != snapshot.RegionNotEnabled {
 				t.Fatalf("regions = %+v", confirmed.Regions)
 			}
+		}
+	}
+}
+
+// Each email-named user's failed attempts are counted under its own keyed
+// hash, never under the masked ARN they share; any other principal's count
+// has no hash. With no hash loaded the email-named users share one count.
+func TestFailedAttemptsCountedPerEmailNamedCaller(t *testing.T) {
+	at := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
+	failed := func(id, arn string) changes.Event {
+		return changesEvent(id, "UpdateService", "ecs.amazonaws.com", at, `{"userIdentity":{"type":"IAMUser","arn":"`+arn+`"},"errorCode":"AccessDenied"}`)
+	}
+	callers := []string{"arn:aws:iam::111122223333:user/ana@example.com", "arn:aws:iam::111122223333:user/bob@example.com", "arn:aws:iam::111122223333:user/ci"}
+	count := func(t *testing.T) []storage.AWSChangeCount {
+		events := newPollEvents(productionAccount, testRegion, DefaultRoutineEvents())
+		for index, arn := range callers {
+			for call := range 3 {
+				events.add(failed(fmt.Sprintf("e%d-%d", index, call), arn), at.Add(-time.Hour))
+			}
+		}
+		return events.countList()
+	}
+	t.Run("keyed", func(t *testing.T) {
+		model.SetPrincipalKeySecret([]byte("collect-test-secret-of-32-bytes!"))
+		t.Cleanup(func() { model.SetPrincipalKeySecret(nil) })
+		keys := map[string]int64{}
+		for _, count := range count(t) {
+			masked := strings.Contains(count.Actor, changes.MaskedEmail)
+			if masked == (count.ActorKey == "") {
+				t.Fatalf("count %+v: a masked caller must carry its hash, any other none", count)
+			}
+			keys[count.Actor+" "+count.ActorKey] += count.Events
+		}
+		ana, bob := model.PrincipalKey(callers[0]), model.PrincipalKey(callers[1])
+		if len(keys) != 3 || ana == bob || keys[maskedARN(callers[0])+" "+ana] != 3 || keys[maskedARN(callers[1])+" "+bob] != 3 || keys[callers[2]+" "] != 3 {
+			t.Fatalf("counts = %v; want 3 for each email-named caller under its hash and 3 for ci", keys)
+		}
+	})
+	t.Run("no key", func(t *testing.T) {
+		keys := map[string]int64{}
+		for _, count := range count(t) {
+			keys[count.Actor+" "+count.ActorKey] += count.Events
+		}
+		if len(keys) != 2 || keys[maskedARN(callers[0])+" "] != 6 {
+			t.Fatalf("counts = %v; want the two email-named callers sharing one count of 6", keys)
+		}
+	})
+}
+
+// maskedARN is arn with its email-shaped user name masked, as the feed
+// stores it.
+func maskedARN(arn string) string {
+	return arn[:strings.LastIndex(arn, "/")+1] + changes.MaskedEmail
+}
+
+// With us-east-1 read, each poll reads its CloudTrail pages once, for the
+// account's global stream and the us-east-1 pair alike: the global-service
+// events go to the global stream and the rest to us-east-1, each stored
+// once; each pair keeps its own coverage, and a later poll reads on from
+// it without counting an event twice.
+func TestUsEast1PagesReadOncePerPoll(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)}
+	h := harnessAt(t, fakeaws.ScenarioBadDeploy, clock)
+	at := clock.Now().Add(-10 * time.Minute)
+	for index, event := range []struct{ name, source string }{
+		{"AddRoleToInstanceProfile", "iam.amazonaws.com"}, {"RemoveRoleFromInstanceProfile", "iam.amazonaws.com"},
+		{"CreateRole", "iam.amazonaws.com"}, {"AuthorizeSecurityGroupIngress", "ec2.amazonaws.com"}, {"CreateVolume", "ec2.amazonaws.com"},
+	} {
+		h.fake.AddEvent(fakeaws.Event{Account: productionAccount, Region: testRegion, Name: event.name, Source: event.source,
+			At: at.Add(time.Duration(index) * time.Second), Principal: "arn:aws:iam::" + productionAccount + ":role/karpenter"})
+	}
+	stored := func() map[string][]string {
+		t.Helper()
+		out := map[string][]string{}
+		for _, region := range []string{model.GlobalRegion, testRegion} {
+			result, err := h.store.Changes(context.Background(), snapshot.Query{Account: productionAccount, Region: region}, clock.Now().Add(-time.Hour), clock.Now().Add(time.Minute))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, change := range result.Changes {
+				if change.EventName == "AddRoleToInstanceProfile" || change.EventName == "RemoveRoleFromInstanceProfile" || change.EventName == "CreateRole" ||
+					change.EventName == "AuthorizeSecurityGroupIngress" || change.EventName == "CreateVolume" {
+					out[region] = append(out[region], change.EventName)
+				}
+			}
+		}
+		return out
+	}
+	before := h.fake.OperationCount("cloudtrail:LookupEvents")
+	report := mustSync(t, h, target(productionAccount), KindChanges)
+	pages := h.fake.OperationCount("cloudtrail:LookupEvents") - before
+	if report.Failed() != 0 || pages != 1 {
+		t.Fatalf("one poll of us-east-1 and the global stream made %d LookupEvents calls (units %+v); want one page read once", pages, report.Units)
+	}
+	first := stored()
+	if len(first[model.GlobalRegion]) != 3 || len(first[testRegion]) != 2 {
+		t.Fatalf("stored %v; want the 3 IAM events under global and the 2 EC2 events under us-east-1, each once", first)
+	}
+	for _, region := range []string{model.GlobalRegion, testRegion} {
+		checkpoint, err := h.store.Checkpoint(productionAccount, region)
+		if err != nil || len(checkpoint.Covered) == 0 || checkpoint.ErrorCode != "" {
+			t.Fatalf("%s checkpoint = %+v, %v; want its own coverage", region, checkpoint, err)
+		}
+	}
+	// A later poll reads on from each pair's coverage: one page again, and
+	// nothing stored twice.
+	clock.Advance(5 * time.Minute)
+	before = h.fake.OperationCount("cloudtrail:LookupEvents")
+	mustSync(t, h, target(productionAccount), KindChanges)
+	if pages := h.fake.OperationCount("cloudtrail:LookupEvents") - before; pages != 1 {
+		t.Fatalf("the next poll made %d LookupEvents calls; want one", pages)
+	}
+	if again := stored(); len(again[model.GlobalRegion]) != 3 || len(again[testRegion]) != 2 {
+		t.Fatalf("after the next poll stored %v; want each event once", again)
+	}
+}
+
+// A first poll that reads a day of CloudTrail back reports the pages
+// beyond its steady stretch as catch-up; the next poll, reading only what
+// is new, reports none. The daily projection leaves catch-up out.
+func TestChangePollReportsItsCatchUp(t *testing.T) {
+	pageSize := changePageSize
+	t.Cleanup(func() { changePageSize = pageSize })
+	changePageSize = 2
+	clock := &fakeClock{now: time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)}
+	ledger := newLedgerRecorder()
+	h := harnessAt(t, fakeaws.ScenarioChangesQuiet, clock, WithCallLedger(ledger.record))
+	for index := range 40 {
+		h.fake.AddEvent(fakeaws.Event{Account: productionAccount, Region: "eu-west-1", Name: "PutRule", Source: "events.amazonaws.com",
+			At: clock.Now().Add(-time.Duration(index+1) * 30 * time.Minute), Principal: "arn:aws:iam::" + productionAccount + ":role/deployer"})
+	}
+	poll := func() UnitReport {
+		t.Helper()
+		for _, unit := range mustSync(t, h, target(productionAccount, "eu-west-1"), KindChanges).Units {
+			if unit.Unit.Region == "eu-west-1" {
+				return unit
+			}
+		}
+		t.Fatal("no eu-west-1 change poll")
+		return UnitReport{}
+	}
+	first := poll()
+	if first.Outcome != OutcomeCommitted || first.CatchUp < first.Calls-2 || first.CatchUp == 0 {
+		t.Fatalf("the first poll = %+v; want its back-fill pages reported as catch-up", first)
+	}
+	// The ledger keeps the catch-up pages on their own row, so the daily
+	// floor read from it, by any replica or after a restart, leaves them
+	// out.
+	rows := map[string]int64{}
+	for _, row := range ledger.rows(t) {
+		if row.Region == "eu-west-1" {
+			rows[row.Source] += row.Calls
+		}
+	}
+	if rows[CatchUpSource] != int64(first.CatchUp) || rows[snapshot.ChangeService] != int64(first.Calls-first.CatchUp) {
+		t.Fatalf("ledger rows %v; want %d steady and %d catch-up calls", rows, first.Calls-first.CatchUp, first.CatchUp)
+	}
+	clock.Advance(5 * time.Minute)
+	if next := poll(); next.Outcome != OutcomeCommitted || next.CatchUp != 0 {
+		t.Fatalf("the next poll = %+v; want no catch-up", next)
+	}
+	// Polled every 20 minutes, as a quiet Region is, with writes spread
+	// over the hour before: each sweep reads back further than one every
+	// 5 minutes would, and that is its steady stretch, not catch-up.
+	for index := range 30 {
+		h.fake.AddEvent(fakeaws.Event{Account: productionAccount, Region: "eu-west-1", Name: "PutRule", Source: "events.amazonaws.com",
+			At: clock.Now().Add(time.Duration(index*4-60) * time.Minute), Principal: "arn:aws:iam::" + productionAccount + ":role/deployer"})
+	}
+	for range 2 * changeSweepEvery {
+		clock.Advance(QuietChangesInterval)
+		if next := poll(); next.Outcome != OutcomeCommitted || next.CatchUp != 0 || next.Backlog {
+			t.Fatalf("a poll 20 minutes after the last = %+v; want no catch-up", next)
+		}
+	}
+}
+
+// The pages a steady poll reads too are counted as steady by where the
+// read reaches, newest first, not by how full they are: sparse pages in the
+// steady stretch (a slow hour, a filter AWS applies after paging) are
+// steady cost; only the pages past it are catch-up. A back-fill window is
+// catch-up throughout.
+func TestSteadyPagesFollowWhereTheReadReaches(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	steadyFrom := now.Add(-35 * time.Minute)
+	sparse := windowRead{window: changes.Interval{From: now.Add(-24 * time.Hour), To: now}, pages: 5,
+		pageOldest: []time.Time{now.Add(-10 * time.Minute), now.Add(-20 * time.Minute), now.Add(-30 * time.Minute), now.Add(-3 * time.Hour), now.Add(-10 * time.Hour)}}
+	if got := sparse.steadyPages(steadyFrom); got != 4 {
+		t.Fatalf("three sparse pages in the steady stretch and the page that reaches past it: %d steady; want 4", got)
+	}
+	empty := windowRead{window: changes.Interval{From: now.Add(-10 * time.Minute), To: now}, pages: 2, pageOldest: []time.Time{{}, {}}}
+	if got := empty.steadyPages(steadyFrom); got != 2 {
+		t.Fatalf("pages with no event in the steady stretch: %d steady; want 2", got)
+	}
+	backfill := windowRead{window: changes.Interval{From: now.Add(-24 * time.Hour), To: now.Add(-2 * time.Hour)}, pages: 3,
+		pageOldest: []time.Time{now.Add(-3 * time.Hour), now.Add(-8 * time.Hour), now.Add(-20 * time.Hour)}}
+	if got := backfill.steadyPages(steadyFrom); got != 0 {
+		t.Fatalf("a back-fill window: %d steady; want 0", got)
+	}
+}
+
+// A malformed event counts once on the pair that keeps its source, even
+// when one read holds two of that pair's windows (its forward window and a
+// gap the union read covers too).
+func TestMalformedEventCountsOncePerPair(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	read := windowRead{window: changes.Interval{From: now.Add(-3 * time.Hour), To: now}, from: now.Add(-3 * time.Hour), pages: 1,
+		malformed: []string{"iam.amazonaws.com", "ec2.amazonaws.com", "ec2.amazonaws.com"}}
+	twoWindows := []changes.Interval{{From: now.Add(-3 * time.Hour), To: now.Add(-2 * time.Hour)}, {From: now.Add(-30 * time.Minute), To: now}}
+	regional := &pairPoll{region: testRegion, windows: twoWindows, events: newPollEvents(productionAccount, testRegion, nil)}
+	global := &pairPoll{region: model.GlobalRegion, windows: twoWindows, events: newPollEvents(productionAccount, model.GlobalRegion, nil)}
+	for _, one := range []*pairPoll{regional, global} {
+		one.take(read, func(code string) string { return code }, false)
+	}
+	if regional.poll.Dropped != 2 || global.poll.Dropped != 1 {
+		t.Fatalf("malformed counted %d on us-east-1 and %d on the global stream; want 2 and 1, once per pair", regional.poll.Dropped, global.poll.Dropped)
+	}
+	if len(regional.reads) != 2 {
+		t.Fatalf("us-east-1 took %d parts of the read; want both its windows", len(regional.reads))
+	}
+}
+
+// A us-east-1 poll that fails before it reads anything (no credentials)
+// labels the account's global stream too, which it reads: its feed shows
+// the stretch it could not read, with the cause, and its unit the failure.
+func TestUsEast1PollThatCannotStartLabelsTheGlobalStream(t *testing.T) {
+	h := newHarness(t, fakeaws.ScenarioBadDeploy)
+	tgt := target(productionAccount)
+	tgt.Credentials = nil
+	mustSync(t, h, tgt, KindChanges)
+	for _, region := range []string{testRegion, model.GlobalRegion} {
+		checkpoint, err := h.store.Checkpoint(productionAccount, region)
+		if err != nil || checkpoint.ErrorCode != awsauth.ErrNoServerIdentity.Error() {
+			t.Fatalf("%s checkpoint = %+v, %v; want the failure named", region, checkpoint, err)
+		}
+		stored, err := h.provider.(storage.AWSChangeFeedStore).AWSChangeFeed(context.Background(), tenancy.DefaultOrgScope(),
+			storage.AWSChangeFeedQuery{Account: productionAccount, Region: region})
+		if err != nil || len(stored.Gaps) == 0 {
+			t.Fatalf("%s feed gaps = %+v, %v; want the stretch it could not read", region, stored.Gaps, err)
 		}
 	}
 }

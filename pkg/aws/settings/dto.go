@@ -68,6 +68,9 @@ type OptionalDataView struct {
 	Config         OptionalCount `json:"config"`
 	SecurityHub    OptionalCount `json:"security_hub"`
 	TrustedAdvisor OptionalCount `json:"trusted_advisor"`
+	// CredentialReport counts the accounts the collectors may ask IAM to
+	// generate the credential report for. It is set in configuration only.
+	CredentialReport OptionalCount `json:"credential_report"`
 }
 
 // OptionalCount is the number of accounts with an optional source enabled and

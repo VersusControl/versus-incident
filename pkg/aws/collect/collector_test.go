@@ -5,10 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
 
 	"github.com/VersusControl/versus-incident/pkg/aws/limit"
 	"github.com/VersusControl/versus-incident/pkg/aws/model"
@@ -317,7 +322,9 @@ func TestAccessDeniedBurstKeepsOtherUnits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	denied := map[string]bool{"lambda": true, "sqs": true, "sns": true, "eventbridge": true, "step-functions": true, "kinesis": true, snapshot.TagService: true}
+	// The function URL read lists functions through the denied Lambda API.
+	denied := map[string]bool{"lambda": true, serviceFunctionURLs: true, "sqs": true, "sns": true, "eventbridge": true, "step-functions": true,
+		"kinesis": true, snapshot.TagService: true}
 	for _, status := range statuses {
 		service := status.Unit.Service
 		if denied[service] {
@@ -349,6 +356,18 @@ func TestBucketReadsNameNotSetAsAnswersAndCountDenials(t *testing.T) {
 	clean, err := h.store.Sync(context.Background(), snapshot.Query{Account: productionAccount, Service: "s3"})
 	if err != nil || len(clean) != 1 || clean[0].Sync.State != model.SyncOK || len(clean[0].Sync.Gaps) != 0 {
 		t.Fatalf("s3 with settings not set = %+v, %v", clean, err)
+	}
+	// Each not-set answer is counted on the unit, and the coverage read
+	// adds the counts up: a number, not "not counted".
+	if clean[0].Sync.NotSet == nil || *clean[0].Sync.NotSet == 0 {
+		t.Fatalf("s3 not-set count = %v, want the buckets' not-set answers counted", clean[0].Sync.NotSet)
+	}
+	coverage, err := h.store.Coverage(context.Background(), snapshot.CoverageScope{Account: productionAccount})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if coverage.NotGaps.NotSet == nil || *coverage.NotGaps.NotSet < *clean[0].Sync.NotSet {
+		t.Fatalf("coverage not set = %v, want at least the s3 unit's %d", coverage.NotGaps.NotSet, *clean[0].Sync.NotSet)
 	}
 
 	denied := newHarness(t, fakeaws.ScenarioAccessDeniedBurst)
@@ -736,7 +755,8 @@ func TestExpiredCredentialsAreNamedAsCredentialsNotNetwork(t *testing.T) {
 		t.Fatal("expired credentials did not fail any unit")
 	}
 	for _, unit := range report.Units {
-		if unit.Outcome == OutcomeCommitted {
+		// The global stream's unit is read by the us-east-1 poll.
+		if unit.Outcome == OutcomeCommitted || unit.Outcome == OutcomeSkipped && !unit.Busy {
 			continue
 		}
 		if unit.ErrorCode != awsauth.ErrNoServerIdentity.Error() {
@@ -800,5 +820,225 @@ func TestApplyTagsRecordsClusterMarkersBeforeRedaction(t *testing.T) {
 	c.applyTags(&plain, map[string]string{"app": "x"})
 	if plain.Attributes != nil {
 		t.Fatalf("a resource with no cluster tag gained attributes: %v", plain.Attributes)
+	}
+}
+
+// holdOneCall holds one EC2 action in one Region until release closes; every
+// other request goes through. held closes when the call arrives.
+type holdOneCall struct {
+	next    aws.HTTPClient
+	host    string
+	action  string
+	held    chan struct{}
+	release chan struct{}
+	once    *sync.Once
+}
+
+func (client holdOneCall) Do(request *http.Request) (*http.Response, error) {
+	if request.URL.Host == client.host && request.Body != nil {
+		body, err := io.ReadAll(request.Body)
+		request.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		request.Body = io.NopCloser(bytes.NewReader(body))
+		if strings.Contains(string(body), "Action="+client.action+"&") {
+			client.once.Do(func() { close(client.held) })
+			select {
+			case <-client.release:
+			case <-request.Context().Done():
+				return nil, request.Context().Err()
+			}
+		}
+	}
+	return client.next.Do(request)
+}
+
+// The units of one account run side by side: while one unit's call is
+// held, the units planned after it read and finish. One at a time, they
+// would wait behind the held call, which is how a first read of about 700
+// units took close to an hour.
+func TestHeldUnitDoesNotHoldTheUnitsAfterIt(t *testing.T) {
+	h := newHarness(t, fakeaws.ScenarioBadDeploy)
+	hold := holdOneCall{next: h.collector.httpClient, host: "ec2." + testRegion + ".amazonaws.com", action: "DescribeVpcs",
+		held: make(chan struct{}), release: make(chan struct{}), once: &sync.Once{}}
+	h.collector.httpClient = hold
+	released := sync.OnceFunc(func() { close(hold.release) })
+	t.Cleanup(released)
+
+	regions := []string{testRegion, "eu-west-1", "eu-west-2", "us-west-2"}
+	held := model.Unit{Account: productionAccount, Region: testRegion, Service: "vpc"}
+	only := map[string]bool{held.Key(): true}
+	var others []model.Unit
+	for _, region := range regions {
+		for _, service := range []string{"lambda", "sqs"} {
+			unit := model.Unit{Account: productionAccount, Region: region, Service: service}
+			only[unit.Key()], others = true, append(others, unit)
+		}
+	}
+	done := make(chan Report, 1)
+	go func() {
+		report, err := h.collector.sync(context.Background(), target(productionAccount, regions...), nil, only)
+		if err != nil {
+			t.Error(err)
+		}
+		done <- report
+	}()
+	waitFor(t, hold.held, "the held vpc call")
+	eventually(t, "the units after the held one to finish while it is held", func() bool {
+		statuses, err := h.store.Sync(context.Background(), snapshot.Query{Account: productionAccount})
+		if err != nil {
+			return false
+		}
+		state := map[string]model.SyncStatus{}
+		for _, status := range statuses {
+			state[status.Unit.Key()] = status.Sync.State
+		}
+		for _, unit := range others {
+			if state[unit.Key()] != model.SyncOK {
+				return false
+			}
+		}
+		return true
+	})
+	released()
+	report := waitFor(t, done, "the sync to end")
+	if len(report.Units) != len(only) || report.Failed() != 0 {
+		t.Fatalf("report = %+v", report.Units)
+	}
+}
+
+// expireKey carries a test hook that runs one call out of time at once.
+type expireKey struct{}
+
+// deadlineContext is a call's deadline that passes when the test says
+// so, ending the call with the error a real deadline gives
+// (context.DeadlineExceeded), without waiting for it.
+type deadlineContext struct {
+	context.Context
+	deadline time.Time
+	done     chan struct{}
+	once     sync.Once
+}
+
+func (ctx *deadlineContext) Deadline() (time.Time, bool) { return ctx.deadline, true }
+func (ctx *deadlineContext) Done() <-chan struct{}       { return ctx.done }
+
+func (ctx *deadlineContext) Err() error {
+	select {
+	case <-ctx.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+// pass ends the deadline.
+func (ctx *deadlineContext) pass() { ctx.once.Do(func() { close(ctx.done) }) }
+
+// stallOneCall stalls one EC2 action in one Region until its call's
+// deadline ends it, and records the deadline the call carried.
+type stallOneCall struct {
+	next      aws.HTTPClient
+	host      string
+	action    string
+	deadlines chan time.Duration
+}
+
+func (client stallOneCall) Do(request *http.Request) (*http.Response, error) {
+	if request.URL.Host == client.host && request.Body != nil {
+		body, err := io.ReadAll(request.Body)
+		request.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		request.Body = io.NopCloser(bytes.NewReader(body))
+		if strings.Contains(string(body), "Action="+client.action+"&") {
+			ctx := request.Context()
+			left := time.Duration(-1)
+			if deadline, ok := ctx.Deadline(); ok {
+				left = time.Until(deadline)
+			}
+			select {
+			case client.deadlines <- left:
+			default:
+			}
+			if expire, ok := ctx.Value(expireKey{}).(func()); ok {
+				expire()
+			}
+			<-ctx.Done()
+			return nil, &url.Error{Op: request.Method, URL: request.URL.String(), Err: ctx.Err()}
+		}
+	}
+	return client.next.Do(request)
+}
+
+// Every AWS call carries its own deadline, far shorter than a unit's, so a
+// stalled connection fails its unit as timeout within the call deadline,
+// a gap that is tried again on the next run, while the other units read.
+func TestStalledCallEndsItsUnitAsTimeout(t *testing.T) {
+	stalled := model.Unit{Account: productionAccount, Region: testRegion, Service: "vpc"}
+	other := model.Unit{Account: productionAccount, Region: testRegion, Service: "lambda"}
+	only := map[string]bool{stalled.Key(): true, other.Key(): true}
+
+	// The shipped deadline: the stalled call carries at most a minute,
+	// not the five minutes a whole unit may take.
+	h := newHarness(t, fakeaws.ScenarioBadDeploy)
+	stall := stallOneCall{next: h.collector.httpClient, host: "ec2." + testRegion + ".amazonaws.com", action: "DescribeVpcs",
+		deadlines: make(chan time.Duration, 1)}
+	h.collector.httpClient = stall
+	expired := make(chan struct{})
+	h.collector.callDeadline = func(ctx context.Context) (context.Context, context.CancelFunc) {
+		// The shipped deadline, plus a hook that ends the stalled call
+		// now instead of after it, as the deadline passing would.
+		call := &deadlineContext{Context: ctx, deadline: time.Now().Add(callTimeout), done: make(chan struct{})}
+		return context.WithValue(call, expireKey{}, func() {
+			call.pass()
+			close(expired)
+		}), call.pass
+	}
+	done := make(chan Report, 1)
+	go func() {
+		report, err := h.collector.sync(context.Background(), target(productionAccount), nil, only)
+		if err != nil {
+			t.Error(err)
+		}
+		done <- report
+	}()
+	left := waitFor(t, stall.deadlines, "the stalled call")
+	if left <= 0 || left > time.Minute {
+		t.Fatalf("stalled call deadline in %s, want a call deadline of at most a minute", left)
+	}
+	waitFor(t, expired, "the stalled call's deadline")
+	report := waitFor(t, done, "the sync to end after the stalled call timed out")
+	for _, unit := range report.Units {
+		switch unit.Unit {
+		case stalled:
+			if unit.Outcome != OutcomeKept || unit.ErrorCode != awsauth.ErrTimeout.Error() {
+				t.Fatalf("stalled unit = %s code %q, want kept with timeout", unit.Outcome, unit.ErrorCode)
+			}
+		case other:
+			if unit.Outcome != OutcomeCommitted {
+				t.Fatalf("other unit = %s code %q", unit.Outcome, unit.ErrorCode)
+			}
+		}
+	}
+	statuses, err := h.store.Sync(context.Background(), snapshot.Query{Account: productionAccount, Service: "vpc"})
+	if err != nil || len(statuses) != 1 {
+		t.Fatalf("statuses = %+v, %v", statuses, err)
+	}
+	if sync := statuses[0].Sync; sync.State != model.SyncFailed || sync.ErrorCode != awsauth.ErrTimeout.Error() || len(sync.Gaps) == 0 {
+		t.Fatalf("stalled unit state = %+v, want a failed read with a timeout gap", sync)
+	}
+}
+
+// Without an injected deadline, the shipped one applies to every call.
+func TestShippedCallDeadlineIsShorterThanAUnit(t *testing.T) {
+	h := newHarness(t, fakeaws.ScenarioBadDeploy)
+	ctx, cancel := (env{deadline: h.collector.callDeadline}).callContext(context.Background())
+	defer cancel()
+	deadline, ok := ctx.Deadline()
+	if !ok || time.Until(deadline) > callTimeout || callTimeout >= unitTimeout {
+		t.Fatalf("call deadline %v (set %v), call timeout %s, unit timeout %s", deadline, ok, callTimeout, unitTimeout)
 	}
 }

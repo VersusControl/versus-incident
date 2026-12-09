@@ -91,6 +91,8 @@ func TestOptedInLaterRegionIsCollectedAndNotEnabledIsNot(t *testing.T) {
 			account := config.AWSAccountConfig{AccountID: "444455556666", Regions: regions,
 				Auth: config.AWSAuthConfig{Mode: "assume_role", RoleARN: "arn:aws:iam::444455556666:role/versus-reader", ExternalID: regionTestExternalID}}
 			service := optInService(t, client, account)
+			at := time.Now()
+			service.now = func() time.Time { return at }
 			record := AccountRecord{AccountID: account.AccountID, RoleARN: account.Auth.RoleARN, ExternalID: regionTestExternalID, Regions: regions, Source: SourceConfig}
 			if _, err := service.CheckAccount(context.Background(), record); err != nil {
 				t.Fatal(err)
@@ -98,7 +100,10 @@ func TestOptedInLaterRegionIsCollectedAndNotEnabledIsNot(t *testing.T) {
 			if got := targetRegions(t, service, account.AccountID); len(got) == 0 || slices.Contains(got, "af-south-1") {
 				t.Fatalf("collector regions before opt-in = %v", got)
 			}
+			// The next health check comes a health interval later: a status
+			// read moments ago is shared, not read again.
 			client.optedIn.Store(true)
+			at = at.Add(DefaultHealthCheckInterval)
 			if _, err := service.CheckAccount(context.Background(), record); err != nil {
 				t.Fatal(err)
 			}
@@ -115,7 +120,7 @@ func TestDescribeRegionsIsSignedInTheHomeRegion(t *testing.T) {
 	client := &optInClient{}
 	service := optInService(t, client)
 	creds := aws.NewCredentialsCache(credentials.NewStaticCredentialsProvider("AKIAIOSFODNN7EXAMPLE", "secret", "session-444455556666"))
-	_, _ = service.describeRegions(context.Background(), "444455556666", creds, homeRegion([]string{"cn-northwest-1"}))
+	_, _, _ = service.describeRegions(context.Background(), "444455556666", creds, homeRegion([]string{"cn-northwest-1"}), 0)
 	if _, ok := client.hosts.Load("ec2.cn-north-1.amazonaws.com.cn"); !ok {
 		var hosts []string
 		client.hosts.Range(func(key, _ any) bool { hosts = append(hosts, key.(string)); return true })
@@ -236,5 +241,63 @@ func TestSettingsShowsStaleOptInStatusAsUnknown(t *testing.T) {
 	if err != nil || len(view.Regions.NotEnabled) != 0 || !slices.Equal(view.Regions.StatusUnknown, []string{"af-south-1"}) ||
 		view.Regions.Enabled != 1 || view.Regions.StatusReadAt == nil || !view.Regions.StatusReadAt.Equal(readAt) {
 		t.Fatalf("stale view = %+v %v", view.Regions, err)
+	}
+}
+
+// probeGate holds every call but STS and DescribeRegions until released:
+// the per-Region resource probes and the service probes wait, the Region
+// list does not.
+type probeGate struct {
+	next    aws.HTTPClient
+	release chan struct{}
+	once    sync.Once
+	held    atomic.Int64
+}
+
+func (gate *probeGate) Do(request *http.Request) (*http.Response, error) {
+	var body []byte
+	if request.Body != nil {
+		body, _ = io.ReadAll(request.Body)
+		request.Body = io.NopCloser(bytes.NewReader(body))
+	}
+	if !strings.HasPrefix(request.URL.Host, "sts.") && !strings.Contains(string(body), "Action=DescribeRegions") {
+		gate.held.Add(1)
+		<-gate.release
+	}
+	return gate.next.Do(request)
+}
+
+func (gate *probeGate) open() { gate.once.Do(func() { close(gate.release) }) }
+
+// TestAutoRegionsAreCollectableBeforeTheRegionProbes: for an account with
+// "regions: auto", the first health check saves the Region list as soon as
+// DescribeRegions answers, so collection starts on it while the per-Region
+// resource probes are still running, instead of after all of them.
+func TestAutoRegionsAreCollectableBeforeTheRegionProbes(t *testing.T) {
+	client := &optInClient{}
+	account := config.AWSAccountConfig{AccountID: "444455556666",
+		Auth: config.AWSAuthConfig{Mode: "assume_role", RoleARN: "arn:aws:iam::444455556666:role/versus-reader", ExternalID: regionTestExternalID}}
+	service := optInService(t, client, account)
+	gate := &probeGate{next: client, release: make(chan struct{})}
+	defer gate.open()
+	service.httpClient = gate
+	record := AccountRecord{AccountID: account.AccountID, RoleARN: account.Auth.RoleARN, ExternalID: regionTestExternalID, Source: SourceConfig}
+	done := make(chan error, 1)
+	go func() {
+		_, err := service.CheckAccount(context.Background(), record)
+		done <- err
+	}()
+	eventually(t, "the auto account's Regions to be collectable while its Region probes are held", func() bool {
+		return len(targetRegions(t, service, account.AccountID)) > 0 && gate.held.Load() > 0
+	})
+	if got := targetRegions(t, service, account.AccountID); !slices.Equal(got, []string{"eu-west-1", "us-east-1"}) {
+		t.Fatalf("collector regions while probing = %v, want the enabled Regions", got)
+	}
+	gate.open()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := client.describe.Load(); got != 1 {
+		t.Fatalf("DescribeRegions called %d times, want 1", got)
 	}
 }

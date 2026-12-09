@@ -84,7 +84,7 @@ export function FilterPanel({
         <ListFilter size={12} aria-hidden />
         {label}
         {activeCount > 0 && (
-          <span className="rounded-full bg-accent px-1.5 text-2xs tabular-nums text-white">
+          <span className="rounded-full bg-sev-info-solid px-1.5 text-2xs tabular-nums text-white">
             {activeCount}
           </span>
         )}
@@ -257,13 +257,14 @@ export function ActiveFilterChips({
       role="group"
     >
       {chips.map((c) => (
-        <span key={`${c.facetId}:${c.value}`} className="pill pill-accent pr-1">
+        <span key={`${c.facetId}:${c.value}`} className="pill pill-accent pr-1 text-link">
           <span className="max-w-[16rem] truncate" title={c.label}>
             {c.label}
           </span>
+          {/* A 24 px target (WCAG 2.5.8) round a small icon; negative margins keep the chip its height. */}
           <button
             type="button"
-            className="rounded-full p-0.5 hover:bg-ink-600"
+            className="-my-1 -mr-0.5 grid h-6 w-6 shrink-0 place-items-center rounded-full hover:bg-ink-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
             aria-label={`Remove filter ${c.label}`}
             onClick={() => onRemove(c.facetId, c.value)}
           >

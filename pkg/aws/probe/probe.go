@@ -206,7 +206,7 @@ func classify(err error) (Status, string, bool) {
 
 	var apiError smithy.APIError
 	if errors.As(err, &apiError) {
-		switch apiError.ErrorCode() {
+		switch awsauth.KnownCode(apiError.ErrorCode()) {
 		case "AccessDenied", "AccessDeniedException", "UnauthorizedOperation",
 			"AuthorizationError", "AuthorizationErrorException", "NotAuthorized",
 			"Forbidden", "MissingAuthenticationTokenException":

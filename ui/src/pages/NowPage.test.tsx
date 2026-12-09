@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
-import { act, render, screen, cleanup, within } from "@testing-library/react";
+import { act, render, screen, cleanup, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Routes, Route } from "react-router-dom";
 import { format } from "date-fns";
@@ -568,5 +568,19 @@ describe("NowPage count availability", () => {
     expect(screen.getByText("AI: 1 · Webhook: 2")).toBeTruthy();
     expect(screen.queryByText("Count unavailable")).toBeNull();
     expect(screen.queryByTitle(/Counted at/)).toBeNull();
+  });
+});
+
+describe("NowPage agent tile", () => {
+  it("says the agent is off when it is turned off, never a skeleton", async () => {
+    setup([]);
+    vi.mocked(api.getAgentConfig).mockResolvedValue({ enable: false } as Awaited<ReturnType<typeof api.getAgentConfig>>);
+    vi.mocked(api.status).mockClear();
+    renderPageAt();
+    const tile = (await screen.findByText("Agent")).closest(".card, [class*='card'], a") as HTMLElement;
+    await waitFor(() => expect(within(tile).getByText("off")).toBeTruthy());
+    expect(tile.querySelector(".sk")).toBeNull();
+    // The status route does not exist while the agent is off: it is never asked.
+    expect(api.status).not.toHaveBeenCalled();
   });
 });

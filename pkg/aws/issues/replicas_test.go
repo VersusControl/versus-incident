@@ -128,11 +128,11 @@ func TestRacingEvaluatorsOpenOneIssue(t *testing.T) {
 			// before the first writes.
 			first.beforeWrite = func(ctx context.Context, account string) {
 				first.beforeWrite = nil
-				if _, err := second.evaluateAccount(ctx, account, nil, nil, now.Now(), func(context.Context) error { return nil }); err != nil {
+				if _, err := second.evaluateAccount(ctx, account, nil, episodePlace{}, now.Now(), func(context.Context) error { return nil }); err != nil {
 					t.Errorf("second evaluator: %v", err)
 				}
 			}
-			if _, err := first.evaluateAccount(context.Background(), testAccount, nil, nil, now.Now(), func(context.Context) error { return nil }); err != nil {
+			if _, err := first.evaluateAccount(context.Background(), testAccount, nil, episodePlace{}, now.Now(), func(context.Context) error { return nil }); err != nil {
 				t.Fatal(err)
 			}
 			list, _ := first.Store().AWSIssues(context.Background(), scope, storage.AWSIssueQuery{})

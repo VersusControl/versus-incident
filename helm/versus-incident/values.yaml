@@ -524,6 +524,10 @@ connectors:
       securityHub: false
       config: false
       trustedAdvisor: false
+      # Lets Versus generate the IAM credential report when none is recent.
+      # Requires iam:GenerateCredentialReport from the optional policy.
+      # Env override: VERSUS_CONNECTORS_AWS_OPTIONAL_DATA_CREDENTIAL_REPORT.
+      credentialReport: false
     healthCheckInterval: "5m"
     # Background collectors that keep the committed AWS snapshots current.
     # Env overrides: VERSUS_CONNECTORS_AWS_COLLECT_ENABLE and
@@ -608,6 +612,13 @@ connectors:
       report:
         timezone: UTC
         slackSummary: false
+    # Issue alerts. Each evaluation pages on-call for at most
+    # criticalPageCap critical issues on their own; the rest go out in one
+    # critical digest that pages once: 1-100, or 0 for the default (5).
+    # A first read sends one summary and pages nobody.
+    # Env override: VERSUS_CONNECTORS_AWS_ISSUES_CRITICAL_PAGE_CAP.
+    issues:
+      criticalPageCap: 5
 
 # Extra environment variables for the container, appended after everything the
 # chart wires itself. Use these to supply values referenced as ${VAR} from

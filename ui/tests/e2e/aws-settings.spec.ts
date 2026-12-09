@@ -36,11 +36,20 @@ function secondsAgo(seconds: number): string {
   return new Date(Date.now() - seconds * 1000).toISOString();
 }
 
-function atLocalTime(hour: number, minute: number): string {
+/**
+ * The latest past moment at this local time: today's when it has passed,
+ * else yesterday's. A future time is a clock skew the page leaves out, so a
+ * run just after midnight must not use today's 13:05.
+ */
+function atPastLocalTime(hour: number, minute: number): string {
   const d = new Date();
   d.setHours(hour, minute, 0, 0);
+  if (d.getTime() > Date.now()) d.setDate(d.getDate() - 1);
   return d.toISOString();
 }
+
+/** "since 13:05" today, "since Dec 1 13:05" on an earlier day: the page's clock-or-day wording. */
+const SINCE_1305 = /since (?:[A-Z][a-z]{2} \d{1,2} )?13:05/;
 
 // ---------------------------------------------------------------------------
 // Fixtures — the product's own scenarios: three accounts, Staging denying
@@ -384,26 +393,28 @@ async function clippedText(page: Page, findings: string[]) {
   for (const row of clipped) findings.push(`truncated copy "${row.text}" is clipped by ${row.overflow}px`);
 }
 
+/**
+ * The settings cards stand in one column 16 px apart (space-y-4): Accounts,
+ * then Collection cost when the server reports it, then Privacy and the
+ * Advanced fold. Each pair of neighbours present is measured.
+ */
 async function cardSpacing(page: Page, findings: string[]) {
   const boxes = await page.evaluate(() => {
-    const pick = (el: Element | null) => {
+    const pick = (name: string, el: Element | null) => {
       if (!el) return null;
       const r = el.getBoundingClientRect();
-      return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width };
+      return { name, top: r.top, bottom: r.bottom };
     };
-    return {
-      accounts: pick(document.querySelector('section[aria-labelledby="aws-accounts-title"]')),
-      privacy: pick(document.querySelector('section[aria-labelledby="aws-privacy-title"]')),
-      advanced: pick(document.querySelector("details.card")),
-    };
+    return [
+      pick("Accounts", document.querySelector('section[aria-labelledby="aws-accounts-title"]')),
+      pick("Collection cost", document.querySelector("section[data-collection-cost]")),
+      pick("Privacy", document.querySelector('section[aria-labelledby="aws-privacy-title"]')),
+      pick("Advanced", document.querySelector("details.card")),
+    ].filter((b): b is { name: string; top: number; bottom: number } => b !== null);
   });
-  if (boxes.accounts && boxes.privacy) {
-    const gap = Math.round(boxes.privacy.top - boxes.accounts.bottom);
-    if (gap !== 16) findings.push(`Accounts→Privacy gap is ${gap}px, expected 16px`);
-  }
-  if (boxes.privacy && boxes.advanced) {
-    const gap = Math.round(boxes.advanced.top - boxes.privacy.bottom);
-    if (gap !== 16) findings.push(`Privacy→Advanced gap is ${gap}px, expected 16px`);
+  for (let i = 1; i < boxes.length; i++) {
+    const gap = Math.round(boxes[i].top - boxes[i - 1].bottom);
+    if (gap !== 16) findings.push(`${boxes[i - 1].name}→${boxes[i].name} gap is ${gap}px, expected 16px`);
   }
 }
 
@@ -490,6 +501,10 @@ const CONTRAST_SCRIPT = `(() => {
     });
   };
   push("answer line", document.querySelector('[role="status"][data-answer-kind]'));
+  // Each toned part of the answer ("All good across 4 accounts") and the
+  // header freshness words ("Live (1 min ago)") sit on the page background.
+  document.querySelectorAll('[role="status"][data-answer-kind] > span').forEach((el, i) => push("answer part " + (i + 1), el));
+  push("freshness", document.querySelector("[data-freshness-state]"));
   push("card title", document.querySelector("#aws-accounts-title"));
   push("account name", document.querySelector('#aws-accounts-title')?.closest("section")?.querySelector("li span.font-medium"));
   push("secondary text", document.querySelector('#aws-accounts-title')?.closest("section")?.querySelector("p.font-mono"));
@@ -664,7 +679,7 @@ for (const viewport of VIEWPORTS) {
       ).toHaveAttribute("aria-hidden", "true");
 
       // Settled: 19 readable · 3 not used · 1 denied · 1 not on plan.
-      await expect(panel).toContainText("19 readable · 3 not used · 1 denied · 1 not on plan", {
+      await expect(panel).toContainText("19 readable · 3 not used · 1 denied · 1 not on this support plan", {
         timeout: 15_000,
       });
       await expect(panel).toContainText("ElastiCache: Denied");
@@ -750,7 +765,7 @@ for (const viewport of VIEWPORTS) {
       await expect(kbPanel).toContainText("Role assumed in 212 ms");
       // Wait for the probes to settle before tabbing to the enabled footer action.
       await expect(kbPanel).toContainText(
-        "19 readable · 3 not used · 1 denied · 1 not on plan",
+        "19 readable · 3 not used · 1 denied · 1 not on this support plan",
         { timeout: 15_000 },
       );
       await kbPanel.getByRole("button", { name: "Check access" }).focus();
@@ -901,7 +916,7 @@ test("AWS settings worst cases (desktop, dark)", async ({ browser }) => {
     await expect(ecs).toContainText("AWS throttled, retrying");
     await expect(ecs).not.toContainText("Denied");
     await expect(panel.getByRole("listitem", { name: /ECS: Denied/ })).toHaveCount(0);
-    await expect(panel).toContainText("18 readable · 3 not used · 1 denied · 1 not on plan · 1 not checked");
+    await expect(panel).toContainText("18 readable · 3 not used · 1 denied · 1 not on this support plan · 1 not checked");
     const gridText = await panel.getByRole("list", { name: "Service access" }).innerText();
     expect(gridText, "a throttled probe must not render a zero").not.toMatch(/\b0\b/);
     await capture(page, viewport, theme, "worst-throttled");
@@ -916,7 +931,7 @@ test("AWS settings worst cases (desktop, dark)", async ({ browser }) => {
           account(),
           staging({
             status: "disconnected",
-            disconnected_since: atLocalTime(13, 5),
+            disconnected_since: atPastLocalTime(13, 5),
             checked_at: null,
             error_code: "trust_denied",
           }),
@@ -924,16 +939,14 @@ test("AWS settings worst cases (desktop, dark)", async ({ browser }) => {
         ],
       }),
     });
-    await expect(page.locator('[data-answer-kind="disconnected"]')).toContainText(
-      "Staging disconnected since 13:05",
-    );
-    await expect(page.locator('[data-answer-kind="disconnected"]')).toContainText(
-      "2 accounts still connected",
+    // Both facts on one line: how long the account has been blind, and what still reads.
+    await expect(page.locator('[data-answer-kind="disconnected"]')).toHaveText(
+      new RegExp(`^Staging disconnected ${SINCE_1305.source}; 2 accounts still connected$`),
     );
     const accounts = accountsCard(page);
     const row = accounts.getByRole("listitem", { name: "Staging 444455556666" });
     await expect(row).toContainText("Disconnected");
-    await expect(row).toContainText("since 13:05");
+    await expect(row).toContainText(SINCE_1305);
     await expect(row.getByRole("button", { name: "Reconnect" })).toBeVisible();
     await expect(accounts.getByRole("listitem", { name: "Production 111122223333" })).toContainText(
       "Connected",
