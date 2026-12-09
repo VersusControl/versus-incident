@@ -3547,22 +3547,27 @@ export const api = {
       (r) => r.patterns ?? [],
     ),
   // listPatternsIndex is the Patterns-page variant: it returns one bounded page
-  // of learned patterns (ordered by fleet count) PLUS the whole-set total in a
-  // single request, so the first render is fast on a large catalog. Pass
-  // `offset` to load the next chunk; the response's `next_offset` is where to
-  // resume (null at the end). `pageSize` overrides the server default; `q`
-  // filters by template/id/service.
+  // of learned patterns PLUS the whole-set total in a single request, so the
+  // first render is fast on a large catalog. Pass `offset` to load the next
+  // chunk; the response's `next_offset` is where to resume (null at the end).
+  // `pageSize` overrides the server default; `q` filters by template/id/service.
+  // `sort` and `dir` order the whole set on the server (default count, desc;
+  // ties break on id), so every page continues the same order.
   listPatternsIndex: (opts?: {
     offset?: number;
     pageSize?: number;
     page?: number;
     q?: string;
+    sort?: "count" | "last_seen";
+    dir?: "asc" | "desc";
   }) => {
     const p = new URLSearchParams();
     if (opts?.offset) p.set("offset", String(opts.offset));
     if (opts?.pageSize) p.set("page_size", String(opts.pageSize));
     if (opts?.page) p.set("page", String(opts.page));
     if (opts?.q) p.set("q", opts.q);
+    if (opts?.sort) p.set("sort", opts.sort);
+    if (opts?.dir) p.set("dir", opts.dir);
     const qs = p.toString();
     return request<PatternIndex>(
       `/api/agent/patterns${qs ? `?${qs}` : ""}`,

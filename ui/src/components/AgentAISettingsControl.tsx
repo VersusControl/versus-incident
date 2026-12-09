@@ -8,6 +8,7 @@ import {
   EyeOff,
   KeyRound,
   Loader2,
+  RotateCcw,
   Sparkles,
 } from "lucide-react";
 import { ApiError, api, AI_PROVIDERS, type AISettingsView } from "@/lib/api";
@@ -21,7 +22,8 @@ import {
 import { AdminAccessNotice } from "@/components/AdminAccessNotice";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { EnterpriseLockedBody } from "@/components/EnterpriseLocked";
-import { SaveBar, SettingsCard } from "@/components/settings/SettingsCard";
+import { CardPad, SaveButton, SettingsCard, SettingsFooter } from "@/components/settings/SettingsCard";
+import { FormRow, SETTINGS_INPUT, Switch } from "@/components/settings/FormControls";
 import { useEffectiveRole } from "@/lib/useEffectiveRole";
 import { adminGateState } from "@/lib/role";
 import { useToast } from "@/components/toastContext";
@@ -78,36 +80,40 @@ export function AgentAISettingsControl() {
   if (gate === "loading") {
     return (
       <AIShell>
-        <div className="flex items-center gap-2 text-xs text-ink-400">
-          <Loader2 size={14} className="animate-spin" />
-          Checking access…
-        </div>
+        <AINote>
+          <div role="status" className="flex items-center gap-2 text-xs text-ink-400">
+            <Loader2 size={14} className="animate-spin" aria-hidden />
+            Checking access…
+          </div>
+        </AINote>
       </AIShell>
     );
   }
   if (gate === "locked") {
-    return <AIShell><LockedBody /></AIShell>;
+    return <AIShell muted><AINote><LockedBody /></AINote></AIShell>;
   }
   if (gate === "sign-in") {
-    return <AIShell><AdminAccessNotice reason="sign-in" /></AIShell>;
+    return <AIShell><AINote><AdminAccessNotice reason="sign-in" /></AINote></AIShell>;
   }
   if (gate === "read-only") {
-    return <AIShell><AdminAccessNotice reason="role" /></AIShell>;
+    return <AIShell><AINote><AdminAccessNotice reason="role" /></AINote></AIShell>;
   }
 
   // ----- locked / upsell (defensive: admin whose binary lost the route) -----
   if (status === 403 || status === 404) {
-    return <AIShell><LockedBody /></AIShell>;
+    return <AIShell muted><AINote><LockedBody /></AINote></AIShell>;
   }
 
   // ----- loading ------------------------------------------------------------
   if (settings.isPending) {
     return (
       <AIShell>
-        <div className="flex items-center gap-2 text-xs text-ink-400">
-          <Loader2 size={14} className="animate-spin" />
-          Reading AI settings…
-        </div>
+        <AINote>
+          <div role="status" className="flex items-center gap-2 text-xs text-ink-400">
+            <Loader2 size={14} className="animate-spin" aria-hidden />
+            Reading AI settings…
+          </div>
+        </AINote>
       </AIShell>
     );
   }
@@ -116,6 +122,7 @@ export function AgentAISettingsControl() {
   if (settings.isError || !settings.data) {
     return (
       <AIShell>
+        <AINote>
         <div className="flex items-center justify-between gap-3 text-xs">
           <span className="flex items-center gap-1.5 text-sev-critical">
             <AlertCircle size={13} />
@@ -127,12 +134,12 @@ export function AgentAISettingsControl() {
             Retry
           </button>
         </div>
+        </AINote>
       </AIShell>
     );
   }
 
   return (
-    <AIShell>
       <SettingsBody
         view={settings.data}
         refetch={() => settings.refetch()}
@@ -144,7 +151,6 @@ export function AgentAISettingsControl() {
         }}
         toast={toast}
       />
-    </AIShell>
   );
 }
 
@@ -258,61 +264,77 @@ function SettingsBody({
     save.mutate(input);
   };
 
+  const keyHelp = requireKey
+    ? `Required for ${provider}`
+    : provider === "ollama"
+      ? "Cleared when saved"
+      : "Leave blank to keep the current key";
+
   return (
-    <div className="flex flex-col gap-4">
-      {/* Effective enable + provenance */}
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-        <div className="flex items-center gap-2">
-          <span className="text-2xs uppercase tracking-wider text-ink-400">
-            AI
-          </span>
-          <EnabledBadge enabled={view.enabled} />
-        </div>
-        <span className="inline-flex items-center gap-1.5 text-2xs text-ink-300">
-          <KeyRound size={12} aria-hidden className="text-ink-400" />
-          {keySetLabel(view.key_set, view.last4)}
-        </span>
-        <span className="inline-flex items-center gap-1.5 text-2xs text-ink-300">
-          <Cpu size={12} aria-hidden className="text-ink-400" />
-          effective transport: {effectiveAITransportLabel(view.base_url, view.provider)}
-        </span>
-      </div>
+    <>
+      <AIShell
+        meta={
+          <>
+            <span className={`pill ${view.enabled ? "pill-good" : ""}`}>
+              {view.enabled ? "Enabled" : "Disabled"}
+            </span>
+            <span className="inline-flex items-center gap-1.5 text-2xs text-ink-300">
+              <KeyRound size={12} aria-hidden className="text-ink-400" />
+              {keySetLabel(view.key_set, view.last4)}
+            </span>
+          </>
+        }
+        footer={
+          <SettingsFooter hint="Detect mode requires AI">
+            <SaveButton
+              saving={save.isPending}
+              disabled={busy || requireKey || customEndpointMissing}
+              onClick={onSave}
+            />
+          </SettingsFooter>
+        }
+      >
+        <FormRow label="Enable AI for this org" htmlFor="ai-enabled" align="center" help="Turns AI calls on for the agent">
+          <Switch id="ai-enabled" checked={enabled} disabled={busy} onChange={setEnabled} />
+        </FormRow>
 
-      {/* Enable toggle */}
-      <label className="flex w-fit cursor-pointer items-center gap-2 text-xs text-ink-200">
-        <input
-          type="checkbox"
-          checked={enabled}
-          disabled={busy}
-          onChange={(e) => setEnabled(e.target.checked)}
-          className="h-4 w-4 accent-link"
-        />
-        Enable AI for this org
-      </label>
-
-      <div>
-        <label className="field-label" htmlFor="ai-provider">
-          Provider
-        </label>
-        <select
-          id="ai-provider"
-          value={provider}
-          disabled={busy}
-          onChange={(e) => setProvider(e.target.value)}
-          className="input h-9 max-w-sm text-sm"
+        <FormRow
+          label="Provider"
+          htmlFor="ai-provider"
+          help={
+            <>
+              Custom calls an OpenAI-compatible URL
+              <span className="mt-0.5 flex items-center gap-1.5">
+                <Cpu size={12} aria-hidden />
+                Effective transport: {effectiveAITransportLabel(view.base_url, view.provider)}
+              </span>
+            </>
+          }
         >
-          {AI_PROVIDERS.map((p) => (
-            <option key={p} value={p}>
-              {p}
-            </option>
-          ))}
-          <option value="custom">Custom</option>
-        </select>
+          <select
+            id="ai-provider"
+            value={provider}
+            disabled={busy}
+            onChange={(e) => setProvider(e.target.value)}
+            className={`${SETTINGS_INPUT} max-w-xs`}
+          >
+            {AI_PROVIDERS.map((p) => (
+              <option key={p} value={p}>
+                {p}
+              </option>
+            ))}
+            <option value="custom">Custom</option>
+          </select>
+          {providerNotice.show && (
+            <Notice warn={providerNotice.tone === "warn"} message={providerNotice.message} />
+          )}
+          {endpointNotice.show && (
+            <Notice warn={endpointNotice.requireKey} message={endpointNotice.message} />
+          )}
+        </FormRow>
+
         {provider === "custom" && (
-          <div className="mt-3 max-w-xl">
-            <label className="field-label" htmlFor="ai-base-url">
-              OpenAI-compatible base URL
-            </label>
+          <FormRow label="OpenAI-compatible base URL" htmlFor="ai-base-url" help="Used only when the provider is Custom">
             <input
               id="ai-base-url"
               type="url"
@@ -321,135 +343,76 @@ function SettingsBody({
               value={baseURL}
               disabled={busy}
               onChange={(e) => setBaseURL(e.target.value)}
-              className="input h-9 w-full text-sm"
+              className={`${SETTINGS_INPUT} max-w-lg`}
             />
-          </div>
+          </FormRow>
         )}
-        {providerNotice.show && (
-          <div
-            role={providerNotice.tone === "warn" ? "alert" : undefined}
-            className={clsx(
-              "mt-2 flex items-start gap-2 rounded-control border p-2.5 text-2xs",
-              providerNotice.tone === "warn"
-                ? "border-sev-warn/40 bg-sev-warn/10"
-                : "border-link/30 bg-link/10",
-            )}
-          >
-            <AlertCircle
-              size={13}
-              aria-hidden
-              className={clsx(
-                "mt-0.5 shrink-0",
-                providerNotice.tone === "warn" ? "text-sev-warn" : "text-link",
-              )}
-            />
-            <p className="text-ink-200">{providerNotice.message}</p>
-          </div>
-        )}
-        {endpointNotice.show && (
-          <div
-            role={endpointNotice.requireKey ? "alert" : undefined}
-            className={clsx(
-              "mt-2 flex items-start gap-2 rounded-control border p-2.5 text-2xs",
-              endpointNotice.requireKey
-                ? "border-sev-warn/40 bg-sev-warn/10"
-                : "border-link/30 bg-link/10",
-            )}
-          >
-            <AlertCircle
-              size={13}
-              aria-hidden
-              className={clsx(
-                "mt-0.5 shrink-0",
-                endpointNotice.requireKey ? "text-sev-warn" : "text-link",
-              )}
-            />
-            <p className="text-ink-200">{endpointNotice.message}</p>
-          </div>
-        )}
-      </div>
 
-      {/* Masked API key (transient — never persisted to browser storage) */}
-      <div>
-        <label className="field-label" htmlFor="ai-api-key">
-          API key{" "}
-          <span className="font-normal text-ink-400">
-            {requireKey
-              ? `(required for ${provider})`
-              : provider === "ollama"
-                ? "(cleared when saved)"
-                : "(leave blank to keep the current key)"}
-          </span>
-        </label>
-        <div className="relative max-w-sm">
-          <input
-            id="ai-api-key"
-            type={showKey ? "text" : "password"}
-            autoComplete="off"
-            placeholder={view.key_set ? "•••• stored" : "sk-…"}
-            value={keyInput}
-            disabled={busy}
-            onChange={(e) => setKeyInput(e.target.value)}
-            className="input h-9 pr-9 text-sm"
-          />
-          <button
-            type="button"
-            aria-label={showKey ? "Hide key" : "Show key"}
-            aria-pressed={showKey}
-            className="absolute right-1 top-1/2 -translate-y-1/2 rounded-control p-1.5 text-ink-300 hover:bg-ink-600 hover:text-ink-100"
-            onClick={() => setShowKey((s) => !s)}
-          >
-            {showKey ? <EyeOff size={13} aria-hidden /> : <Eye size={13} aria-hidden />}
-          </button>
-        </div>
-      </div>
-
-      {/* no_encryption_key (422) — actionable server-config message */}
-      {noKeyMsg && (
-        <div
-          role="alert"
-          className="flex items-start gap-2 rounded-control border border-sev-warn/40 bg-sev-warn/10 p-3 text-xs"
-        >
-          <AlertCircle size={14} className="mt-0.5 shrink-0 text-sev-warn" aria-hidden />
-          <div>
-            <p className="font-medium text-ink-100">
-              Server can't store the API key
-            </p>
-            <p className="mt-0.5 text-ink-300">{noKeyMsg}</p>
+        {/* Masked API key (transient — never persisted to browser storage) */}
+        <FormRow label="API key" htmlFor="ai-api-key" help={keyHelp}>
+          <div className="relative max-w-md">
+            <input
+              id="ai-api-key"
+              type={showKey ? "text" : "password"}
+              autoComplete="off"
+              placeholder={view.key_set ? "•••• stored" : "sk-…"}
+              value={keyInput}
+              disabled={busy}
+              onChange={(e) => setKeyInput(e.target.value)}
+              className={`${SETTINGS_INPUT} pr-9`}
+            />
+            <button
+              type="button"
+              aria-label={showKey ? "Hide key" : "Show key"}
+              aria-pressed={showKey}
+              className="absolute right-1 top-1/2 -translate-y-1/2 rounded-control p-1.5 text-ink-300 hover:bg-ink-600 hover:text-ink-100"
+              onClick={() => setShowKey((s) => !s)}
+            >
+              {showKey ? <EyeOff size={13} aria-hidden /> : <Eye size={13} aria-hidden />}
+            </button>
           </div>
-        </div>
-      )}
+        </FormRow>
+
+        {/* no_encryption_key (422) — actionable server-config message */}
+        {noKeyMsg && (
+          <CardPad>
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-control border border-sev-warn/40 bg-sev-warn/10 p-3 text-xs"
+            >
+              <AlertCircle size={14} className="mt-0.5 shrink-0 text-sev-warning-text" aria-hidden />
+              <div>
+                <p className="font-medium text-ink-100">Server can't store the API key</p>
+                <p className="mt-0.5 text-ink-300">{noKeyMsg}</p>
+              </div>
+            </div>
+          </CardPad>
+        )}
+      </AIShell>
 
       {onOverride && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-control border border-sev-critical/30 p-3">
-          <div>
-            <p className="text-xs font-medium text-ink-100">Clear runtime override</p>
-            <p className="mt-0.5 text-2xs text-ink-400">
-              Revert enable, provider, endpoint, and key to the YAML configuration.
-            </p>
-          </div>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => setConfirmClear(true)}
-            className="btn"
-          >
-            Clear override
-          </button>
-        </div>
-      )}
-
-      <SaveBar>
-        <p className="mr-auto text-2xs text-ink-400">Detect mode requires AI to be enabled.</p>
-        <button
-          type="button"
-          disabled={busy || requireKey || customEndpointMissing}
-          onClick={onSave}
-          className="btn btn-primary"
+        <SettingsCard
+          tone="danger"
+          icon={<RotateCcw size={15} />}
+          title="Runtime override"
+          description="The settings above override the YAML configuration"
         >
-          {save.isPending ? "Saving…" : "Save"}
-        </button>
-      </SaveBar>
+          <FormRow
+            label="Clear runtime override"
+            align="center"
+            help="Reverts enable, provider, endpoint and key to the YAML configuration"
+          >
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setConfirmClear(true)}
+              className="btn btn-danger max-lg:h-10"
+            >
+              Clear override
+            </button>
+          </FormRow>
+        </SettingsCard>
+      )}
 
       {confirmClear && (
         <ConfirmDialog
@@ -465,37 +428,66 @@ function SettingsBody({
           message="The stored runtime key is deleted and the agent follows the YAML AI configuration again."
         />
       )}
+    </>
+  );
+}
+
+// Notice is an inline provider or endpoint note under the Provider select.
+function Notice({ warn, message }: { warn: boolean; message: string }) {
+  return (
+    <div
+      role={warn ? "alert" : undefined}
+      className={clsx(
+        "mt-2 flex max-w-lg items-start gap-2 rounded-control border p-2.5 text-2xs",
+        warn ? "border-sev-warn/40 bg-sev-warn/10" : "border-link/30 bg-link/10",
+      )}
+    >
+      <AlertCircle
+        size={13}
+        aria-hidden
+        className={clsx("mt-0.5 shrink-0", warn ? "text-sev-warning-text" : "text-link")}
+      />
+      <p className="text-ink-200">{message}</p>
     </div>
   );
 }
 
-// AIShell — the surface every state renders inside; the section heading comes
-// from the Admin settings layout.
-function AIShell({ children }: { children: React.ReactNode }) {
-  return <SettingsCard>{children}</SettingsCard>;
+// AIShell — the Provider card every state renders inside; the section
+// heading comes from the Admin settings layout.
+function AIShell({
+  children,
+  meta,
+  footer,
+  muted,
+}: {
+  children: React.ReactNode;
+  meta?: React.ReactNode;
+  footer?: React.ReactNode;
+  muted?: boolean;
+}) {
+  return (
+    <SettingsCard
+      icon={<Sparkles size={15} />}
+      title="Provider"
+      description="AI for this org and the model provider it calls"
+      meta={meta}
+      footer={footer}
+      muted={muted}
+    >
+      {children}
+    </SettingsCard>
+  );
 }
 
-// EnabledBadge — icon + text chip (state never conveyed by color alone).
-function EnabledBadge({ enabled }: { enabled: boolean }) {
-  return (
-    <span
-      className={clsx(
-        "inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium",
-        enabled
-          ? "border-sev-ok/40 bg-sev-ok/15 text-sev-ok"
-          : "border-ink-500/40 bg-ink-600/40 text-ink-300",
-      )}
-    >
-      <Sparkles size={13} aria-hidden />
-      {enabled ? "enabled" : "disabled"}
-    </span>
-  );
+// AINote holds a state (checking, an error, an access notice) inside the card.
+function AINote({ children }: { children: React.ReactNode }) {
+  return <CardPad>{children}</CardPad>;
 }
 
 // LockedBody — the shared Enterprise-only locked upsell, with AI-settings copy.
 function LockedBody() {
   return (
-    <EnterpriseLockedBody title="AI settings are an Enterprise capability">
+    <EnterpriseLockedBody as="h4" title="AI settings are an Enterprise capability">
       Manage the agent's AI provider key and toggle AI per org at runtime —
       without editing YAML or restarting — and revert instantly. Available on
       Versus Enterprise.

@@ -1,11 +1,17 @@
-import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Loader2 } from "lucide-react";
+import { CalendarRange } from "lucide-react";
 import { api, type CountSettings, type CountWindow } from "@/lib/api";
 import { COUNT_WINDOW_LABELS } from "@/lib/countWindow";
-import { ErrorBox } from "@/components/feedback";
 import { InfoHint } from "@/components/InfoHint";
-import { SaveBar } from "@/components/settings/SettingsCard";
+import {
+  SaveButton,
+  SettingsCard,
+  SettingsError,
+  SettingsFooter,
+  SettingsSkeleton,
+} from "@/components/settings/SettingsCard";
+import { FormRow, SETTINGS_INPUT } from "@/components/settings/FormControls";
+import { useSettingsForm } from "@/lib/useSettingsForm";
 import { useToast } from "@/components/toastContext";
 
 // COUNT_WINDOWS are the lookbacks every incident-count surface can be bounded
@@ -15,22 +21,18 @@ const COUNT_WINDOWS: {
   value: CountWindow;
   description: string;
 }[] = [
-  {
-    value: "24h",
-    description: "Counts cover the last day only — tightest view of right now.",
-  },
-  {
-    value: "7d",
-    description: "A week of load. The default, and the usual on-call horizon.",
-  },
-  { value: "30d", description: "A month of load." },
-  { value: "90d", description: "A quarter of load." },
-  {
-    value: "all",
-    description:
-      "Every incident ever recorded. The total only grows, so it stops describing current load.",
-  },
+  { value: "24h", description: "The last day only" },
+  { value: "7d", description: "A week of load, the usual on-call horizon" },
+  { value: "30d", description: "A month of load" },
+  { value: "90d", description: "A quarter of load" },
+  { value: "all", description: "Every incident ever recorded; the total only grows" },
 ];
+
+const CARD = {
+  icon: <CalendarRange size={15} />,
+  title: "Count window",
+  description: "Header badge, Now tiles and Incidents tabs",
+};
 
 // CountSettingsControl — the runtime panel for how far back incident COUNTS
 // look. One setting drives every count surface (the header badge, the Now
@@ -45,15 +47,12 @@ export function CountSettingsControl() {
     staleTime: 30_000,
   });
 
-  const [form, setForm] = useState<CountSettings | null>(null);
-  useEffect(() => {
-    if (settings.data) setForm(settings.data);
-  }, [settings.data]);
+  const { form, setForm, dirty, reset } = useSettingsForm<CountSettings>(settings.data);
 
   const save = useMutation({
     mutationFn: (s: CountSettings) => api.updateCountSettings(s),
     onSuccess: (saved) => {
-      setForm(saved);
+      reset(saved);
       qc.setQueryData(["count-settings"], saved);
       // Every count surface is now stale — they all read this window.
       qc.invalidateQueries({ queryKey: ["incidents"] });
@@ -73,42 +72,48 @@ export function CountSettingsControl() {
   // ahead of this one would spin on "Loading…" forever.
   if (settings.isError) {
     return (
-      <div className="card p-4">
-        <ErrorBox error={settings.error} />
-      </div>
+      <SettingsCard {...CARD}>
+        <SettingsError
+          error={settings.error}
+          onRetry={() => settings.refetch()}
+          retrying={settings.isRefetching}
+          context="Couldn't load count settings"
+        />
+      </SettingsCard>
     );
   }
   if (settings.isLoading || !form) {
-    return (
-      <div className="card p-4 text-sm text-ink-300">
-        <Loader2 size={14} className="mr-2 inline animate-spin" />
-        Loading count settings…
-      </div>
-    );
+    return <SettingsSkeleton label="Loading incident counts" rows={1} />;
   }
 
   const active = COUNT_WINDOWS.find((o) => o.value === form.window);
 
   return (
-    <div className="card space-y-4 p-4">
-      <div>
-        <div className="flex items-center gap-1">
-          <label className="field-label" htmlFor="count-window">
-            Count incidents from
-          </label>
+    <SettingsCard
+      {...CARD}
+      footer={
+        <SettingsFooter dirty={dirty}>
+          <SaveButton saving={save.isPending} onClick={() => save.mutate(form)} />
+        </SettingsFooter>
+      }
+    >
+      <FormRow
+        label="Count incidents from"
+        htmlFor="count-window"
+        help="Counts older than this are left out"
+        info={
           <InfoHint
             label="About the incident count window"
             text="How far back the incident counts look. Applies to the header badge, the Now tiles and the Incidents tabs together, so no two surfaces disagree."
           />
-        </div>
+        }
+      >
         <select
           id="count-window"
-          className="input"
+          className={`${SETTINGS_INPUT} max-w-xs`}
           value={form.window}
           onChange={(e) =>
-            setForm((f) =>
-              f ? { ...f, window: e.target.value as CountWindow } : f,
-            )
+            setForm((f) => (f ? { ...f, window: e.target.value as CountWindow } : f))
           }
         >
           {COUNT_WINDOWS.map((o) => (
@@ -117,26 +122,8 @@ export function CountSettingsControl() {
             </option>
           ))}
         </select>
-        {active && (
-          <p className="mt-1 text-2xs text-ink-400">{active.description}</p>
-        )}
-      </div>
-
-      <SaveBar>
-        <button
-          className="btn btn-primary"
-          onClick={() => form && save.mutate(form)}
-          disabled={save.isPending}
-        >
-          {save.isPending ? (
-            <>
-              <Loader2 size={12} className="animate-spin" /> Saving…
-            </>
-          ) : (
-            "Save"
-          )}
-        </button>
-      </SaveBar>
-    </div>
+        {active && <p className="mt-1.5 text-2xs text-ink-400">{active.description}</p>}
+      </FormRow>
+    </SettingsCard>
   );
 }

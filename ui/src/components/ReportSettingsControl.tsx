@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Info, Loader2 } from "lucide-react";
+import { FileBarChart, Info } from "lucide-react";
 import { api, type ReportSettings } from "@/lib/api";
 import { configuredDisabledHint, REPORT_WINDOWS } from "@/lib/reportAnalytics";
 import {
@@ -9,9 +9,22 @@ import {
   scheduleSummary,
   timezoneKind,
 } from "@/lib/reportSchedule";
-import { ErrorBox } from "@/components/feedback";
 import { InfoHint } from "@/components/InfoHint";
-import { SaveBar } from "@/components/settings/SettingsCard";
+import {
+  SaveButton,
+  SettingsCard,
+  SettingsError,
+  SettingsFooter,
+  SettingsSkeleton,
+} from "@/components/settings/SettingsCard";
+import {
+  FormRow,
+  NumberField,
+  SETTINGS_INPUT,
+  SegmentedRadios,
+  Switch,
+} from "@/components/settings/FormControls";
+import { useSettingsForm } from "@/lib/useSettingsForm";
 import { useToast } from "@/components/toastContext";
 
 // INCIDENT_REPORT_DOCS is the docsify docs page the info icon points to. The
@@ -19,6 +32,12 @@ import { useToast } from "@/components/toastContext";
 // to this URL (the Document Engineer owns the page content in src/).
 const INCIDENT_REPORT_DOCS =
   "https://docs.versusincident.com/#/agent/incident-report";
+
+const CARD = {
+  icon: <FileBarChart size={15} />,
+  title: "Report",
+  description: "Content and delivery of the incident report",
+};
 
 // ReportSettingsControl — the OSS runtime settings panel for the incidents
 // analytics report. It reads/writes the NON-SECRET report settings store via
@@ -42,10 +61,7 @@ export function ReportSettingsControl() {
     staleTime: 60_000,
   });
 
-  const [form, setForm] = useState<ReportSettings | null>(null);
-  useEffect(() => {
-    if (settings.data) setForm(settings.data);
-  }, [settings.data]);
+  const { form, setForm, dirty, reset } = useSettingsForm<ReportSettings>(settings.data);
 
   // The browser's IANA zone is stable for the session; resolve it once.
   const localZone = useMemo(detectLocalZone, []);
@@ -53,7 +69,7 @@ export function ReportSettingsControl() {
   const save = useMutation({
     mutationFn: (s: ReportSettings) => api.updateReportSettings(s),
     onSuccess: (saved) => {
-      setForm(saved);
+      reset(saved);
       qc.setQueryData(["report-settings"], saved);
       qc.invalidateQueries({ queryKey: ["capabilities"] });
       toast.push({ tone: "ok", title: "Report settings saved" });
@@ -67,20 +83,22 @@ export function ReportSettingsControl() {
     },
   });
 
-  if (settings.isLoading || !form) {
-    return (
-      <div className="card p-4 text-sm text-ink-300">
-        <Loader2 size={14} className="mr-2 inline animate-spin" />
-        Loading report settings…
-      </div>
-    );
-  }
+  // Error first: on a failed load `form` is still null, so a `!form` check
+  // ahead of this one would show the skeleton forever.
   if (settings.isError) {
     return (
-      <div className="card p-4">
-        <ErrorBox error={settings.error} />
-      </div>
+      <SettingsCard {...CARD}>
+        <SettingsError
+          error={settings.error}
+          onRetry={() => settings.refetch()}
+          retrying={settings.isRefetching}
+          context="Couldn't load report settings"
+        />
+      </SettingsCard>
     );
+  }
+  if (settings.isLoading || !form) {
+    return <SettingsSkeleton label="Loading incident report" rows={4} />;
   }
 
   const channels = cap.data?.report?.channels ?? [];
@@ -92,52 +110,55 @@ export function ReportSettingsControl() {
   // The displayed zone is the stored IANA name when Local is selected, else the
   // freshly detected browser zone the operator would switch to.
   const displayZone = tzKind === "local" ? form.timezone : localZone;
+  const scheduleOff = !form.schedule_enabled;
 
   return (
-    <div className="card space-y-4 p-4">
-      <div className="flex items-center gap-1">
-        <label className="flex items-center gap-2 text-sm text-ink-200">
-          <input
-            type="checkbox"
-            checked={form.enable}
-            onChange={(e) => set("enable", e.target.checked)}
+    <SettingsCard
+      {...CARD}
+      footer={
+        <SettingsFooter dirty={dirty}>
+          <SaveButton
+            testId="report-settings-save"
+            saving={save.isPending}
+            onClick={() => save.mutate({ ...form, title: form.title.trim() })}
           />
-          Enable the incidents report action
-        </label>
-        <InfoHint
-          label="About the Incidents report"
-          text="A shareable analytics dashboard over a time window — incident volume, severity breakdown and trend."
-          href={INCIDENT_REPORT_DOCS}
-          linkLabel="Read the incident report docs"
-        />
-      </div>
+        </SettingsFooter>
+      }
+    >
+      <FormRow
+        label="Report action"
+        htmlFor="rs-enable"
+        align="center"
+        help="Shows Report on the Incidents page"
+        info={
+          <InfoHint
+            label="About the Incidents report"
+            text="A shareable analytics dashboard over a time window — incident volume, severity breakdown and trend."
+            href={INCIDENT_REPORT_DOCS}
+            linkLabel="Read the incident report docs"
+          />
+        }
+      >
+        <Switch id="rs-enable" checked={form.enable} onChange={(v) => set("enable", v)} />
+      </FormRow>
 
-      <div>
-        <label className="field-label" htmlFor="rs-title">
-          Report title
-        </label>
+      <FormRow label="Report title" htmlFor="rs-title" help="Shown at the top of the report image">
         <input
           id="rs-title"
           type="text"
           data-testid="report-title"
-          className="input"
+          className={`${SETTINGS_INPUT} max-w-md`}
           maxLength={80}
           placeholder="Incident report"
           value={form.title}
           onChange={(e) => set("title", e.target.value)}
         />
-        <p className="mt-1 text-2xs text-ink-400">
-          The title shown on the report image, e.g. "Incident report".
-        </p>
-      </div>
+      </FormRow>
 
-      <div>
-        <label className="field-label" htmlFor="rs-default-channel">
-          Default channel
-        </label>
+      <FormRow label="Default channel" htmlFor="rs-default-channel" help="Where the report goes by default">
         <select
           id="rs-default-channel"
-          className="input"
+          className={`${SETTINGS_INPUT} max-w-xs`}
           value={form.default_channel}
           onChange={(e) => set("default_channel", e.target.value)}
         >
@@ -149,31 +170,25 @@ export function ReportSettingsControl() {
           ))}
           {/* Preserve a stored channel that isn't currently enabled so the
               select doesn't silently drop it. */}
-          {form.default_channel &&
-            !channels.includes(form.default_channel) && (
-              <option value={form.default_channel}>
-                {form.default_channel} (not enabled)
-              </option>
-            )}
+          {form.default_channel && !channels.includes(form.default_channel) && (
+            <option value={form.default_channel}>{form.default_channel} (not enabled)</option>
+          )}
         </select>
         {disabledHint && (
           <p
             data-testid="report-configured-disabled-hint"
-            className="mt-1 flex items-start gap-1.5 text-2xs text-ink-400"
+            className="mt-1.5 flex items-start gap-1.5 text-2xs text-ink-400"
           >
             <Info size={12} className="mt-0.5 shrink-0" aria-hidden />
             {disabledHint}
           </p>
         )}
-      </div>
+      </FormRow>
 
-      <div>
-        <label className="field-label" htmlFor="rs-default-window">
-          Default window
-        </label>
+      <FormRow label="Default window" htmlFor="rs-default-window" help="Time range the report covers">
         <select
           id="rs-default-window"
-          className="input"
+          className={`${SETTINGS_INPUT} max-w-xs`}
           value={form.default_window}
           onChange={(e) => set("default_window", e.target.value)}
         >
@@ -183,132 +198,84 @@ export function ReportSettingsControl() {
             </option>
           ))}
         </select>
-      </div>
+      </FormRow>
 
-      <label className="flex items-center gap-2 text-sm text-ink-200">
-        <input
-          type="checkbox"
-          checked={form.include_chart}
-          onChange={(e) => set("include_chart", e.target.checked)}
-        />
-        Include charts
-      </label>
+      <FormRow label="Include charts" htmlFor="rs-include-chart" align="center" help="Adds volume and severity charts">
+        <Switch id="rs-include-chart" checked={form.include_chart} onChange={(v) => set("include_chart", v)} />
+      </FormRow>
 
-      <div className="space-y-3 rounded-md border border-ink-600 bg-surface-sunken p-3">
-        <div>
-          <h4 className="text-sm font-medium text-ink-100">
-            Scheduled delivery
-          </h4>
-          <p className="text-2xs text-ink-400">
-            Deliver the report automatically once a day.
-          </p>
-        </div>
-
-        <label className="flex items-center gap-2 text-sm text-ink-200">
-          <input
-            type="checkbox"
-            data-testid="report-schedule-enabled"
-            checked={form.schedule_enabled}
-            onChange={(e) => set("schedule_enabled", e.target.checked)}
-          />
-          Send the report on a daily schedule
-        </label>
-
-        <div
-          className={form.schedule_enabled ? "space-y-3" : "space-y-3 opacity-50"}
-          aria-disabled={!form.schedule_enabled}
-        >
-          <div>
-            <label className="field-label" htmlFor="rs-send-time">
-              Send time
-            </label>
-            <input
-              id="rs-send-time"
-              type="time"
-              data-testid="report-send-time"
-              className="input w-32"
-              value={form.send_time}
-              disabled={!form.schedule_enabled}
-              onChange={(e) => set("send_time", e.target.value)}
-            />
-            <p className="mt-1 text-2xs text-ink-400">
-              Sends the report every day at this time.
-            </p>
-          </div>
-
-          <fieldset disabled={!form.schedule_enabled}>
-            <legend className="field-label">Time zone</legend>
-            <div className="space-y-1">
-              <label className="flex items-center gap-2 text-sm text-ink-200">
-                <input
-                  type="radio"
-                  name="rs-timezone"
-                  data-testid="report-timezone-utc"
-                  checked={tzKind === "utc"}
-                  onChange={() => set("timezone", resolveTimezone("utc", localZone))}
-                />
-                UTC
-              </label>
-              <label className="flex items-center gap-2 text-sm text-ink-200">
-                <input
-                  type="radio"
-                  name="rs-timezone"
-                  data-testid="report-timezone-local"
-                  checked={tzKind === "local"}
-                  onChange={() =>
-                    set("timezone", resolveTimezone("local", localZone))
-                  }
-                />
-                Local time
-                <span className="text-2xs text-ink-400">({displayZone})</span>
-              </label>
-            </div>
-          </fieldset>
-
-          <p className="text-2xs text-ink-300">
-            {scheduleSummary(form.send_time, form.timezone, form.default_window)}
-          </p>
-        </div>
-
-        {form.schedule_enabled && !form.enable && (
-          <p className="text-2xs text-amber-300/80">
-            The schedule is inactive until the incidents report is enabled above.
-          </p>
-        )}
-      </div>
-
-      <div>
-        <label className="field-label" htmlFor="rs-rate">
-          Rate limit (renders/min, 0 = unlimited)
-        </label>
-        <input
+      <FormRow label="Rate limit" htmlFor="rs-rate" help="Renders per minute, 0 means no limit">
+        <NumberField
           id="rs-rate"
-          type="number"
+          unit="/min"
           min={0}
-          className="input w-32"
           value={form.rate_per_minute}
-          onChange={(e) =>
-            set("rate_per_minute", Math.max(0, Number(e.target.value) || 0))
-          }
+          onChange={(e) => set("rate_per_minute", Math.max(0, Number(e.target.value) || 0))}
         />
+      </FormRow>
+
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 bg-surface-raised/40 px-4 py-2">
+        <h4 className="text-2xs font-medium uppercase tracking-wider text-ink-300">Scheduled delivery</h4>
+        <span className="flex flex-wrap items-center gap-2 text-2xs text-ink-300">
+          {!scheduleOff && scheduleSummary(form.send_time, form.timezone, form.default_window)}
+          <span className={`pill ${scheduleOff ? "" : "pill-good"}`}>{scheduleOff ? "Off" : "On"}</span>
+        </span>
       </div>
 
-      <SaveBar>
-        <button
-          className="btn btn-primary"
-          data-testid="report-settings-save"
-          onClick={() => form && save.mutate({ ...form, title: form.title.trim() })}
-          disabled={save.isPending}
-        >
-          {save.isPending ? (
+      <FormRow label="Daily delivery" htmlFor="rs-schedule" align="center" help="Sends the report once a day">
+        <Switch
+          id="rs-schedule"
+          testId="report-schedule-enabled"
+          checked={form.schedule_enabled}
+          onChange={(v) => set("schedule_enabled", v)}
+        />
+      </FormRow>
+
+      <fieldset
+        disabled={scheduleOff}
+        aria-label="Schedule"
+        className="m-0 min-w-0 divide-y divide-ink-500/30 border-0 p-0"
+      >
+        <FormRow label="Send time" htmlFor="rs-send-time" help="Time of day the report is sent">
+          <input
+            id="rs-send-time"
+            type="time"
+            data-testid="report-send-time"
+            className={`${SETTINGS_INPUT} w-32 tabular-nums`}
+            value={form.send_time}
+            disabled={scheduleOff}
+            onChange={(e) => set("send_time", e.target.value)}
+          />
+        </FormRow>
+
+        <FormRow
+          label="Time zone"
+          labelId="rs-timezone-label"
+          help={
             <>
-              <Loader2 size={12} className="animate-spin" /> Saving…
+              Local uses your browser time zone <span>({displayZone})</span>
             </>
-          ) : (
-            "Save"
-          )}
-        </button>
-      </SaveBar>
-    </div>
+          }
+        >
+          <SegmentedRadios
+            name="rs-timezone"
+            labelledBy="rs-timezone-label"
+            disabled={scheduleOff}
+            value={tzKind}
+            onChange={(kind) => set("timezone", resolveTimezone(kind, localZone))}
+            options={[
+              { value: "utc", label: "UTC", testId: "report-timezone-utc" },
+              { value: "local", label: "Local", testId: "report-timezone-local" },
+            ]}
+          />
+        </FormRow>
+      </fieldset>
+
+      {form.schedule_enabled && !form.enable && (
+        <p className="px-4 py-2.5 text-2xs text-sev-warning-text">
+          The schedule is inactive until the incidents report is enabled above.
+        </p>
+      )}
+    </SettingsCard>
   );
 }

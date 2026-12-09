@@ -26,7 +26,8 @@ import { isNoOtherAdminError } from "@/lib/localAdmin";
 import { useEffectiveRole } from "@/lib/useEffectiveRole";
 import { AdminAccessNotice } from "@/components/AdminAccessNotice";
 import { EnterpriseLockedBody } from "@/components/EnterpriseLocked";
-import { SettingsCard } from "@/components/settings/SettingsCard";
+import { CardPad, SettingsCard } from "@/components/settings/SettingsCard";
+import { ValueList, ValueRow } from "@/components/settings/ReadOnlyValues";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useToast } from "@/components/toastContext";
 
@@ -154,82 +155,95 @@ export function AdminMembersControl() {
   if (gate === "loading") {
     return (
       <MembersShell>
-        <div className="flex items-center gap-2 text-xs text-ink-400">
-          <Loader2 size={14} className="animate-spin" />
-          Checking access…
-        </div>
+        <CardPad>
+          <div role="status" className="flex items-center gap-2 text-xs text-ink-400">
+            <Loader2 size={14} className="animate-spin" aria-hidden />
+            Checking access…
+          </div>
+        </CardPad>
       </MembersShell>
     );
   }
   if (gate === "locked") {
     return (
-      <MembersShell>
-        <EnterpriseLockedBody title="Member & role management is an Enterprise capability">
-          Assign roles to the people who sign in via SSO and manage the
-          deployment's default admin. Available on Versus Enterprise.
-        </EnterpriseLockedBody>
+      <MembersShell muted>
+        <CardPad>
+          <EnterpriseLockedBody as="h4" title="Member & role management is an Enterprise capability">
+            Assign roles to the people who sign in via SSO and manage the
+            deployment's default admin. Available on Versus Enterprise.
+          </EnterpriseLockedBody>
+        </CardPad>
       </MembersShell>
     );
   }
   if (gate === "sign-in") {
     return (
       <MembersShell>
-        <AdminAccessNotice reason="sign-in" />
+        <CardPad>
+          <AdminAccessNotice reason="sign-in" />
+        </CardPad>
       </MembersShell>
     );
   }
   if (gate === "read-only") {
     return (
       <MembersShell>
-        <AdminAccessNotice reason="role" />
+        <CardPad>
+          <AdminAccessNotice reason="role" />
+        </CardPad>
       </MembersShell>
     );
   }
 
-  return (
-    <MembersShell>
-      <div className="flex flex-col gap-5">
-        <BootstrapAdminCard
-          query={bootstrap}
-          onDisable={() => setConfirmDisable(true)}
-          disabling={disableAdmin.isPending}
-          disableError={disableAdmin.error}
-          onEnable={() => enableAdmin.mutate()}
-          enabling={enableAdmin.isPending}
-        />
+  const count = members.data?.members.length;
 
-        <div>
-          <div className="mb-2 flex items-center gap-1.5 text-2xs uppercase tracking-wider text-ink-400">
-            <Users size={12} aria-hidden />
-            Members
-          </div>
-          {members.isPending ? (
-            <div className="flex items-center gap-2 text-xs text-ink-400">
-              <Loader2 size={14} className="animate-spin" />
+  return (
+    <>
+      <BootstrapAdminCard
+        query={bootstrap}
+        onDisable={() => setConfirmDisable(true)}
+        disabling={disableAdmin.isPending}
+        disableError={disableAdmin.error}
+        onEnable={() => enableAdmin.mutate()}
+        enabling={enableAdmin.isPending}
+      />
+      <MembersShell
+        meta={
+          count !== undefined && (
+            <span className="text-2xs tabular-nums text-ink-300">
+              {count} {count === 1 ? "member" : "members"}
+            </span>
+          )
+        }
+      >
+        {members.isPending ? (
+          <CardPad>
+            <div role="status" className="flex items-center gap-2 text-xs text-ink-400">
+              <Loader2 size={14} className="animate-spin" aria-hidden />
               Reading members…
             </div>
-          ) : members.isError || !members.data ? (
-            <div className="flex items-center justify-between gap-3 text-xs">
-              <span className="flex items-center gap-1.5 text-sev-critical">
-                <AlertCircle size={13} />
-                {members.error instanceof Error
-                  ? members.error.message
-                  : "Couldn't read members."}
-              </span>
-              <button className="btn" onClick={() => members.refetch()}>
-                Retry
-              </button>
-            </div>
-          ) : (
-            <MembersTable
-              members={members.data.members}
-              selfSubject={selfSubject}
-              pendingSubject={pendingSubject}
-              onChangeRole={(subject, role) => setRole.mutate({ subject, role })}
-            />
-          )}
-        </div>
-      </div>
+          </CardPad>
+        ) : members.isError || !members.data ? (
+          <CardPad className="flex items-center justify-between gap-3 text-xs">
+            <span className="flex items-center gap-1.5 text-sev-critical">
+              <AlertCircle size={13} />
+              {members.error instanceof Error
+                ? members.error.message
+                : "Couldn't read members."}
+            </span>
+            <button className="btn" onClick={() => members.refetch()}>
+              Retry
+            </button>
+          </CardPad>
+        ) : (
+          <MembersTable
+            members={members.data.members}
+            selfSubject={selfSubject}
+            pendingSubject={pendingSubject}
+            onChangeRole={(subject, role) => setRole.mutate({ subject, role })}
+          />
+        )}
+      </MembersShell>
 
       {confirmDisable && (
         <ConfirmDialog
@@ -260,7 +274,7 @@ export function AdminMembersControl() {
           }}
         />
       )}
-    </MembersShell>
+    </>
   );
 }
 
@@ -286,24 +300,20 @@ function BootstrapAdminCard({
 }) {
   if (query.isPending) {
     return (
-      <div
-        data-testid="builtin-admin-card"
-        className="rounded-control border border-ink-600/60 bg-surface-sunken/40 p-3"
-      >
-        <div className="flex items-center gap-2 text-xs text-ink-400">
-          <Loader2 size={14} className="animate-spin" />
-          Reading default admin…
-        </div>
-      </div>
+      <AdminUserCard>
+        <CardPad>
+          <div role="status" className="flex items-center gap-2 text-xs text-ink-400">
+            <Loader2 size={14} className="animate-spin" aria-hidden />
+            Reading default admin…
+          </div>
+        </CardPad>
+      </AdminUserCard>
     );
   }
   if (query.isError || !query.data) {
     return (
-      <div
-        data-testid="builtin-admin-card"
-        className="rounded-control border border-ink-600/60 bg-surface-sunken/40 p-3"
-      >
-        <div className="flex items-center justify-between gap-3 text-xs">
+      <AdminUserCard>
+        <CardPad className="flex items-center justify-between gap-3 text-xs">
           <span className="flex items-center gap-1.5 text-sev-critical">
             <AlertCircle size={13} />
             Couldn't read the default admin status.
@@ -311,8 +321,8 @@ function BootstrapAdminCard({
           <button className="btn" onClick={() => query.refetch()}>
             Retry
           </button>
-        </div>
-      </div>
+        </CardPad>
+      </AdminUserCard>
     );
   }
 
@@ -321,18 +331,11 @@ function BootstrapAdminCard({
 
   if (action === "absent") {
     return (
-      <div
-        data-testid="builtin-admin-card"
-        className="rounded-control border border-ink-600/60 bg-surface-sunken/40 p-3"
-      >
-        <div className="mb-1 flex items-center gap-1.5 text-2xs uppercase tracking-wider text-ink-400">
-          <ShieldCheck size={12} aria-hidden />
-          Default admin user
-        </div>
-        <p className="text-xs text-ink-300">
+      <AdminUserCard>
+        <CardPad className="text-xs text-ink-300">
           No built-in default admin is configured for this deployment.
-        </p>
-      </div>
+        </CardPad>
+      </AdminUserCard>
     );
   }
 
@@ -343,67 +346,85 @@ function BootstrapAdminCard({
     action === "locked" || isNoOtherAdminError(disableError);
 
   return (
-    <div
-      data-testid="builtin-admin-card"
-      className="rounded-control border border-ink-600/60 bg-surface-sunken/40 p-3"
+    <AdminUserCard
+      footer={
+        <div className="flex flex-wrap items-center justify-end gap-2 border-t border-ink-500/40 px-4 py-3">
+          <span className="mr-auto text-2xs text-ink-400">
+            {action === "disabled" ? "The default admin cannot sign in" : "Allowed while another owner or admin exists"}
+          </span>
+          {action === "disabled" ? (
+            <button
+              className="btn max-lg:h-10"
+              disabled={enabling}
+              title="Re-enable the built-in default admin"
+              onClick={onEnable}
+            >
+              {enabling ? (
+                <Loader2 size={13} className="animate-spin" aria-hidden />
+              ) : (
+                <ShieldCheck size={13} aria-hidden />
+              )}
+              Enable default admin user
+            </button>
+          ) : (
+            <button
+              data-testid="builtin-admin-disable"
+              className="btn btn-danger max-lg:h-10"
+              disabled={action === "locked" || disabling}
+              title={
+                action === "locked"
+                  ? "Add another owner or admin first — disabling now would lock everyone out."
+                  : "Disable the built-in default admin"
+              }
+              onClick={onDisable}
+            >
+              <ShieldOff size={13} aria-hidden />
+              Disable default admin user
+            </button>
+          )}
+        </div>
+      }
     >
-      <div className="mb-1 flex items-center gap-1.5 text-2xs uppercase tracking-wider text-ink-400">
-        <ShieldCheck size={12} aria-hidden />
-        Default admin user
-      </div>
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="text-xs text-ink-200">
-          <span className="font-mono text-ink-100">{status.username}</span>
-          <span className="ml-2 inline-flex items-center rounded-full border px-2 py-0.5 text-2xs font-medium">
+      <ValueList>
+        <ValueRow k="Username">
+          <span className="inline-flex items-center gap-2">
+            <span className="font-mono">{status.username}</span>
             {action === "disabled" ? (
-              <span className="text-ink-400">Disabled</span>
+              <span className="pill">Disabled</span>
             ) : (
-              <span className="text-sev-ok">Active</span>
+              <span className="pill pill-good">Active</span>
             )}
           </span>
-        </div>
-        {action === "disabled" ? (
-          <button
-            className="btn inline-flex items-center gap-1.5"
-            disabled={enabling}
-            title="Re-enable the built-in default admin"
-            onClick={onEnable}
-          >
-            {enabling ? (
-              <Loader2 size={13} className="animate-spin" aria-hidden />
-            ) : (
-              <ShieldCheck size={13} aria-hidden />
-            )}
-            Enable default admin user
-          </button>
-        ) : (
-          <button
-            data-testid="builtin-admin-disable"
-            className="btn btn-danger inline-flex items-center gap-1.5"
-            disabled={action === "locked" || disabling}
-            title={
-              action === "locked"
-                ? "Add another owner or admin first — disabling now would lock everyone out."
-                : "Disable the built-in default admin"
-            }
-            onClick={onDisable}
-          >
-            <ShieldOff size={13} aria-hidden />
-            Disable default admin user
-          </button>
-        )}
-      </div>
+        </ValueRow>
+      </ValueList>
       {blockedNoOtherAdmin && action !== "disabled" && (
-        <p
-          data-testid="builtin-admin-no-other-admin"
-          role="alert"
-          className="mt-2 text-2xs text-sev-warn"
-        >
-          Disabling is blocked: no other owner or admin exists yet. Grant the
-          admin or owner role to another member first.
-        </p>
+        <CardPad className="py-2.5">
+          <p
+            data-testid="builtin-admin-no-other-admin"
+            role="alert"
+            className="text-2xs text-sev-warning-text"
+          >
+            Disabling is blocked: no other owner or admin exists yet. Grant the
+            admin or owner role to another member first.
+          </p>
+        </CardPad>
       )}
-    </div>
+    </AdminUserCard>
+  );
+}
+
+// AdminUserCard is the "Default admin user" card every state renders in.
+function AdminUserCard({ children, footer }: { children: React.ReactNode; footer?: React.ReactNode }) {
+  return (
+    <SettingsCard
+      testId="builtin-admin-card"
+      icon={<ShieldCheck size={15} />}
+      title="Default admin user"
+      description="The account that still signs in when SSO is down"
+      footer={footer}
+    >
+      {children}
+    </SettingsCard>
   );
 }
 
@@ -423,9 +444,9 @@ function MembersTable({
 }) {
   if (members.length === 0) {
     return (
-      <p className="text-xs text-ink-400">
+      <CardPad className="text-xs text-ink-400">
         No members yet. People appear here after they first sign in via SSO.
-      </p>
+      </CardPad>
     );
   }
 
@@ -450,71 +471,69 @@ function MembersCollection({
   pendingSubject: string | null;
   onChangeRole: (subject: string, role: MemberRole) => void;
 }) {
+  // One table; on a phone each row stacks (email, then name and sign-in,
+  // then a full-width role select) so nothing scrolls sideways.
   return (
-    <div className="overflow-hidden rounded-control border border-ink-700">
-      <div className="overflow-x-auto">
-        <table className="w-full text-left text-xs">
-        <thead>
-          <tr className="border-b border-ink-700 text-2xs uppercase tracking-wider text-ink-400">
-            <th className="py-2 pr-3 font-medium">Email</th>
-            <th className="py-2 pr-3 font-medium">Name</th>
-            <th className="py-2 pr-3 font-medium">Connection</th>
-            <th className="py-2 pr-3 font-medium">Role</th>
-          </tr>
-        </thead>
-        <tbody>
-          {members.map((m) => {
-            const isSelf = m.subject === selfSubject;
-            const busy = pendingSubject === m.subject;
-            const current = normalizeRole(m.role);
-            return (
-              <tr
-                key={m.subject}
-                data-testid={`member-row-${m.subject}`}
-                className="border-b border-ink-800/60"
-              >
-                <td className="py-2 pr-3 align-middle text-ink-100">
-                  {m.email || <span className="text-ink-400">—</span>}
-                </td>
-                <td className="py-2 pr-3 align-middle text-ink-200">
-                  {m.name || <span className="text-ink-400">—</span>}
-                </td>
-                <td className="py-2 pr-3 align-middle text-ink-300">
-                  {m.connection || <span className="text-ink-400">—</span>}
-                </td>
-                <td className="py-2 pr-3 align-middle">
-                  <div className="flex items-center gap-2">
-                    <select
-                      className="input h-7 py-0 text-xs"
-                      data-testid={`member-role-${m.subject}`}
-                      aria-label={`Role for ${m.email || m.subject}`}
-                      value={current}
-                      disabled={isSelf || busy}
-                      onChange={(e) =>
-                        onChangeRole(m.subject, e.target.value as MemberRole)
-                      }
-                    >
-                      {ASSIGNABLE_ROLES.map((r) => (
-                        <option key={r} value={r}>
-                          {roleLabel(r)}
-                        </option>
-                      ))}
-                    </select>
-                    {busy && (
-                      <Loader2 size={13} className="animate-spin text-ink-400" />
-                    )}
-                    {isSelf && (
-                      <span className="text-2xs text-ink-400">you</span>
-                    )}
-                  </div>
-                </td>
-              </tr>
-            );
-          })}
-        </tbody>
-        </table>
-      </div>
-    </div>
+    <table className="ddt max-lg:block">
+      <thead className="max-lg:hidden">
+        <tr>
+          <th className="!pl-4">Email</th>
+          <th>Name</th>
+          <th>Connection</th>
+          <th>Role</th>
+        </tr>
+      </thead>
+      <tbody className="max-lg:block">
+        {members.map((m) => {
+          const isSelf = m.subject === selfSubject;
+          const busy = pendingSubject === m.subject;
+          const current = normalizeRole(m.role);
+          return (
+            <tr
+              key={m.subject}
+              data-testid={`member-row-${m.subject}`}
+              className="max-lg:flex max-lg:flex-wrap max-lg:items-center max-lg:gap-x-2 max-lg:gap-y-1 max-lg:border-b max-lg:border-ink-500/30 max-lg:px-4 max-lg:py-3"
+            >
+              <td className="align-middle text-ink-100 max-lg:block max-lg:w-full max-lg:border-0 max-lg:p-0 lg:!pl-4">
+                {m.email || <span className="text-ink-400">—</span>}
+              </td>
+              <td className="align-middle text-ink-200 max-lg:block max-lg:border-0 max-lg:p-0 max-lg:text-2xs">
+                {m.name || <span className="text-ink-400">—</span>}
+              </td>
+              <td className="align-middle text-ink-300 max-lg:block max-lg:border-0 max-lg:p-0 max-lg:text-2xs">
+                {m.connection || <span className="text-ink-400">—</span>}
+              </td>
+              <td className="align-middle max-lg:mt-1 max-lg:block max-lg:w-full max-lg:border-0 max-lg:p-0">
+                <div className="flex items-center gap-2">
+                  <select
+                    className="input w-36 max-lg:h-10 max-lg:w-full max-lg:text-base"
+                    data-testid={`member-role-${m.subject}`}
+                    aria-label={`Role for ${m.email || m.subject}`}
+                    value={current}
+                    disabled={isSelf || busy}
+                    onChange={(e) =>
+                      onChangeRole(m.subject, e.target.value as MemberRole)
+                    }
+                  >
+                    {ASSIGNABLE_ROLES.map((r) => (
+                      <option key={r} value={r}>
+                        {roleLabel(r)}
+                      </option>
+                    ))}
+                  </select>
+                  {busy && (
+                    <Loader2 size={13} className="animate-spin text-ink-400" aria-label="Saving" />
+                  )}
+                  {isSelf && (
+                    <span className="text-2xs text-ink-400">you</span>
+                  )}
+                </div>
+              </td>
+            </tr>
+          );
+        })}
+      </tbody>
+    </table>
   );
 }
 
@@ -529,6 +548,25 @@ function normalizeRole(role: string | undefined): AssignableRole {
 
 // MembersShell — the surface every state renders inside; the section heading
 // comes from the Admin settings layout.
-function MembersShell({ children }: { children: React.ReactNode }) {
-  return <SettingsCard testId="members-control">{children}</SettingsCard>;
+function MembersShell({
+  children,
+  meta,
+  muted,
+}: {
+  children: React.ReactNode;
+  meta?: React.ReactNode;
+  muted?: boolean;
+}) {
+  return (
+    <SettingsCard
+      testId="members-control"
+      icon={<Users size={15} />}
+      title="Members"
+      description="Role changes save as soon as you pick one"
+      meta={meta}
+      muted={muted}
+    >
+      {children}
+    </SettingsCard>
+  );
 }

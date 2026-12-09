@@ -10,7 +10,7 @@ export function CoverageMarker({ reasons }: { reasons: ReactNode[] }) {
   if (!unique.length) return null;
   return <>
     <button {...triggerProps} type="button" data-coverage-marker
-      className="inline-flex min-h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-control px-1.5 text-xs text-ink-300 underline decoration-dotted underline-offset-2 hover:bg-ink-700 hover:text-ink-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
+      className="inline-flex min-h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-control px-1.5 text-xs text-ink-300 underline decoration-dotted underline-offset-2 hover:bg-ink-700 hover:text-ink-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-link">
       <AlertCircle size={12} aria-hidden="true" className="shrink-0" />Incomplete data
     </button>
     {open && createPortal(<div {...panelProps} role="region" aria-label="Resource coverage details"

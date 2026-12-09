@@ -147,6 +147,11 @@ func NewServiceMatcher(patterns []string) (*ServiceMatcher, []error) {
 // Extract returns the first capture group of the first matching pattern, or
 // "" when nothing matches.
 //
+// The Settings page runs a browser port of this function
+// (ui/src/lib/serviceMatcher.ts); a new guard here must be added there too,
+// with a case in both parity tables (TestServiceMatcherBrowserParity and
+// PARITY_CASES in ui/src/lib/serviceMatcher.test.ts).
+//
 // Several generic correctness guards run here so they benefit every configured
 // pattern at once:
 //   - ANSI escape sequences are stripped from the message before matching, so

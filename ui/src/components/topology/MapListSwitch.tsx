@@ -13,7 +13,7 @@ export function MapListSwitch({ list, onChange }: { list: boolean; onChange: (li
             aria-pressed={on}
             onClick={() => onChange(v === "List")}
             className={clsx(
-              "min-h-6 rounded px-2.5 text-xs font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-accent",
+              "min-h-6 rounded px-2.5 text-xs font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-link",
               on ? "bg-accent-subtle text-ink-50" : "text-ink-200 hover:text-ink-100",
             )}
           >

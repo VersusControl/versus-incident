@@ -1,7 +1,13 @@
 package controllers
 
 import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/agent"
 	"github.com/VersusControl/versus-incident/pkg/storage"
@@ -109,6 +115,146 @@ func TestListServices_PagedEnvelope(t *testing.T) {
 		}
 		if _, has := m["in_grace"]; !has {
 			t.Fatalf("service %q missing in_grace: %v", name, m)
+		}
+	}
+}
+
+// sortedListApp serves the pattern list over a catalog loaded from a stored
+// blob, so each pattern's count and last-seen stamp are fixed by the test:
+//
+//	a: count 1, last seen 12:03
+//	b: count 3, last seen 12:01
+//	c: count 2, last seen 12:02
+//	d: count 2, last seen 12:02 (ties c on both columns)
+func sortedListApp(t *testing.T) *fiber.App {
+	t.Helper()
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	row := func(id string, count int, minute int) map[string]any {
+		return map[string]any{
+			"id": id, "org_id": storage.DefaultOrgID, "template": "template " + id,
+			"count": count, "first_seen": base, "last_seen": base.Add(time.Duration(minute) * time.Minute),
+		}
+	}
+	blob, err := json.Marshal(map[string]any{
+		"version": 1,
+		"patterns": map[string]any{
+			"a": row("a", 1, 3), "b": row("b", 3, 1), "c": row("c", 2, 2), "d": row("d", 2, 2),
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal catalog: %v", err)
+	}
+	provider := storage.NewMemory()
+	if err := provider.WriteBlob("patterns", blob); err != nil {
+		t.Fatalf("WriteBlob: %v", err)
+	}
+	cat, err := agent.LoadCatalog(provider)
+	if err != nil {
+		t.Fatalf("LoadCatalog: %v", err)
+	}
+	return pagedListApp(t, cat)
+}
+
+func patternIDs(t *testing.T, body map[string]any) []string {
+	t.Helper()
+	rows, _ := body["patterns"].([]any)
+	out := make([]string, 0, len(rows))
+	for _, r := range rows {
+		m, _ := r.(map[string]any)
+		id, _ := m["id"].(string)
+		out = append(out, id)
+	}
+	return out
+}
+
+// TestListPatterns_SortAndDirection proves the list honours sort and dir,
+// breaks ties on id ascending in both directions, and pages in that order.
+func TestListPatterns_SortAndDirection(t *testing.T) {
+	app := sortedListApp(t)
+	cases := []struct {
+		query string
+		want  string
+	}{
+		{"", "b c d a"},
+		{"?sort=count&dir=desc", "b c d a"},
+		{"?sort=count&dir=asc", "a c d b"},
+		{"?sort=last_seen", "a c d b"},
+		{"?sort=last_seen&dir=desc", "a c d b"},
+		{"?sort=last_seen&dir=asc", "b c d a"},
+		{"?dir=asc", "a c d b"},
+	}
+	for _, tc := range cases {
+		code, body := getJSON(t, app, "/api/agent/patterns"+tc.query)
+		if code != fiber.StatusOK {
+			t.Fatalf("%q: status = %d, want 200; body=%v", tc.query, code, body)
+		}
+		if got := strings.Join(patternIDs(t, body), " "); got != tc.want {
+			t.Fatalf("%q: order = %s, want %s", tc.query, got, tc.want)
+		}
+	}
+
+	// The second page continues the sorted order without overlap.
+	_, first := getJSON(t, app, "/api/agent/patterns?sort=last_seen&dir=asc&page_size=2")
+	_, second := getJSON(t, app, "/api/agent/patterns?sort=last_seen&dir=asc&page_size=2&offset=2")
+	if got := strings.Join(append(patternIDs(t, first), patternIDs(t, second)...), " "); got != "b c d a" {
+		t.Fatalf("paged last_seen asc = %s, want b c d a", got)
+	}
+}
+
+// TestListPatterns_EmptySortMeansDefault proves an empty sort or dir is the
+// default, and that the default response is byte-identical to a request with
+// no sort parameters.
+func TestListPatterns_EmptySortMeansDefault(t *testing.T) {
+	app := sortedListApp(t)
+	raw := func(path string) string {
+		t.Helper()
+		resp, err := app.Test(httptest.NewRequest("GET", path, nil))
+		if err != nil {
+			t.Fatalf("app.Test %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != fiber.StatusOK {
+			t.Fatalf("%s: status = %d, want 200; body=%s", path, resp.StatusCode, body)
+		}
+		return string(body)
+	}
+	want := raw("/api/agent/patterns")
+	for _, q := range []string{"?sort=", "?dir=", "?sort=&dir=", "?sort=count&dir=desc"} {
+		if got := raw("/api/agent/patterns" + q); got != want {
+			t.Fatalf("%q body differs from the default:\n got %s\nwant %s", q, got, want)
+		}
+	}
+}
+
+// TestListPatterns_RejectsUnknownSortValues proves a sort or dir outside the
+// allowed values is a 400 naming the allowed values, never a fallback and
+// never passed on to the store.
+func TestListPatterns_RejectsUnknownSortValues(t *testing.T) {
+	app := sortedListApp(t)
+	for _, q := range []string{
+		"?sort=bogus",
+		"?sort=Count",
+		"?sort=first_seen",
+		"?sort=count;%20DROP%20TABLE%20vs_patterns;--",
+		"?sort=last_seen%20DESC",
+		"?dir=sideways",
+		"?dir=DESC",
+		"?sort=last_seen&dir=asc;%20DROP%20TABLE%20vs_logs",
+	} {
+		code, body := getJSON(t, app, "/api/agent/patterns"+q)
+		if code != fiber.StatusBadRequest {
+			t.Fatalf("%q: status = %d, want 400; body=%v", q, code, body)
+		}
+		if _, ok := body["patterns"]; ok {
+			t.Fatalf("%q: a rejected request must not return rows: %v", q, body)
+		}
+		msg, _ := body["error"].(string)
+		if msg == "" {
+			t.Fatalf("%q: missing error message: %v", q, body)
+		}
+		if fmt.Sprint(body["allowed_sort"]) != "[count last_seen]" || fmt.Sprint(body["allowed_dir"]) != "[desc asc]" {
+			t.Fatalf("%q: allowed values = %v / %v, want [count last_seen] / [desc asc]", q, body["allowed_sort"], body["allowed_dir"])
 		}
 	}
 }

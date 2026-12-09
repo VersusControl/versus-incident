@@ -635,7 +635,7 @@ export function IncidentsPage() {
               {...containerProps}
               role="region"
               aria-label="Incidents table — j/k to move, Enter to open"
-              className="max-h-[calc(100vh-240px)] overflow-auto focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+              className="max-h-[calc(100vh-240px)] overflow-auto focus:outline-none focus-visible:ring-2 focus-visible:ring-link"
             >
               <table className="ddt">
                 <thead>

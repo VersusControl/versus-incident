@@ -108,7 +108,9 @@ describe("Overview card text contrast", () => {
       ["warning pill text", ratio(t["sev-warn-text"], tint(t["sev-warn"], t.surface, 0.15))],
       ["healthy pill text", ratio(t["sev-ok-text"], tint(t["sev-ok"], t.surface, 0.15))],
       ["critical pill text", ratio(t === light ? t["sev-critical-text"] : t["ink-100"], tint(t["sev-critical"], raisedTile, 0.15))],
-      ["primary row action", ratio(t === light ? white : t["ink-950"], t.accent)],
+      // White on the primary blue in both themes.
+      ["primary row action", ratio(white, t.accent)],
+      ["primary hover", ratio(white, t["accent-hover"])],
     ];
     for (const [what, value] of checks) expect({ what, clears: value >= 4.5 }).toEqual({ what, clears: true });
   });

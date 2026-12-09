@@ -20,7 +20,8 @@ import {
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { AdminAccessNotice } from "@/components/AdminAccessNotice";
 import { EnterpriseLockedBody } from "@/components/EnterpriseLocked";
-import { SettingsCard } from "@/components/settings/SettingsCard";
+import { CardPad, SettingsCard } from "@/components/settings/SettingsCard";
+import { FormRow } from "@/components/settings/FormControls";
 import { useEffectiveRole } from "@/lib/useEffectiveRole";
 import { adminGateState } from "@/lib/role";
 import { detectAiDisabledRemedy } from "@/lib/agentAI";
@@ -122,10 +123,12 @@ export function AgentModeControl() {
   if (gate === "loading") {
     return (
       <ModeShell>
-        <div className="flex items-center gap-2 text-xs text-ink-400">
-          <Loader2 size={14} className="animate-spin" />
-          Checking access…
-        </div>
+        <ModeNote>
+          <div role="status" className="flex items-center gap-2 text-xs text-ink-400">
+            <Loader2 size={14} className="animate-spin" aria-hidden />
+            Checking access…
+          </div>
+        </ModeNote>
       </ModeShell>
     );
   }
@@ -135,14 +138,18 @@ export function AgentModeControl() {
   if (gate === "sign-in") {
     return (
       <ModeShell>
-        <AdminAccessNotice reason="sign-in" />
+        <ModeNote>
+          <AdminAccessNotice reason="sign-in" />
+        </ModeNote>
       </ModeShell>
     );
   }
   if (gate === "read-only") {
     return (
       <ModeShell>
-        <AdminAccessNotice reason="role" />
+        <ModeNote>
+          <AdminAccessNotice reason="role" />
+        </ModeNote>
       </ModeShell>
     );
   }
@@ -156,10 +163,12 @@ export function AgentModeControl() {
   if (mode.isPending) {
     return (
       <ModeShell>
-        <div className="flex items-center gap-2 text-xs text-ink-400">
-          <Loader2 size={14} className="animate-spin" />
-          Reading runtime mode…
-        </div>
+        <ModeNote>
+          <div role="status" className="flex items-center gap-2 text-xs text-ink-400">
+            <Loader2 size={14} className="animate-spin" aria-hidden />
+            Reading runtime mode…
+          </div>
+        </ModeNote>
       </ModeShell>
     );
   }
@@ -168,6 +177,7 @@ export function AgentModeControl() {
   if (mode.isError || !mode.data) {
     return (
       <ModeShell>
+        <ModeNote>
         <div className="flex items-center justify-between gap-3 text-xs">
           <span className="flex items-center gap-1.5 text-sev-critical">
             <AlertCircle size={13} />
@@ -179,6 +189,7 @@ export function AgentModeControl() {
             Retry
           </button>
         </div>
+        </ModeNote>
       </ModeShell>
     );
   }
@@ -199,24 +210,21 @@ export function AgentModeControl() {
   };
 
   return (
-    <ModeShell>
-      <div className="flex flex-col gap-4">
-        {/* Effective mode */}
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-          <div className="flex items-center gap-2">
-            <span className="text-2xs uppercase tracking-wider text-ink-400">
-              Effective
-            </span>
-            <ModeBadge mode={view.effective} large />
-          </div>
-        </div>
-
-        {/* Mode switcher */}
-        <div
-          role="group"
-          aria-label="Runtime mode"
-          className="flex flex-wrap gap-2"
-        >
+    <ModeShell
+      meta={
+        <>
+          <span className="text-2xs uppercase tracking-wider text-ink-300">Effective</span>
+          <ModeBadge mode={view.effective} large />
+        </>
+      }
+      footer={
+        <p className="border-t border-ink-500/40 px-4 py-3 text-2xs text-ink-400">
+          Detect calls the AI SRE and opens real incidents and on-call pages
+        </p>
+      }
+    >
+      <FormRow label="Runtime mode" labelId="agent-mode-label" help="Applies at once, Detect asks first">
+        <div role="group" aria-labelledby="agent-mode-label" className="flex flex-wrap gap-2">
           {MODES.map((m) => {
             const active = view.effective === m.value;
             const Icon = m.icon;
@@ -228,7 +236,7 @@ export function AgentModeControl() {
                 aria-pressed={active}
                 title={MODE_BLURB[m.value]}
                 onClick={() => choose(m.value)}
-                className={clsx("btn", active && "btn-primary")}
+                className={clsx("btn max-lg:h-10", active && "btn-primary")}
               >
                 <Icon size={13} aria-hidden />
                 {m.label}
@@ -236,9 +244,8 @@ export function AgentModeControl() {
             );
           })}
         </div>
-
-        <p className="text-2xs text-ink-400">{MODE_BLURB[view.effective]}</p>
-      </div>
+        <p className="mt-1.5 text-2xs text-ink-400">{MODE_BLURB[view.effective]}</p>
+      </FormRow>
 
       {pendingDetect && (
         <ConfirmDialog
@@ -309,8 +316,34 @@ export function AgentModeControl() {
 
 // ModeShell — the surface every state renders inside; the section heading comes
 // from the Admin settings layout.
-function ModeShell({ children }: { children: React.ReactNode }) {
-  return <SettingsCard>{children}</SettingsCard>;
+function ModeShell({
+  children,
+  meta,
+  footer,
+  muted,
+}: {
+  children: React.ReactNode;
+  meta?: React.ReactNode;
+  footer?: React.ReactNode;
+  muted?: boolean;
+}) {
+  return (
+    <SettingsCard
+      icon={<Radar size={15} />}
+      title="Agent mode"
+      description="What the agent does with the signals it reads"
+      meta={meta}
+      footer={footer}
+      muted={muted}
+    >
+      {children}
+    </SettingsCard>
+  );
+}
+
+// ModeNote holds a state (checking, an error, an access notice) inside the card.
+function ModeNote({ children }: { children: React.ReactNode }) {
+  return <CardPad>{children}</CardPad>;
 }
 
 // ModeBadge — icon + text chip (state never conveyed by color alone).
@@ -337,12 +370,14 @@ export function ModeBadge({ mode, large }: { mode: AgentMode; large?: boolean })
 // card rather than a full page.
 function LockedCard() {
   return (
-    <ModeShell>
-      <EnterpriseLockedBody title="Runtime mode control is an Enterprise capability">
+    <ModeShell muted>
+      <ModeNote>
+      <EnterpriseLockedBody as="h4" title="Runtime mode control is an Enterprise capability">
         Switch the agent between training, shadow and detect at runtime —
         without editing YAML or restarting — and revert instantly. Available on
         Versus Enterprise.
       </EnterpriseLockedBody>
+      </ModeNote>
     </ModeShell>
   );
 }

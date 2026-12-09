@@ -47,7 +47,7 @@ export function ListTable({ head, rows }: { head: string[]; rows: ListRow[] }) {
                       {r.onClick ? (
                         <button
                           type="button"
-                          className="block max-w-full truncate text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                          className="block max-w-full truncate text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-link"
                           onClick={(e) => {
                             e.stopPropagation();
                             r.onClick?.();
