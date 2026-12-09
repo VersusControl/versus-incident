@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
 )
 
 const (
@@ -254,8 +256,14 @@ func projectResourceReferences(kind string, metadata, spec, summary map[string]a
 	case "HTTPRoute":
 		addNames("services", routeServices(spec)...)
 		addNames("gateways", routeGateways(spec)...)
+		addNames("linked_refs", routeLinkedRefs(stringValue(metadata["namespace"]), spec)...)
 	case "Gateway":
 		addNames("services", routeServices(spec)...)
+		addNames("linked_refs", routeLinkedRefs(stringValue(metadata["namespace"]), spec)...)
+	case "Service":
+		if stringValue(spec["type"]) == "ExternalName" {
+			addNames("linked_refs", externalNameRef(stringValue(spec["externalName"])))
+		}
 	case "HorizontalPodAutoscaler":
 		if target, ok := spec["scaleTargetRef"].(map[string]any); ok {
 			summary["target"] = ObjectRef{Kind: boundString(stringValue(target["kind"])), Name: boundString(stringValue(target["name"])), Namespace: boundString(stringValue(metadata["namespace"]))}
@@ -266,6 +274,38 @@ func projectResourceReferences(kind string, metadata, spec, summary map[string]a
 	case "PersistentVolume":
 		addNames("storage_classes", stringValue(spec["storageClassName"]))
 	}
+}
+
+// fullReferenceSet lists every ConfigMap, Secret, claim and service account an
+// object's spec names, before any projection or index bound trims them, so a
+// record's reference digest is exact for an object of any size.
+func fullReferenceSet(raw map[string]any) []string {
+	spec, _ := raw["spec"].(map[string]any)
+	var configMaps, secrets, claims []string
+	collectPodSpecReferences(spec, &configMaps, &secrets, &claims)
+	podSpec := spec
+	if template, ok := spec["template"].(map[string]any); ok {
+		if nested, ok := template["spec"].(map[string]any); ok {
+			podSpec = nested
+			collectPodSpecReferences(nested, &configMaps, &secrets, &claims)
+		}
+	}
+	keep := func(values []string) []string {
+		var names []string
+		for _, value := range values {
+			value = boundString(value)
+			if value != "" && len(value) <= 253 && strings.TrimSpace(value) == value && !strings.ContainsAny(value, "\x00\r\n") {
+				names = append(names, value)
+			}
+		}
+		return names
+	}
+	return kubeindex.CanonicalReferenceSet(map[string][]string{
+		"config_maps":              keep(configMaps),
+		"secrets":                  keep(secrets),
+		"persistent_volume_claims": keep(claims),
+		"service_accounts":         keep([]string{stringValue(podSpec["serviceAccountName"])}),
+	})
 }
 
 func collectPodSpecReferences(spec map[string]any, configMaps, secrets, claims *[]string) {
@@ -300,6 +340,17 @@ func collectPodSpecReferences(spec map[string]any, configMaps, secrets, claims *
 		if ref, ok := volume["persistentVolumeClaim"].(map[string]any); ok {
 			*claims = append(*claims, stringValue(ref["claimName"]))
 		}
+		// A projected volume mounts ConfigMaps and Secrets as its sources,
+		// as every Pod's default API access volume mounts kube-root-ca.crt.
+		projected, _ := volume["projected"].(map[string]any)
+		for _, source := range mapSlice(projected["sources"]) {
+			if ref, ok := source["configMap"].(map[string]any); ok {
+				*configMaps = append(*configMaps, stringValue(ref["name"]))
+			}
+			if ref, ok := source["secret"].(map[string]any); ok {
+				*secrets = append(*secrets, stringValue(ref["name"]))
+			}
+		}
 	}
 }
 
@@ -333,6 +384,51 @@ func routeServices(spec map[string]any) []string {
 		}
 	}
 	return result
+}
+
+// routeLinkedRefs names, as Kind/namespace/name, the Services and Gateways a
+// route or gateway names in another namespace. The same-namespace names stay in
+// "services" and "gateways"; only an explicit other namespace is kept here.
+func routeLinkedRefs(namespace string, spec map[string]any) []string {
+	var result []string
+	for _, rule := range mapSlice(spec["rules"]) {
+		for _, ref := range mapSlice(rule["backendRefs"]) {
+			if kind := stringValue(ref["kind"]); kind != "" && kind != "Service" {
+				continue
+			}
+			if other := stringValue(ref["namespace"]); other != "" && other != namespace && safeSegment(other) && safeSegment(stringValue(ref["name"])) {
+				result = append(result, "Service/"+other+"/"+stringValue(ref["name"]))
+			}
+		}
+	}
+	for _, ref := range mapSlice(spec["parentRefs"]) {
+		if kind := stringValue(ref["kind"]); kind != "" && kind != "Gateway" {
+			continue
+		}
+		if other := stringValue(ref["namespace"]); other != "" && other != namespace && safeSegment(other) && safeSegment(stringValue(ref["name"])) {
+			result = append(result, "Gateway/"+other+"/"+stringValue(ref["name"]))
+		}
+	}
+	return result
+}
+
+// externalNameRef names the in-cluster Service an ExternalName Service points
+// at (name.namespace.svc[.cluster-domain]), as Service/namespace/name, or ""
+// for a name outside the cluster.
+func externalNameRef(host string) string {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if position := strings.Index(host, ".svc."); position >= 0 {
+		host = host[:position]
+	} else if strings.HasSuffix(host, ".svc") {
+		host = strings.TrimSuffix(host, ".svc")
+	} else {
+		return ""
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) != 2 || !safeSegment(parts[0]) || !safeSegment(parts[1]) {
+		return ""
+	}
+	return "Service/" + parts[1] + "/" + parts[0]
 }
 
 func routeGateways(spec map[string]any) []string {
@@ -720,7 +816,9 @@ func (service *Service) Workloads(ctx context.Context, options WorkloadListOptio
 		state := view.Kinds[resource.Kind]
 		requiresAuthority = requiresAuthority || state.State == "ready" || !state.ObservedAt.IsZero()
 	}
-	if requiresAuthority && (indexErr == nil || errors.Is(indexErr, ErrInventoryNotReady)) {
+	// A cluster whose stored generation awaits its restore check is warming:
+	// the page answers not ready without asking the cluster anything.
+	if requiresAuthority && !isRestoreCheckPending(indexErr) && (indexErr == nil || errors.Is(indexErr, ErrInventoryNotReady)) {
 		proved, err := service.authorizeWorkloadScope(ctx, options.Namespace)
 		if err != nil {
 			return WorkloadPage{}, err
@@ -1488,6 +1586,112 @@ func (service *Service) authorizeWorkloadRead(ctx context.Context, namespace str
 // left out, and the inventory is asked to read the namespaces again so its
 // published state catches up.
 func (service *Service) authorizeWorkloadScope(ctx context.Context, namespace string) (map[string]bool, error) {
+	// The decision belongs to the credential that was serving when it
+	// started; one that finishes after a credential change, or after a
+	// decision that started later, is dropped.
+	generation := service.decisionGeneration()
+	proved, err := service.decideWorkloadScope(ctx, namespace)
+	if namespace == "" {
+		// The whole-cluster decision is what reads of stored data follow.
+		switch {
+		case err == nil:
+			service.recordWorkloadDecision(generation, nil)
+		case errors.Is(err, ErrForbidden) || errors.Is(err, ErrUnauthorized):
+			service.recordWorkloadDecision(generation, err)
+		}
+	}
+	return proved, err
+}
+
+// workloadRefusal is a refused whole-cluster workload authority decision,
+// with the credential generation it was made under.
+type workloadRefusal struct {
+	err        error
+	generation uint64
+}
+
+// workloadDecision names when a whole-cluster decision started: the serving
+// credential's generation, and its place among the decisions of that
+// credential.
+type workloadDecision struct {
+	generation, order uint64
+}
+
+// workloadDecisionKey names the org and cluster a decision was made for.
+func (service *Service) workloadDecisionKey() string {
+	return service.scope.OrgID + "\x00" + service.scope.ClusterID
+}
+
+// decisionGeneration names a decision starting now: the credential
+// generation it is made under and its order among decisions.
+func (service *Service) decisionGeneration() workloadDecision {
+	if service.identity == nil {
+		return workloadDecision{}
+	}
+	return workloadDecision{generation: service.identity.requestGeneration.Load(), order: service.identity.decisionOrder.Add(1)}
+}
+
+// recordWorkloadDecision keeps a refused decision (err set) or clears the
+// refusal (err nil) for this org and cluster, for a decision that started
+// under credential generation. A decision whose credential has changed since
+// it started is dropped, and an allow clears only a refusal of its own
+// generation, so a proof still running across a credential change can neither
+// refuse nor clear for the new credential.
+//
+// Decisions are kept in the order they started: one that finishes after a
+// later-started decision of the same org and cluster was recorded is
+// dropped, so a refusal that was already in flight when access returned
+// never refuses again after an allow.
+func (service *Service) recordWorkloadDecision(decision workloadDecision, err error) {
+	epoch := service.identity
+	if epoch == nil {
+		return
+	}
+	epoch.refusalMu.Lock()
+	defer epoch.refusalMu.Unlock()
+	generation := decision.generation
+	if generation != epoch.requestGeneration.Load() {
+		return
+	}
+	key := service.workloadDecisionKey()
+	if decision.order < epoch.decided[key] {
+		return
+	}
+	if epoch.decided == nil {
+		epoch.decided = map[string]uint64{}
+	}
+	epoch.decided[key] = decision.order
+	if err == nil {
+		if refusal, found := epoch.refusals[key]; found && refusal.generation == generation {
+			delete(epoch.refusals, key)
+		}
+		return
+	}
+	if epoch.refusals == nil {
+		epoch.refusals = map[string]workloadRefusal{}
+	}
+	epoch.refusals[key] = workloadRefusal{err: err, generation: generation}
+}
+
+// storedReadRefusal returns the refusal of the latest whole-cluster workload
+// authority decision for this org and cluster under the serving credential,
+// or nil when it allowed the read, none was made, or the credential changed
+// since.
+func (service *Service) storedReadRefusal() error {
+	epoch := service.identity
+	if epoch == nil {
+		return nil
+	}
+	epoch.refusalMu.Lock()
+	defer epoch.refusalMu.Unlock()
+	refusal, found := epoch.refusals[service.workloadDecisionKey()]
+	if !found || refusal.generation != epoch.requestGeneration.Load() {
+		return nil
+	}
+	return refusal.err
+}
+
+func (service *Service) decideWorkloadScope(ctx context.Context, namespace string) (map[string]bool, error) {
 	if namespace != "" {
 		return nil, service.authorizeNamespaceWorkloadRead(ctx, namespace)
 	}

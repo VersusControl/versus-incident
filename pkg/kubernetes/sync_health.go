@@ -26,9 +26,15 @@ const (
 // on purpose; this is what a caller gates on, because a kind outside a view's own
 // request would otherwise fail without anyone noticing.
 type SyncHealth struct {
-	Progress *SyncProgress `json:"progress,omitempty"`
-	State    string        `json:"state"`
-	Partial  bool          `json:"partial"`
+	// Revision and EvidenceSequence are the history generation committed
+	// when this answer was built: the pair the commit stream's committed
+	// event carries. Both are absent when no history is kept or its
+	// checkpoint could not be read in time.
+	Revision         uint64        `json:"revision,omitempty"`
+	EvidenceSequence uint64        `json:"evidence_sequence,omitempty"`
+	Progress         *SyncProgress `json:"progress,omitempty"`
+	State            string        `json:"state"`
+	Partial          bool          `json:"partial"`
 	// FirstReadyAt is when this cluster first recorded a ready generation. It is
 	// recorded once, kept with the cluster's inventory metadata, and carried
 	// forward from then on, so a credential fault, a restart, a re-index, or any
@@ -117,7 +123,30 @@ type SyncKindProblem struct {
 // losing it to an error status. Callers that only care whether the read succeeded
 // keep using err.
 func (service *Service) SyncHealth(ctx context.Context) (SyncHealth, error) {
+	// The generation is read first, so the report is never stamped newer
+	// than the inventory it describes.
+	revision, sequence := service.historyGeneration(ctx)
+	report, err := service.syncHealth(ctx)
+	if err == nil {
+		report.Revision, report.EvidenceSequence = revision, sequence
+	}
+	return report, err
+}
+
+func (service *Service) syncHealth(ctx context.Context) (SyncHealth, error) {
 	generation, err := service.readInventory(ctx)
+	if cause := restoreCheckTimeoutCause(err); cause != nil {
+		// The report names the fault that spent the restore check's budget.
+		err = cause
+	} else if isRestoreCheckPending(err) {
+		// The stored generation awaits its restore check: the cluster is
+		// warming, so the report is the collection this process runs, which
+		// says pending, and never the stored rows.
+		service.changes.mu.Lock()
+		cache := service.changes.inventories[service.indexScope()]
+		service.changes.mu.Unlock()
+		generation, err = service.collectingGeneration(cache), nil
+	}
 	if err != nil {
 		if !reportableSyncFailure(ctx, err) {
 			return SyncHealth{}, err

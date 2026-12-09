@@ -237,10 +237,10 @@ func main() {
 	}
 	constructed := 0
 	redactor, _ := agent.NewRedactor(cfg.Agent.Redaction.Enable && cfg.Agent.Redaction.RedactIPs, cfg.Agent.Redaction.ExtraPatterns)
+	kubernetesService.SetChangeStorage(store)
 	kubernetesService.Each(func(service *kubernetes.Service) {
 		constructed++
 		service.SetLogStreamContext(rootCtx)
-		service.SetChangeStorage(store)
 		service.SetScrubber(redactor)
 	})
 	agent.ConfigureKubernetesBreakLogs(kubernetesService, cfg.Agent.Sources, redactor, tenancy.DefaultOrgScope().Write)

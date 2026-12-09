@@ -2,9 +2,7 @@ package controllers
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -40,19 +38,59 @@ func (credential *flippedCredential) ClientCertificate(*tls.CertificateRequestIn
 	return new(tls.Certificate), nil
 }
 
-// inventoryRecordProvider serves the cluster's stored inventory metadata for the
-// scope key the worker derived, so a test can state what the durable record
-// already holds.
-type inventoryRecordProvider struct {
-	storage.Provider
-	record string
+// storedClusterLayout is what earlier publishes left in the store for one
+// cluster: the published inventory generation, whose header is header, and the
+// first-publication record, written when record is set.
+type storedClusterLayout struct {
+	header map[string]any
+	record time.Time
 }
 
-func (provider inventoryRecordProvider) ReadBlob(name string) ([]byte, error) {
-	if strings.HasPrefix(name, "kubernetes/inventory/") {
-		return []byte(provider.record), nil
+// seedStoredCluster writes layout for org and cluster the way a publish does:
+// the generation through the store's inventory publish and the first ready
+// moment as the cluster's publication record. The publish holds its own lease
+// key, so no lease a later collection claims is taken.
+func seedStoredCluster(t *testing.T, provider storage.Provider, org, cluster string, layout storedClusterLayout) {
+	t.Helper()
+	if layout.header != nil {
+		header, err := json.Marshal(layout.header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaseKey := "seed/inventory-lease/" + storage.KubernetesClusterDigest(org, cluster)
+		lease, err := json.Marshal(map[string]any{"Owner": "seed", "Expires": time.Now().Add(storage.MaxKubernetesInventoryLeaseTerm)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := provider.WriteBlob(leaseKey, lease); err != nil {
+			t.Fatal(err)
+		}
+		store, ok := provider.(storage.KubernetesInventoryStore)
+		if !ok {
+			t.Fatalf("%T keeps no Kubernetes inventory", provider)
+		}
+		if _, err := store.PublishKubernetesInventory(context.Background(), storage.KubernetesInventoryPublish{
+			Scope: storage.KubernetesInventoryScope{OrgID: org, ClusterID: cluster}, LeaseKey: leaseKey, Owner: "seed",
+			Revision: "seeded-" + org, Header: header,
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	return provider.Provider.ReadBlob(name)
+	if !layout.record.IsZero() {
+		raw, err := json.Marshal(layout.record.UTC())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := provider.WriteBlob(storage.KubernetesFirstPublicationPrefix+storage.KubernetesClusterDigest(org, cluster), raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// readyLayout is a cluster first ready at, with both the published generation
+// and its publication record.
+func readyLayout(at time.Time) storedClusterLayout {
+	return storedClusterLayout{header: map[string]any{"FirstReadyAt": at}, record: at}
 }
 
 // syncHealthCluster is one configured cluster behind an admin app, with a
@@ -62,7 +100,7 @@ type syncHealthCluster struct {
 	credential *flippedCredential
 }
 
-func newSyncHealthCluster(t *testing.T, record string, controller func(*kubernetes.Service) *KubernetesAdminController) *syncHealthCluster {
+func newSyncHealthCluster(t *testing.T, layout storedClusterLayout, controller func(*kubernetes.Service) *KubernetesAdminController) *syncHealthCluster {
 	t.Helper()
 	credential := &flippedCredential{}
 	client, err := kubernetes.NewClient(kubernetes.Config{Endpoint: "https://cluster.example.invalid:6443", Credentials: credential})
@@ -70,7 +108,10 @@ func newSyncHealthCluster(t *testing.T, record string, controller func(*kubernet
 		t.Fatal(err)
 	}
 	service := kubernetes.NewService(client, kubernetes.Scope{OrgID: "default", ClusterID: "cluster"}, 0)
-	service.SetChangeStorage(inventoryRecordProvider{Provider: storage.NewMemory(), record: record})
+	provider := storage.NewMemory()
+	t.Cleanup(func() { _ = provider.Close() })
+	seedStoredCluster(t, provider, "default", "cluster", layout)
+	service.SetChangeStorage(provider)
 
 	app := fiber.New(fiber.Config{Immutable: true})
 	app.Use(func(ctx *fiber.Ctx) error {
@@ -129,9 +170,18 @@ func decodeSyncHealthReport(t *testing.T, body []byte) syncHealthReportBody {
 // the sync route answers with the report, and the report says error in a closed
 // vocabulary a surface already knows. Without this a reload has no report at all
 // and a cached one keeps the cluster looking healthy while every read fails.
+// The moment is found in the publication record and, when a publish committed
+// its generation but the record never landed, in that generation's header.
 func TestKubernetesSyncHealthKeepsFirstReadyWhenTheCredentialDies(t *testing.T) {
 	stamped := time.Date(2026, 10, 20, 9, 30, 0, 0, time.UTC)
-	record := `{"FirstReadyAt":"` + stamped.Format(time.RFC3339Nano) + `"}`
+	layouts := []struct {
+		name   string
+		layout storedClusterLayout
+	}{
+		{"generation and record", readyLayout(stamped)},
+		{"record only", storedClusterLayout{record: stamped}},
+		{"generation only", storedClusterLayout{header: map[string]any{"FirstReadyAt": stamped}}},
+	}
 	for _, test := range []struct {
 		name       string
 		configured func(*kubernetes.Service) *KubernetesAdminController
@@ -141,53 +191,55 @@ func TestKubernetesSyncHealthKeepsFirstReadyWhenTheCredentialDies(t *testing.T) 
 			return NewKubernetesAdminControllerWithRegistry(kubernetes.NewServiceRegistry(service))
 		}},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			cluster := newSyncHealthCluster(t, record, test.configured)
+		for _, stored := range layouts {
+			t.Run(test.name+"/"+stored.name, func(t *testing.T) {
+				cluster := newSyncHealthCluster(t, stored.layout, test.configured)
 
-			// Before the fault the route answers with the ordinary report.
-			status, body := cluster.read(t, "cluster=cluster", "")
-			if status != fiber.StatusOK {
-				t.Fatalf("live credential status=%d body=%s", status, body)
-			}
-			if report := decodeSyncHealthReport(t, body); report.Class != "" || report.State == "error" {
-				t.Fatalf("live report = %+v, want an ordinary report with no failure class", report)
-			}
-
-			cluster.credential.dead.Store(true)
-			status, body = cluster.read(t, "cluster=cluster", "")
-			if status != fiber.StatusOK {
-				t.Fatalf("dead credential status=%d body=%s, want the report itself", status, body)
-			}
-			report := decodeSyncHealthReport(t, body)
-			if report.State != "error" || !report.Partial || report.Class != "unauthorized" {
-				t.Fatalf("dead report = state %q partial %t class %q, want an unauthorized error", report.State, report.Partial, report.Class)
-			}
-			if report.FirstReady != stamped.Format(time.RFC3339Nano) {
-				t.Fatalf("dead report first_ready_at = %q, want the recorded %s", report.FirstReady, stamped.Format(time.RFC3339Nano))
-			}
-			if report.TotalKinds == 0 || report.Failing != report.TotalKinds {
-				t.Fatalf("dead report covers %d kinds of %d failing", report.Failing, report.TotalKinds)
-			}
-			// The report is a report, not a dump: no credential, identity, or
-			// endpoint reaches it.
-			for _, canary := range []string{"canary-revoked-9c41", "test-authorization-placeholder", "cluster.example.invalid"} {
-				if strings.Contains(string(body), canary) {
-					t.Fatalf("report carries %q: %s", canary, body)
+				// Before the fault the route answers with the ordinary report.
+				status, body := cluster.read(t, "cluster=cluster", "")
+				if status != fiber.StatusOK {
+					t.Fatalf("live credential status=%d body=%s", status, body)
 				}
-			}
-			// Reading it again answers the same way: the marker is local state, so
-			// it neither disappears nor moves while the credential is dead.
-			if _, again := cluster.read(t, "cluster=cluster", ""); decodeSyncHealthReport(t, again).FirstReady != stamped.Format(time.RFC3339Nano) {
-				t.Fatalf("repeated dead report = %s", again)
-			}
-		})
+				if report := decodeSyncHealthReport(t, body); report.Class != "" || report.State == "error" {
+					t.Fatalf("live report = %+v, want an ordinary report with no failure class", report)
+				}
+
+				cluster.credential.dead.Store(true)
+				status, body = cluster.read(t, "cluster=cluster", "")
+				if status != fiber.StatusOK {
+					t.Fatalf("dead credential status=%d body=%s, want the report itself", status, body)
+				}
+				report := decodeSyncHealthReport(t, body)
+				if report.State != "error" || !report.Partial || report.Class != "unauthorized" {
+					t.Fatalf("dead report = state %q partial %t class %q, want an unauthorized error", report.State, report.Partial, report.Class)
+				}
+				if report.FirstReady != stamped.Format(time.RFC3339Nano) {
+					t.Fatalf("dead report first_ready_at = %q, want the recorded %s", report.FirstReady, stamped.Format(time.RFC3339Nano))
+				}
+				if report.TotalKinds == 0 || report.Failing != report.TotalKinds {
+					t.Fatalf("dead report covers %d kinds of %d failing", report.Failing, report.TotalKinds)
+				}
+				// The report is a report, not a dump: no credential, identity, or
+				// endpoint reaches it.
+				for _, canary := range []string{"canary-revoked-9c41", "test-authorization-placeholder", "cluster.example.invalid"} {
+					if strings.Contains(string(body), canary) {
+						t.Fatalf("report carries %q: %s", canary, body)
+					}
+				}
+				// Reading it again answers the same way: the marker is local state, so
+				// it neither disappears nor moves while the credential is dead.
+				if _, again := cluster.read(t, "cluster=cluster", ""); decodeSyncHealthReport(t, again).FirstReady != stamped.Format(time.RFC3339Nano) {
+					t.Fatalf("repeated dead report = %s", again)
+				}
+			})
+		}
 	}
 }
 
 // A failure must not fabricate a marker for a cluster that was never ready, and
 // the route keeps its authorization and cluster allow-list while answering.
 func TestKubernetesSyncHealthDeadCredentialNeverFabricatesFirstReady(t *testing.T) {
-	cluster := newSyncHealthCluster(t, "", NewKubernetesAdminController)
+	cluster := newSyncHealthCluster(t, storedClusterLayout{}, NewKubernetesAdminController)
 	cluster.credential.dead.Store(true)
 
 	status, body := cluster.read(t, "cluster=cluster", "")
@@ -291,8 +343,8 @@ func kubernetesAnswerCode(t *testing.T, body []byte) string {
 // the surface including the health report.
 func TestKubernetesPermissionIsAnsweredBeforeConnectorState(t *testing.T) {
 	noConnector := kubernetesPermissionApp(t, NewKubernetesAdminController(nil))
-	live := newSyncHealthCluster(t, "", NewKubernetesAdminController)
-	dead := newSyncHealthCluster(t, "", NewKubernetesAdminController)
+	live := newSyncHealthCluster(t, storedClusterLayout{}, NewKubernetesAdminController)
+	dead := newSyncHealthCluster(t, storedClusterLayout{}, NewKubernetesAdminController)
 	dead.credential.dead.Store(true)
 
 	for _, deployment := range []struct {
@@ -346,7 +398,7 @@ func TestKubernetesPermittedCallerStatusesAreUnchanged(t *testing.T) {
 	}
 
 	stamped := time.Date(2026, 10, 20, 9, 30, 0, 0, time.UTC)
-	live := newSyncHealthCluster(t, `{"FirstReadyAt":"`+stamped.Format(time.RFC3339Nano)+`"}`, NewKubernetesAdminController)
+	live := newSyncHealthCluster(t, readyLayout(stamped), NewKubernetesAdminController)
 	status, body := kubernetesAnswer(t, live.app, http.MethodGet, "/api/admin/kubernetes/sync?cluster=cluster", "")
 	if status != fiber.StatusOK {
 		t.Errorf("sync with a live credential status=%d body=%s", status, body)
@@ -361,7 +413,7 @@ func TestKubernetesPermittedCallerStatusesAreUnchanged(t *testing.T) {
 	// The registry constructor validates the credential during resolution, so the
 	// report has to come from the configured-service fallback rather than from a
 	// resolution that never looks at the identity.
-	dead := newSyncHealthCluster(t, "", func(service *kubernetes.Service) *KubernetesAdminController {
+	dead := newSyncHealthCluster(t, storedClusterLayout{}, func(service *kubernetes.Service) *KubernetesAdminController {
 		return NewKubernetesAdminControllerWithRegistry(kubernetes.NewServiceRegistry(service))
 	})
 	dead.credential.dead.Store(true)
@@ -388,7 +440,10 @@ func TestKubernetesPermittedCallerStatusesAreUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	visible := kubernetes.NewService(scopedClient, kubernetes.Scope{OrgID: "default", ClusterID: "cluster"}, 0)
-	visible.SetChangeStorage(inventoryRecordProvider{Provider: storage.NewMemory(), record: `{"FirstReadyAt":"` + stamped.Format(time.RFC3339Nano) + `"}`})
+	visibleStore := storage.NewMemory()
+	t.Cleanup(func() { _ = visibleStore.Close() })
+	seedStoredCluster(t, visibleStore, "default", "cluster", readyLayout(stamped))
+	visible.SetChangeStorage(visibleStore)
 	hiddenService := kubernetes.NewService(scopedClient, kubernetes.Scope{OrgID: "default", ClusterID: "hidden"}, 0)
 	hiddenService.SetChangeStorage(storage.NewMemory())
 	scoped := kubernetesPermissionApp(t, NewKubernetesAdminControllerWithRegistry(kubernetes.NewClusterRegistry(true, []kubernetes.ClusterEntry{
@@ -420,16 +475,11 @@ func TestKubernetesSyncHealthRevokedCredentialKeepsRequestOrg(t *testing.T) {
 				stamped := time.Now().UTC().Add(-2 * time.Hour)
 				own := stamped.Add(time.Hour)
 				seed := func(org string, at time.Time) {
-					scope := base.ActiveScope()
-					hash := sha256.Sum256([]byte(org + "\x00" + scope.ClusterID + "\x00" + scope.CredentialID))
 					// An existing snapshot supplies both the publication and age.
-					raw, err := json.Marshal(map[string]any{"FirstReadyAt": at, "View": map[string]any{"Kinds": map[string]any{"Pod": map[string]any{"observed_at": at}}}})
-					if err != nil {
-						t.Fatal(err)
-					}
-					if err := provider.WriteBlob("kubernetes/inventory/"+base64.RawURLEncoding.EncodeToString(hash[:]), raw); err != nil {
-						t.Fatal(err)
-					}
+					seedStoredCluster(t, provider, org, base.ActiveScope().ClusterID, storedClusterLayout{
+						header: map[string]any{"FirstReadyAt": at, "View": map[string]any{"Kinds": map[string]any{"Pod": map[string]any{"observed_at": at}}}},
+						record: at,
+					})
 				}
 				if publications.base {
 					seed("org-a", stamped)
@@ -524,7 +574,7 @@ func (proofOutage) CredentialProofFailure() bool { return true }
 // Overview keeps the proof's own code instead of naming the credential
 // unresolved, is not answered 503, and never asks for a rotation.
 func TestKubernetesOverviewDuringAProofOutageDoesNotBlameTheCredential(t *testing.T) {
-	cluster := newSyncHealthCluster(t, "", func(service *kubernetes.Service) *KubernetesAdminController {
+	cluster := newSyncHealthCluster(t, storedClusterLayout{}, func(service *kubernetes.Service) *KubernetesAdminController {
 		controller := NewKubernetesAdminControllerWithRegistry(kubernetes.NewServiceRegistry(service))
 		controller.resolve = func(string, string) (*kubernetes.Service, error) { return nil, proofOutage{} }
 		return controller
@@ -540,7 +590,7 @@ func TestKubernetesOverviewDuringAProofOutageDoesNotBlameTheCredential(t *testin
 // endpoint remedy, never connector_credential_unresolved or a rotation.
 func TestKubernetesOverviewDuringATokenHostOutageAnswersRetryable(t *testing.T) {
 	outage := fmt.Errorf("%w: %w", kubernetes.ErrCredentialUnavailable, kubernetes.ErrTokenEndpointUnavailable)
-	cluster := newSyncHealthCluster(t, "", func(service *kubernetes.Service) *KubernetesAdminController {
+	cluster := newSyncHealthCluster(t, storedClusterLayout{}, func(service *kubernetes.Service) *KubernetesAdminController {
 		controller := NewKubernetesAdminControllerWithRegistry(kubernetes.NewServiceRegistry(service))
 		controller.resolve = func(string, string) (*kubernetes.Service, error) { return nil, outage }
 		return controller
@@ -556,5 +606,29 @@ func TestKubernetesOverviewDuringATokenHostOutageAnswersRetryable(t *testing.T) 
 	}
 	if answer.Code != "credential_unavailable" || !answer.Retryable || !strings.Contains(answer.Action, "token endpoint") || strings.Contains(strings.ToLower(string(body)), "rotate") {
 		t.Fatalf("overview during a token host outage status=%d body=%s", status, body)
+	}
+}
+
+// A cluster whose API server answered 401 is a credential to restore or
+// rotate. Whether the read is held while the connector rebuilds (the
+// credential is unavailable) or meets the rejection itself, the answer is the
+// retryable 503 naming the credential, never the token endpoint remedy.
+func TestKubernetesClusterThatRejectsTheCredentialAnswersUnresolved(t *testing.T) {
+	for _, rejection := range []error{
+		fmt.Errorf("held while the connector rebuilds: %w", kubernetes.ErrCredentialUnavailable),
+		fmt.Errorf("the API server answered 401: %w", kubernetes.ErrUnauthorized),
+	} {
+		cluster := newSyncHealthCluster(t, storedClusterLayout{}, func(service *kubernetes.Service) *KubernetesAdminController {
+			controller := NewKubernetesAdminControllerWithRegistry(kubernetes.NewServiceRegistry(service))
+			controller.resolve = func(string, string) (*kubernetes.Service, error) { return nil, rejection }
+			return controller
+		})
+		for _, path := range []string{"/api/admin/kubernetes/overview?cluster=cluster", "/api/admin/kubernetes/issues?cluster=cluster", "/api/admin/kubernetes/topology?cluster=cluster&level=namespaces"} {
+			status, body := kubernetesAnswer(t, cluster.app, http.MethodGet, path, "")
+			lower := strings.ToLower(string(body))
+			if status != fiber.StatusServiceUnavailable || kubernetesAnswerCode(t, body) != "connector_credential_unresolved" || !strings.Contains(lower, "rotate") || strings.Contains(lower, "token endpoint") {
+				t.Errorf("%s after %v: status=%d body=%s", path, rejection, status, body)
+			}
+		}
 	}
 }

@@ -2,7 +2,6 @@ package kubernetes
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -95,33 +94,41 @@ func TestScopedInventoryCollectsCompleteNamespaceWithoutGlobalListPermission(t *
 	}
 }
 
+// inventoryStorageProbe counts full reads and publishes of the stored
+// inventory and the largest lease swap, and can damage one read.
 type inventoryStorageProbe struct {
 	storage.Provider
+	store       storage.KubernetesInventoryStore
 	dataReads   atomic.Int32
 	dataWrites  atomic.Int32
 	casBytes    atomic.Int64
 	corruptOnce atomic.Bool
 }
 
-func (probe *inventoryStorageProbe) ReadBlob(key string) ([]byte, error) {
-	data, err := probe.Provider.ReadBlob(key)
-	if strings.Contains(key, "/data/") {
-		probe.dataReads.Add(1)
-		if probe.corruptOnce.CompareAndSwap(true, false) {
-			var generation inventoryGeneration
-			if json.Unmarshal(data, &generation) == nil && len(generation.View.Records) > 0 {
-				generation.View.Records[0].Name = ""
-				data, _ = json.Marshal(generation)
+func newInventoryStorageProbe() *inventoryStorageProbe {
+	base := storage.NewMemory()
+	return &inventoryStorageProbe{Provider: base, store: base.(storage.KubernetesInventoryStore)}
+}
+
+func (probe *inventoryStorageProbe) KubernetesInventoryHead(ctx context.Context, scope storage.KubernetesInventoryScope) (storage.KubernetesInventoryHead, bool, error) {
+	return probe.store.KubernetesInventoryHead(ctx, scope)
+}
+func (probe *inventoryStorageProbe) ReadKubernetesInventory(ctx context.Context, scope storage.KubernetesInventoryScope, since int64) (storage.KubernetesInventoryRead, bool, error) {
+	read, found, err := probe.store.ReadKubernetesInventory(ctx, scope, since)
+	probe.dataReads.Add(1)
+	if probe.corruptOnce.CompareAndSwap(true, false) {
+		// A record row that no longer holds a valid record.
+		for i, row := range read.Rows {
+			if row.Part == inventoryPartRecord {
+				read.Rows[i].Data = []byte(`{"Kind":"Pod","UID":"pod","Name":""}`)
 			}
 		}
 	}
-	return data, err
+	return read, found, err
 }
-func (probe *inventoryStorageProbe) WriteBlob(key string, data []byte) error {
-	if strings.Contains(key, "/data/") {
-		probe.dataWrites.Add(1)
-	}
-	return probe.Provider.WriteBlob(key, data)
+func (probe *inventoryStorageProbe) PublishKubernetesInventory(ctx context.Context, publish storage.KubernetesInventoryPublish) (int64, error) {
+	probe.dataWrites.Add(1)
+	return probe.store.PublishKubernetesInventory(ctx, publish)
 }
 func (probe *inventoryStorageProbe) CompareAndSwapBlob(key string, old, replacement []byte) (bool, error) {
 	for {
@@ -134,7 +141,7 @@ func (probe *inventoryStorageProbe) CompareAndSwapBlob(key string, old, replacem
 }
 
 func TestInventoryLeaseRenewalDoesNotReadOrRewriteData(t *testing.T) {
-	probe := &inventoryStorageProbe{Provider: storage.NewMemory()}
+	probe := newInventoryStorageProbe()
 	service := NewService(nil, Scope{ClusterID: "cluster"}, 0)
 	lease, owned, err := service.claimInventory(t.Context(), probe, "owner")
 	if err != nil || !owned {
@@ -144,14 +151,14 @@ func TestInventoryLeaseRenewalDoesNotReadOrRewriteData(t *testing.T) {
 	if err := lease.publish(t.Context(), service, &generation); err != nil {
 		t.Fatal(err)
 	}
-	writes := probe.dataWrites.Load()
+	reads, writes := probe.dataReads.Load(), probe.dataWrites.Load()
 	for i := 0; i < 3; i++ {
 		if err := lease.renew(t.Context(), service); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if probe.dataReads.Load() != 0 || probe.dataWrites.Load() != writes || probe.casBytes.Load() > 2048 {
-		t.Fatalf("lease touched payload: reads=%d writes=%d CAS=%d", probe.dataReads.Load(), probe.dataWrites.Load(), probe.casBytes.Load())
+	if probe.dataReads.Load() != reads || probe.dataWrites.Load() != writes || probe.casBytes.Load() > 2048 {
+		t.Fatalf("lease touched payload: reads=%d writes=%d CAS=%d", probe.dataReads.Load()-reads, probe.dataWrites.Load()-writes, probe.casBytes.Load())
 	}
 	if _, _, err := readInventoryGeneration(probe, service.ActiveScope(), ""); err != nil {
 		t.Fatal(err)
@@ -161,13 +168,13 @@ func TestInventoryLeaseRenewalDoesNotReadOrRewriteData(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if probe.dataReads.Load() != 1 {
-		t.Fatalf("unchanged revision decoded %d times", probe.dataReads.Load())
+	if probe.dataReads.Load() != reads+1 {
+		t.Fatalf("unchanged revision decoded %d times", probe.dataReads.Load()-reads)
 	}
 }
 
 func TestInventoryHydrationFailureRetriesAndWorkerCancels(t *testing.T) {
-	probe := &inventoryStorageProbe{Provider: storage.NewMemory()}
+	probe := newInventoryStorageProbe()
 	service := newTestService(t, "http://127.0.0.1:1", Scope{ClusterID: "cluster"})
 	service.SetChangeStorage(probe)
 	lease, _, err := service.claimInventory(t.Context(), probe, "other-owner")
@@ -182,6 +189,9 @@ func TestInventoryHydrationFailureRetriesAndWorkerCancels(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	service.startInventory(ctx)
+	// The worker, not a reader, takes the damaged read: the test proves the
+	// worker's own retry, in every run.
+	eventually(t, "the worker to read the damaged stored generation", func() bool { return !probe.corruptOnce.Load() })
 	for wait := polling(t, "registered worker did not recover"); ; wait.next() {
 		view, status, err := service.CachedIndexSnapshot(t.Context(), "Pod")
 		if err != nil {

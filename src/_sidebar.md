@@ -8,6 +8,7 @@
   - [Configuration](/agent/kubernetes/configuration)
   - [Multi-Cluster](/agent/kubernetes/multi-cluster)
   - [Auto Detect Issue](/agent/kubernetes/auto-detect-issue)
+  - [Topology](/agent/kubernetes/topology)
 
 - AWS
   - [Quickstart](/agent/aws/quickstart)

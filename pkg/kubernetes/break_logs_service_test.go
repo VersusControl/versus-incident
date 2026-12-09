@@ -522,6 +522,19 @@ func (provider *countedBreakProvider) CompareAndSwapBlob(key string, old, next [
 	return provider.Provider.(storage.BlobCAS).CompareAndSwapBlob(key, old, next)
 }
 
+func (provider *countedBreakProvider) KubernetesBreakLogHead(ctx context.Context, scope storage.KubernetesBreakLogScope) (int64, bool, error) {
+	return storage.KubernetesBreakLogStoreOf(provider.Provider).KubernetesBreakLogHead(ctx, scope)
+}
+
+func (provider *countedBreakProvider) ReadKubernetesBreakLogs(ctx context.Context, scope storage.KubernetesBreakLogScope) (storage.KubernetesBreakLogRead, bool, error) {
+	return storage.KubernetesBreakLogStoreOf(provider.Provider).ReadKubernetesBreakLogs(ctx, scope)
+}
+
+func (provider *countedBreakProvider) CommitKubernetesBreakLogs(ctx context.Context, commit storage.KubernetesBreakLogCommit) (int64, error) {
+	provider.writes.Add(1)
+	return storage.KubernetesBreakLogStoreOf(provider.Provider).CommitKubernetesBreakLogs(ctx, commit)
+}
+
 func TestDemandIneligibleSourcesDoNotChurnCaptureLease(t *testing.T) {
 	for _, scenario := range []string{"source_removed", "delay_raised", "attempt_running"} {
 		t.Run(scenario, func(t *testing.T) {

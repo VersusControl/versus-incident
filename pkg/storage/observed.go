@@ -285,6 +285,24 @@ func (part observedEvidence) QueryEvidenceSubjects(ctx context.Context, scope Ev
 	return pages, part.base.classify(err)
 }
 
+// QueryEvidenceWindows keeps the store's reading of several windows
+// together, or reads them one by one where the store cannot.
+func (part observedEvidence) QueryEvidenceWindows(ctx context.Context, scope EvidenceScope, queries []EvidenceQuery) ([]EvidencePage, []error) {
+	pages, failures := make([]EvidencePage, len(queries)), make([]error, len(queries))
+	if err := ctx.Err(); err != nil {
+		// The caller stopped waiting before the call: not a store answer.
+		for i := range failures {
+			failures[i] = err
+		}
+		return pages, failures
+	}
+	pages, failures = QueryEvidenceWindows(ctx, part.evidence, scope, queries)
+	for i := range failures {
+		failures[i] = part.base.classify(failures[i])
+	}
+	return pages, failures
+}
+
 func (part observedEvidence) EvidenceCheckpoint(ctx context.Context, scope EvidenceScope) (EvidenceCheckpoint, error) {
 	if err := ctx.Err(); err != nil {
 		// The caller stopped waiting before the call: not a store answer.
@@ -314,4 +332,86 @@ func (part observedLookup) FindEvidenceScope(ctx context.Context, orgID, cluster
 	}
 	scope, err := part.lookup.FindEvidenceScope(ctx, orgID, clusterID, clusterUID)
 	return scope, part.base.classify(err)
+}
+
+// KubernetesBreakLogStoreOf returns provider's break-log store, or nil when it
+// keeps none. Behind an observed provider the store's errors go through the
+// same classify as the provider's other calls.
+func KubernetesBreakLogStoreOf(provider Provider) KubernetesBreakLogStore {
+	if provider == nil {
+		return nil
+	}
+	holder, observed := provider.(observedHolder)
+	if !observed {
+		store, _ := provider.(KubernetesBreakLogStore)
+		return store
+	}
+	base := holder.observedBase()
+	store, ok := base.inner.(KubernetesBreakLogStore)
+	if !ok {
+		return nil
+	}
+	return observedBreakLogs{base, store}
+}
+
+type observedBreakLogs struct {
+	*observed
+	store KubernetesBreakLogStore
+}
+
+func (part observedBreakLogs) KubernetesBreakLogHead(ctx context.Context, scope KubernetesBreakLogScope) (int64, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+	seq, found, err := part.store.KubernetesBreakLogHead(ctx, scope)
+	return seq, found, part.classify(err)
+}
+
+func (part observedBreakLogs) ReadKubernetesBreakLogs(ctx context.Context, scope KubernetesBreakLogScope) (KubernetesBreakLogRead, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return KubernetesBreakLogRead{}, false, err
+	}
+	read, found, err := part.store.ReadKubernetesBreakLogs(ctx, scope)
+	return read, found, part.classify(err)
+}
+
+func (part observedBreakLogs) CommitKubernetesBreakLogs(ctx context.Context, commit KubernetesBreakLogCommit) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	seq, err := part.store.CommitKubernetesBreakLogs(ctx, commit)
+	return seq, part.classify(err)
+}
+
+// BlobVersionerOf returns provider's blob versioner, or nil when it keeps
+// none. Behind an observed provider the versioner's errors go through the
+// same classify as the provider's other calls.
+func BlobVersionerOf(provider Provider) BlobVersioner {
+	if provider == nil {
+		return nil
+	}
+	holder, observed := provider.(observedHolder)
+	if !observed {
+		versioner, _ := provider.(BlobVersioner)
+		return versioner
+	}
+	base := holder.observedBase()
+	versioner, ok := base.inner.(BlobVersioner)
+	if !ok {
+		return nil
+	}
+	return observedVersioner{base, versioner}
+}
+
+type observedVersioner struct {
+	*observed
+	versioner BlobVersioner
+}
+
+func (part observedVersioner) BlobVersion(ctx context.Context, name string) (string, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return "", false, err
+	}
+	version, found, err := part.versioner.BlobVersion(ctx, name)
+	return version, found, part.classify(err)
 }

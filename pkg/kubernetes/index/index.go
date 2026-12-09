@@ -83,6 +83,12 @@ type ContainerState struct {
 	RestartCount       int32     `json:"restart_count"`
 }
 
+// ReferencesProjection is the version of what References reads from an
+// object. Raise it whenever the projection starts or stops reading a source
+// (version 1 added the ConfigMaps and Secrets of projected volumes; version 2
+// added the digest of the full reference set).
+const ReferencesProjection = 2
+
 type Record struct {
 	APIVersion      string
 	UID             string
@@ -94,7 +100,22 @@ type Record struct {
 	Labels          map[string]string
 	Selector        map[string]string
 	References      map[string][]string
-	Owners          []OwnerRef
+	// ReferencesVersion is the ReferencesProjection that built References. A
+	// record stored by an older build reads 0; its References are not
+	// compared with a newer build's, since they differ by what the projection
+	// reads, not by what changed in the cluster.
+	ReferencesVersion int `json:",omitempty"`
+	// ReferencesDigest covers every ConfigMap, Secret, claim and service
+	// account the object names, before any bound trimmed References, so two
+	// records compare exactly however much of References each kept. It sits
+	// outside the record's byte budget.
+	ReferencesDigest string `json:",omitempty"`
+	// ReferenceSet is the full sorted reference list, kept only when
+	// References lost a compared name; ReferenceSetPartial says even this
+	// bounded list could not hold every name.
+	ReferenceSet        []string `json:",omitempty"`
+	ReferenceSetPartial bool     `json:",omitempty"`
+	Owners              []OwnerRef
 	// OwnerObservedAt is the first load completion for these owner references.
 	// Re-lists preserve it; a new UID or changed owner references reset it.
 	OwnerObservedAt         time.Time
@@ -757,6 +778,9 @@ func validRecord(record Record) bool {
 			}
 		}
 	}
+	if !validReferenceSet(record) {
+		return false
+	}
 	for key, value := range record.Summary {
 		if !validText(key, 128) || len(value) > 512 || strings.ContainsAny(value, "\x00\r\n") {
 			return false
@@ -874,6 +898,9 @@ func cloneRecord(record Record) Record {
 			references[key] = append([]string(nil), names...)
 		}
 		record.References = references
+	}
+	if record.ReferenceSet != nil {
+		record.ReferenceSet = append([]string(nil), record.ReferenceSet...)
 	}
 	record.Owners = append([]OwnerRef(nil), record.Owners...)
 	record.Images = append([]string(nil), record.Images...)

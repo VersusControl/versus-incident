@@ -30,3 +30,35 @@ describe("RetryableError for passing Kubernetes answers", () => {
     expect(screen.getByRole("alert").textContent).toContain("rotate");
   });
 });
+
+describe("RetryableError for a read that ran out of its budget", () => {
+  const spent = () => new ApiError(504, "The Kubernetes read reached its safety budget.", { code: "operation_budget_exhausted", action: "Narrow the namespace, resource category, search query, or requested result limits.", retryable: true });
+
+  it("keeps the advice to narrow on a list the reader can narrow", () => {
+    render(<RetryableError error={spent()} onRetry={vi.fn()} context="Couldn't load workloads" />);
+    expect(screen.getByRole("alert").textContent).toContain("Narrow the namespace");
+  });
+
+  it("reads calmly, with no advice to narrow, where there is nothing to narrow", () => {
+    render(<RetryableError error={spent()} onRetry={vi.fn()} context="Couldn't load Kubernetes overview" narrowingApplies={false} />);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("status").textContent).toContain("The cluster read is busy right now. Trying again shortly.");
+    expect(screen.getByRole("status").textContent).not.toContain("Narrow");
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+  });
+});
+
+describe("RetryableError for a cluster that did not respond", () => {
+  const unreachable = (retryAfterMs?: number) => { const error = new ApiError(503, "The cluster did not respond.", { code: "connector_unreachable", action: "Versus asks again in a second.", retryable: true }); error.retryAfterMs = retryAfterMs; return error; };
+
+  it("reads calmly on the Overview while it is asked again soon", () => {
+    render(<RetryableError error={unreachable(1_000)} onRetry={vi.fn()} context="Couldn't load Kubernetes overview" narrowingApplies={false} />);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("status").textContent).toContain("The cluster did not respond. Trying again…");
+  });
+
+  it("keeps today's failure when the answer names no wait", () => {
+    render(<RetryableError error={unreachable()} onRetry={vi.fn()} context="Couldn't load Kubernetes overview" narrowingApplies={false} />);
+    expect(screen.getByRole("alert").textContent).toContain("The cluster did not respond.");
+  });
+});

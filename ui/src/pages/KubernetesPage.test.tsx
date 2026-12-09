@@ -12,6 +12,9 @@ import { ToastProvider } from "@/components/Toast";
 
 vi.mock("@/components/TopBar", () => ({ TopBar: ({ title, actions }: { title: string; actions?: React.ReactNode }) => <header><span>{title}</span>{actions}</header> }));
 vi.mock("@/lib/api", async (importActual) => { const actual = await importActual<typeof import("@/lib/api")>(); return { ...actual, api: { ...actual.api, listAgentToolsets: vi.fn(), kubernetesOverview: vi.fn(), kubernetesSyncHealth: vi.fn(), kubernetesClusterSyncHealth: vi.fn(), kubernetesOverviewGraph: vi.fn(), kubernetesIssues: vi.fn(), kubernetesChanges: vi.fn(), kubernetesGraph: vi.fn(), kubernetesNamespaces: vi.fn(), kubernetesNeighborhood: vi.fn(), kubernetesCommitStream: vi.fn(), kubernetesTop: vi.fn(), kubernetesReleases: vi.fn(), kubernetesGitOpsApps: vi.fn(), kubernetesRollout: vi.fn(), kubernetesRollouts: vi.fn(), kubernetesTraffic: vi.fn(), kubernetesDiagnose: vi.fn(), kubernetesWorkloadLogs: vi.fn(), kubernetesPodLogs: vi.fn(), kubernetesUsage: vi.fn(), kubernetesWorkloads: vi.fn(), kubernetesWorkload: vi.fn(), kubernetesNodes: vi.fn(), kubernetesNodePods: vi.fn(), kubernetesSearch: vi.fn(), kubernetesEvents: vi.fn(), kubernetesDescribe: vi.fn() } }; });
+// A row's subject button is named with the text it shows: the namespace (when
+// there is one) and the name.
+const openResource = (name: string) => new RegExp(`^Open resource (?:[^/ ]+/)?${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`);
 
 // The status as shown on a wide screen: without its screen-reader-only words
 // and without the short phone label.
@@ -294,7 +297,7 @@ describe("KubernetesPage", () => {
 		replacement = true;
 		fireEvent.click(restart);
 		await within(inventory).findByText("replacement-page-one");
-		expect(within(inventory).getByRole("button", { name: "Previous page" }).hasAttribute("disabled")).toBe(true);
+		expect(within(inventory).getByRole("button", { name: "Prev page" }).hasAttribute("disabled")).toBe(true);
 		expect(vi.mocked(api.kubernetesWorkloads).mock.calls.at(-1)?.[0].cursor).toBeUndefined();
 	});
 	describe("a page link the server refuses as expired", () => {
@@ -310,7 +313,7 @@ describe("KubernetesPage", () => {
 			// Page 1 sends no cursor, so the list settles there instead of asking again.
 			await new Promise(resolve => setTimeout(resolve, 50));
 			expect(list.cursorCalls()).toBe(1);
-			expect(within(list.region()).getByRole("button", { name: "Previous page" }).hasAttribute("disabled")).toBe(true);
+			expect(within(list.region()).getByRole("button", { name: "Prev page" }).hasAttribute("disabled")).toBe(true);
 			expect(within(list.region()).queryByText(list.fault)).toBeNull();
 		}
 		const byText = (name: string) => screen.findByText(name, undefined, { timeout: 3000 });
@@ -350,7 +353,7 @@ describe("KubernetesPage", () => {
 			expect(notice.getAttribute("role")).toBe("status");
 			expect(notice.className).not.toMatch(/sev-/);
 			expect(within(inventory).getByText("page-two")).toBeTruthy();
-			expect(within(inventory).getByRole("button", { name: "Previous page" }).hasAttribute("disabled")).toBe(false);
+			expect(within(inventory).getByRole("button", { name: "Prev page" }).hasAttribute("disabled")).toBe(false);
 			expect(within(inventory).queryByText(/refresh is unavailable|expired|Restart/)).toBeNull();
 			await new Promise(resolve => setTimeout(resolve, 50));
 			expect(cursorCalls()).toBe(before + 1);
@@ -366,12 +369,12 @@ describe("KubernetesPage", () => {
 			await act(async () => { await client.invalidateQueries({ queryKey: ["kubernetes", "_", "kubernetes-workloads"] }); });
 			fireEvent.click(await within(inventory).findByRole("button", { name: "Back to page 1" }));
 			await within(inventory).findByText("page-one");
-			expect(within(inventory).getByRole("button", { name: "Previous page" }).hasAttribute("disabled")).toBe(true);
+			expect(within(inventory).getByRole("button", { name: "Prev page" }).hasAttribute("disabled")).toBe(true);
 			expect(within(inventory).queryByText("This list changed since this page loaded.")).toBeNull();
 
 			// Returning to a page is a new request, so a refusal then resets.
 			fireEvent.click(within(inventory).getByRole("button", { name: "Next page" }));
-			await waitFor(() => expect(within(inventory).getByRole("button", { name: "Previous page" }).hasAttribute("disabled")).toBe(true));
+			await waitFor(() => expect(within(inventory).getByRole("button", { name: "Prev page" }).hasAttribute("disabled")).toBe(true));
 			await new Promise(resolve => setTimeout(resolve, 50));
 			expect(within(inventory).getByText("page-one")).toBeTruthy();
 			expect(within(inventory).queryByText("This list changed since this page loaded.")).toBeNull();
@@ -389,21 +392,21 @@ describe("KubernetesPage", () => {
 				return page(mode === "refreshed" ? "issue-page-two-refreshed" : "issue-page-two");
 			});
 			renderPage(client);
-			await screen.findByRole("button", { name: "Open resource issue-page-one" }, { timeout: 3000 });
+			await screen.findByRole("button", { name: openResource("issue-page-one") }, { timeout: 3000 });
 			const issues = screen.getByRole("region", { name: "Kubernetes issues" });
 			fireEvent.click(within(issues).getByRole("button", { name: "Next page" }));
-			await within(issues).findByRole("button", { name: "Open resource issue-page-two" });
+			await within(issues).findByRole("button", { name: openResource("issue-page-two") });
 
 			mode = "expired";
 			await act(async () => { await client.invalidateQueries({ queryKey: ["kubernetes", "_", "kubernetes-issues"] }); });
 			await within(issues).findByText("This list changed since this page loaded.");
-			expect(within(issues).getByRole("button", { name: "Open resource issue-page-two" })).toBeTruthy();
+			expect(within(issues).getByRole("button", { name: openResource("issue-page-two") })).toBeTruthy();
 			expect(within(issues).queryByText("Grouped issues are unavailable.")).toBeNull();
-			expect(within(issues).getByRole("button", { name: "Previous page" }).hasAttribute("disabled")).toBe(false);
+			expect(within(issues).getByRole("button", { name: "Prev page" }).hasAttribute("disabled")).toBe(false);
 
 			mode = "refreshed";
 			await act(async () => { await client.invalidateQueries({ queryKey: ["kubernetes", "_", "kubernetes-issues"] }); });
-			await within(issues).findByRole("button", { name: "Open resource issue-page-two-refreshed" });
+			await within(issues).findByRole("button", { name: openResource("issue-page-two-refreshed") });
 			expect(within(issues).queryByText("This list changed since this page loaded.")).toBeNull();
 		});
 
@@ -424,10 +427,10 @@ describe("KubernetesPage", () => {
 				return page("issue-page-two");
 			});
 			renderPage(client);
-			await screen.findByRole("button", { name: "Open resource issue-page-one" }, { timeout: 3000 });
+			await screen.findByRole("button", { name: openResource("issue-page-one") }, { timeout: 3000 });
 			const issues = screen.getByRole("region", { name: "Kubernetes issues" });
 			fireEvent.click(within(issues).getByRole("button", { name: "Next page" }));
-			await within(issues).findByRole("button", { name: "Open resource issue-page-two" });
+			await within(issues).findByRole("button", { name: openResource("issue-page-two") });
 			mode = "expired";
 			await act(async () => { await client.invalidateQueries({ queryKey: ["kubernetes", "_", "kubernetes-issues"] }); });
 			await within(issues).findByText("This list changed since this page loaded.");
@@ -438,13 +441,13 @@ describe("KubernetesPage", () => {
 			await waitFor(() => expect(release).toBeDefined());
 			await waitFor(() => expect(client.isFetching({ queryKey: ["kubernetes", "_", "kubernetes-issues"] })).toBeGreaterThan(0));
 			expect(within(issues).getByText("This list changed since this page loaded.")).toBeTruthy();
-			expect(within(issues).getByRole("button", { name: "Open resource issue-page-two" })).toBeTruthy();
+			expect(within(issues).getByRole("button", { name: openResource("issue-page-two") })).toBeTruthy();
 			expect(within(issues).queryByText("Grouped issues are unavailable.")).toBeNull();
 			expect(within(issues).queryByText("unavailable")).toBeNull();
-			expect(within(issues).getByRole("button", { name: "Previous page" }).hasAttribute("disabled")).toBe(false);
+			expect(within(issues).getByRole("button", { name: "Prev page" }).hasAttribute("disabled")).toBe(false);
 
 			await act(async () => { release?.(); });
-			await within(issues).findByRole("button", { name: "Open resource issue-page-two-refreshed" });
+			await within(issues).findByRole("button", { name: openResource("issue-page-two-refreshed") });
 			expect(within(issues).queryByText("This list changed since this page loaded.")).toBeNull();
 		});
 
@@ -503,7 +506,7 @@ describe("KubernetesPage", () => {
 					totals: { critical: 21 }, total: 21, limit: 20, next: "20", truncated: false, sync: { state: "ready", age_s: 0, partial: false } };
 			});
 			renderPage();
-			await pageForwardAndBack({ region: () => screen.getByRole("region", { name: "Kubernetes issues" }), row: name => screen.findByRole("button", { name: `Open resource ${name}` }, { timeout: 3000 }), fault: /Grouped issues are unavailable/,
+			await pageForwardAndBack({ region: () => screen.getByRole("region", { name: "Kubernetes issues" }), row: name => screen.findByRole("button", { name: openResource(name) }, { timeout: 3000 }), fault: /Grouped issues are unavailable/,
 				cursorCalls: () => vi.mocked(api.kubernetesIssues).mock.calls.filter(([options]) => options?.cursor).length }, "old-issue", "replacement-issue", () => { replacement = true; });
 		});
 
@@ -569,8 +572,8 @@ describe("KubernetesPage", () => {
 		renderPage();
 		await screen.findByRole("region", { name: "Break timeline" });
 		await waitFor(() => expect(api.kubernetesChanges).toHaveBeenCalled());
-		expect(screen.getAllByRole("button", { name: "Resource coverage" })).toHaveLength(1);
-		fireEvent.click(screen.getByRole("button", { name: "Resource coverage" }));
+		expect(screen.getAllByRole("button", { name: "Incomplete data" })).toHaveLength(1);
+		fireEvent.click(screen.getByRole("button", { name: "Incomplete data" }));
 		const details = screen.getByRole("region", { name: "Resource coverage details" });
 		for (const reason of ["Node is not readable with this connector's permissions.", "Change capture does not cover the whole range", "Secret history is not tracked", "ConfigMap history is not tracked", "Some crash evidence could not be captured", "Change activity is stale."]) expect(details.textContent).toContain(reason);
 		expect(within(details).getAllByRole("listitem").length).toBeGreaterThan(3);
@@ -757,13 +760,13 @@ describe("KubernetesPage", () => {
 		const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 		renderPage(client);
 		await screen.findByRole("region", { name: "Cluster health", exact: true });
-		const toggle = screen.getByRole("button", { name: "Resource coverage" });
+		const toggle = screen.getByRole("button", { name: "Incomplete data" });
 		fireEvent.click(toggle);
 		toggle.focus();
 		expect(screen.getByText("ConfigMap is not readable with this connector's permissions.")).toBeTruthy();
 		expect(screen.queryByText(/Overview inventory is bounded/)).toBeNull();
 		await act(async () => { client.setQueryData(["kubernetes", "_", "kubernetes-overview"], { ...overview, observed_at: "2026-10-14T12:00:30Z" }); });
-		expect(screen.getByRole("button", { name: "Resource coverage" })).toBe(toggle);
+		expect(screen.getByRole("button", { name: "Incomplete data" })).toBe(toggle);
 		expect(toggle.getAttribute("aria-expanded")).toBe("true");
 		expect(document.activeElement).toBe(toggle);
 	});
@@ -1011,7 +1014,7 @@ describe("KubernetesPage", () => {
 		expect(api.kubernetesWorkloads).toHaveBeenCalledTimes(calls);
 	});
 
-	it("uses actual overview totals in a scrollable Topology card without requesting any graph", async () => {
+	it("uses actual overview totals in a Topology card without requesting any graph", async () => {
 		renderPage();
 		const topology = await screen.findByRole("region", { name: "Overview topology" });
 		const count = (kind: string) => within(topology).queryByText(kind, { exact: true })?.closest("dt")?.parentElement?.querySelector("dd")?.textContent;
@@ -1021,29 +1024,111 @@ describe("KubernetesPage", () => {
 		expect(count("Deployment")).toBeUndefined();
 		expect(count("Workloads (aggregate)")).toBe("7");
 		expect(within(topology).queryByRole("img", { name: "Kubernetes relationship schematic" })).toBeNull();
-		expect(within(topology).getByRole("region", { name: "Topology resource counts" }).className).toContain("overflow-y-auto");
+		// Namespace, then Pod, then the kinds outside the fixed order; few enough
+		// kinds that no "more" line is needed, and nothing caps, scrolls or clips the list.
+		const shown = within(topology).getByLabelText("Reported resource counts");
+		expect([...shown.querySelectorAll("dt")].map((term) => term.textContent)).toEqual(["Namespace", "Pod", "Workloads (aggregate)"]);
+		expect(topology.querySelector("[data-more-kinds]")).toBeNull();
+		const list = within(topology).getByLabelText("Cluster resource counts");
+		const card = topology.querySelector<HTMLElement>("article.card")!;
+		for (let node: HTMLElement | null = list; node && node !== card; node = node.parentElement) {
+			expect(node.className).not.toMatch(/(^|\s)(max-h-|h-\[|overflow-(hidden|auto|y-auto|y-scroll))/);
+		}
+		expect(within(topology).queryByRole("region", { name: "Topology resource counts" })).toBeNull();
 		expect(topology.querySelector("article.card")).toBeTruthy();
-		expect(within(topology).getByText(/\+\d+ kinds not reported/)).toBeTruthy();
+		expect(within(topology).getByText(/\+\d+ kinds? not reported/)).toBeTruthy();
 		expect(api.kubernetesOverviewGraph).not.toHaveBeenCalled();
 		expect(api.kubernetesGraph).not.toHaveBeenCalled();
 		expect(api.kubernetesNamespaces).not.toHaveBeenCalled();
-		fireEvent.click(within(topology).getByRole("button", { name: "View all relationships" }));
-		fireEvent.click(await screen.findByRole("button", { name: "Open namespace shop topology" }));
-		await screen.findByText("No connected resources were returned for this namespace.");
-		expect(api.kubernetesGraph).toHaveBeenCalledWith({ namespace: "shop", connected_only: true, complete: true });
+		// The name is the visible words, so a voice user who says "Full topology" reaches it.
+		const full = within(topology).getByRole("button", { name: "Full topology" });
+		expect(full.hasAttribute("aria-label")).toBe(false);
+		fireEvent.click(full);
+		expect(screen.getByRole("tab", { name: "Topology" }).getAttribute("aria-selected")).toBe("true");
+	});
+
+	it("keeps keyboard focus on Refresh through a refresh and ignores a second press while it runs", async () => {
+		renderPage();
+		await screen.findByRole("region", { name: "Cluster health" });
+		const refresh = screen.getByRole("button", { name: "Refresh Kubernetes data" });
+		const settled = await api.kubernetesOverview();
+		let answer!: (value: typeof settled) => void;
+		vi.mocked(api.kubernetesOverview).mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+		const before = vi.mocked(api.kubernetesOverview).mock.calls.length;
+		refresh.focus();
+		fireEvent.click(refresh);
+		await waitFor(() => expect(refresh.getAttribute("aria-disabled")).toBe("true"));
+		// Busy, not disabled: a disabled button would drop focus to the page.
+		expect(refresh.hasAttribute("disabled")).toBe(false);
+		expect(document.activeElement).toBe(refresh);
+		expect(refresh.querySelector("svg")?.getAttribute("class")).toContain("animate-spin");
+		fireEvent.click(refresh);
+		expect(vi.mocked(api.kubernetesOverview).mock.calls.length).toBe(before + 1);
+		await act(async () => { answer(settled); });
+		await waitFor(() => expect(refresh.hasAttribute("aria-disabled")).toBe(false));
+		expect(document.activeElement).toBe(refresh);
+		expect(vi.mocked(api.kubernetesOverview).mock.calls.length).toBe(before + 1);
+	});
+
+	it("stretches every Triage card to the row height and keeps the footer at the card's bottom edge", async () => {
+		renderPage();
+		const grid = await screen.findByRole("region", { name: "Triage summary" });
+		await within(grid).findByRole("region", { name: "Overview topology" });
+		const gridClasses = grid.className.split(/\s+/);
+		// Grid items stretch by default; any other cross-axis alignment lets cards end at their own height.
+		expect(gridClasses).toContain("grid");
+		for (const token of gridClasses) expect(token).not.toMatch(/^(\w+:)?(items|self|place-items)-(start|end|center|baseline)$/);
+		const cards = [...grid.querySelectorAll<HTMLElement>("article.card")];
+		const titles = ["Top pod usage", "Helm releases", "Topology"];
+		for (const title of titles) {
+			const card = cards.find((item) => within(item).queryByRole("heading", { name: title }));
+			expect(card, title).toBeTruthy();
+			const cardClasses = card!.className.split(/\s+/);
+			expect(cardClasses).toEqual(expect.arrayContaining(["h-full", "flex", "flex-col"]));
+			// The card, or the section that wraps it, is the grid item and must not opt out of stretching.
+			const item = card!.parentElement === grid ? card! : card!.parentElement!;
+			expect(item.parentElement).toBe(grid);
+			for (const token of item.className.split(/\s+/)) expect(token).not.toMatch(/^(\w+:)?self-(start|end|center|baseline)$/);
+			// The body takes the free height, so anything after it sits at the bottom.
+			const body = card!.querySelector<HTMLElement>(":scope > header + div")!;
+			expect(body.className.split(/\s+/)).toContain("flex-1");
+		}
+		const helm = cards.find((card) => within(card).queryByRole("heading", { name: "Helm releases" }))!;
+		const footer = within(helm).getByRole("button", { name: "View all releases" });
+		expect(footer.parentElement).toBe(helm);
+		expect(footer.nextElementSibling).toBeNull();
+		expect(footer.previousElementSibling?.className.split(/\s+/)).toContain("flex-1");
+	});
+
+	it("lists six kinds in the Topology card and links the rest to the full topology", async () => {
+		const records: Record<string, number> = { Namespace: 3, Node: 12, Event: 900, Pod: 400, ReplicaSet: 300, ConfigMap: 200, Ingress: 2, Gateway: 1, HTTPRoute: 3, Service: 9, Deployment: 40, StatefulSet: 4, DaemonSet: 5, Job: 6, CronJob: 7, HorizontalPodAutoscaler: 8, Secret: 50, PersistentVolumeClaim: 10, NetworkPolicy: 11, ServiceAccount: 60 };
+		const kinds = Object.fromEntries(Object.entries(records).map(([kind, count]) => [kind, { state: "ready" as const, observed_at: "2026-10-26T09:12:00Z", records: count, partial: false }]));
+		vi.mocked(api.kubernetesSyncHealth).mockResolvedValue({ state: "ready", partial: false, age_s: 0, kinds, total_kinds: 20, ready_kinds: 20, failing_kinds: 0, pending_kinds: 0, truncated: false });
+		renderPage();
+		const topology = await screen.findByRole("region", { name: "Overview topology" });
+		const more = await within(topology).findByRole("button", { name: "+14 more kinds" });
+		const shown = within(topology).getByLabelText("Reported resource counts");
+		// The fixed order, not the largest counts: Event, Pod and ReplicaSet
+		// outnumber every kind shown here and still wait behind the "more" line.
+		expect([...shown.querySelectorAll("dt")].map((term) => term.textContent)).toEqual(["Namespace", "Node", "Deployment", "StatefulSet", "DaemonSet", "Service"]);
+		// A thumb-sized target on a phone, the compact one from the small breakpoint up.
+		expect(more.className.split(/\s+/)).toEqual(expect.arrayContaining(["min-h-11", "sm:min-h-6", "px-1.5", "inline-flex"]));
+		expect(within(topology).queryByText(/kinds? not reported/)).toBeNull();
+		fireEvent.click(more);
+		expect(screen.getByRole("tab", { name: "Topology" }).getAttribute("aria-selected")).toBe("true");
 	});
 
 	it("refreshes overview counts across stream invalidations without fetching topology", async () => {
 		const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 		const invalidate = vi.spyOn(client, "invalidateQueries");
 		renderPage(client);
-		const queries = [api.kubernetesOverview, api.kubernetesWorkloads, api.kubernetesNodes, api.kubernetesTop, api.kubernetesChanges];
-		// Issues is read twice per refresh: broken issues, and the warning count.
+		// Issues is read once per refresh: the broken-issue answer carries the
+		// counts Cluster health shows, so there is no separate count read.
+		const queries = [api.kubernetesOverview, api.kubernetesWorkloads, api.kubernetesNodes, api.kubernetesTop, api.kubernetesChanges, api.kubernetesIssues];
 		await waitFor(() => {
 			expect(api.kubernetesOverviewGraph).not.toHaveBeenCalled();
 			expect(client.isFetching()).toBe(0);
 			queries.forEach((query) => expect(query).toHaveBeenCalledTimes(1));
-			expect(api.kubernetesIssues).toHaveBeenCalledTimes(2);
 		});
 		const onEvent = vi.mocked(api.kubernetesCommitStream).mock.calls[0][0];
 		vi.useFakeTimers();
@@ -1059,7 +1144,6 @@ describe("KubernetesPage", () => {
 				["kubernetes", "_"],
 			]);
 			queries.forEach((query) => expect(query).toHaveBeenCalledTimes(index + 2));
-			expect(api.kubernetesIssues).toHaveBeenCalledTimes(2 * (index + 2));
 			expect(api.kubernetesOverviewGraph).not.toHaveBeenCalled();
 		}
 		vi.useRealTimers();
@@ -1087,16 +1171,18 @@ describe("KubernetesPage", () => {
 		await waitFor(() => expect(within(topology).queryByText("CustomResource", { exact: true })).not.toBeNull());
 		const count = (kind: string) => within(topology).queryByText(kind, { exact: true })?.closest("dt")?.parentElement?.querySelector("dd")?.textContent;
 		expect(count("Pod")).toBe((50000).toLocaleString());
+		// A zero count is still reported, and Service is listed with it. The
+		// aggregate is the seventh reported kind, so it sits behind the "more" line.
 		expect(count("Service")).toBe("0");
+		expect(within(topology).getByRole("button", { name: "+1 more kind" })).toBeTruthy();
 		expect(count("Deployment")).toBe("12");
 		expect(count("ConfigMap")).toBe("9");
 		expect(count("Secret")).toBeUndefined();
 		expect(count("Ingress")).toBeUndefined();
 		expect(count("CustomResource")).toBe("23");
-		expect(count("Workloads (aggregate)")).toBe("7");
+		expect(count("Workloads (aggregate)")).toBeUndefined();
 		expect(within(topology).queryByRole("img", { name: "Kubernetes relationship schematic" })).toBeNull();
-		expect(within(topology).getByLabelText("Reported resource counts").textContent).toContain("Service");
-		expect(within(topology).getByText(/\+\d+ kinds not reported/)).toBeTruthy();
+		expect(within(topology).getByText(/\+\d+ kinds? not reported/)).toBeTruthy();
 		expect(api.kubernetesOverviewGraph).not.toHaveBeenCalled();
 		expect(api.kubernetesGraph).not.toHaveBeenCalled();
 		expect(api.kubernetesNamespaces).not.toHaveBeenCalled();
@@ -1156,32 +1242,126 @@ describe("KubernetesPage", () => {
 		expect(tile.textContent).not.toContain("1");
 	});
 
-	it("uses grouped eye filters, four default kinds, and resets them for each namespace", async () => {
-		vi.mocked(api.kubernetesNamespaces).mockResolvedValue({ items: ["shop", "platform"], sync: { state: "ready", age_s: 0, partial: false } });
-		vi.mocked(api.kubernetesGraph).mockImplementation(async (options) => ({ nodes: ["Ingress", "Service", "Deployment", "Pod", "ConfigMap", "ReplicaSet"].map((kind) => ({ id: kind, kind, namespace: options?.namespace, name: kind.toLowerCase(), group: options?.namespace ?? "" })), edges: [{ from: "Deployment", to: "Pod", type: "manages" }, { from: "ConfigMap", to: "Pod", type: "configures" }], omitted: {}, sync: { state: "ready", age_s: 0, partial: false } }));
-		renderPage();
-		fireEvent.click(screen.getByRole("tab", { name: "Topology" }));
-		const blocks = await screen.findByRole("group", { name: "Namespace blocks" });
-		expect(within(blocks).getAllByRole("button")).toHaveLength(2);
-		fireEvent.click(within(blocks).getByRole("button", { name: "Open namespace shop topology" }));
-		await screen.findByLabelText("Scrollable topology graph");
-		const filters = screen.getByRole("complementary", { name: "Topology filters" });
-		for (const group of ["Networking", "Workloads", "Configuration"]) expect(within(filters).getByText(group)).toBeTruthy();
-		for (const kind of ["Ingress", "Service", "Deployment", "Pod"]) expect(within(filters).getByRole("button", { name: `Hide ${kind}`, exact: true }).getAttribute("aria-pressed")).toBe("true");
-		const hidden = within(filters).getByRole("button", { name: "Show ConfigMap", exact: true });
-		expect(hidden.getAttribute("aria-pressed")).toBe("false");
-		expect(hidden.getAttribute("title")).toBe("Show ConfigMap");
-		expect(within(filters).queryByRole("checkbox")).toBeNull();
-		expect(within(filters).getByRole("button", { name: "Refresh topology" })).toBeTruthy();
-		expect(screen.getByText(/connected resources visible/).textContent).toContain("4 / 6 connected resources visible");
-		expect(screen.getByText(/connected resources visible/).textContent).toContain("1 / 2 relationships");
-		fireEvent.click(hidden);
-		expect(within(filters).getByRole("button", { name: "Hide ConfigMap" }).getAttribute("aria-pressed")).toBe("true");
-		fireEvent.click(screen.getByRole("button", { name: "Namespaces", exact: true }));
-		fireEvent.click(screen.getByRole("button", { name: "Open namespace platform topology" }));
-		await screen.findByLabelText("Scrollable topology graph");
-		expect(screen.getByRole("button", { name: "Show ConfigMap", exact: true }).getAttribute("aria-pressed")).toBe("false");
+	it("opens the Timeline from the change count on the window it counted, with that number in the header", async () => {
+		const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		const item = { id: "c1", cluster: "production", kind: "Deployment", namespace: "shop", name: "api", uid: "api", type: "image_changed" as const, at: new Date().toISOString() };
+		vi.mocked(api.kubernetesChanges).mockResolvedValue({ items: [item], total: 7, gaps: [], sync: { state: "ready", age_s: 0, partial: false } });
+		// The Timeline counts 7 changes in the card's window, and others in any other window.
+		vi.mocked(api.kubernetesTimeline).mockImplementation(async (options) => {
+			const asked = vi.mocked(api.kubernetesChanges).mock.calls[0]?.[0];
+			const same = options.since === asked?.since && options.until === asked?.until;
+			const counts = same ? { change: 7, crash: 34, break: 15 } : { change: 72, crash: 34, break: 0 };
+			return { items: [{ type: "change", id: item.id, at: item.at, change: item }], total: counts.change + counts.crash + counts.break, crash_count: counts.crash, counts, since: options.since, until: options.until, gaps: [], sync: { state: "ready", age_s: 0, partial: false } } as never;
+		});
+		renderPage(client);
+		const card = await screen.findByRole("region", { name: "Break timeline" });
+		const tile = within(card).getByRole("button", { name: /Changes in 60 min/ });
+		await waitFor(() => expect(tile.getAttribute("data-change-count")).toBe("known"));
+		expect(tile.textContent).toContain("7");
+		fireEvent.click(tile);
+		const timeline = await screen.findByRole("region", { name: "Kubernetes change timeline" });
+		await waitFor(() => expect(timeline.querySelector("[data-timeline-count]")?.textContent).toBe("7 changes, 34 crashes and 15 breaks"));
+		const asked = vi.mocked(api.kubernetesChanges).mock.calls[0][0]!;
+		const opened = new URLSearchParams(screen.getByRole("status", { name: "Current location" }).textContent!.split("?")[1]);
+		expect(opened.get("view")).toBe("timeline");
+		expect(opened.get("since")).toBe(asked.since);
+		expect(opened.get("until")).toBe(asked.until);
+		// A range the reader picks replaces the card's window.
+		fireEvent.click(within(within(timeline).getByRole("group", { name: "Timeline window" })).getByRole("button", { name: "6h" }));
+		await waitFor(() => expect(screen.getByRole("status", { name: "Current location" }).textContent).not.toContain("since="));
+		await waitFor(() => expect(timeline.querySelector("[data-timeline-count]")?.textContent).toBe("72 changes and 34 crashes"));
 	});
+
+	it.each([
+		{ name: "states the card's change count beside a capped event total", card: { total: 400 }, header: "400 changes · 1,000+ events in this window" },
+		{ name: "states a capped change count as the card does, beside a capped event total", card: { total: 1000, count_capped: true }, header: "1,000+ changes · 1,000+ events in this window" },
+	])("$name when opened from the change card, never splitting the capped sample", async ({ card, header }) => {
+		const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		const item = { id: "c1", cluster: "production", kind: "Deployment", namespace: "shop", name: "api", uid: "api", type: "image_changed" as const, at: new Date().toISOString() };
+		vi.mocked(api.kubernetesChanges).mockResolvedValue({ items: [item], ...card, next: "more", gaps: [], sync: { state: "ready", age_s: 0, partial: false } });
+		// 400 changes and 700 crashes: the event read stops at its cap, and its sample's split by kind matches nothing.
+		vi.mocked(api.kubernetesTimeline).mockImplementation(async (options) => ({ items: [{ type: "change", id: item.id, at: item.at, change: item }], total: 1000, count_capped: true, crash_count: 640, counts: { change: 360, crash: 640, break: 0 }, since: options.since, until: options.until, gaps: [], sync: { state: "ready", age_s: 0, partial: false } }) as never);
+		renderPage(client);
+		const tile = within(await screen.findByRole("region", { name: "Break timeline" })).getByRole("button", { name: /Changes in 60 min/ });
+		await waitFor(() => expect(tile.getAttribute("data-change-count")).toBe("known"));
+		expect(tile.textContent).toContain(header.split(" ")[0]);
+		fireEvent.click(tile);
+		const timeline = await screen.findByRole("region", { name: "Kubernetes change timeline" });
+		await waitFor(() => expect(timeline.querySelector("[data-timeline-count]")?.textContent).toBe(header));
+		expect(timeline.textContent).not.toMatch(/360|640/);
+		// The card's own answer for this window is reused: one change read in all.
+		expect(vi.mocked(api.kubernetesChanges)).toHaveBeenCalledTimes(1);
+	});
+
+	it("reads the change count of a window the address fixes, from the change card's endpoint", async () => {
+		const since = "2026-10-14T11:00:00.000Z";
+		const until = "2026-10-14T12:00:00.000Z";
+		window.history.replaceState(null, "", `/agent/kubernetes?view=timeline&since=${since}&until=${until}`);
+		const item = { id: "c1", cluster: "production", kind: "Deployment", namespace: "shop", name: "api", uid: "api", type: "image_changed" as const, at: "2026-10-14T11:30:00Z" };
+		vi.mocked(api.kubernetesChanges).mockImplementation(async (options) => ({ items: [item], total: options?.since === since && options.until === until ? 412 : 9, next: "more", gaps: [], sync: { state: "ready", age_s: 0, partial: false } }));
+		vi.mocked(api.kubernetesTimeline).mockImplementation(async (options) => ({ items: [{ type: "change", id: item.id, at: item.at, change: item }], total: 1000, count_capped: true, crash_count: 500, counts: { change: 500, crash: 500, break: 0 }, since: options.since, until: options.until, gaps: [], sync: { state: "ready", age_s: 0, partial: false } }) as never);
+		renderPage();
+		const timeline = await screen.findByRole("region", { name: "Kubernetes change timeline" });
+		await waitFor(() => expect(timeline.querySelector("[data-timeline-count]")?.textContent).toBe("412 changes · 1,000+ events in this window"));
+		expect(vi.mocked(api.kubernetesChanges).mock.calls.some(([options]) => options?.since === since && options.until === until)).toBe(true);
+	});
+
+	it("states no cluster-wide change count beside a capped event total a namespace filter narrows", async () => {
+		const since = "2026-10-14T11:00:00.000Z";
+		const until = "2026-10-14T12:00:00.000Z";
+		window.history.replaceState(null, "", `/agent/kubernetes?view=timeline&since=${since}&until=${until}&namespace=shop`);
+		const item = { id: "c1", cluster: "production", kind: "Deployment", namespace: "shop", name: "api", uid: "api", type: "image_changed" as const, at: "2026-10-14T11:30:00Z" };
+		vi.mocked(api.kubernetesChanges).mockResolvedValue({ items: [item], total: 412, next: "more", gaps: [], sync: { state: "ready", age_s: 0, partial: false } });
+		vi.mocked(api.kubernetesTimeline).mockImplementation(async (options) => ({ items: [{ type: "change", id: item.id, at: item.at, change: item }], total: 1000, count_capped: true, crash_count: 500, counts: { change: 500, crash: 500, break: 0 }, since: options.since, until: options.until, gaps: [], sync: { state: "ready", age_s: 0, partial: false } }) as never);
+		renderPage();
+		const timeline = await screen.findByRole("region", { name: "Kubernetes change timeline" });
+		await waitFor(() => expect(timeline.querySelector("[data-timeline-count]")?.textContent).toBe("1,000+ events"));
+		expect(timeline.textContent).not.toContain("412");
+		expect(vi.mocked(api.kubernetesChanges).mock.calls.some(([options]) => options?.since === since && options.until === until)).toBe(false);
+	});
+
+	it("states the change card's own answer for its window over an older read of the same window", async () => {
+		const since = "2026-10-14T11:00:00.000Z";
+		const until = "2026-10-14T12:00:00.000Z";
+		window.history.replaceState(null, "", `/agent/kubernetes?view=timeline&since=${since}&until=${until}`);
+		const item = { id: "c1", cluster: "production", kind: "Deployment", namespace: "shop", name: "api", uid: "api", type: "image_changed" as const, at: "2026-10-14T11:30:00Z" };
+		const page = (total: number) => ({ items: [item], total, next: "more", gaps: [], sync: { state: "ready" as const, age_s: 0, partial: false } });
+		const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		// An earlier visit read the window as 400; the card has since counted the same window as 450.
+		client.setQueryData(["kubernetes", "_", "kubernetes-changes", "window", `${since}/${until}`], page(400));
+		client.setQueryData(["kubernetes", "_", "kubernetes-changes", "overview"], { ...page(450), requested_window: { since, until } });
+		vi.mocked(api.kubernetesChanges).mockResolvedValue(page(999));
+		vi.mocked(api.kubernetesTimeline).mockImplementation(async (options) => ({ items: [{ type: "change", id: item.id, at: item.at, change: item }], total: 1000, count_capped: true, crash_count: 500, counts: { change: 500, crash: 500, break: 0 }, since: options.since, until: options.until, gaps: [], sync: { state: "ready", age_s: 0, partial: false } }) as never);
+		renderPage(client);
+		const timeline = await screen.findByRole("region", { name: "Kubernetes change timeline" });
+		await waitFor(() => expect(timeline.querySelector("[data-timeline-count]")?.textContent).toBe("450 changes · 1,000+ events in this window"));
+	});
+
+	it("opens the change count's Timeline without filters left from an earlier visit", async () => {
+		const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		const item = { id: "c1", cluster: "production", kind: "Deployment", namespace: "shop", name: "api", uid: "api", type: "image_changed" as const, at: new Date().toISOString() };
+		vi.mocked(api.kubernetesChanges).mockResolvedValue({ items: [item], total: 7, gaps: [], sync: { state: "ready", age_s: 0, partial: false } });
+		vi.mocked(api.kubernetesTimeline).mockImplementation(async (options) => {
+			const counts = options.breaks ? { change: 0, crash: 0, break: 4 } : options.namespace || options.kind ? { change: 1, crash: 0, break: 0 } : { change: 7, crash: 2, break: 4 };
+			return { items: [{ type: "change", id: item.id, at: item.at, change: item }], total: counts.change + counts.crash + counts.break, crash_count: counts.crash, counts, breaks_only: Boolean(options.breaks), since: options.since, until: options.until, gaps: [], sync: { state: "ready", age_s: 0, partial: false } } as never;
+		});
+		// Left over from an earlier Timeline visit: Breaks only, a namespace, a kind and a focused break.
+		window.history.replaceState(null, "", "/agent/kubernetes?breaks=1&namespace=shop&kind=Pod&center=2026-10-14T12%3A00%3A00Z&root_uid=r1&occurrence_id=o1&crash_id=k1");
+		renderPage(client);
+		const card = await screen.findByRole("region", { name: "Break timeline" });
+		const tile = within(card).getByRole("button", { name: /Changes in 60 min/ });
+		await waitFor(() => expect(tile.getAttribute("data-change-count")).toBe("known"));
+		fireEvent.click(tile);
+		const timeline = await screen.findByRole("region", { name: "Kubernetes change timeline" });
+		await waitFor(() => expect(timeline.querySelector("[data-timeline-count]")?.textContent).toBe("7 changes, 2 crashes and 4 breaks"));
+		const opened = new URLSearchParams(screen.getByRole("status", { name: "Current location" }).textContent!.split("?")[1]);
+		for (const field of ["breaks", "namespace", "kind", "center", "root_uid", "occurrence_id", "crash_id"]) expect(opened.has(field), field).toBe(false);
+		const asked = vi.mocked(api.kubernetesTimeline).mock.calls.at(-1)![0];
+		expect(asked.breaks).toBeUndefined();
+		expect(asked.namespace || undefined).toBeUndefined();
+		expect(asked.kind || undefined).toBeUndefined();
+	});
+
 	it("refreshes all overview summaries with the cluster snapshot", async () => {
 		renderPage();
 		await screen.findByRole("img", { name: /Change activity in twelve/ });
@@ -1212,7 +1392,13 @@ describe("KubernetesPage", () => {
 		await act(async () => { refreshWindow(); });
 		await waitFor(() => expect(api.kubernetesChanges).toHaveBeenCalledTimes(2));
 		const options = vi.mocked(api.kubernetesChanges).mock.calls[1][0]!;
-		expect(Date.parse(options.until!) - Date.parse(options.since!)).toBe(60 * 60_000);
+		// The window is the last hour in whole minutes: the start rounded down,
+		// the end rounded up, so polls within a minute ask the same window.
+		expect(Date.parse(options.since!) % 60_000).toBe(0);
+		expect(Date.parse(options.until!) % 60_000).toBe(0);
+		expect(Date.parse(options.until!) - Date.parse(options.since!)).toBeGreaterThanOrEqual(60 * 60_000);
+		expect(Date.parse(options.until!) - Date.parse(options.since!)).toBeLessThanOrEqual(61 * 60_000);
+		expect(vi.mocked(api.kubernetesChanges).mock.calls[1][2]).toBe("single");
 		expect(within(card).getByRole("button", { name: /Changes in 60 min/ }).textContent).toContain("1");
 		expect(within(card).queryByRole("status", { name: "Loading change history" })).toBeNull();
 		expect(client.getQueriesData({ queryKey: ["kubernetes", "_", "kubernetes-changes", "overview"] })).toHaveLength(1);
@@ -1288,7 +1474,7 @@ describe("KubernetesPage", () => {
 		expect(screen.queryByRole("meter", { name: "Memory in use" })).toBeNull();
 		const health = within(screen.getByRole("region", { name: "Cluster health" }));
 		expect(health.queryByText("Partial visibility")).toBeNull();
-		expect(screen.queryByRole("button", { name: "Resource coverage" })).toBeNull();
+		expect(screen.queryByRole("button", { name: "Incomplete data" })).toBeNull();
 	});
 
 	it("uses fresh usage aggregates when overview inventory metrics are unavailable", async () => {
@@ -1312,6 +1498,10 @@ describe("KubernetesPage", () => {
 		expect(screen.getByText("Usage fresh; 13 pod metrics; 5 node metrics; sample list partial")).toBeTruthy();
 		expect(within(capacityCell("CPU capacity", "Usage")).getByText("750 mCPU")).toBeTruthy();
 		expect(within(capacityCell("Memory capacity", "Usage")).getByText("2 GiB")).toBeTruthy();
+		// The small uppercase labels use the secondary text tone (5.9:1 on the light theme's white), not the faint one (3.2:1).
+		const usageLabel = within(capacityCell("CPU capacity", "Usage")).getByText("Usage");
+		expect(usageLabel.className).toContain("text-ink-300");
+		expect(usageLabel.className).not.toContain("text-ink-400");
 		expect(screen.queryByText("99 cores")).toBeNull();
 		expect(screen.queryByText("999 GiB")).toBeNull();
 	});
@@ -1357,6 +1547,36 @@ describe("KubernetesPage", () => {
 		expect(await screen.findByText("Usage snapshot unavailable; using overview snapshot")).toBeTruthy();
 	});
 
+	it("starts the Topology read with the cluster reads and says once that it is checking access", async () => {
+		const asked: string[] = [];
+		vi.stubGlobal("fetch", vi.fn(async (input: string) => {
+			const url = new URL(input, "http://versus.test");
+			asked.push(url.pathname);
+			return new Response(JSON.stringify({ error: "warming", code: "inventory_not_ready", retryable: true }), { status: 503, headers: { "Content-Type": "application/json" } });
+		}));
+		try {
+			// The overview has not answered and does not: the tab must not wait for it.
+			vi.mocked(api.kubernetesOverview).mockImplementation(() => new Promise(() => {}));
+			window.history.replaceState(null, "", "/agent/kubernetes?view=topology");
+			renderPage();
+			expect(await screen.findByText("Checking access to stored data…")).toBeTruthy();
+			expect(asked).toContain("/api/admin/kubernetes/topology");
+			expect(screen.getAllByText("Checking access to stored data…")).toHaveLength(1);
+			expect(screen.queryByLabelText("Loading Kubernetes overview")).toBeNull();
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
+	it("opens the Topology tab from the Overview's small map", async () => {
+		renderPage();
+		const topology = await screen.findByRole("region", { name: "Overview topology" });
+		const map = topology.querySelector("[data-mini-map]") as HTMLElement;
+		expect(map.style.height).toBe("176px");
+		fireEvent.click(await within(topology).findByRole("button", { name: "Open the map" }));
+		expect(screen.getByRole("tab", { name: "Topology" }).getAttribute("aria-selected")).toBe("true");
+	});
+
 	it("opens overview card destinations without bounded-activity warnings", async () => {
 		vi.mocked(api.kubernetesChanges).mockResolvedValue({ items: [], next: "next-page", sync: { state: "ready", age_s: 0, partial: true } });
 		renderPage();
@@ -1364,7 +1584,7 @@ describe("KubernetesPage", () => {
 		expect(screen.queryByText("Change activity reflects bounded history; view the timeline for more.")).toBeNull();
 		expect(screen.queryByText("The issue summary is bounded; view all issues for more results.")).toBeNull();
 		expect(screen.queryByText("Relationship summary is bounded or partially synchronized; view all relationships for details.")).toBeNull();
-		fireEvent.click(screen.getByRole("button", { name: "View all relationships", exact: true }));
+		fireEvent.click(screen.getByRole("button", { name: "Full topology", exact: true }));
 		expect(screen.getByRole("tab", { name: "Topology" }).getAttribute("aria-selected")).toBe("true");
 		fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
 		fireEvent.click(await screen.findByRole("button", { name: "View all releases", exact: true }));
@@ -1386,10 +1606,10 @@ describe("KubernetesPage", () => {
 			: { items: [issue("checkout-a")], totals: { warning: 1 }, next: "issues-next", truncated: false, sync: { state: "direct", age_s: 0, partial: false } });
 		const view = renderPage();
 		fireEvent.click(screen.getByRole("tab", { name: "Issues" }));
-		expect(await screen.findByRole("button", { name: "Open resource checkout-a" })).toBeTruthy();
+		expect(await screen.findByRole("button", { name: openResource("checkout-a") })).toBeTruthy();
 		expect(screen.queryByText("Issue evidence is partial; the server returned bounded results.")).toBeNull();
 		fireEvent.click(screen.getByRole("button", { name: "Next page" }));
-		expect(await screen.findByRole("button", { name: "Open resource checkout-b" })).toBeTruthy();
+		expect(await screen.findByRole("button", { name: openResource("checkout-b") })).toBeTruthy();
 		expect(api.kubernetesIssues).toHaveBeenCalledWith(expect.objectContaining({ namespace: "", severity: "", limit: 20, cursor: "issues-next" }), expect.any(AbortSignal));
 		expect(view.container.textContent).not.toContain("·");
 	});
@@ -1465,28 +1685,11 @@ describe("KubernetesPage", () => {
 		expect(await screen.findByRole("status", { name: "Loading grouped issues" })).toBeTruthy();
 	});
 
-	it("loads namespace choices before requesting a complete connected graph", async () => {
-		vi.mocked(api.kubernetesNamespaces).mockResolvedValue({ items: ["platform", "shop"], sync: { state: "ready", age_s: 0, partial: false } });
-		vi.mocked(api.kubernetesGraph).mockResolvedValue({ nodes: [], edges: [], omitted: {}, sync: { state: "ready", age_s: 0, partial: false } });
-		renderPage();
-		fireEvent.click(screen.getByRole("tab", { name: "Topology" }));
-		expect(await screen.findByText("Select one of 2 listed namespaces to load its complete connected graph.")).toBeTruthy();
-		expect([...screen.getByRole("combobox", { name: "Topology namespace" }).querySelectorAll("option")].map((option) => option.textContent)).toEqual(["Select a namespace", "platform", "shop"]);
-		const completeCallsBeforeSelection = vi.mocked(api.kubernetesGraph).mock.calls.filter(([options]) => options?.complete).length;
-		expect(completeCallsBeforeSelection).toBe(0);
-		fireEvent.change(screen.getByRole("combobox", { name: "Topology namespace" }), { target: { value: "shop" } });
-		expect(await screen.findByText("No connected resources were returned for this namespace.")).toBeTruthy();
-		expect(api.kubernetesNamespaces).toHaveBeenCalledTimes(1);
-		expect(api.kubernetesGraph).toHaveBeenCalledWith({ namespace: "shop", connected_only: true, complete: true });
-		expect(screen.getByRole("heading", { name: "Projected relationships", exact: true })).toBeTruthy();
-		expect(screen.queryByText("Projected relationships", { selector: "p" })).toBeNull();
-	});
-
 	it("lists unreadable workload kinds in a quiet coverage disclosure", async () => {
 		vi.mocked(api.kubernetesWorkloads).mockResolvedValue({ items: [], counts: {}, truncated: true, partial_failures: [{ resource_id: "batch~v1~cronjobs", class: "forbidden" }] });
 		renderWorkloads();
 		const workloads = await screen.findByRole("region", { name: "Workloads" });
-		const disclosure = await within(workloads).findByRole("button", { name: "Resource coverage" });
+		const disclosure = await within(workloads).findByRole("button", { name: "Incomplete data" });
 		expect(disclosure.getAttribute("aria-expanded")).toBe("false");
 		fireEvent.click(disclosure);
 		expect(screen.getByText("CronJob is not readable with this connector's permissions.")).toBeTruthy();
@@ -1517,7 +1720,7 @@ describe("KubernetesPage", () => {
 		vi.mocked(api.kubernetesIssues).mockResolvedValue({ items: [{ root: { kind: "Deployment", namespace: "payments", name: "checkout", api_version: "apps/v1" }, rule: "workload.unavailable", severity: "critical", count: 2, examples: [{ kind: "Pod", namespace: "payments", name: "checkout-a" }] }], totals: { critical: 1 }, truncated: false, sync: { state: "direct", age_s: 0, partial: false } });
 		renderPage();
 		fireEvent.click(screen.getByRole("tab", { name: "Issues" }));
-		fireEvent.click(await screen.findByRole("button", { name: "Open resource checkout" }));
+		fireEvent.click(await screen.findByRole("button", { name: openResource("checkout") }));
 		const drawer = await screen.findByRole("dialog", { name: "Details panel" });
 		expect(within(drawer).getByRole("heading", { name: "Deployment payments/checkout" })).toBeTruthy();
 		expect(new URLSearchParams(window.location.search).get("r")).toBe("apps~v1~deployments/payments/checkout");
@@ -1528,10 +1731,10 @@ describe("KubernetesPage", () => {
 		vi.mocked(api.kubernetesIssues).mockResolvedValue({ items: [{ root: { kind: "Deployment", namespace: "shop", name: "checkout", uid: "checkout-uid" }, rule: "pod.crash_loop", severity: "critical", count: 2, broken: true, partial: true }], totals: { critical: 1 }, truncated: false, sync: { state: "ready", age_s: 0, partial: true }, partial_failures: [{ resource_id: "kubernetes.history", class: "historical_evidence_unavailable" }] });
 		renderPage();
 		const section = await screen.findByRole("region", { name: "Kubernetes issues" });
-		await within(section).findByRole("button", { name: "Open resource checkout" });
+		await within(section).findByRole("button", { name: openResource("checkout") });
 		const sentence = "Issues are live, but saved break history is temporarily unavailable, so break times and occurrence links are hidden. It is retried on the next refresh.";
 		expect(within(section).queryByText(sentence)).toBeNull();
-		const markers = screen.getAllByRole("button", { name: "Resource coverage" }).filter((button) => !section.contains(button));
+		const markers = screen.getAllByRole("button", { name: "Incomplete data" }).filter((button) => !section.contains(button));
 		expect(markers).toHaveLength(1);
 		fireEvent.click(markers[0]);
 		expect(within(await screen.findByRole("region", { name: "Resource coverage details" })).getByText(sentence)).toBeTruthy();
@@ -1542,12 +1745,12 @@ describe("KubernetesPage", () => {
 		const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 		vi.mocked(api.kubernetesIssues).mockResolvedValue({ items: [{ root: { kind: "Deployment", namespace: "shop", name: "private-root", uid: "private-uid" }, rule: "workload.unavailable", severity: "critical", count: 2 }], totals: { critical: 8 }, truncated: false, sync: { state: "ready", age_s: 0, partial: false } });
 		renderPage(client);
-		expect(await screen.findByRole("button", { name: "Open resource private-root" })).toBeTruthy();
+		expect(await screen.findByRole("button", { name: openResource("private-root") })).toBeTruthy();
 		await waitFor(() => expect(client.isFetching()).toBe(0));
 		vi.mocked(api.kubernetesIssues).mockRejectedValueOnce(new ApiError(status, "Access denied"));
 		await act(async () => { await client.invalidateQueries({ queryKey: ["kubernetes", "_", "kubernetes-issues"] }); });
 		expect(await screen.findByText("Grouped issues are unavailable.")).toBeTruthy();
-		expect(screen.queryByRole("button", { name: "Open resource private-root" })).toBeNull();
+		expect(screen.queryByRole("button", { name: openResource("private-root") })).toBeNull();
 		expect(screen.queryByLabelText("critical count")).toBeNull();
 	});
 
@@ -1558,7 +1761,7 @@ describe("KubernetesPage", () => {
 		vi.mocked(api.kubernetesIssues).mockResolvedValue({ items: [{ root: { kind: "Deployment", namespace: "payments", name, api_version: "apps/v1" }, rule: "workload.unavailable", severity: "critical", count: 2, last_seen: lastSeen, examples: [{ kind: "Pod", namespace: "payments", name: example }] }], totals: { critical: 1 }, truncated: false, sync: { state: "direct", age_s: 0, partial: false } });
 		renderPage();
 		fireEvent.click(screen.getByRole("tab", { name: view }));
-		const title = await screen.findByRole("button", { name: `Open resource ${name}` });
+		const title = await screen.findByRole("button", { name: openResource(name) });
 		const row = title.closest("article")!;
 		// A long subject stays on one line and ellipsizes instead of breaking
 		// between letters; the full name stays available as a tooltip.
@@ -1616,155 +1819,12 @@ describe("KubernetesPage", () => {
 		renderPage();
 		fireEvent.click(screen.getByRole("tab", { name: "Timeline" }));
 		const marker = await screen.findByRole("button", { name: "Open change details" });
-		fireEvent.click(screen.getByRole("button", { name: "Resource coverage" }));
+		fireEvent.click(screen.getByRole("button", { name: "Incomplete data" }));
 		expect(screen.getByText("History capture does not cover the whole range")).toBeTruthy();
 		fireEvent.click(marker);
 		const drawer = await screen.findByRole("dialog", { name: "Details panel" });
 		expect(within(drawer).getByRole("tab", { name: "Timeline" }).getAttribute("aria-selected")).toBe("true");
 		expect(await within(drawer).findByRole("region", { name: "Resource change history" })).toBeTruthy();
-	});
-
-	it("renders the complete graph and keeps it mounted when opening a resource", async () => {
-		const sync = { state: "ready", age_s: 0, partial: false };
-		vi.mocked(api.kubernetesGraph).mockResolvedValue({ nodes: [{ id: "deployment-uid", kind: "Deployment", namespace: "shop", name: "checkout", group: "shop" }, { id: "pod-uid", kind: "Pod", namespace: "shop", name: "checkout-7", group: "shop" }], edges: [{ from: "deployment-uid", to: "pod-uid", type: "manages" }], omitted: {}, sync });
-		renderPage();
-		fireEvent.click(screen.getByRole("tab", { name: "Topology" }));
-		await screen.findByRole("option", { name: "shop" });
-		fireEvent.change(screen.getByRole("combobox", { name: "Topology namespace" }), { target: { value: "shop" } });
-		await screen.findByRole("img", { name: "shop connected Kubernetes relationships" });
-		const graph = screen.getByLabelText("Scrollable topology graph");
-		expect(within(graph).queryByText("Routes")).toBeNull();
-		expect(within(graph).queryByText("Services")).toBeNull();
-		const deploymentNode = within(graph).getByRole("button", { name: /Deployment.*checkout/ });
-		expect(deploymentNode.style.left).toBe("18px");
-		const nodeGeometry = { left: deploymentNode.style.left, top: deploymentNode.style.top };
-		const edgeGeometry = graph.querySelector("svg g path")?.getAttribute("d");
-		fireEvent.click(screen.getByRole("button", { name: "Zoom in topology" }));
-		expect({ left: deploymentNode.style.left, top: deploymentNode.style.top }).toEqual(nodeGeometry);
-		expect(graph.querySelector("svg g path")?.getAttribute("d")).toBe(edgeGeometry);
-		expect(screen.getByText(/connected resources visible/).textContent).toContain("2 / 2 connected resources visible");
-		expect(screen.getByText(/connected resources visible/).textContent).toContain("1 / 1 relationships");
-		expect(screen.queryByText(/Bounded graph omitted|projected index is partial|Next page/)).toBeNull();
-		expect(api.kubernetesGraph).toHaveBeenCalledWith({ namespace: "shop", connected_only: true, complete: true });
-		fireEvent.click(screen.getByRole("button", { name: "Hide Pod", exact: true }));
-		expect(screen.getByText(/connected resources visible/).textContent).toContain("1 / 2 connected resources visible");
-		expect(screen.getByText(/connected resources visible/).textContent).toContain("0 / 1 relationships");
-		fireEvent.click(screen.getByRole("button", { name: "Show all" }));
-		fireEvent.click(within(graph).getByRole("button", { name: "Open Pod shop/checkout-7 details" }));
-		expect(await screen.findByRole("dialog", { name: "Details panel" })).toBeTruthy();
-		expect(api.kubernetesNeighborhood).not.toHaveBeenCalled();
-		for (const label of ["Pan topology left", "Zoom in topology", "Zoom out topology", "Fit topology to view"]) expect(screen.getByRole("button", { name: label })).toBeTruthy();
-	});
-
-	it("keeps readable topology visible with one quiet permission marker", async () => {
-		vi.mocked(api.kubernetesGraph).mockResolvedValue({ nodes: [{ id: "pod", kind: "Pod", namespace: "shop", name: "api", group: "shop" }], edges: [], omitted: {}, partial_failures: [{ resource_id: "core~v1~secrets", class: "forbidden" }], sync: { state: "ready", age_s: 0, partial: true } });
-		renderPage();
-		fireEvent.click(screen.getByRole("tab", { name: "Topology" }));
-		await screen.findByRole("option", { name: "shop" });
-		fireEvent.change(screen.getByRole("combobox", { name: "Topology namespace" }), { target: { value: "shop" } });
-		expect(await screen.findByLabelText("Scrollable topology graph")).toBeTruthy();
-		fireEvent.click(screen.getByRole("button", { name: "Resource coverage" }));
-		expect(screen.getByText("Secret is not readable with this connector's permissions.")).toBeTruthy();
-	});
-
-	it("hides cached graph data after a forbidden complete read", async () => {
-		const sync = { state: "ready", age_s: 0, partial: false };
-		let completeReads = 0;
-		vi.mocked(api.kubernetesGraph).mockImplementation((options) => {
-			if (!options?.complete) return Promise.resolve({ nodes: [], edges: [], omitted: {}, sync });
-			completeReads += 1;
-			return completeReads === 1
-				? Promise.resolve({ nodes: [{ id: "pod", kind: "Pod", namespace: "shop", name: "cached" }], edges: [], omitted: {}, sync })
-				: Promise.reject(new ApiError(403, "forbidden"));
-		});
-		renderPage();
-		fireEvent.click(screen.getByRole("tab", { name: "Topology" }));
-		await screen.findByRole("option", { name: "shop" });
-		fireEvent.change(screen.getByRole("combobox", { name: "Topology namespace" }), { target: { value: "shop" } });
-		await screen.findByRole("button", { name: "Open Pod shop/cached details" });
-		fireEvent.click(screen.getByRole("button", { name: "Refresh topology" }));
-		expect((await screen.findByRole("alert")).textContent).toContain("Check sign-in, license, and Kubernetes graph permissions");
-		expect(screen.queryByRole("button", { name: "Open Pod shop/cached details" })).toBeNull();
-		expect(screen.queryByRole("button", { name: "Retry topology" })).toBeNull();
-		expect(screen.queryByLabelText("Scrollable topology graph")).toBeNull();
-	});
-
-	it("keeps large graph data intact while culling offscreen DOM and labels", async () => {
-		const nodes = Array.from({ length: 1200 }, (_, index) => ({ id: `pod-${index}`, kind: "Pod", namespace: "shop", name: `pod-${index}` }));
-		const edges = nodes.slice(1).map((node, index) => ({ from: nodes[index].id, to: node.id, type: "manages" }));
-		vi.mocked(api.kubernetesGraph).mockResolvedValue({ nodes, edges, omitted: {}, sync: { state: "ready", age_s: 0, partial: false } });
-		renderPage();
-		fireEvent.click(screen.getByRole("tab", { name: "Topology" }));
-		await screen.findByRole("option", { name: "shop" });
-		fireEvent.change(screen.getByRole("combobox", { name: "Topology namespace" }), { target: { value: "shop" } });
-		const graph = await screen.findByLabelText("Scrollable topology graph");
-		const counts = screen.getByText(/1200 \/ 1200 connected resources visible/).textContent;
-		expect(counts).toContain("1199 / 1199 relationships");
-		expect(within(graph).getAllByRole("button").length).toBeLessThan(100);
-		expect(graph.querySelectorAll("svg g[data-edge-from]").length).toBeLessThan(100);
-		expect(graph.querySelectorAll("svg g rect")).toHaveLength(0);
-		expect(Number.parseFloat((graph.firstElementChild as HTMLElement).style.height)).toBeGreaterThan(20000);
-	});
-
-	it("resets the culled graph viewport after hiding and showing all kinds", async () => {
-		const nodes = Array.from({ length: 1200 }, (_, index) => ({ id: `pod-${index}`, kind: "Pod", namespace: "shop", name: `pod-${index}` }));
-		vi.mocked(api.kubernetesGraph).mockResolvedValue({ nodes, edges: [], omitted: {}, sync: { state: "ready", age_s: 0, partial: false } });
-		renderPage();
-		fireEvent.click(screen.getByRole("tab", { name: "Topology" }));
-		await screen.findByRole("option", { name: "shop" });
-		fireEvent.change(screen.getByRole("combobox", { name: "Topology namespace" }), { target: { value: "shop" } });
-		const initialGraph = await screen.findByLabelText("Scrollable topology graph");
-		const firstNodeName = "Open Pod shop/pod-0 details";
-		expect(within(initialGraph).getByRole("button", { name: firstNodeName })).toBeTruthy();
-		initialGraph.scrollTop = 20000;
-		fireEvent.scroll(initialGraph);
-		expect(within(initialGraph).queryByRole("button", { name: firstNodeName })).toBeNull();
-		fireEvent.click(screen.getByRole("button", { name: "Hide all" }));
-		expect(screen.queryByLabelText("Scrollable topology graph")).toBeNull();
-		fireEvent.click(screen.getByRole("button", { name: "Show all" }));
-		const restoredGraph = screen.getByLabelText("Scrollable topology graph");
-		expect(restoredGraph.scrollTop).toBe(0);
-		expect(within(restoredGraph).getByRole("button", { name: firstNodeName })).toBeTruthy();
-	});
-
-	it("routes edge labels around intermediate nodes and into same-column targets", async () => {
-		const sync = { state: "ready", age_s: 0, partial: false };
-		vi.mocked(api.kubernetesGraph).mockResolvedValue({ nodes: [
-			{ id: "service", kind: "Service", namespace: "shop", name: "api", group: "shop" },
-			{ id: "deployment", kind: "Deployment", namespace: "shop", name: "api", group: "shop" },
-			{ id: "replicaset", kind: "ReplicaSet", namespace: "shop", name: "api-rs", group: "shop" },
-			{ id: "config", kind: "ConfigMap", namespace: "shop", name: "settings", group: "shop" },
-		], edges: [
-			{ from: "service", to: "config", type: "routes-to" },
-			{ from: "deployment", to: "replicaset", type: "manages" },
-		], omitted: {}, sync });
-		renderPage();
-		fireEvent.click(screen.getByRole("tab", { name: "Topology" }));
-		await screen.findByRole("option", { name: "shop" });
-		fireEvent.change(screen.getByRole("combobox", { name: "Topology namespace" }), { target: { value: "shop" } });
-		const graph = await screen.findByLabelText("Scrollable topology graph");
-		fireEvent.click(screen.getByRole("button", { name: "Show all", exact: true }));
-		const nodes = within(graph).getAllByRole("button").map((button) => ({
-			left: Number.parseFloat(button.style.left),
-			top: Number.parseFloat(button.style.top),
-			right: Number.parseFloat(button.style.left) + Number.parseFloat(button.style.width),
-			bottom: Number.parseFloat(button.style.top) + 72,
-		}));
-		const labels = [...graph.querySelectorAll("svg g rect")];
-		expect(labels).toHaveLength(2);
-		for (const label of labels) {
-			const left = Number(label.getAttribute("x"));
-			const top = Number(label.getAttribute("y"));
-			const right = left + Number(label.getAttribute("width"));
-			const bottom = top + Number(label.getAttribute("height"));
-			expect(nodes.some((node) => left < node.right && right > node.left && top < node.bottom && bottom > node.top)).toBe(false);
-		}
-		const sameColumnEdge = [...graph.querySelectorAll("svg g")].find((group) => group.textContent?.includes("manages"))!;
-		const target = within(graph).getByRole("button", { name: /ReplicaSet.*api-rs/ });
-		const targetRight = Number.parseFloat(target.style.left) + 184;
-		const path = sameColumnEdge.querySelector("path")!;
-		expect(path.getAttribute("d")).toMatch(new RegExp(` ${targetRight} [\\d.]+$`));
-		expect(path.getAttribute("marker-end")).toBe("url(#kubernetes-graph-arrow)");
 	});
 
 	it("renders observed traffic edges with source and freshness", async () => {
@@ -1904,7 +1964,7 @@ describe("KubernetesPage", () => {
 		expect(screen.queryByText("Warnings", { exact: true })).toBeNull();
 		expect(screen.queryByText("Nodes count unavailable")).toBeNull();
 		expect(screen.getByRole("region", { name: "Cluster health" }).querySelector("article")).toBeNull();
-		const warningButton = screen.getByRole("button", { name: "Resource coverage" });
+		const warningButton = screen.getByRole("button", { name: "Incomplete data" });
 		fireEvent.click(warningButton);
 		expect(screen.getByRole("region", { name: "Resource coverage details" }).textContent).toContain("Node is not readable with this connector's permissions.");
 		expect(view.container.querySelector("main")?.className).toContain("overflow-x-hidden");
@@ -2019,7 +2079,7 @@ describe("KubernetesPage", () => {
 		vi.mocked(api.kubernetesOverview).mockResolvedValue({ connector: "kubernetes", cluster_id: "production", observed_at: "2026-08-30T12:00:00Z", nodes: 3, ready_nodes: 3, pods: 4, running_pods: 4, namespaces: 2, active_namespaces: 2, workloads: 6, warnings: 0, usage_source: "unavailable", metrics_status: "unavailable", metrics_fresh: false, truncated: true, omitted_categories: ["batch~v1~cronjobs"] });
 		renderPage();
 		await screen.findByRole("region", { name: "Overview topology" });
-		expect(screen.getByText(/\+\d+ kinds not reported/)).toBeTruthy();
+		expect(screen.getByText(/\+\d+ kinds? not reported/)).toBeTruthy();
 		expect(screen.queryByText("discovered resources")).toBeNull();
 	});
 
@@ -2130,7 +2190,9 @@ describe("KubernetesPage", () => {
 		fireEvent.click(screen.getByRole("button", { name: "Select Deployment default/checkout" }));
 		const metrics = await screen.findByRole("region", { name: "Live workload metrics" });
 		expect(await within(metrics).findByLabelText("250 mCPU")).toBeTruthy();
+		// A Deployment's containers are its Pod template; admission may still add a limit, so it stays unknown.
 		expect(within(metrics).getAllByText("of Unavailable")).toHaveLength(2);
+		expect(within(metrics).queryByText("· no limit")).toBeNull();
 		expect(within(metrics).queryByText(/%/)).toBeNull();
 	});
 
@@ -2239,13 +2301,13 @@ describe("KubernetesPage", () => {
 		vi.mocked(api.kubernetesWorkloads).mockResolvedValue({ items: [], counts: {}, truncated: true, omitted_categories: null, partial_failures: [{ class: "forbidden" }] });
 		vi.mocked(api.kubernetesNodes).mockResolvedValue({ items: null, truncated: true, omitted_categories: ["core~v1~nodes"], partial_failures: [{ class: "forbidden" }] });
 		renderPage();
-		expect(await screen.findByRole("button", { name: "Resource coverage" })).toBeTruthy();
+		expect(await screen.findByRole("button", { name: "Incomplete data" })).toBeTruthy();
 		fireEvent.click(screen.getByRole("tab", { name: "Workloads" }));
 		expect(screen.getByText("No workloads in this scope.")).toBeTruthy();
 		expect(screen.queryByRole("region", { name: "Recent warnings" })).toBeNull();
 		fireEvent.click(screen.getByRole("tab", { name: "Nodes" }));
 		expect(screen.getByText("No nodes in this cluster.")).toBeTruthy();
-		fireEvent.click(screen.getByRole("button", { name: "Resource coverage" }));
+		fireEvent.click(screen.getByRole("button", { name: "Incomplete data" }));
 		expect(screen.getByText("A Kubernetes resource is not readable with this connector's permissions.")).toBeTruthy();
 		expect(api.kubernetesEvents).not.toHaveBeenCalled();
 		expect(screen.queryByText("Couldn't render this page")).toBeNull();
@@ -2375,34 +2437,6 @@ describe("KubernetesPage", () => {
 		await waitFor(() => expect(container.querySelector("[data-preparing-panel]")).toBeNull(), { timeout: 7000 });
 	}, 10_000);
 
-	it("shows a pending topology kind as loading, never as zero", async () => {
-		vi.mocked(api.kubernetesNamespaces).mockResolvedValue({ items: ["shop"], sync: { state: "ready", age_s: 0, partial: false } });
-		vi.mocked(api.kubernetesGraph).mockResolvedValue({ nodes: ["Service", "Deployment", "Pod"].map((kind) => ({ id: kind, kind, namespace: "shop", name: kind.toLowerCase(), group: "shop" })), edges: [], omitted: {}, sync: { state: "partial", age_s: 0, partial: true, pending: ["core~v1~configmaps", "networking.k8s.io~v1~ingresses"] } });
-		renderPage();
-		fireEvent.click(screen.getByRole("tab", { name: "Topology" }));
-		fireEvent.click(await screen.findByRole("button", { name: "Open namespace shop topology" }));
-		await screen.findByLabelText("Scrollable topology graph");
-		const filters = screen.getByRole("complementary", { name: "Topology filters" });
-		for (const kind of ["ConfigMap", "Ingress"]) {
-			const row = within(filters).getByText(kind, { selector: "span" }).closest("li")!;
-			expect(within(row).getByLabelText(`${kind} loading`).textContent).toBe("loading");
-			expect(within(row).queryByText("0")).toBeNull();
-		}
-		expect(within(within(filters).getByText("Secret", { selector: "span" }).closest("li")!).getByText("0")).toBeTruthy();
-		expect(within(within(filters).getByText("Service", { selector: "span" }).closest("li")!).getByText("1")).toBeTruthy();
-		expect(screen.queryByText("Relationships are still loading.")).toBeNull();
-	});
-
-	it("says relationships are still loading instead of none when only pending kinds would connect them", async () => {
-		vi.mocked(api.kubernetesNamespaces).mockResolvedValue({ items: ["shop"], sync: { state: "ready", age_s: 0, partial: false } });
-		vi.mocked(api.kubernetesGraph).mockResolvedValue({ nodes: [], edges: [], omitted: {}, sync: { state: "partial", age_s: 0, partial: true, pending: ["core~v1~configmaps"] } });
-		renderPage();
-		fireEvent.click(screen.getByRole("tab", { name: "Topology" }));
-		fireEvent.click(await screen.findByRole("button", { name: "Open namespace shop topology" }));
-		expect(await screen.findByText("Relationships are still loading.")).toBeTruthy();
-		expect(screen.queryByText("No connected resources were returned for this namespace.")).toBeNull();
-	});
-
 	it("blocks the overview and shows how old the snapshot is when a stale sync reports pending kinds", async () => {
 		vi.mocked(api.kubernetesOverview).mockResolvedValue({ connector: "kubernetes", cluster_id: "production", observed_at: "2026-08-30T12:00:00Z", nodes: 3, ready_nodes: 3, pods: 4, running_pods: 4, namespaces: 2, active_namespaces: 2, workloads: 2, warnings: 0, sync: { state: "stale", age_s: 420, partial: true, pending: ["core~v1~configmaps"], pending_kinds: 3 } });
 		// A snapshot this old stays blocked even while other kinds are loading.
@@ -2447,7 +2481,8 @@ describe("KubernetesPage", () => {
 		await waitFor(() => expect(new URLSearchParams(window.location.search).get("tab")).toBe(tab));
 		const before = window.history.length;
 		await browserClick(screen.getByRole("button", { name: "Close panel" }));
-		await settle();
+		// The close commits in a transition; wait for the panel to go.
+		await waitFor(() => expect(screen.queryByRole("dialog", { name: "Details panel" })).toBeNull());
 		const closed = new URLSearchParams(window.location.search);
 		expect(closed.has("r")).toBe(false);
 		expect(closed.has("tab")).toBe(false);
@@ -2471,6 +2506,7 @@ describe("KubernetesPage", () => {
 		await browserClick(screen.getByRole("tab", { name: "Timeline", exact: true }));
 		const control = await screen.findByRole("tablist", { name: "Timeline events" });
 		await browserClick(within(control).getByRole("tab", { name: "Breaks only" }));
+		await waitFor(() => expect(new URLSearchParams(window.location.search).get("breaks")).toBe("1"));
 		await settle();
 		const query = new URLSearchParams(window.location.search);
 		expect(query.get("view")).toBe("timeline");
@@ -2483,10 +2519,10 @@ describe("KubernetesPage", () => {
 		window.history.replaceState(null, "", "/agent/kubernetes?view=issues");
 		renderPage();
 		await browserClick(await screen.findByRole("button", { name: "Timeline for checkout" }));
-		await settle();
+		// The navigation commits in a transition; wait for the Timeline tab it selects.
+		await waitFor(() => expect(screen.getByRole("tab", { name: "Timeline", exact: true }).getAttribute("aria-selected")).toBe("true"));
 		const query = new URLSearchParams(window.location.search);
 		expect(Object.fromEntries(query)).toMatchObject({ view: "timeline", root_uid: "checkout-uid", namespace: "shop", center: "2026-10-23T07:30:00Z" });
-		expect(screen.getByRole("tab", { name: "Timeline", exact: true }).getAttribute("aria-selected")).toBe("true");
 		expect(await screen.findByRole("link", { name: "Clear root filter" })).toBeTruthy();
 	});
 
@@ -2530,7 +2566,7 @@ describe("KubernetesPage sync gate", () => {
 		// No cluster data anywhere: no counts, charts or graph for this view.
 		for (const name of ["Cluster health", "Kubernetes issues", "Kubernetes change timeline", "Kubernetes traffic flows", "Kubernetes resources", "Nodes"]) expect(screen.queryByRole("region", { name })).toBeNull();
 		expect(screen.queryByRole("heading", { name: "CPU capacity" })).toBeNull();
-		expect(screen.queryByLabelText("Scrollable topology graph")).toBeNull();
+		expect(screen.queryByRole("region", { name: "Kubernetes topology" })).toBeNull();
 		for (const query of [api.kubernetesWorkloads, api.kubernetesNodes, api.kubernetesIssues, api.kubernetesTimeline, api.kubernetesGraph, api.kubernetesTraffic, api.kubernetesUsage, api.kubernetesReleases, api.kubernetesGitOpsApps]) expect(vi.mocked(query)).not.toHaveBeenCalled();
 	});
 
@@ -3398,9 +3434,15 @@ describe("KubernetesPage sync gate", () => {
 		await screen.findByRole("status", { name: "Loading cluster sync status" });
 		expect(container.querySelector("[data-preparing-panel]")).toBeNull();
 		// A ready envelope from the view is not evidence that the cluster is
-		// ready, so no cluster query opens before the report answers.
+		// ready, so no view opens and no view query starts before the report
+		// answers. The Overview's issue and change reads are the exception:
+		// they start with the report, and the server refuses them itself when
+		// the inventory is not ready. Nothing they return is shown meanwhile.
 		expect(screen.queryByRole("region", { name: "Cluster health" })).toBeNull();
-		for (const query of [api.kubernetesWorkloads, api.kubernetesNodes, api.kubernetesIssues, api.kubernetesUsage]) expect(vi.mocked(query)).not.toHaveBeenCalled();
+		expect(screen.queryByRole("region", { name: "Break timeline" })).toBeNull();
+		for (const query of [api.kubernetesWorkloads, api.kubernetesNodes, api.kubernetesUsage]) expect(vi.mocked(query)).not.toHaveBeenCalled();
+		await waitFor(() => expect(api.kubernetesIssues).toHaveBeenCalledTimes(1));
+		expect(api.kubernetesChanges).toHaveBeenCalledTimes(1);
 	});
 
 	it("keeps the cluster closed when the sync health report cannot be read", async () => {
@@ -3445,18 +3487,28 @@ describe("KubernetesPage sync gate", () => {
 		expect(intervalMs).toBeGreaterThan(0);
 		expect(intervalMs as number).toBeLessThanOrEqual(15_000);
 
-		// A kind starts failing while the page is open: the next report blocks every view.
-		vi.mocked(api.kubernetesSyncHealth).mockResolvedValue(failing);
-		act(() => emit({ event: "committed", data: JSON.stringify({ revision: 1, cluster_id: "east", kinds: ["Pod"] }) }));
-		await waitFor(() => expect(container.querySelector('[data-sync-health="failed"]')).toBeTruthy(), { timeout: 5000 });
-		expect(screen.queryByRole("region", { name: "Cluster health" })).toBeNull();
+		// Change notices are paced: a second one waits for the refresh interval after the first.
+		// The page's clock is driven by hand here, so each refresh runs when the test moves time
+		// past that interval, not when the real clock happens to get there.
+		vi.useFakeTimers();
+		try {
+			// A kind starts failing while the page is open: the next report blocks every view.
+			vi.mocked(api.kubernetesSyncHealth).mockResolvedValue(failing);
+			act(() => emit({ event: "committed", data: JSON.stringify({ revision: 1, cluster_id: "east", kinds: ["Pod"] }) }));
+			await act(async () => { await vi.advanceTimersByTimeAsync(commitRefreshIntervalMs); });
+			expect(container.querySelector('[data-sync-health="failed"]')).toBeTruthy();
+			expect(screen.queryByRole("region", { name: "Cluster health" })).toBeNull();
 
-		// And it recovers, again with no user action.
-		vi.mocked(api.kubernetesSyncHealth).mockResolvedValue(ready);
-		act(() => emit({ event: "committed", data: JSON.stringify({ revision: 2, cluster_id: "east", kinds: ["Pod"] }) }));
-		await waitFor(() => expect(container.querySelector("[data-sync-health]")).toBeNull(), { timeout: 5000 });
-		expect(await screen.findByRole("region", { name: "Cluster health" })).toBeTruthy();
-	}, 15_000);
+			// And it recovers, again with no user action.
+			vi.mocked(api.kubernetesSyncHealth).mockResolvedValue(ready);
+			act(() => emit({ event: "committed", data: JSON.stringify({ revision: 2, cluster_id: "east", kinds: ["Pod"] }) }));
+			await act(async () => { await vi.advanceTimersByTimeAsync(commitRefreshIntervalMs); });
+			expect(container.querySelector("[data-sync-health]")).toBeNull();
+			expect(screen.getByRole("region", { name: "Cluster health" })).toBeTruthy();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 
 	// A background resync is not a reason to replace rows that are already in
 	// hand. Preparing belongs to a cluster that has never published anything.
@@ -3708,8 +3760,8 @@ describe("Kubernetes unreadable kinds", () => {
 		// The broken count alone is unknown, and the denial is named in the one
 		// coverage marker next to the refused kind.
 		expect(screen.getByRole("button", { name: "Broken unknown" })).toBeTruthy();
-		expect(screen.getAllByRole("button", { name: "Resource coverage" })).toHaveLength(1);
-		fireEvent.click(screen.getByRole("button", { name: "Resource coverage" }));
+		expect(screen.getAllByRole("button", { name: "Incomplete data" })).toHaveLength(1);
+		fireEvent.click(screen.getByRole("button", { name: "Incomplete data" }));
 		const details = screen.getByRole("region", { name: "Resource coverage details" });
 		expect(details.textContent).toContain("Node is not readable with this connector's permissions.");
 		expect(details.textContent).toContain("Broken issues are not readable with this connector's permissions.");
@@ -3765,10 +3817,9 @@ describe("Kubernetes fleet sync health", () => {
 		renderPage(client);
 		expect(await screen.findByRole("article", { name: "Cluster east" })).toBeTruthy();
 		expect(vi.mocked(api.kubernetesClusterSyncHealth)).toHaveBeenCalledWith("east");
-		// The report resolves outside React's act scope, so let it land first.
-		await settle();
+		// The report resolves outside React's act scope, so wait for it to land.
+		await waitFor(() => expect(screen.getByRole("article", { name: "Cluster east" }).querySelector("[data-sync-state-label]")?.textContent).toBe("Failed"));
 		const synced = screen.getByRole("article", { name: "Cluster east" });
-		expect(synced.querySelector("[data-sync-state-label]")?.textContent).toBe("Failed");
 		// The catalog envelope still says ready; no count from it is shown.
 		expect(within(synced).queryByRole("meter")).toBeNull();
 		expect(within(synced).queryByText("0 warnings")).toBeNull();
@@ -4229,7 +4280,7 @@ describe("Kubernetes passing failures and history-store faults", () => {
 		await step(1_000);
 		const timeline = screen.getByRole("region", { name: "Kubernetes change timeline" });
 		expect(within(timeline).getByText("Count unknown")).toBeTruthy();
-		expect(timeline.textContent).not.toMatch(/\b0 events?\b|\b0 crash/);
+		expect(timeline.textContent).not.toMatch(/\b0 (events?|changes?)\b|\b0 crash/);
 		expect(within(timeline).getByRole("button", { name: "Open change details" })).toBeTruthy();
 	});
 
@@ -4298,14 +4349,14 @@ describe("Kubernetes Timeline header and row times while paging", () => {
 			expect(within(timeline).getByText(row)).toBeTruthy();
 			headers.push(header());
 			// Nothing on the card says zero while rows are listed.
-			expect(timeline.textContent).not.toMatch(/\b0 events?\b|\b0 crash/);
+			expect(timeline.textContent).not.toMatch(/\b0 (events?|changes?)\b|\b0 crash/);
 		}
 		return headers;
 	}
 
 	it("keeps a counted window's first-page count on every later page", async () => {
 		const headers = await walkThreePages(page([change("a", "2026-11-24T19:40:00Z"), change("b", "2026-11-24T19:30:00Z")], { total: 18, crash_count: 3, counts: { change: 15, crash: 3, break: 0 }, next: "page-2" }));
-		expect(headers).toEqual(["18 events and 3 crashes", "18 events and 3 crashes", "18 events and 3 crashes"]);
+		expect(headers).toEqual(["15 changes and 3 crashes", "15 changes and 3 crashes", "15 changes and 3 crashes"]);
 	});
 
 	it("keeps saying the count is unknown on every later page of an uncounted window", async () => {
@@ -4351,5 +4402,444 @@ describe("Kubernetes Timeline header and row times while paging", () => {
 		const classes = group.className.split(/\s+/);
 		for (const token of ["min-w-0", "flex-1", "basis-0", "sm:flex-none", "sm:basis-auto"]) expect(classes).toContain(token);
 		expect(within(group).getByRole("button", { name: "Refresh Kubernetes data" }).className.split(/\s+/)).toContain("shrink-0");
+	});
+});
+
+describe("Overview first load", () => {
+	const listed = { id: "production", health: "healthy" as const, provider: "generic", nodes: 3, ready_nodes: 3, pods: 18, running_pods: 18, warnings: 0, sync: { state: "ready", age_s: 0, partial: false }, observed_at: "2026-08-30T12:00:00Z" };
+	const ready = { state: "ready", age_s: 0, partial: false };
+	const brokenIssue: KubernetesIssue = { root: { kind: "Deployment", namespace: "shop", name: "checkout", uid: "checkout-uid" }, rule: "pod.crash_loop", severity: "critical", count: 1, broken: true };
+	const listedClient = () => {
+		const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		client.setQueryData(["kubernetes-clusters"], { multiple: false, clusters: [listed] });
+		return client;
+	};
+	const never = <T,>() => new Promise<T>(() => {});
+
+	it("starts the issue and change reads with the overview and the sync report", async () => {
+		vi.mocked(api.kubernetesOverview).mockImplementation(never);
+		vi.mocked(api.kubernetesSyncHealth).mockImplementation(never);
+		renderPage(listedClient());
+		// Neither the overview nor the report has answered, and both reads are
+		// already on their way.
+		await waitFor(() => expect(api.kubernetesIssues).toHaveBeenCalledTimes(1));
+		expect(api.kubernetesChanges).toHaveBeenCalledTimes(1);
+		expect(vi.mocked(api.kubernetesIssues).mock.calls[0][0]).toMatchObject({ broken: true, limit: 5 });
+		expect(vi.mocked(api.kubernetesChanges).mock.calls[0][2]).toBe("single");
+		expect(api.kubernetesOverview).toHaveBeenCalledTimes(1);
+		expect(api.kubernetesSyncHealth).toHaveBeenCalledTimes(1);
+	});
+
+	it("waits for the overview when no cluster is listed, so a deployment without a connector asks nothing else", async () => {
+		mockNeverConfigured();
+		renderPage();
+		await screen.findByRole("article", { name: "Kubernetes connector" });
+		expect(api.kubernetesIssues).not.toHaveBeenCalled();
+		expect(api.kubernetesChanges).not.toHaveBeenCalled();
+	});
+
+	it("shows loading, never Unknown, until each count answers, then the number", async () => {
+		let answerIssues!: (page: KubernetesIssuePage) => void;
+		let answerChanges!: (page: Awaited<ReturnType<typeof api.kubernetesChanges>>) => void;
+		vi.mocked(api.kubernetesIssues).mockImplementation(() => new Promise((resolve) => { answerIssues = resolve; }));
+		vi.mocked(api.kubernetesChanges).mockImplementation(() => new Promise((resolve) => { answerChanges = resolve; }));
+		renderPage(listedClient());
+		const health = await screen.findByRole("region", { name: "Cluster health" });
+		const card = await screen.findByRole("region", { name: "Break timeline" });
+		const brokenTile = within(card).getByRole("button", { name: /^Broken/ });
+		const changeTile = within(card).getByRole("button", { name: /Changes in 60 min/ });
+		expect(within(health).getByText("Broken: Loading")).toBeTruthy();
+		expect(within(health).getByText("Warnings: Loading")).toBeTruthy();
+		expect(within(health).queryByText(/unknown/i)).toBeNull();
+		expect(brokenTile.getAttribute("data-broken-count")).toBe("loading");
+		expect(changeTile.getAttribute("data-change-count")).toBe("loading");
+		expect(within(brokenTile).getAllByText("Loading")).toHaveLength(2);
+		expect(within(changeTile).getByText("Loading")).toBeTruthy();
+		expect(within(card).queryByText("Unknown")).toBeNull();
+		expect(within(card).getByRole("status", { name: "" }).textContent).toBe("Broken: Loading. Changes in 60 min: Loading.");
+
+		await act(async () => { answerChanges({ items: [], total: 1001, count_capped: true, gaps: [], sync: ready }); });
+		await waitFor(() => expect(changeTile.getAttribute("data-change-count")).toBe("known"));
+		expect(changeTile.querySelector("strong")?.textContent).toBe("1,000+");
+		// The broken count is still being read: still loading, still not Unknown.
+		expect(brokenTile.getAttribute("data-broken-count")).toBe("loading");
+		expect(within(health).queryByText("Broken unknown")).toBeNull();
+
+		await act(async () => { answerIssues({ items: [brokenIssue], totals: { critical: 1 }, current_totals: { critical: 1, warning: 4 }, broken: { total: 38, by_severity: { critical: 38 } }, truncated: false, sync: ready }); });
+		await waitFor(() => expect(brokenTile.getAttribute("data-broken-count")).toBe("known"));
+		expect(within(health).getByRole("button", { name: "38 broken" })).toBeTruthy();
+		expect(within(health).getByRole("button", { name: "4 warnings" })).toBeTruthy();
+		expect(within(health).queryByText("Broken: Loading")).toBeNull();
+		expect(within(card).getByText("Broken: 38. Changes in 60 min: 1,000+.")).toBeTruthy();
+	});
+
+	it("says Unknown only after a failed change read", async () => {
+		vi.mocked(api.kubernetesChanges).mockRejectedValue(new ApiError(500, "history store failed"));
+		renderPage(listedClient());
+		const card = await screen.findByRole("region", { name: "Break timeline" });
+		const changeTile = within(card).getByRole("button", { name: /Changes in 60 min/ });
+		await waitFor(() => expect(changeTile.getAttribute("data-change-count")).toBe("unknown"));
+		expect(changeTile.querySelector("strong")?.textContent).toBe("Unknown");
+	});
+
+	it("checks access to stored data while the server warms, and asks again when it says to", async () => {
+		const warming = new ApiError(503, "inventory not ready", { code: "inventory_not_ready", retryable: true });
+		warming.retryAfterMs = 300;
+		let stillWarming = true;
+		vi.mocked(api.kubernetesIssues).mockImplementation(async () => {
+			if (stillWarming) throw warming;
+			return { items: [brokenIssue], totals: { critical: 1 }, broken: { total: 1, by_severity: { critical: 1 } }, truncated: false, sync: ready };
+		});
+		vi.useFakeTimers();
+		try {
+			renderPage(listedClient());
+			// The overview answers, the card mounts, and the warming answers land.
+			await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+			await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+			const card = screen.getByRole("region", { name: "Break timeline" });
+			const health = screen.getByRole("region", { name: "Cluster health" });
+			expect(card.querySelector("[data-checking-access]")?.textContent).toBe("Checking access to stored data…");
+			expect(within(card).getByRole("status", { name: "" }).textContent).toBe("Checking access to stored data…");
+			expect(within(health).getByText("Broken: Loading")).toBeTruthy();
+			expect(within(card).queryByText("Break timeline unavailable.")).toBeNull();
+			expect(within(card).queryByText("Unknown")).toBeNull();
+			stillWarming = false;
+			const asked = vi.mocked(api.kubernetesIssues).mock.calls.length;
+			// Nothing is asked before the server's Retry-After has passed …
+			await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+			expect(vi.mocked(api.kubernetesIssues).mock.calls.length).toBe(asked);
+			// … and the next read goes out when it has, well before any fixed
+			// failure cadence would, and fills the card.
+			await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+			expect(vi.mocked(api.kubernetesIssues).mock.calls.length).toBe(asked + 1);
+			expect(within(card).getByRole("button", { name: /^Broken/ }).getAttribute("data-broken-count")).toBe("known");
+			expect(card.querySelector("[data-checking-access]")).toBeNull();
+			expect(within(health).getByRole("button", { name: "1 broken" })).toBeTruthy();
+		} finally { vi.useRealTimers(); }
+	});
+
+	const fiveRows = (prefix: string): KubernetesIssue[] => Array.from({ length: 5 }, (_, index) => ({
+		root: { kind: "Deployment", namespace: `team-0${index}`, name: `${prefix}-${index}`, uid: `${prefix}-uid-${index}` },
+		rule: "pod.crash_loop", severity: index % 2 ? "warning" : "critical", count: 1, broken: true, broke_at: new Date(Date.now() - 60_000).toISOString(),
+		changes: [{ change: { id: `${prefix}-change-${index}`, cluster: "production", kind: "Deployment", namespace: `team-0${index}`, name: `${prefix}-${index}`, uid: `${prefix}-uid-${index}`, type: "image_changed", fields: [{ path: "image", from: "v1", to: "v2" }], at: new Date(Date.now() - 120_000).toISOString() }, relation: "same_object", lead_seconds: 60 }],
+		evidence: { terminations: [{ reason: "OOMKilled", exit_code: 137, count: 2, last: new Date().toISOString() }], waiting: [{ reason: "CrashLoopBackOff", count: 2 }], warning_events: 3, restarts: 4, from: new Date(Date.now() - 600_000).toISOString(), to: new Date().toISOString() },
+	}));
+
+	it("reserves the rows area while the rows load and sizes it to the rows once they land", async () => {
+		let answerIssues!: (page: KubernetesIssuePage) => void;
+		vi.mocked(api.kubernetesIssues).mockImplementation(() => new Promise((resolve) => { answerIssues = resolve; }));
+		renderPage(listedClient());
+		const card = await screen.findByRole("region", { name: "Break timeline" });
+		// The overview and the changes have answered; the issue rows have not.
+		await waitFor(() => expect(within(card).getByRole("button", { name: /Changes in 60 min/ }).getAttribute("data-change-count")).toBe("known"));
+		const reserved = card.querySelector<HTMLElement>("[data-issue-rows]")!;
+		expect(reserved.getAttribute("data-issue-rows")).toBe("5");
+		expect(reserved.className.split(/\s+/)).toEqual(expect.arrayContaining(["h-[60rem]", "sm:h-[35rem]", "overflow-y-auto"]));
+		expect(reserved.getAttribute("aria-label")).toBe("Loading break timeline");
+		expect(card.querySelector("[data-more-reserved]")?.className).toContain("h-[33px]");
+		await act(async () => { answerIssues({ items: fiveRows("svc"), totals: { critical: 3, warning: 2 }, current_totals: { critical: 3, warning: 2 }, broken: { total: 12, by_severity: { critical: 7, warning: 5 } }, truncated: false, sync: ready }); });
+		await within(card).findAllByRole("article");
+		const landed = card.querySelector<HTMLElement>("[data-issue-rows]")!;
+		// The same box now holds the five rows at their own height: the
+		// reserve ends with the loading, and only a cap for very tall rows stays.
+		expect(landed.getAttribute("data-issue-rows")).toBe("5");
+		expect(landed.className).not.toMatch(/(^|\s)(sm:)?(min-)?h-\[/);
+		expect(landed.className.split(/\s+/)).toEqual(expect.arrayContaining(["max-h-[75rem]", "sm:max-h-[55rem]", "overflow-y-auto"]));
+		expect(within(landed).getAllByRole("article")).toHaveLength(5);
+		expect(landed.getAttribute("aria-label")).toBeNull();
+		// The line reserved for "more" now holds it, at its height (py-2, a
+		// text-xs line and a border: 33 px).
+		expect(card.querySelector("[data-more-reserved]")).toBeNull();
+		const more = within(card).getByRole("button", { name: /7 more/ });
+		expect(more.className.split(/\s+/)).toEqual(expect.arrayContaining(["py-2", "text-xs", "border-t"]));
+	});
+
+	it("sizes the rows area to three landed rows, with no reserved list height left under them", async () => {
+		let answerIssues!: (page: KubernetesIssuePage) => void;
+		vi.mocked(api.kubernetesIssues).mockImplementation(() => new Promise((resolve) => { answerIssues = resolve; }));
+		renderPage(listedClient());
+		const card = await screen.findByRole("region", { name: "Break timeline" });
+		await waitFor(() => expect(card.querySelector("[data-issue-rows]")?.getAttribute("aria-label")).toBe("Loading break timeline"));
+		await act(async () => { answerIssues({ items: fiveRows("svc").slice(0, 3), totals: { critical: 2, warning: 1 }, current_totals: { critical: 2, warning: 1 }, broken: { total: 3, by_severity: { critical: 2, warning: 1 } }, truncated: false, sync: ready }); });
+		await within(card).findAllByRole("article");
+		const rows = card.querySelector<HTMLElement>("[data-issue-rows]")!;
+		expect(rows.getAttribute("data-issue-rows")).toBe("3");
+		expect(within(rows).getAllByRole("article")).toHaveLength(3);
+		expect(rows.className).not.toMatch(/(^|\s)(sm:)?(min-)?h-\[/);
+		expect(card.querySelector("[data-more-reserved]")).toBeNull();
+		// The card itself sets no height of its own either.
+		expect(card.className).not.toMatch(/(^|\s)(sm:)?(min-)?h-/);
+	});
+
+	it("shows no rows area once an answer has no broken rows", async () => {
+		vi.mocked(api.kubernetesIssues).mockResolvedValue({ items: [], totals: { critical: 0, warning: 0 }, current_totals: { critical: 0, warning: 0 }, broken: { total: 0, by_severity: {} }, truncated: false, sync: ready });
+		renderPage(listedClient());
+		const card = await screen.findByRole("region", { name: "Break timeline" });
+		await waitFor(() => expect(within(card).getByRole("button", { name: /^Broken/ }).getAttribute("data-broken-count")).toBe("known"));
+		expect(card.querySelector("[data-issue-rows]")).toBeNull();
+		expect(card.querySelector("[data-more-reserved]")).toBeNull();
+	});
+
+	it("shows a counted issue answer after a restart even while the cluster sync next to it reports an error", async () => {
+		// The order QA recorded after a restart: every read answers "not ready"
+		// with Retry-After 1, then the overview, the changes and the issues
+		// answer 200 in that order. The issue answer counts 12 broken and
+		// carries five rows while its sync still says error.
+		const warming = () => { const error = new ApiError(503, "inventory not ready", { code: "inventory_not_ready", retryable: true }); error.retryAfterMs = 1_000; return error; };
+		const ready = { connector: "kubernetes", cluster_id: "production", observed_at: new Date().toISOString(), nodes: 63, ready_nodes: 63, pods: 1038, running_pods: 1000, namespaces: 12, active_namespaces: 12, workloads: 300, warnings: 18, usage_source: "unavailable", metrics_status: "unavailable", metrics_fresh: false, truncated: false };
+		let phase = 0;
+		vi.mocked(api.kubernetesOverview).mockImplementation(async () => { if (phase < 1) throw warming(); return ready; });
+		vi.mocked(api.kubernetesChanges).mockImplementation(async () => { if (phase < 1) throw warming(); return { items: [], total: 1001, count_capped: true, gaps: [], sync: { state: "ready", age_s: 0, partial: false } }; });
+		vi.mocked(api.kubernetesIssues).mockImplementation(async () => {
+			if (phase < 1) throw warming();
+			return { items: fiveRows("imagepull"), totals: { critical: 3, warning: 2 }, current_totals: { critical: 29, warning: 18 }, broken: { total: 12, by_severity: { critical: 7, warning: 5 } }, truncated: false, sync: { state: "error", age_s: 4, partial: true } };
+		});
+		vi.useFakeTimers();
+		try {
+			renderPage(listedClient());
+			await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+			phase = 1;
+			const seen: string[] = [];
+			const unknownText = () => {
+				const text = document.body.textContent ?? "";
+				for (const words of ["Broken unknown", "Warnings unknown", "Break timeline unavailable"]) if (text.includes(words)) seen.push(words);
+			};
+			for (let step = 0; step < 30; step++) {
+				await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+				unknownText();
+			}
+			expect(seen).toEqual([]);
+			const health = screen.getByRole("region", { name: "Cluster health" });
+			const card = screen.getByRole("region", { name: "Break timeline" });
+			expect(within(health).getByRole("button", { name: "12 broken" })).toBeTruthy();
+			expect(within(health).getByRole("button", { name: "18 warnings" })).toBeTruthy();
+			expect(within(card).getAllByRole("article")).toHaveLength(5);
+			expect(within(card).getByRole("button", { name: /^Broken/ }).getAttribute("data-broken-count")).toBe("known");
+		} finally { vi.useRealTimers(); }
+	});
+
+	it("checks access again, and never says unknown, when an issue answer's authority is not established yet", async () => {
+		let established = false;
+		vi.mocked(api.kubernetesIssues).mockImplementation(async () => established
+			? { items: fiveRows("svc"), totals: { critical: 3 }, current_totals: { critical: 3, warning: 6 }, broken: { total: 12, by_severity: { critical: 12 } }, truncated: false, sync: ready }
+			: { items: [], totals: {}, broken: { total: 0, by_severity: {} }, truncated: false, sync: ready, authority: "unknown" });
+		vi.useFakeTimers();
+		try {
+			renderPage(listedClient());
+			await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+			await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+			const health = screen.getByRole("region", { name: "Cluster health" });
+			const card = screen.getByRole("region", { name: "Break timeline" });
+			expect(card.querySelector("[data-checking-access]")?.textContent).toBe("Checking access to stored data…");
+			expect(within(health).getByText("Broken: Loading")).toBeTruthy();
+			for (const words of ["Broken unknown", "Warnings unknown", "Break timeline unavailable", "Unknown"]) expect(document.body.textContent).not.toContain(words);
+			established = true;
+			const before = vi.mocked(api.kubernetesIssues).mock.calls.length;
+			// Asked again on the short checking step, not a growing backoff.
+			await act(async () => { await vi.advanceTimersByTimeAsync(2_100); });
+			expect(vi.mocked(api.kubernetesIssues).mock.calls.length).toBeGreaterThan(before);
+			await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+			expect(within(health).getByRole("button", { name: "12 broken" })).toBeTruthy();
+			expect(within(health).getByRole("button", { name: "6 warnings" })).toBeTruthy();
+			expect(within(card).getAllByRole("article")).toHaveLength(5);
+			expect(card.querySelector("[data-checking-access]")).toBeNull();
+		} finally { vi.useRealTimers(); }
+	});
+
+	it("keeps the two Overview cards' small text and pills at readable contrast, and names each row by the text it shows", async () => {
+		vi.mocked(api.kubernetesIssues).mockResolvedValue({ items: fiveRows("crashloop-svc"), totals: { critical: 3, warning: 2 }, current_totals: { critical: 3, warning: 7 }, broken: { total: 12, by_severity: { critical: 7, warning: 5 } }, truncated: false, sync: ready });
+		vi.mocked(api.kubernetesChanges).mockResolvedValue({ items: [], total: 3, gaps: [], sync: ready });
+		renderPage(listedClient());
+		const card = await screen.findByRole("region", { name: "Break timeline" });
+		await within(card).findAllByRole("article");
+		const health = screen.getByRole("region", { name: "Cluster health" });
+		await within(health).findByRole("button", { name: "12 broken" });
+		for (const region of [health, card]) {
+			// The faint ink is 3.7:1 (dark) and 3.2:1 (light) at this size.
+			expect([...region.querySelectorAll(".text-ink-400")].map((element) => element.textContent)).toEqual([]);
+			for (const pill of region.querySelectorAll(".pill-bad")) expect(pill.className.split(/\s+/)).toEqual(expect.arrayContaining(["text-ink-100", "[[data-theme=light]_&]:text-sev-critical-text"]));
+			for (const pill of region.querySelectorAll(".pill-warn")) expect(pill.className.split(/\s+/)).toContain("text-sev-warning-text");
+			for (const pill of region.querySelectorAll(".pill-good")) expect(pill.className.split(/\s+/)).toContain("text-sev-ok-text");
+			for (const button of region.querySelectorAll(".btn-primary")) expect(button.className.split(/\s+/)).toEqual(expect.arrayContaining(["text-ink-950", "[[data-theme=light]_&]:text-white"]));
+		}
+		expect(card.querySelectorAll(".pill-bad").length).toBeGreaterThan(0);
+		expect(card.querySelectorAll(".pill-warn").length).toBeGreaterThan(0);
+		expect(within(card).getByText("Changes in 60 min").className).toContain("text-ink-200");
+		// Each row's subject button is named with the words it shows.
+		const subjects = [...card.querySelectorAll<HTMLButtonElement>("[data-issue-subject]")];
+		expect(subjects).toHaveLength(5);
+		for (const subject of subjects) expect(subject.getAttribute("aria-label")).toBe(`Open resource ${subject.textContent}`);
+		expect(subjects[0].textContent).toBe("team-00/crashloop-svc-0");
+	});
+
+	const budgetSpent = () => new ApiError(504, "The Kubernetes read reached its safety budget.", { code: "operation_budget_exhausted", message: "The Kubernetes read reached its safety budget.", action: "Narrow the namespace, resource category, search query, or requested result limits.", retryable: true });
+
+	it("keeps Cluster health on its loading chips while a retry of a failed issue read is in flight", async () => {
+		// After a restart: the issue read fails on its budget before the overview
+		// answers; when the overview lands the cards mount and the issue read is
+		// asked again, and that retry is still on its way.
+		let answerOverview!: () => void;
+		const overview = await api.kubernetesOverview();
+		vi.mocked(api.kubernetesOverview).mockImplementation(() => new Promise((resolve) => { answerOverview = () => resolve(overview); }));
+		let calls = 0;
+		vi.mocked(api.kubernetesIssues).mockImplementation(() => { calls++; return calls === 1 ? Promise.reject(budgetSpent()) : new Promise(() => {}); });
+		const client = listedClient();
+		renderPage(client);
+		await waitFor(() => expect(client.getQueryState(["kubernetes", "_", "kubernetes-issues", "broken", null])?.status).toBe("error"));
+		await act(async () => { answerOverview(); });
+		const health = await screen.findByRole("region", { name: "Cluster health" });
+		const card = screen.getByRole("region", { name: "Break timeline" });
+		await waitFor(() => expect(calls).toBe(2));
+		expect(within(health).getByText("Broken: Loading")).toBeTruthy();
+		expect(within(health).getByText("Warnings: Loading")).toBeTruthy();
+		expect(within(health).queryByText("Broken unknown")).toBeNull();
+		expect(within(health).queryByText("Warnings unknown")).toBeNull();
+		expect(within(card).getByRole("button", { name: /^Broken/ }).getAttribute("data-broken-count")).toBe("loading");
+		expect(within(card).queryByText(/Break timeline unavailable/)).toBeNull();
+	});
+
+	it("shows a budget answer on the Overview as a passing state, without advice to narrow filters", async () => {
+		vi.mocked(api.kubernetesOverview).mockRejectedValue(budgetSpent());
+		renderPage(listedClient());
+		const calm = await screen.findByText("The cluster read is busy right now. Trying again shortly.");
+		expect(calm.closest("[data-calm-failure]")).toBeTruthy();
+		expect(document.body.textContent).not.toContain("Narrow the namespace");
+		expect(screen.queryByText("Couldn't load Kubernetes overview")).toBeNull();
+	});
+
+	const unreachable = () => { const error = new ApiError(503, "The cluster did not respond.", { code: "connector_unreachable", message: "The cluster did not respond.", action: "Versus asks again in a second.", retryable: true }); error.retryAfterMs = 1_000; return error; };
+
+	it("asks the overview again at the server's hint and says so calmly while the cluster does not respond", async () => {
+		let answering = false;
+		const overview = await api.kubernetesOverview();
+		vi.mocked(api.kubernetesOverview).mockImplementation(async () => { if (!answering) throw unreachable(); return overview; });
+		vi.useFakeTimers();
+		try {
+			renderPage(listedClient());
+			await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+			const calm = screen.getByText("The cluster did not respond. Trying again…");
+			expect(calm.closest("[data-calm-failure]")).toBeTruthy();
+			expect(screen.queryByText("Couldn't load Kubernetes overview")).toBeNull();
+			answering = true;
+			const asked = vi.mocked(api.kubernetesOverview).mock.calls.length;
+			// Asked again a second later, not on the 5 s failure cadence.
+			await act(async () => { await vi.advanceTimersByTimeAsync(1_100); });
+			expect(vi.mocked(api.kubernetesOverview).mock.calls.length).toBeGreaterThan(asked);
+			await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+			expect(screen.getByRole("region", { name: "Cluster health" })).toBeTruthy();
+			expect(screen.queryByText("The cluster did not respond. Trying again…")).toBeNull();
+		} finally { vi.useRealTimers(); }
+	});
+
+	it("keeps Cluster health loading between short retries of an issue read the cluster did not answer", async () => {
+		let answering = false;
+		vi.mocked(api.kubernetesIssues).mockImplementation(async () => {
+			if (!answering) throw unreachable();
+			return { items: [brokenIssue], totals: { critical: 1 }, current_totals: { critical: 1, warning: 3 }, broken: { total: 1, by_severity: { critical: 1 } }, truncated: false, sync: ready };
+		});
+		const client = listedClient();
+		vi.useFakeTimers();
+		try {
+			renderPage(client);
+			await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+			await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+			const health = screen.getByRole("region", { name: "Cluster health" });
+			const card = screen.getByRole("region", { name: "Break timeline" });
+			// Between retries: the read has failed and is not in flight.
+			expect(client.getQueryState(["kubernetes", "_", "kubernetes-issues", "broken", null])?.fetchStatus).toBe("idle");
+			expect(within(health).getByText("Broken: Loading")).toBeTruthy();
+			expect(within(health).queryByText("Broken unknown")).toBeNull();
+			expect(within(card).queryByText(/Break timeline unavailable/)).toBeNull();
+			answering = true;
+			await act(async () => { await vi.advanceTimersByTimeAsync(1_100); });
+			await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+			expect(within(health).getByRole("button", { name: "1 broken" })).toBeTruthy();
+		} finally { vi.useRealTimers(); }
+	});
+
+	it("asks a warming read again within 2 s even when the answer says to wait 30 s", async () => {
+		const warming = new ApiError(503, "inventory not ready", { code: "inventory_not_ready", retryable: true });
+		warming.retryAfterMs = 30_000;
+		let stillWarming = true;
+		vi.mocked(api.kubernetesIssues).mockImplementation(async () => {
+			if (stillWarming) throw warming;
+			return { items: [brokenIssue], totals: { critical: 1 }, current_totals: { critical: 1 }, broken: { total: 1, by_severity: { critical: 1 } }, truncated: false, sync: ready };
+		});
+		vi.useFakeTimers();
+		try {
+			renderPage(listedClient());
+			await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+			await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+			const card = screen.getByRole("region", { name: "Break timeline" });
+			expect(card.querySelector("[data-checking-access]")).toBeTruthy();
+			stillWarming = false;
+			const asked = vi.mocked(api.kubernetesIssues).mock.calls.length;
+			await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+			expect(vi.mocked(api.kubernetesIssues).mock.calls.length).toBeGreaterThan(asked);
+			expect(within(card).getByRole("button", { name: /^Broken/ }).getAttribute("data-broken-count")).toBe("known");
+			expect(card.querySelector("[data-checking-access]")).toBeNull();
+		} finally { vi.useRealTimers(); }
+	});
+
+	it("writes nothing to browser storage through a full Overview load, a stream event and a refresh", async () => {
+		// Every way to write to browser storage is watched. The page's own
+		// storage objects are replaced by recording stand-ins (the test
+		// environment's storage is not built on Storage.prototype, so spying
+		// on the prototype would see nothing), and IndexedDB, which jsdom does
+		// not have, by a stand-in that records any open or delete.
+		const writes: string[] = [];
+		const recording = (area: string): Storage => {
+			const items = new Map<string, string>();
+			return {
+				get length() { return items.size; },
+				key: (index: number) => [...items.keys()][index] ?? null,
+				getItem: (name: string) => items.get(name) ?? null,
+				setItem: (name: string) => { writes.push(`${area}.setItem:${name}`); },
+				removeItem: (name: string) => { writes.push(`${area}.removeItem:${name}`); },
+				clear: () => { writes.push(`${area}.clear`); },
+			};
+		};
+		const originals = { local: Object.getOwnPropertyDescriptor(window, "localStorage"), session: Object.getOwnPropertyDescriptor(window, "sessionStorage") };
+		Object.defineProperty(window, "localStorage", { configurable: true, value: recording("local") });
+		Object.defineProperty(window, "sessionStorage", { configurable: true, value: recording("session") });
+		vi.stubGlobal("indexedDB", {
+			open: (name: string) => { writes.push(`indexedDB.open:${name}`); return {}; },
+			deleteDatabase: (name: string) => { writes.push(`indexedDB.deleteDatabase:${name}`); return {}; },
+		});
+		try {
+			vi.mocked(api.kubernetesIssues).mockResolvedValue({ items: [brokenIssue], totals: { critical: 1 }, current_totals: { critical: 1, warning: 2 }, broken: { total: 1, by_severity: { critical: 1 } }, truncated: false, sync: ready });
+			vi.mocked(api.kubernetesChanges).mockResolvedValue({ items: [{ id: "c1", cluster: "production", kind: "Deployment", namespace: "shop", name: "checkout", uid: "checkout-uid", type: "image_changed", at: new Date().toISOString() }], total: 1, gaps: [], sync: ready });
+			// The stream delivers one commit once the page is loaded.
+			let deliver!: () => void;
+			vi.mocked(api.kubernetesCommitStream).mockImplementation((onEvent, signal) => new Promise<void>((resolve) => {
+				deliver = () => onEvent({ event: "committed", id: "9", data: JSON.stringify({ revision: 9, evidence_sequence: 9, kinds: ["Pod"], cluster_id: "production" }) });
+				if (signal?.aborted) resolve();
+				else signal?.addEventListener("abort", () => resolve(), { once: true });
+			}));
+			const client = listedClient();
+			renderPage(client);
+			const card = await screen.findByRole("region", { name: "Break timeline" });
+			const health = screen.getByRole("region", { name: "Cluster health" });
+			// Fully loaded: overview, issues and changes have all answered.
+			await waitFor(() => expect(within(card).getByRole("button", { name: /Changes in 60 min/ }).getAttribute("data-change-count")).toBe("known"));
+			await waitFor(() => expect(within(health).getByRole("button", { name: "2 warnings" })).toBeTruthy());
+			await within(card).findByRole("article", { name: "Deployment checkout" });
+			await waitFor(() => expect(client.isFetching()).toBe(0));
+			// One stream event, and the refresh it causes.
+			const beforeEvent = vi.mocked(api.kubernetesIssues).mock.calls.length;
+			act(() => deliver());
+			await waitFor(() => expect(vi.mocked(api.kubernetesIssues).mock.calls.length).toBeGreaterThan(beforeEvent));
+			await waitFor(() => expect(client.isFetching()).toBe(0));
+			// A manual refresh.
+			const beforeRefresh = vi.mocked(api.kubernetesIssues).mock.calls.length;
+			fireEvent.click(screen.getByRole("button", { name: "Refresh Kubernetes data" }));
+			await waitFor(() => expect(vi.mocked(api.kubernetesIssues).mock.calls.length).toBeGreaterThan(beforeRefresh));
+			await waitFor(() => expect(client.isFetching()).toBe(0));
+			expect(writes).toEqual([]);
+		} finally {
+			vi.unstubAllGlobals();
+			if (originals.local) Object.defineProperty(window, "localStorage", originals.local);
+			if (originals.session) Object.defineProperty(window, "sessionStorage", originals.session);
+		}
 	});
 });

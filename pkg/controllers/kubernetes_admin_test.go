@@ -552,7 +552,7 @@ func TestKubernetesIssuesQueryValidationAndInvestigate(t *testing.T) {
 	for _, test := range []struct {
 		query string
 		want  int
-	}{{"?include=other", 400}, {"?include=", 400}, {"?broken=maybe", 400}, {"?include=changes&root_uid=bad%2Fuid", 400}, {"?root_uid=deployment-checkout", 400}, {"?include=changes&root_uid=", 400}, {"?include=changes&include=changes", 400}, {"?context=other&root_uid=deployment-checkout", 400}, {"?context=persisted&context=persisted&root_uid=deployment-checkout", 400}, {"?context=persisted", 400}, {"?context=persisted&root_uid=bad%2Fuid", 400}, {"?context=persisted&root_uid=deployment-checkout&since=2026-10-01T00:00:00Z", 400}, {"?include=changes&root_uid=deployment-checkout&namespace=payments", 404}, {"?include=changes&root_uid=deployment-checkout&namespace=shop", 200}, {"?broken=true&include=changes&limit=1", 200}} {
+	}{{"?include=other", 400}, {"?include=", 400}, {"?broken=maybe", 400}, {"?include=changes&root_uid=bad%2Fuid", 400}, {"?root_uid=deployment-checkout", 400}, {"?include=changes&root_uid=", 400}, {"?include=changes&include=changes", 400}, {"?context=other&root_uid=deployment-checkout", 400}, {"?context=persisted&context=persisted&root_uid=deployment-checkout", 400}, {"?context=persisted", 400}, {"?context=persisted&root_uid=bad%2Fuid", 400}, {"?context=persisted&root_uid=deployment-checkout&since=2026-10-01T00:00:00Z", 400}, {"?include=changes&root_uid=deployment-checkout&namespace=payments", 404}, {"?include=changes&root_uid=deployment-checkout&namespace=shop", 200}, {"?broken=true&include=changes&limit=1", 200}, {"?broken=true&include=changes,current_totals&limit=5", 200}, {"?broken=true&include=current_totals&limit=5", 200}, {"?include=current_totals,current_totals", 400}, {"?include=changes,", 400}, {"?include=current_totals&root_uid=deployment-checkout", 400}} {
 		response, err := app.Test(httptest.NewRequest("GET", "/api/admin/kubernetes/issues"+test.query, nil), -1)
 		if err != nil || response.StatusCode != test.want {
 			t.Fatalf("query %s: %+v %v", test.query, response, err)
@@ -1143,13 +1143,6 @@ func TestKubernetesAdminRegistersOnlyGetRoutes(t *testing.T) {
 	response, err := app.Test(httptest.NewRequest("POST", "/api/admin/kubernetes/resources", nil), -1)
 	if err != nil || response.StatusCode == fiber.StatusOK {
 		t.Fatalf("POST status=%v err=%v", response.StatusCode, err)
-	}
-	for _, routes := range app.Stack() {
-		for _, route := range routes {
-			if route.Method == http.MethodGet && route.Path == "/api/admin/kubernetes/topology" {
-				t.Fatal("topology route is registered")
-			}
-		}
 	}
 }
 
@@ -1899,18 +1892,24 @@ func TestKubernetesSyncHealthIsCompleteAndAuthorized(t *testing.T) {
 
 // stalledInventoryStore fails every read of the stored Kubernetes inventory
 // with fault, as a database that stops answering does, and serves every
-// other blob normally.
+// blob normally.
 type stalledInventoryStore struct {
 	storage.Provider
 	storage.BlobCAS
-	fault error
+	inventory storage.KubernetesInventoryStore
+	fault     error
 }
 
-func (store stalledInventoryStore) ReadBlob(name string) ([]byte, error) {
-	if strings.HasPrefix(name, "kubernetes/inventory/") {
-		return nil, store.fault
-	}
-	return store.Provider.ReadBlob(name)
+func (store stalledInventoryStore) KubernetesInventoryHead(context.Context, storage.KubernetesInventoryScope) (storage.KubernetesInventoryHead, bool, error) {
+	return storage.KubernetesInventoryHead{}, false, store.fault
+}
+
+func (store stalledInventoryStore) ReadKubernetesInventory(context.Context, storage.KubernetesInventoryScope, int64) (storage.KubernetesInventoryRead, bool, error) {
+	return storage.KubernetesInventoryRead{}, false, store.fault
+}
+
+func (store stalledInventoryStore) PublishKubernetesInventory(ctx context.Context, publish storage.KubernetesInventoryPublish) (int64, error) {
+	return store.inventory.PublishKubernetesInventory(ctx, publish)
 }
 
 // A live view that waits on the stored inventory and runs out of time, or
@@ -1933,7 +1932,7 @@ func TestLiveViewsNameAStalledStoreNotTheCluster(t *testing.T) {
 			memory := storage.NewMemory()
 			t.Cleanup(func() { _ = memory.Close() })
 			service := kubernetes.NewService(client, kubernetes.Scope{OrgID: "default", ClusterID: "stalled"}, 0)
-			service.SetChangeStorage(stalledInventoryStore{Provider: memory, BlobCAS: memory.(storage.BlobCAS), fault: test.fault})
+			service.SetChangeStorage(stalledInventoryStore{Provider: memory, BlobCAS: memory.(storage.BlobCAS), inventory: memory.(storage.KubernetesInventoryStore), fault: test.fault})
 			app := fiber.New(fiber.Config{Immutable: true})
 			app.Use(func(ctx *fiber.Ctx) error {
 				middleware.MarkAuthorized(ctx)

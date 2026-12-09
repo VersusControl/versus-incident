@@ -488,6 +488,40 @@ func TestDetectRolloutLifecycleAndConfigVersion(t *testing.T) {
 	}
 }
 
+// A large Deployment is trimmed to fit the index by a size that moves with its
+// status, so one capture keeps every ConfigMap name and the next keeps only
+// the first ones. Its spec never changed: no reference change is recorded in
+// either direction. A real change behind the trimmed part still is one.
+func TestTrimmedReferencesAreNeverAReferenceChange(t *testing.T) {
+	now := time.Now().UTC()
+	all := []string{"accounts-config", "data-retention-config", "vault-service-discovery-config", "vault-version"}
+	full := index.CanonicalReferenceSet(map[string][]string{"config_maps": all})
+	complete := index.Record{Kind: "Deployment", UID: "root", Namespace: "vault", Name: "accounts", Generation: 4497, ReferencesVersion: index.ReferencesProjection, References: map[string][]string{"config_maps": all}}
+	complete.SetReferences(full)
+	trimmed := complete
+	trimmed.References = map[string][]string{"config_maps": all[:2]}
+	trimmed.Summary = map[string]string{"references_partial": "true"}
+	trimmed.SetReferences(full)
+	for _, delta := range []index.Delta{{Old: &complete, New: &trimmed}, {Old: &trimmed, New: &complete}} {
+		for _, change := range DetectAll("cluster", delta, now) {
+			if change.Type == ConfigRefChanged {
+				t.Fatalf("a trimmed reference list was recorded as a reference change: %+v", change)
+			}
+		}
+	}
+	changed := trimmed
+	changed.SetReferences(index.CanonicalReferenceSet(map[string][]string{"config_maps": append(append([]string(nil), all[:3]...), "vault-version-v2")}))
+	var found []Change
+	for _, change := range DetectAll("cluster", index.Delta{Old: &trimmed, New: &changed}, now) {
+		if change.Type == ConfigRefChanged {
+			found = append(found, change)
+		}
+	}
+	if len(found) != 1 || len(found[0].Fields) != 3 || found[0].Fields[1].To != "config_maps/vault-version-v2" || found[0].Fields[2].From != "config_maps/vault-version" {
+		t.Fatalf("a change behind the trimmed part = %+v, want one naming the swap", found)
+	}
+}
+
 func TestReconstructRevisionTypesAndDecoderCanaries(t *testing.T) {
 	now := time.Now().UTC()
 	images, err := DecodeRevision(strings.NewReader(`{"spec":{"template":{"metadata":{"annotations":{"private":"CANARY_ANNOTATION"}},"spec":{"containers":[{"name":"app","image":"api:v2","env":[{"value":"CANARY_ENV"}],"args":["CANARY_ARGS"]}],"volumes":[{"secret":{"secretName":"CANARY_VOLUME"}}]}}}}`))
@@ -711,8 +745,9 @@ func testDemandCommitClearsExpiredLease(t *testing.T, provider storage.Provider)
 	}
 	data, err := provider.ReadBlob(store.key)
 	current, decodeErr := decodeSnapshot(data)
-	if err != nil || decodeErr != nil || current.Lease != nil || len(current.Changes) != 1 {
-		t.Fatal("demand commit did not atomically clear expired lease")
+	lease, _, leaseErr := store.readLease(t.Context())
+	if err != nil || decodeErr != nil || leaseErr != nil || lease.live(time.Now()) || len(current.Changes) != 1 {
+		t.Fatal("demand commit under an expired lease was refused or left a live lease")
 	}
 	if err := store.Commit(nil, nil, nil, "expired", now); !errors.Is(err, ErrLeaseLost) {
 		t.Fatal("expired owner was not fenced")
@@ -769,7 +804,8 @@ func testDemandExpiredLeaseCASRetryFencesTakeover(t *testing.T, base storage.Pro
 	}
 	data, err := base.ReadBlob(store.key)
 	current, decodeErr := decodeSnapshot(data)
-	if err != nil || decodeErr != nil || current.Lease == nil || current.Lease.Owner != "active" || len(current.Changes) != 0 {
+	lease, _, leaseErr := NewStore(base, scope).readLease(t.Context())
+	if err != nil || decodeErr != nil || leaseErr != nil || lease.Owner != "active" || len(current.Changes) != 0 {
 		t.Fatal("demand write escaped takeover fence")
 	}
 	if !bytes.Equal(successorBytes, data) {
@@ -1097,13 +1133,18 @@ func TestPostgresDemandLeaseAndWarningWindows(t *testing.T) {
 			defer provider.Close()
 			store := NewStore(provider, index.Scope{ClusterID: "cluster"})
 			defer func() {
-				data, readErr := provider.ReadBlob(store.key)
-				if readErr != nil {
-					t.Error(readErr)
-					return
-				}
-				if swapped, cleanupErr := provider.(storage.BlobCAS).CompareAndSwapBlob(store.key, data, nil); cleanupErr != nil || !swapped {
-					t.Errorf("cleanup swapped=%v err=%v", swapped, cleanupErr)
+				for _, key := range []string{store.key, store.leaseKey} {
+					data, readErr := provider.ReadBlob(key)
+					if readErr != nil {
+						t.Error(readErr)
+						return
+					}
+					if data == nil {
+						continue
+					}
+					if swapped, cleanupErr := provider.(storage.BlobCAS).CompareAndSwapBlob(key, data, nil); cleanupErr != nil || !swapped {
+						t.Errorf("cleanup %s swapped=%v err=%v", key, swapped, cleanupErr)
+					}
 				}
 			}()
 			test.run(t, provider)

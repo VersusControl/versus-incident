@@ -29,6 +29,12 @@ var ErrEvidenceCursorExpired = fmt.Errorf("%w: page cursor no longer matches the
 var ErrEvidenceConflict = errors.New("storage: evidence checkpoint conflict")
 var ErrEvidenceLimit = errors.New("storage: evidence operation exceeds budget")
 
+// ErrEvidenceSavedInParts accompanies a failed save that did not commit its
+// capture but had first saved every one of the capture's own journal records
+// in parts. The next capture's save adopts those parts, so no observed change
+// of the failed capture is lost. The error also wraps the failure itself.
+var ErrEvidenceSavedInParts = errors.New("storage: capture journal saved in parts for the next capture to adopt")
+
 // ErrEvidenceUnstorable is a save the store cannot hold as given, such as text
 // the database refuses. It is invalid evidence, and a retry of the same batch
 // cannot succeed.
@@ -45,6 +51,13 @@ type evidenceReadContextKey struct{}
 // Collection checkpoints and writes retain the writer pool.
 func EvidenceReadContext(ctx context.Context) context.Context {
 	return context.WithValue(ctx, evidenceReadContextKey{}, true)
+}
+
+// EvidenceReadRequested reports whether ctx marks a read made for a page or
+// a report (see EvidenceReadContext).
+func EvidenceReadRequested(ctx context.Context) bool {
+	requested, _ := ctx.Value(evidenceReadContextKey{}).(bool)
+	return requested
 }
 
 // EvidenceStore is optional. Scope is explicit even when a provider is wrapped.
@@ -220,6 +233,9 @@ type EvidenceBatch struct {
 	CaptureInterval time.Duration `json:",omitempty"`
 	Records         []EvidenceRecord
 	Issues          []EvidenceIssue
+	// catchUpBatch, set by a store for its own save, lowers
+	// MaxCatchUpResolutionsPerSave for this save; see catchUpLimit.
+	catchUpBatch int
 }
 
 // DefaultEvidenceChangeLimit is the most issue changes one save applies when
@@ -277,6 +293,13 @@ type EvidenceQuery struct {
 	// that only looks rows up. A provider may skip the count read, leaving
 	// Total and Counts empty; the items and Next are unchanged.
 	ItemsOnly bool
+	// Buckets, when set on a first page that is counted, asks for the counted
+	// rows of [Since, Until] split into this many equal intervals, oldest
+	// first, from the same capped count. BucketWidth, when set, fixes the
+	// intervals' length instead: they then end at Until, and rows before the
+	// first one are counted in the total only.
+	Buckets     int
+	BucketWidth time.Duration
 }
 
 type EvidencePage struct {
@@ -285,7 +308,13 @@ type EvidencePage struct {
 	Since, Until time.Time
 	Total        int
 	Counts       map[string]int
-	Items        []EvidenceRecord `json:"items"`
+	// Buckets holds, when the query asked for them, the counted rows of each
+	// interval, oldest first. BucketsCounted is how many of the newest
+	// intervals were counted in full; the older ones lie beyond the count's
+	// cap and their counts are only what the cap reached.
+	Buckets        []int
+	BucketsCounted int
+	Items          []EvidenceRecord `json:"items"`
 	// Gaps holds the page's coverage gaps when the query keeps them apart.
 	Gaps       []EvidenceRecord   `json:"gaps,omitempty"`
 	Next       string             `json:"next,omitempty"`
@@ -744,7 +773,8 @@ func applyEvidence(state *evidenceState, batch EvidenceBatch) ([]EvidenceRecord,
 			if !left.LastSeen.Equal(right.LastSeen) {
 				return left.LastSeen.Before(right.LastSeen)
 			}
-			return resolving[a] < resolving[b]
+			// The database store reads waiting issues in this order.
+			return left.OccurrenceID < right.OccurrenceID
 		})
 		caughtUp := 0
 		for _, key := range resolving {
@@ -755,7 +785,7 @@ func applyEvidence(state *evidenceState, batch EvidenceBatch) ([]EvidenceRecord,
 			active := state.Active[key]
 			closed, eventType := evidenceResolution(active.LastSeen, state.Checkpoint.At, batch)
 			if eventType == EvidenceIssueCaughtUp {
-				if caughtUp >= MaxCatchUpResolutionsPerSave {
+				if caughtUp >= batch.catchUpLimit() {
 					// A later save catches it up; the recent resolutions
 					// after it in this order still apply now.
 					resolutionWaits = true
@@ -1572,6 +1602,18 @@ func (p *fileProvider) DeleteEvidence(ctx context.Context, s EvidenceScope) erro
 }
 func (p *memoryProvider) DeleteEvidence(ctx context.Context, s EvidenceScope) error {
 	return blobEvidenceDelete(ctx, p, s)
+}
+
+// SameEvidenceInstant reports whether a stored record's time and the time in
+// its payload name the same instant at the precision history keeps. Postgres
+// keeps microseconds, so a capture time with nanoseconds comes back cut to the
+// microsecond in the record while its payload keeps every digit.
+func SameEvidenceInstant(stored, payload time.Time) bool {
+	difference := stored.Sub(payload)
+	if difference < 0 {
+		difference = -difference
+	}
+	return difference < time.Microsecond
 }
 
 // EvidenceAuthorityAllows evaluates a namespace proof only if it is at least as

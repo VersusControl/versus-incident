@@ -16,8 +16,9 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/storage"
 )
 
-// Projected data is published by the revision in a separate small scoped lease.
-// Readers retain this immutable generation until a newer revision is available.
+// inventoryGeneration is one published inventory, named by its revision. It is
+// stored as rows (inventory_rows.go) and read back whole; readers retain this
+// immutable generation until a newer revision is available.
 type inventoryGeneration struct {
 	liveAuthorityOnly bool
 	Discovery         *Discovery
@@ -45,6 +46,23 @@ type inventoryGeneration struct {
 	// back after a restart, so a later syncing report is never mistaken for a
 	// first boot.
 	FirstReadyAt time.Time `json:",omitempty"`
+	// PublishedUnder names, as a one-way digest, the credential whose
+	// collection published this generation. The store is keyed by org and
+	// cluster, so a generation another credential published is served only
+	// after this credential's own restore proof (mayRestoreStored).
+	PublishedUnder string `json:",omitempty"`
+	// CaptureID names the newest capture prepared for saving to history, up
+	// to this generation. The capture itself lives only in memory until its
+	// save ends and is never stored with the generation; this small marker is.
+	// A process that starts from a stored generation compares it with the
+	// capture the history store saved last: when they differ, a prepared
+	// capture never saved, and the next capture records the stretch as a gap.
+	CaptureID string `json:",omitempty"`
+	// CaptureRevision is the revision of the generation CaptureID was
+	// prepared from. A generation published while that capture's save ran
+	// holds changes no capture covers; a process that starts from such a
+	// generation records that stretch as a gap even when the capture saved.
+	CaptureRevision string `json:",omitempty"`
 }
 
 func cloneInventoryGeneration(generation inventoryGeneration) (inventoryGeneration, error) {
@@ -127,10 +145,11 @@ type inventoryCache struct {
 		mu     sync.Mutex
 		logged string
 	}
-}
-
-func inventoryKey(scope Scope) string {
-	return "kubernetes/inventory/" + logIdentity(scope.OrgID+"\x00"+scope.ClusterID+"\x00"+scope.CredentialID)
+	// stored is what this replica knows of the stored copy of the scope: the
+	// publish a new one is diffed against, and the generation a follower
+	// applies the next changes to. Nil when nothing is known, as after a
+	// publish that failed.
+	stored *inventoryStoredState
 }
 
 func (service *Service) startInventory(parent context.Context) {
@@ -285,7 +304,10 @@ func (service *Service) readInventory(ctx context.Context) (inventoryGeneration,
 		for _, org := range orgs {
 			scope := service.scope
 			scope.OrgID = org
-			generation, record, err := readInventoryGenerationContext(ctx, provider, scope, "")
+			// A page's read uses the store's history read pool, never the
+			// connections saves and publications use, and overlapping page
+			// reads of one cluster share one read.
+			generation, _, err := readInventoryGenerationContext(storage.EvidenceReadContext(ctx), provider, scope, "")
 			if err != nil {
 				// The worker may have loaded its generation while the store
 				// held this read; that one answers without the store.
@@ -294,12 +316,14 @@ func (service *Service) readInventory(ctx context.Context) (inventoryGeneration,
 				}
 				return inventoryGeneration{}, inventoryReadAnswer(err)
 			}
-			generation = withFirstReady(generation, record)
+			if !service.mayRestoreStored(generation) {
+				continue
+			}
 			if len(generation.View.Kinds) > 0 {
 				if err := service.validateCredential(ctx); err != nil {
 					return inventoryGeneration{}, err
 				}
-				proofCtx, cancel := context.WithTimeout(ctx, readerProofWait)
+				proofCtx, cancel := context.WithTimeout(ctx, service.readerProofWait())
 				var err error
 				if caller == restoreByCoveredOnly && service.inventoryRestore != nil && service.evidenceStore() != nil {
 					err = service.inventoryRestore.awaitWorkerProof(proofCtx, generation.Revision, func() bool {
@@ -315,7 +339,7 @@ func (service *Service) readInventory(ctx context.Context) (inventoryGeneration,
 					if current, answered, err := fromCache(); answered {
 						return current, err
 					}
-					return inventoryGeneration{}, restoreProofUnanswered{ErrInventoryNotReady}
+					return inventoryGeneration{}, restoreCheckPending{restoreProofUnanswered{ErrInventoryNotReady}}
 				}
 				if err != nil && caller == restoreByCoveredOnly && storedGenerationSuperseded(err) {
 					// The stored generation is never served to this identity,
@@ -324,6 +348,15 @@ func (service *Service) readInventory(ctx context.Context) (inventoryGeneration,
 					// which says syncing, not a refusal of data nobody asked
 					// to serve.
 					break
+				}
+				if restoreCheckUnfinished(err) {
+					return inventoryGeneration{}, restoreCheckPending{err}
+				}
+				if restoreCheckOutOfTime(err) {
+					// The check spent its time or budget before the cluster
+					// answered it: a cluster fault, answered as the cluster not
+					// responding, never as this read's own budget.
+					return inventoryGeneration{}, restoreCheckTimedOut{err}
 				}
 				if err != nil {
 					return inventoryGeneration{}, err
@@ -346,14 +379,20 @@ func (service *Service) readInventory(ctx context.Context) (inventoryGeneration,
 		cache.mu.RUnlock()
 		return generation, nil
 	}
+	return service.collectingGeneration(cache), nil
+}
+
+// collectingGeneration is the generation this process is collecting: the
+// worker's own, or the index's while the worker holds no kinds yet.
+func (service *Service) collectingGeneration(cache *inventoryCache) inventoryGeneration {
 	if cache == nil {
 		if service.indexes != nil {
 			index, err := service.indexes.ForScope(service.indexScope())
 			if err == nil {
-				return inventoryGeneration{View: index.Snapshot()}, nil
+				return inventoryGeneration{View: index.Snapshot()}
 			}
 		}
-		return inventoryGeneration{}, nil
+		return inventoryGeneration{}
 	}
 	cache.mu.RLock()
 	defer cache.mu.RUnlock()
@@ -364,7 +403,7 @@ func (service *Service) readInventory(ctx context.Context) (inventoryGeneration,
 			generation.View = index.Snapshot()
 		}
 	}
-	return generation, nil
+	return generation
 }
 
 // storedGenerationSuperseded reports a stored generation the worker refused
@@ -380,6 +419,13 @@ func storedGenerationSuperseded(err error) bool {
 // only for a scope without a worker, so a cluster that does not answer fails
 // the read within seconds instead of holding it for a whole proof budget.
 const readerProofWait = 3 * time.Second
+
+func (service *Service) readerProofWait() time.Duration {
+	if service.readerProofTime > 0 {
+		return service.readerProofTime
+	}
+	return readerProofWait
+}
 
 // failedInventoryKinds reports that a cycle failed before these kinds could be
 // relisted. The class comes from the cycle's own failure, so the answer is as

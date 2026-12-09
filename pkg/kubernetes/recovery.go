@@ -24,6 +24,9 @@ import (
 type recoveryScope struct {
 	next   time.Time
 	denied bool
+	// rejected is set when the API server answered 401 to this scope's
+	// credential: a credential to restore or rotate, not a passing outage.
+	rejected bool
 	// cause explains why requests wait: the identity proof that could not be
 	// completed, or a token host that gave no answer. It is nil when the last
 	// failure said nothing more than that the credential is unavailable. A held
@@ -141,6 +144,114 @@ type clusterRecovery struct {
 	// rebuild. A publication clears both.
 	stall    error
 	renewing bool
+	// wake is closed when a credential check ends the backoff early, so a
+	// wait on the old deadline starts over.
+	wake chan struct{}
+	// earlyNextAt is when a user request may next look for a replaced
+	// credential while the backoff holds, earlyStep the spacing the next
+	// early rebuild earns, and earlyTried the credential the last early
+	// rebuild tried. Only a publication resets them, so a credential that
+	// passes its check and then fails can never shorten the spacing.
+	earlyNextAt time.Time
+	earlyStep   time.Duration
+	earlyTried  [32]byte
+	// clock reads the time the early spacing is measured on; nil reads the
+	// real clock.
+	clock func() time.Time
+}
+
+// earlyAttemptSpacing is the first spacing between early rebuilds, the
+// backoff's own first step; each early rebuild doubles it up to
+// earlyAttemptCeiling, the backoff's longest step. A check that finds the
+// credential already tried starts nothing and waits earlyAttemptSpacing, so
+// a page that polls the cluster list never turns the backoff into a retry
+// loop, whatever the credential source mints.
+const (
+	earlyAttemptSpacing = time.Second
+	earlyAttemptCeiling = 64 * time.Second
+)
+
+func (r *clusterRecovery) now() time.Time {
+	if r == nil {
+		return time.Now()
+	}
+	r.mu.Lock()
+	clock := r.clock
+	r.mu.Unlock()
+	if clock != nil {
+		return clock()
+	}
+	return time.Now()
+}
+
+// earlyCheckDue reports whether a user request may look for a replaced
+// credential now.
+func (r *clusterRecovery) earlyCheckDue(now time.Time) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if now.Before(r.earlyNextAt) {
+		return false
+	}
+	// The next check waits at least the first step, whatever it finds.
+	r.earlyNextAt = now.Add(earlyAttemptSpacing)
+	return true
+}
+
+// takeEarlyAttempt reports whether the credential the source offers now is
+// neither the one the retired epoch held nor one an early rebuild already
+// tried. When it is not, it records the credential as tried, spaces the
+// next early rebuild by the current step and doubles the step.
+func (r *clusterRecovery) takeEarlyAttempt(now time.Time, offered, held [32]byte) bool {
+	if r == nil || offered == held {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if offered == r.earlyTried {
+		return false
+	}
+	step := max(r.earlyStep, earlyAttemptSpacing)
+	r.earlyTried, r.earlyNextAt, r.earlyStep = offered, now.Add(step), min(step*2, earlyAttemptCeiling)
+	return true
+}
+
+// credentialAccepted ends the wait once a fresh credential check passed: the
+// credential works now, so collection starts at once instead of waiting out
+// the deadline the failures before it set. The failure counts stay, so a
+// credential that passes the check and then fails backs off as before; a
+// publication resets them, and the answered rejection, as before.
+func (r *clusterRecovery) credentialAccepted() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.next = time.Time{}
+	for _, scope := range r.scopes {
+		scope.next = time.Time{}
+	}
+	if r.wake != nil {
+		close(r.wake)
+		r.wake = nil
+	}
+}
+
+// deadlineAndWake reads the retry deadline and the channel that closes when
+// the wait ends early together, so a wake between the two reads is never
+// missed.
+func (r *clusterRecovery) deadlineAndWake() (time.Time, <-chan struct{}) {
+	if r == nil {
+		return time.Time{}, nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.wake == nil {
+		r.wake = make(chan struct{})
+	}
+	return r.next, r.wake
 }
 
 // beginAttempt marks a credential rebuild in flight for orgID. The failure
@@ -154,6 +265,13 @@ func (r *clusterRecovery) beginAttempt(orgID string, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.inFlight++
+	// The API server's answer that it refused this credential stands: a wait
+	// on the token host while the rebuild fetches a new token does not
+	// replace it, or a rejected credential would be reported as an
+	// unreachable token endpoint.
+	if credential, scope := r.scopes[""], r.scopes[orgID]; credential != nil && credential.denied || scope != nil && scope.denied {
+		return
+	}
 	if cause := explainingCause(err); cause != nil {
 		if r.scopes == nil {
 			r.scopes = map[string]*recoveryScope{}
@@ -299,6 +417,32 @@ func (r *clusterRecovery) credentialRecordedLocked(orgID string, now time.Time) 
 	return false
 }
 
+// credentialRejected reports whether the API server answered 401 to the
+// credential since the last committed publication.
+func (r *clusterRecovery) credentialRejected() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, scope := range r.scopes {
+		if scope.rejected {
+			return true
+		}
+	}
+	return false
+}
+
+// rebuildingForRenewal reports a rebuild started for a routine token renewal.
+func (r *clusterRecovery) rebuildingForRenewal() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.renewing
+}
+
 // noteRebuild records why the credential epoch is being rebuilt: a routine
 // token renewal, or a retired credential.
 func (r *clusterRecovery) noteRebuild(renewal bool) {
@@ -347,9 +491,10 @@ func (r *clusterRecovery) gate(orgID string, now time.Time, denied bool, cause e
 // identity could read the cluster again.
 func (r *clusterRecovery) recovered() {
 	for _, scope := range r.scopes {
-		scope.next, scope.denied, scope.cause = time.Time{}, false, nil
+		scope.next, scope.denied, scope.rejected, scope.cause = time.Time{}, false, false, nil
 	}
 	r.stall, r.renewing = nil, false
+	r.earlyNextAt, r.earlyStep, r.earlyTried = time.Time{}, 0, [32]byte{}
 	for reason := range r.warned {
 		problems().Clear(credentialProblemKey(r.cluster, reason), "kubernetes: cluster %q credential check recovered", r.cluster)
 	}
@@ -390,6 +535,7 @@ func (r *clusterRecovery) failed(err error, client *Client, orgID string) {
 	// A held request's answer is the gate's own decision, not an attempt. An
 	// answered denial joined to it is still recorded.
 	denied := answerDenied(err)
+	rejected := errors.Is(err, ErrUnauthorized) || errorClass(err) == "unauthorized"
 	var held *heldRequest
 	if errors.As(err, &held) && !denied {
 		return
@@ -439,6 +585,9 @@ func (r *clusterRecovery) failed(err error, client *Client, orgID string) {
 	// scope gate still follows every recorded failure.
 	if now.Before(r.next) && r.failures > 0 {
 		r.gate(orgID, r.next, denied, cause, keepCause)
+		if rejected {
+			r.scopes[orgID].rejected = true
+		}
 		// The retry is already scheduled, so nothing new is logged at debug, but
 		// the warning still follows a change of cause (a token host that stops
 		// timing out and starts refusing); the throttle drops a repeat.
@@ -457,6 +606,9 @@ func (r *clusterRecovery) failed(err error, client *Client, orgID string) {
 		client.backoffMu.Unlock()
 	}
 	r.gate(orgID, r.next, denied, cause, keepCause)
+	if rejected {
+		r.scopes[orgID].rejected = true
+	}
 	reason := recoveryReason(err, "credential_recovery")
 	logging.Debugf("kubernetes: recovery stage=credential_recovery reason=%s attempt=%d retry_ms=%d", reason, r.failures, time.Until(r.next).Milliseconds())
 	// An attempt that stopped waiting names no cause the operator can act on,
@@ -500,7 +652,8 @@ func (r *clusterRecovery) committed(revision string) {
 
 func waitRecovery(ctx context.Context, r *clusterRecovery) error {
 	for {
-		delay := time.Until(r.deadline())
+		deadline, wake := r.deadlineAndWake()
+		delay := time.Until(deadline)
 		if delay <= 0 {
 			return ctx.Err()
 		}
@@ -509,6 +662,8 @@ func waitRecovery(ctx context.Context, r *clusterRecovery) error {
 		case <-ctx.Done():
 			timer.Stop()
 			return ctx.Err()
+		case <-wake:
+			timer.Stop()
 		case <-timer.C:
 		}
 	}
@@ -719,7 +874,7 @@ func recoveryReason(err error, stage string) string {
 	case errors.Is(err, ErrForbidden):
 		return "forbidden"
 	}
-	if stage == "payload" || stage == "cas" || stage == "journal" || stage == "lease" {
+	if stage == "payload" || stage == "journal" || stage == "lease" {
 		return "storage_unavailable"
 	}
 	return "collection_unavailable"

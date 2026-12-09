@@ -3,7 +3,11 @@ import { Box, CheckCircle2, ChevronRight } from "lucide-react";
 import type { KubernetesResource, KubernetesWorkload } from "@/lib/api";
 import { detailText, resourceContainerStates, resourceRestarts, resourceStart } from "@/lib/kubernetesResourceDetail";
 import { isKnownKubernetesTime } from "@/lib/kubernetesTime";
+import { counted } from "@/lib/kubernetesEvidence";
 import { clock, elapsed, resourceIDs } from "@/lib/kubernetesResourcePresentation";
+
+const known = (value: unknown): string | undefined =>
+  typeof value === "number" && Number.isFinite(value) || typeof value === "string" && value.trim() !== "" ? String(value) : undefined;
 
 export function ResourceHeader({
   resource,
@@ -18,11 +22,17 @@ export function ResourceHeader({
   const containers = resourceContainerStates(resource).filter(
     (state) => !state.init,
   );
-  const ready =
-    containers.length &&
-    containers.every((state) => typeof state.ready === "boolean")
+  // An unknown count is said in words, never as a bare "?".
+  const workloadReady = known(workload?.ready);
+  const workloadDesired = known(workload?.desired);
+  const readyCount = resource.kind === "Pod"
+    ? containers.length && containers.every((state) => typeof state.ready === "boolean")
       ? `${containers.filter((state) => state.ready).length}/${containers.length}`
-      : summary.ready !== undefined ? detailText(summary.ready) : "?";
+      : known(summary.ready)
+    : workload
+      ? workloadReady === undefined ? workloadDesired === undefined ? undefined : `unknown of ${workloadDesired}`
+        : workloadDesired === undefined ? workloadReady : `${workloadReady}/${workloadDesired}`
+      : known(summary.ready);
   return (
     <span className="resource-identity block">
       <span className="flex min-w-0 items-center gap-2">
@@ -40,19 +50,14 @@ export function ResourceHeader({
         {!logWorkload && <span className={`pill ${summary.phase === "Running" ? "pill-good" : ""}`}>
           {detailText(
             summary.phase,
-            workload ? `${workload.ready ?? "?"} ready` : "Status unavailable",
+            workload && workloadReady !== undefined ? `${workloadReady} ready` : "Status unavailable",
           )}
         </span>}
         <span className="pill" title={resource.kind === "Pod" ? "Regular containers ready" : "Ready replicas"}>
-          Ready{" "}
-          {resource.kind === "Pod"
-            ? ready
-            : workload
-              ? `${workload.ready ?? "?"}/${workload.desired ?? "?"}`
-              : detailText(summary.ready, "?")}
+          {readyCount !== undefined ? `Ready ${readyCount}` : "Ready count unknown"}
         </span>
         {!logWorkload && <span className={`pill ${restarts !== null && restarts > 0 ? "pill-warn text-sev-warning" : ""}`}>
-          {restarts !== null && Number.isFinite(restarts) ? restarts : "?"} restarts
+          {restarts !== null && Number.isFinite(restarts) ? counted(restarts, "restart") : "Restarts unknown"}
         </span>}
       <span className="resource-location text-xs font-normal text-ink-400">
         {resource.namespace || "Cluster scope"}
@@ -146,7 +151,7 @@ export function ResourceFacts({
         <p className="mt-2 text-2xs text-ink-400">
           Last state{" "}
           {terminated
-            ? `${terminated.name}: ${terminated.last_terminated_reason} exit ${terminated.last_terminated_exit_code ?? "?"}${isKnownKubernetesTime(terminated.last_terminated_at) ? ` at ${clock(terminated.last_terminated_at)}` : ""}`
+            ? `${terminated.name}: ${terminated.last_terminated_reason}${terminated.last_terminated_exit_code !== undefined && terminated.last_terminated_exit_code !== null ? ` exit ${terminated.last_terminated_exit_code}` : ""}${isKnownKubernetesTime(terminated.last_terminated_at) ? ` at ${clock(terminated.last_terminated_at)}` : ""}`
             : "unavailable"}
         </p>
       </section>

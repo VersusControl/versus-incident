@@ -81,6 +81,11 @@ func historySaveRejectionKey(scope Scope) string {
 	return "kubernetes/history-save/" + logIdentity(scope.OrgID+"\x00"+scope.ClusterID+"\x00"+scope.CredentialID)
 }
 
+// historySaveNoteReadTimeout bounds the read of the stored refusal note a
+// history page makes; the page's own history read has a bound of the same
+// size.
+var historySaveNoteReadTimeout = persistedHistoryReadTimeout
+
 type historySaveRejection struct {
 	Batch string `json:"batch"`
 	// Expected is the saved checkpoint the refused capture was to follow.
@@ -116,14 +121,20 @@ func (service *Service) recordHistorySaveRejection(batchID, expected string) {
 // with an unsaved capture reports it alike. No clock of another replica is
 // compared; once the checkpoint moves on, the note no longer applies to other
 // captures.
-func (service *Service) historySaveWasRejected(pending storage.EvidenceBatch, checkpointID string) bool {
+func (service *Service) historySaveWasRejected(ctx context.Context, pending storage.EvidenceBatch, checkpointID string) bool {
 	service.changes.mu.Lock()
 	provider := service.changes.provider
 	service.changes.mu.Unlock()
 	if provider == nil {
 		return false
 	}
-	raw, err := provider.ReadBlob(historySaveRejectionKey(service.scope))
+	// A history page asks this on every read, under the page's own request.
+	// The note is read within a short bound too: a store that cannot answer
+	// in time, such as one whose connections all wait on another table,
+	// reads as no refusal, so the page reports a delay and keeps answering.
+	ctx, cancel := context.WithTimeout(ctx, historySaveNoteReadTimeout)
+	defer cancel()
+	raw, err := storage.ReadBlobContext(ctx, provider, historySaveRejectionKey(service.scope))
 	if err != nil || len(raw) == 0 {
 		return false
 	}
@@ -442,10 +453,13 @@ func (registry *ServiceRegistry) StartCapture(ctx context.Context) {
 		r.cancel, r.done = cancel, make(chan struct{})
 		go registry.superviseCluster(child, entry.Info.ID, r)
 	}
+	sweep, stopSweep := context.WithCancel(ctx)
+	registry.stopSweep = stopSweep
 	registry.mu.Unlock()
 	for _, service := range services {
 		service.StartCapture(ctx)
 	}
+	go registry.sweepRemovedClusters(sweep, removedClusterSweepEvery)
 }
 
 func (registry *ServiceRegistry) Close() {
@@ -464,6 +478,9 @@ func (registry *ServiceRegistry) CloseContext(ctx context.Context) error {
 		// failure from anything still finishing.
 		if registry.stopLifetime != nil {
 			registry.stopLifetime()
+		}
+		if registry.stopSweep != nil {
+			registry.stopSweep()
 		}
 		for _, r := range registry.recoveries {
 			r.close()
@@ -975,6 +992,12 @@ func (service *Service) withEvidenceStatus(status CaptureStatus) CaptureStatus {
 // give the same answer, and a save by any holder clears it on all of them. A
 // replica that cannot read the checkpoint fails the page itself.
 func (service *Service) historyCapture(checkpoint storage.EvidenceCheckpoint) *CaptureStatus {
+	return service.historyCaptureContext(context.Background(), checkpoint)
+}
+
+// historyCaptureContext is historyCapture for a page's request: the stored
+// refusal note it may read is read under ctx.
+func (service *Service) historyCaptureContext(ctx context.Context, checkpoint storage.EvidenceCheckpoint) *CaptureStatus {
 	status := service.CaptureStatus()
 	service.changes.mu.Lock()
 	cache := service.changes.inventories[service.indexScope()]
@@ -1016,7 +1039,7 @@ func (service *Service) historyCapture(checkpoint storage.EvidenceCheckpoint) *C
 			return &status
 		}
 		status.Behind = true
-		status.HistorySave = historySaveStatus(service.historySaveWasRejected(pending, checkpoint.ID), checkpoint.At)
+		status.HistorySave = historySaveStatus(service.historySaveWasRejected(ctx, pending, checkpoint.ID), checkpoint.At)
 		return &status
 	}
 	// History is behind once the cluster has been read well past the last
@@ -1031,7 +1054,7 @@ func (service *Service) historyCapture(checkpoint storage.EvidenceCheckpoint) *C
 	// rejection note says: it is never saved, so history is behind now. The
 	// same holds with no capture published right now, on a replica that read
 	// the cluster past the checkpoint a refused capture was to follow.
-	rejected := (pending.ID == "" || pending.At.After(checkpoint.At)) && listedAt.After(checkpoint.At) && service.historySaveWasRejected(pending, checkpoint.ID)
+	rejected := (pending.ID == "" || pending.At.After(checkpoint.At)) && listedAt.After(checkpoint.At) && service.historySaveWasRejected(ctx, pending, checkpoint.ID)
 	if !rejected && listedAt.Sub(checkpoint.At) <= grace+service.historySaveCadence() {
 		return &status
 	}

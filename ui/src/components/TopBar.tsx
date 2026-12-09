@@ -15,10 +15,12 @@ import { isLocalAdminSession } from "@/lib/localAdmin";
 import { useOpenIncidentCount } from "@/lib/hooks";
 import { formatOriginCounts } from "@/lib/incidentList";
 import { countWindowLabel } from "@/lib/countWindow";
+import { COUNT_UNAVAILABLE_LABEL } from "@/lib/incidentCounts";
 import { useTheme } from "@/lib/theme";
 import { roleLabel, isAdminRole } from "@/lib/role";
 import { useEffectiveRole } from "@/lib/useEffectiveRole";
 import { badgeRole, retryUnlessForbidden, useAccess } from "@/lib/access";
+import { agentModeTone, statusChipTone } from "@/lib/statusChipTone";
 import { ShellContext } from "./shellContext";
 
 // TopBar truth table (the old bar showed a red "Agent
@@ -34,6 +36,10 @@ interface Props {
   title: string;
   subtitle?: string;
   actions?: React.ReactNode;
+  /** A compact control (e.g. RefreshButton) placed in the right-hand group
+      beside the theme toggle. Unlike `actions` it never wraps the bar onto a
+      second row on narrow screens. */
+  control?: React.ReactNode;
   showCountWindow?: boolean;
 }
 
@@ -41,6 +47,7 @@ export function TopBar({
   title,
   subtitle,
   actions,
+  control,
   showCountWindow = true,
 }: Props) {
   const shell = useContext(ShellContext);
@@ -49,7 +56,8 @@ export function TopBar({
   // refused request on every page.
   const access = useAccess();
   const readsIncidents = access.mayRead("incidents");
-  const { open, originCounts, countWindow } = useOpenIncidentCount(readsIncidents);
+  const { open, unavailable, originCounts, countWindow, countedAtHint } =
+    useOpenIncidentCount(readsIncidents);
   const { theme, toggle } = useTheme();
 
   const config = useQuery({
@@ -114,6 +122,7 @@ export function TopBar({
         )}
       >
         {actions}
+        {control}
         <TopBarIdentity />
         <SignOutButton />
         <button
@@ -128,10 +137,20 @@ export function TopBar({
         >
           {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
         </button>
-        {open > 0 && (
+        {unavailable && (
           <Link
             to="/incidents?status=open"
-            title={`${open} open in the ${windowLabel} window — AI-detected vs webhook/alerts`}
+            aria-label={`Open incidents: ${COUNT_UNAVAILABLE_LABEL}`}
+            title={COUNT_UNAVAILABLE_LABEL}
+            className="flex items-center rounded-full bg-ink-600 px-2 py-0.5 text-2xs font-semibold tabular-nums text-ink-200 hover:bg-ink-500"
+          >
+            <span aria-hidden="true">—</span>
+          </Link>
+        )}
+        {open !== undefined && open > 0 && (
+          <Link
+            to="/incidents?status=open"
+            title={`${open} open in the ${windowLabel} window — AI-detected vs webhook/alerts${countedAtHint ? ` · ${countedAtHint}` : ""}`}
             className="flex items-center gap-1.5 rounded-full bg-sev-critical/15 px-2 py-0.5 text-2xs font-semibold tabular-nums text-sev-critical hover:bg-sev-critical/25"
           >
             {formatOriginCounts(originCounts)}
@@ -155,7 +174,7 @@ export function TopBar({
   );
 }
 
-function AgentChip({
+export function AgentChip({
   configLoading,
   agentEnabled,
   mode,
@@ -185,23 +204,23 @@ function AgentChip({
   } else if (livenessError) {
     if (failures >= 3) {
       label = "unreachable";
-      cls = "border-sev-critical/40 bg-sev-critical/15 text-sev-critical";
+      cls = statusChipTone.critical;
       dot = "bg-sev-critical";
     } else {
       label = "reconnecting…";
-      cls = "border-sev-warn/40 bg-sev-warn/15 text-sev-warn";
+      cls = statusChipTone.warn;
       dot = "motion-safe:animate-pulse bg-sev-warn";
     }
   } else if (mode) {
     label = mode;
     if (mode === "detect") {
-      cls = "border-sev-ok/40 bg-sev-ok/15 text-sev-ok";
+      cls = agentModeTone.detect;
       dot = "bg-sev-ok";
     } else if (mode === "shadow") {
-      cls = "border-sev-warn/40 bg-sev-warn/15 text-sev-warn";
+      cls = agentModeTone.shadow;
       dot = "bg-sev-warn";
     } else {
-      cls = "border-sev-info/40 bg-sev-info/15 text-sev-info";
+      cls = agentModeTone.training;
       dot = "bg-sev-info";
     }
   }

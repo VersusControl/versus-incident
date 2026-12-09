@@ -1378,6 +1378,7 @@ func TestLiveIssueCarriesPinnedOccurrenceThroughConditionTimeDrift(t *testing.T)
 type occurrenceLookupFailureStore struct {
 	storage.Provider
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	cause error
 	page  storage.EvidencePage
 }
@@ -1461,6 +1462,7 @@ func TestLiveIssuesFailWhenOccurrenceLookupIsDenied(t *testing.T) {
 type slowOccurrenceStore struct {
 	storage.Provider
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	delay time.Duration
 	cause error
 	reads *atomic.Int32
@@ -1634,6 +1636,8 @@ func TestLiveIssuesSlowHistoryWarnsOncePerWindow(t *testing.T) {
 type countingOccurrenceStore struct {
 	storage.Provider
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
+	storage.KubernetesBreakLogStore
 	storage.BlobCAS
 	reads, itemsOnly *atomic.Int32
 }
@@ -1663,7 +1667,7 @@ func openBreakForCapture(t *testing.T) (*Service, countingOccurrenceStore, kubei
 		t.Fatal(err)
 	}
 	provider := service.usageProvider()
-	counting := countingOccurrenceStore{Provider: provider, EvidenceStore: provider.(storage.EvidenceStore), BlobCAS: provider.(storage.BlobCAS), reads: &atomic.Int32{}, itemsOnly: &atomic.Int32{}}
+	counting := countingOccurrenceStore{Provider: provider, EvidenceStore: provider.(storage.EvidenceStore), KubernetesInventoryStore: inventoryStoreOf(provider), KubernetesBreakLogStore: storage.KubernetesBreakLogStoreOf(provider), BlobCAS: provider.(storage.BlobCAS), reads: &atomic.Int32{}, itemsOnly: &atomic.Int32{}}
 	service.SetChangeStorage(counting)
 	now := time.Now().UTC()
 	kinds := map[string]kubeindex.KindStatus{}
@@ -1752,6 +1756,7 @@ func TestLiveIssuesPinOccurrencesFromItemsOnlyReads(t *testing.T) {
 type postgresShapedTimeline struct {
 	storage.Provider
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	unverified       storage.EvidenceRecord
 	oldest           bool
 	continuationDown bool
@@ -1830,7 +1835,7 @@ func TestTimelineCountNeverIncludesRowsTheListCannotShow(t *testing.T) {
 			// belongs to this cluster.
 			unverified := syntheticChangeEvidence("another-cluster", "Deployment", "shop", "unverified", at.Add(2*time.Second))
 			provider := service.usageProvider()
-			service.SetChangeStorage(postgresShapedTimeline{Provider: provider, EvidenceStore: provider.(storage.EvidenceStore), unverified: unverified, oldest: test.oldest, continuationDown: test.continuationDown})
+			service.SetChangeStorage(postgresShapedTimeline{Provider: provider, EvidenceStore: provider.(storage.EvidenceStore), KubernetesInventoryStore: inventoryStoreOf(provider), unverified: unverified, oldest: test.oldest, continuationDown: test.continuationDown})
 			service.changes.evidenceEnabled = true
 			page, err := service.Timeline(t.Context(), TimelineQuery{Namespace: "shop", Since: at.Add(-time.Minute), Until: at.Add(2 * time.Minute), Limit: test.limit})
 			if err != nil {
@@ -1887,7 +1892,7 @@ func TestLiveIssuesPinEveryRootFromOneRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	provider := service.usageProvider()
-	counting := subjectCountingStore{countingOccurrenceStore{Provider: provider, EvidenceStore: provider.(storage.EvidenceStore), BlobCAS: provider.(storage.BlobCAS), reads: &atomic.Int32{}, itemsOnly: &atomic.Int32{}}, &atomic.Int32{}}
+	counting := subjectCountingStore{countingOccurrenceStore{Provider: provider, EvidenceStore: provider.(storage.EvidenceStore), KubernetesInventoryStore: inventoryStoreOf(provider), KubernetesBreakLogStore: storage.KubernetesBreakLogStoreOf(provider), BlobCAS: provider.(storage.BlobCAS), reads: &atomic.Int32{}, itemsOnly: &atomic.Int32{}}, &atomic.Int32{}}
 	service.SetChangeStorage(counting)
 	kinds := map[string]kubeindex.KindStatus{}
 	for kind := range indexedResourceIDs {
@@ -1923,6 +1928,7 @@ func TestLiveIssuesPinEveryRootFromOneRead(t *testing.T) {
 type waitingOccurrenceStore struct {
 	storage.Provider
 	storage.EvidenceStore
+	storage.KubernetesInventoryStore
 	reads *atomic.Int32
 }
 

@@ -198,3 +198,23 @@ describe("DecisionsPage outcome filter panel", () => {
     expect(api.listDetect).toHaveBeenCalled();
   });
 });
+describe("DecisionsPage unattributed service cells", () => {
+  afterEach(() => {
+    vi.mocked(api.listDetect).mockResolvedValue([]);
+    vi.mocked(api.listShadow).mockResolvedValue([]);
+  });
+
+  it.each([
+    ["detect", "detect spike line"],
+    ["shadow", "shadow spike line"],
+    ["spike", "shadow spike line"],
+  ])("reads an unattributed service as Unknown on the %s tab", async (tab, text) => {
+    vi.mocked(api.listDetect).mockResolvedValue([{ ...detectSpike, service: "_unknown" }]);
+    vi.mocked(api.listShadow).mockResolvedValue([shadowEvent({ service: "_unknown" })]);
+    renderAt(`/agent/decisions?tab=${tab}`);
+    const row = (await screen.findByText(text)).closest("tr")!;
+    const empty = [...row.querySelectorAll("[data-empty-value] .sr-only")].map((node) => node.textContent);
+    expect(empty).toContain("Unknown");
+    expect(row.textContent).not.toContain("_unknown");
+  });
+});

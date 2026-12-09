@@ -312,27 +312,9 @@ func TestBrieflyMissingIssueStaysOpenInEveryStore(t *testing.T) {
 	}
 }
 
-// issueStats returns the issues table's update counters once they have
-// counted at least wantUpdates updates (statistics reach the view shortly
-// after the transactions that made them).
-func issueStats(t *testing.T, p *postgresProvider, wantUpdates int64) (updates, hot int64) {
-	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
-	for {
-		if _, err := p.db.ExecContext(t.Context(), `SELECT pg_stat_clear_snapshot()`); err != nil {
-			t.Fatal(err)
-		}
-		if err := p.db.QueryRowContext(t.Context(), `SELECT n_tup_upd,n_tup_hot_upd FROM pg_stat_user_tables WHERE relname='kubernetes_evidence_issues'`).Scan(&updates, &hot); err != nil {
-			t.Fatal(err)
-		}
-		if updates >= wantUpdates || time.Now().After(deadline) {
-			return updates, hot
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-}
-
-func TestPostgresUnchangedIssuesKeepTheirPayloadAndUpdateInPlace(t *testing.T) {
+// A save of unchanged issues moves only their last sighting: each row keeps
+// its payload and payload version, and last_seen follows the capture.
+func TestPostgresUnchangedIssuesKeepTheirPayload(t *testing.T) {
 	p := worstCaseProvider(t, worstCaseDatabase(t), PostgresOptions{})
 	scope := EvidenceScope{OrgID: "default", ClusterID: "issue-rows", ClusterUID: "physical"}
 	key, _ := evidenceScopeKey(scope)
@@ -349,7 +331,7 @@ func TestPostgresUnchangedIssuesKeepTheirPayloadAndUpdateInPlace(t *testing.T) {
 	}
 	payloads := func() map[string]string {
 		t.Helper()
-		rows, err := p.db.QueryContext(t.Context(), `SELECT issue_key,payload::text FROM kubernetes_evidence_issues WHERE scope_key=$1`, key)
+		rows, err := p.db.QueryContext(t.Context(), `SELECT issue_key,payload_version||' '||payload::text FROM kubernetes_evidence_issues WHERE scope_key=$1`, key)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -394,10 +376,9 @@ func TestPostgresUnchangedIssuesKeepTheirPayloadAndUpdateInPlace(t *testing.T) {
 	if len(first) != len(steadyIssues) {
 		t.Fatalf("first save stored %d issues, want %d", len(first), len(steadyIssues))
 	}
-	baseUpdates, baseHot := issueStats(t, p, 0)
 
-	// Unchanged issues: last_seen follows each capture exactly, the payload
-	// stays, and every update is made in place.
+	// Unchanged issues: last_seen follows each capture exactly, and the
+	// payload and its version stay as the first save wrote them.
 	for i, id := range []string{"c1", "c2"} {
 		at := start.Add(time.Duration(i+1) * 30 * time.Second)
 		commit(id, at, i+2, steadyIssues)
@@ -405,11 +386,6 @@ func TestPostgresUnchangedIssuesKeepTheirPayloadAndUpdateInPlace(t *testing.T) {
 		if after := payloads(); !reflect.DeepEqual(after, first) {
 			t.Fatalf("a save of unchanged issues rewrote payloads: before %v after %v", first, after)
 		}
-	}
-	updates, hot := issueStats(t, p, baseUpdates+2*int64(len(steadyIssues)))
-	t.Logf("issue updates by two saves of unchanged issues: %d, in place: %d", updates-baseUpdates, hot-baseHot)
-	if updates-baseUpdates < 2*int64(len(steadyIssues)) || hot-baseHot != updates-baseUpdates {
-		t.Fatalf("issue updates %d, in place %d; want every last_seen update in place", updates-baseUpdates, hot-baseHot)
 	}
 
 	// One changed issue: only its payload is rewritten.

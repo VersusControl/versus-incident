@@ -72,12 +72,13 @@ type databaseStall struct {
 // fails with its error, as the Postgres provider does; a call without one waits
 // for the database to come back. It tracks the replica's requests in flight, so
 // a request's deadline passes on the replica's own events, and it reports when
-// the replica reads the inventory record, so a test knows a replica has seen
+// the replica reads the inventory lease, so a test knows a replica has seen
 // the lease another one holds.
 type stallingStore struct {
 	storage.Provider
 	cas           storage.BlobCAS
 	evidence      storage.EvidenceStore
+	inventory     storage.KubernetesInventoryStore
 	stall         *databaseStall
 	inventoryRead chan struct{}
 
@@ -151,7 +152,7 @@ func (store *stallingStore) hold(ctx context.Context, operation string) error {
 }
 
 func (store *stallingStore) noteRead(name string) {
-	if strings.HasPrefix(name, "kubernetes/inventory/") {
+	if strings.HasPrefix(name, storage.KubernetesInventoryLeasePrefix) {
 		select {
 		case store.inventoryRead <- struct{}{}:
 		default:
@@ -200,6 +201,27 @@ func (store *stallingStore) CompareAndSwapBlobContext(ctx context.Context, name 
 		return false, err
 	}
 	return store.cas.CompareAndSwapBlob(name, expected, replacement)
+}
+
+func (store *stallingStore) KubernetesInventoryHead(ctx context.Context, scope storage.KubernetesInventoryScope) (storage.KubernetesInventoryHead, bool, error) {
+	if err := store.hold(ctx, "read inventory head"); err != nil {
+		return storage.KubernetesInventoryHead{}, false, err
+	}
+	return store.inventory.KubernetesInventoryHead(ctx, scope)
+}
+
+func (store *stallingStore) ReadKubernetesInventory(ctx context.Context, scope storage.KubernetesInventoryScope, since int64) (storage.KubernetesInventoryRead, bool, error) {
+	if err := store.hold(ctx, "read inventory"); err != nil {
+		return storage.KubernetesInventoryRead{}, false, err
+	}
+	return store.inventory.ReadKubernetesInventory(ctx, scope, since)
+}
+
+func (store *stallingStore) PublishKubernetesInventory(ctx context.Context, publish storage.KubernetesInventoryPublish) (int64, error) {
+	if err := store.hold(ctx, "publish inventory"); err != nil {
+		return 0, err
+	}
+	return store.inventory.PublishKubernetesInventory(ctx, publish)
 }
 
 func (store *stallingStore) SetEvidenceAuthority(ctx context.Context, scope storage.EvidenceScope, principal string, authority map[string]storage.EvidenceAuthority) error {
@@ -306,7 +328,7 @@ func TestLiveViewsDuringADatabaseStallNeverBlameTheCluster(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		store := &stallingStore{Provider: memory, cas: memory.(storage.BlobCAS), evidence: memory.(storage.EvidenceStore), stall: stall, inventoryRead: make(chan struct{}, 1), inFlight: map[*requestDeadline]bool{}, held: make(chan struct{}, 1)}
+		store := &stallingStore{Provider: memory, cas: memory.(storage.BlobCAS), evidence: memory.(storage.EvidenceStore), inventory: memory.(storage.KubernetesInventoryStore), stall: stall, inventoryRead: make(chan struct{}, 1), inFlight: map[*requestDeadline]bool{}, held: make(chan struct{}, 1)}
 		service := kubernetes.NewService(client, kubernetes.Scope{OrgID: "default", ClusterID: "stalled"}, time.Hour)
 		service.SetChangeStorage(store)
 		registry := kubernetes.NewServiceRegistry(service)
@@ -340,7 +362,7 @@ func TestLiveViewsDuringADatabaseStallNeverBlameTheCluster(t *testing.T) {
 	owner := newReplica("lease owner", true)
 	// The owner lists only after it has claimed the inventory lease.
 	waitEvent(listing, "the lease owner's first inventory list")
-	// The peer follows: its first read of the inventory record already names
+	// The peer follows: its first read of the inventory lease already names
 	// the owner's lease.
 	peer := newReplica("peer", true)
 	waitEvent(peer.store.inventoryRead, "the peer's read of the inventory lease")

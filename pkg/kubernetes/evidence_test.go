@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1075,6 +1076,10 @@ func TestFirstCaptureIsBaselineAndRestartComparesWithCommittedGeneration(t *test
 			// generation to compare with. Its first capture is a baseline over
 			// saved coverage: nothing it could not compare is called created or
 			// unchanged, the stretch is a recorded gap.
+			// The replaced epoch gives the cluster's lease up as it stops.
+			if err := successor.release(); err != nil {
+				t.Fatal(err)
+			}
 			rotatedScope := scope
 			rotatedScope.CredentialID = "rotated"
 			rotated := newTestService(t, server.URL, rotatedScope)
@@ -1112,6 +1117,151 @@ func TestFirstCaptureIsBaselineAndRestartComparesWithCommittedGeneration(t *test
 			}
 			if gaps := gapsEndingAt(restartedProvider, returned.View.Kinds["ConfigMap"].ObservedAt); !gaps["ConfigMap"] || gaps["Pod"] {
 				t.Fatalf("a kind served again must record a gap for itself only: %v", gaps)
+			}
+		})
+	}
+}
+
+// A generation stored by a build that did not read projected volumes holds a
+// Pod's References without kube-root-ca.crt. The first capture after the
+// upgrade reads it, but nothing changed in the cluster: that capture is the
+// baseline. A reference that changes after it is still a change.
+func TestReferencesFromAnOlderProjectionAreABaselineNotAChange(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{"apiVersion": "meta.k8s.io/v1", "kind": "PartialObjectMetadataList", "items": []any{}})
+	}))
+	defer server.Close()
+	service := newTestService(t, server.URL, Scope{OrgID: "default", ClusterID: "cluster"})
+	service.SetChangeStorage(storage.NewMemory())
+	service.changes.evidenceEnabled = true
+	pod := func(configMaps ...string) kubeindex.Record {
+		volumes := []any{map[string]any{"name": "kube-api-access", "projected": map[string]any{"sources": []any{
+			map[string]any{"configMap": map[string]any{"name": "kube-root-ca.crt"}},
+		}}}}
+		for _, name := range configMaps {
+			volumes = append(volumes, map[string]any{"name": name, "configMap": map[string]any{"name": name}})
+		}
+		return indexRecord(service.projectResource(ResourceDefinition{ID: "core~v1~pods", Version: "v1", Resource: "pods", Kind: "Pod", Namespaced: true},
+			map[string]any{"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{"name": "api-0", "namespace": "shop", "uid": "pod"}, "spec": map[string]any{
+				"containers": []any{map[string]any{"name": "app"}}, "volumes": volumes,
+			}}))
+	}
+	var stored kubeindex.Record
+	if err := json.Unmarshal([]byte(`{"UID":"pod","Kind":"Pod","Namespace":"shop","Name":"api-0","References":{"config_maps":["api-config"]}}`), &stored); err != nil {
+		t.Fatal(err)
+	}
+	origin := time.Now().UTC().Add(-time.Minute)
+	generation := func(at time.Time, pod kubeindex.Record) inventoryGeneration {
+		kinds := map[string]kubeindex.KindStatus{}
+		for kind := range indexedResourceIDs {
+			kinds[kind] = kubeindex.KindStatus{State: "ready", ObservedAt: at, CompletedAt: at}
+		}
+		return inventoryGeneration{View: kubeindex.Snapshot{Kinds: kinds, Records: []kubeindex.Record{{Kind: "Namespace", Name: "kube-system", UID: "physical"}, pod}}}
+	}
+	referenceChanges := func(current inventoryGeneration, previous inventoryGeneration) []string {
+		t.Helper()
+		if err := service.prepareEvidence(t.Context(), &current, previous); err != nil {
+			t.Fatal(err)
+		}
+		var found []string
+		for _, record := range current.EvidenceBatch.Records {
+			if record.Type == "change" && record.Rule == string(kubechanges.ConfigRefChanged) {
+				found = append(found, string(record.Payload))
+			}
+		}
+		return found
+	}
+	upgraded := generation(origin.Add(10*time.Second), pod("api-config"))
+	if found := referenceChanges(upgraded, generation(origin, stored)); len(found) != 0 {
+		t.Fatalf("the first capture after the upgrade recorded reference changes: %v", found)
+	}
+	later := generation(origin.Add(20*time.Second), pod("api-config", "api-flags"))
+	if found := referenceChanges(later, upgraded); len(found) != 1 || !strings.Contains(found[0], "api-flags") {
+		t.Fatalf("a real reference change after the baseline = %v, want one naming api-flags", found)
+	}
+}
+
+// Two restore checks fail side by side: one with a transient server error
+// that answers first, one with a denial. The denial is the answer every time;
+// the transient failure neither outranks it nor cancels its read.
+func TestRestoreProofDenialOutranksATransientFailureReadAlongside(t *testing.T) {
+	for round := 0; round < 20; round++ {
+		var arrived sync.WaitGroup
+		arrived.Add(2)
+		var arrivedOnce [2]sync.Once
+		bothArrived, transientSent := make(chan struct{}), make(chan struct{})
+		var sentOnce sync.Once
+		go func() { arrived.Wait(); close(bothArrived) }()
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			slot := 0
+			if strings.Contains(r.URL.Path, "/namespaces/denied/") {
+				slot = 1
+			}
+			arrivedOnce[slot].Do(arrived.Done)
+			select {
+			case <-bothArrived:
+			case <-r.Context().Done():
+				return
+			}
+			if slot == 0 {
+				http.Error(w, "unavailable", http.StatusInternalServerError)
+				sentOnce.Do(func() { close(transientSent) })
+				return
+			}
+			select {
+			case <-transientSent:
+			case <-r.Context().Done():
+				return
+			}
+			http.Error(w, "forbidden", http.StatusForbidden)
+		}))
+		service := newTestService(t, server.URL, Scope{OrgID: "default", ClusterID: "cluster"})
+		err := service.proveStoredKinds(t.Context(), []storedKindCheck{{namespace: "flaky", id: indexedResourceIDs["Pod"]}, {namespace: "denied", id: indexedResourceIDs["Pod"]}})
+		server.Close()
+		if !errors.Is(err, ErrForbidden) {
+			t.Fatalf("round %d: restore proof answered %v, want the denial", round, err)
+		}
+	}
+}
+
+// A restore check whose context has already ended reads nothing, so it must
+// not answer as a proof: the answer is the context's own error, whether the
+// caller cancelled it or its deadline passed.
+func TestRestoreProofWithAnEndedContextIsNotAProof(t *testing.T) {
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, cancelExpired := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	for _, test := range []struct {
+		name string
+		ctx  context.Context
+		want error
+	}{
+		{name: "cancelled", ctx: cancelled, want: context.Canceled},
+		{name: "deadline passed", ctx: expired, want: context.DeadlineExceeded},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var requests atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				_, _ = w.Write([]byte(`{"kind":"PartialObjectMetadataList","apiVersion":"meta.k8s.io/v1","metadata":{"resourceVersion":"1"},"items":[]}`))
+			}))
+			defer server.Close()
+			service := newTestService(t, server.URL, Scope{OrgID: "default", ClusterID: "cluster"})
+			checks := []storedKindCheck{
+				{namespace: "shop", id: indexedResourceIDs["Pod"]},
+				{namespace: "shop", id: indexedResourceIDs["ConfigMap"]},
+				{namespace: "", id: indexedResourceIDs["Node"]},
+			}
+			err := service.proveStoredKinds(test.ctx, checks)
+			if !errors.Is(err, test.want) {
+				t.Fatalf("restore proof with an ended context answered %v, want %v", err, test.want)
+			}
+			if got := requests.Load(); got != 0 {
+				t.Fatalf("restore proof with an ended context sent %d requests, want none", got)
+			}
+			if err := service.proveStoredKinds(t.Context(), checks); err != nil {
+				t.Fatalf("restore proof with a live context answered %v, want a proof", err)
 			}
 		})
 	}
