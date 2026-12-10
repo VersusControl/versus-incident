@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/logging"
@@ -60,6 +61,9 @@ type postgresProvider struct {
 	// evidenceMonthsListed, when set, runs after a journal read has listed
 	// the months and before it reads any; tests change the months there.
 	evidenceMonthsListed func()
+	// evidenceCountRows counts the candidates history page counts have
+	// read; tests check that a kept count reads none.
+	evidenceCountRows atomic.Uint64
 	// kubernetesPruneBeforeHeads, when set, runs after a cluster prune has
 	// judged the blobs and before it deletes the row heads; tests change the
 	// heads there.

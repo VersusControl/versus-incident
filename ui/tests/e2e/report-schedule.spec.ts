@@ -2,8 +2,8 @@ import { test, expect } from "@playwright/test";
 import { openApp, reportCard, signInWithGatewaySecret, waitForToast } from "./helpers";
 
 // ===========================================================================
-// Report schedule control — Settings → Detection & reports (?tab=tuning),
-// the "Incidents report" card's "Scheduled delivery" group.
+// Report schedule control — Settings → Incident report (?section=reports),
+// the "Report" card's "Scheduled delivery" group.
 //
 // Acceptance (from the shipped change):
 //   * enabling the schedule reveals/enables `send_time` + the timezone control
@@ -15,20 +15,20 @@ import { openApp, reportCard, signInWithGatewaySecret, waitForToast } from "./he
 //
 // Selectors: stable data-testids — `report-schedule-enabled`,
 // `report-send-time`, `report-timezone-utc`, `report-timezone-local`,
-// `report-settings-save`. The scoped "Incidents report" card is kept only for
-// the card-visibility check.
+// `report-settings-save`. The "Report" card region is used only for the
+// card-visibility check.
 //
 // These cases MUTATE a persisted runtime setting; the file runs serially
 // (workers:1) so they don't race the intake spec.
 // ===========================================================================
 
-const TUNING = "/settings?tab=tuning";
+const REPORTS = "/settings?section=reports";
 
 test.describe("Report schedule control", () => {
   test("enabling the schedule reveals/enables send time + timezone", async ({
     page,
   }) => {
-    await openApp(page, TUNING);
+    await openApp(page, REPORTS);
 
     const card = reportCard(page);
     await expect(card).toBeVisible();
@@ -57,7 +57,7 @@ test.describe("Report schedule control", () => {
   test("UTC↔Local selection + send time persist across a reload", async ({
     page,
   }) => {
-    await openApp(page, TUNING);
+    await openApp(page, REPORTS);
 
     const scheduleToggle = page.getByTestId("report-schedule-enabled");
     const sendTime = page.getByTestId("report-send-time");

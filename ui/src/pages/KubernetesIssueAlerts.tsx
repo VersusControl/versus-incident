@@ -72,7 +72,7 @@ export function KubernetesIssueAlerts() {
           <button type="button" role="switch" aria-label="Alert on new issues" aria-checked={settings.enabled}
             aria-describedby={descriptionId} disabled={switchDisabled}
             onClick={() => save({ enabled: !settings.enabled, level: settings.level })}
-            className={`ml-auto inline-flex h-5 w-9 shrink-0 items-center rounded-full border p-0.5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-50 ${settings.enabled ? "border-accent bg-accent" : "border-ink-500 bg-ink-700"}`}>
+            className={`ml-auto inline-flex h-5 w-9 shrink-0 items-center rounded-full border p-0.5 focus-visible:outline focus-visible:outline-2 focus-visible:outline-link disabled:cursor-not-allowed disabled:opacity-50 ${settings.enabled ? "border-accent-bright bg-accent-bright" : "border-ink-500 bg-ink-700"}`}>
             <span className={`h-3.5 w-3.5 rounded-full bg-ink-50 transition-transform motion-reduce:transition-none ${settings.enabled ? "translate-x-4" : "translate-x-0"}`} />
           </button>
         </div>
@@ -80,7 +80,7 @@ export function KubernetesIssueAlerts() {
           {(["critical", "warning"] as const).map((level) => (
             <button key={level} type="button" disabled={enableDisabled} aria-pressed={settings.level === level}
               onClick={() => save({ enabled: true, level })}
-              className={`flex-1 rounded px-3 py-1 text-xs focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-50 ${settings.level === level ? "bg-ink-600 font-medium text-ink-50" : "text-ink-300 hover:bg-ink-700"}`}>
+              className={`flex-1 rounded px-3 py-1 text-xs focus-visible:outline focus-visible:outline-2 focus-visible:outline-link disabled:cursor-not-allowed disabled:opacity-50 ${settings.level === level ? "bg-ink-600 font-medium text-ink-50" : "text-ink-300 hover:bg-ink-700"}`}>
               {level === "critical" ? "Critical" : "Warning"}
             </button>
           ))}

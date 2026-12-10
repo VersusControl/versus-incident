@@ -7,13 +7,16 @@ import {
 } from "@tanstack/react-query";
 import clsx from "clsx";
 import {
+  ArrowRight,
   BellOff,
   ChevronDown,
   ChevronRight,
   Eye,
   EyeOff,
   Info,
+  Layers,
   Loader2,
+  Network,
   Plus,
   Trash2,
 } from "lucide-react";
@@ -34,7 +37,7 @@ import {
   customFieldSetLabel,
   initialCustomChannelValues,
 } from "@/lib/alertFatigueChannel";
-import { displayService, fmtAbs, fmtRel } from "@/lib/format";
+import { displayService, fmtAbs, fmtRel, fmtWindowEnd } from "@/lib/format";
 import { adminGateState } from "@/lib/role";
 import { useEffectiveRole } from "@/lib/useEffectiveRole";
 import { SeverityBadge } from "@/components/SeverityBadge";
@@ -42,14 +45,15 @@ import { ChannelIcon } from "@/components/ChannelIcon";
 import { EmptyState } from "@/components/feedback";
 import { EnterpriseLockedBody } from "@/components/EnterpriseLocked";
 import { AdminAccessNotice } from "@/components/AdminAccessNotice";
-import { SettingsCard } from "@/components/settings/SettingsCard";
+import { CardPad, SettingsCard, SettingsFooter } from "@/components/settings/SettingsCard";
+import { FormRow, NumberField, SETTINGS_INPUT, Switch } from "@/components/settings/FormControls";
 import { SkRows } from "@/components/Skeleton";
 import { useToast } from "@/components/toastContext";
 
 // AlertFatigueSettingsControl — the Admin-page home for all alert-fatigue
 // CONFIGURATION. It consolidates the fatigue-channel form, the same-service
-// correlation config, and the dependency-aware suppression config into one
-// self-gating card, mirroring the AgentAISettingsControl /
+// correlation config, and the dependency-aware suppression config into three
+// self-gating cards, mirroring the AgentAISettingsControl /
 // AgentChannelsSettingsControl siblings.
 //
 // Gated exactly like those siblings on the caller's effective RBAC role
@@ -80,61 +84,76 @@ export function AlertFatigueSettingsControl() {
 
   if (gate === "loading") {
     return (
-      <Shell>
-        <div className="flex items-center gap-2 text-xs text-ink-400">
-          <Loader2 size={14} className="animate-spin" />
-          Checking access…
-        </div>
-      </Shell>
+      <ChannelCard>
+        <CardPad>
+          <div role="status" className="flex items-center gap-2 text-xs text-ink-400">
+            <Loader2 size={14} className="animate-spin" aria-hidden />
+            Checking access…
+          </div>
+        </CardPad>
+      </ChannelCard>
     );
   }
   if (gate === "locked") {
     return (
-      <Shell>
-        <LockedBody />
-      </Shell>
+      <ChannelCard muted>
+        <CardPad>
+          <LockedBody />
+        </CardPad>
+      </ChannelCard>
     );
   }
-  if (gate === "sign-in") {
+  if (gate === "sign-in" || gate === "read-only") {
     return (
-      <Shell>
-        <AdminAccessNotice reason="sign-in" />
-      </Shell>
-    );
-  }
-  if (gate === "read-only") {
-    return (
-      <Shell>
-        <AdminAccessNotice reason="role" />
-      </Shell>
+      <ChannelCard>
+        <CardPad>
+          <AdminAccessNotice reason={gate === "sign-in" ? "sign-in" : "role"} />
+        </CardPad>
+      </ChannelCard>
     );
   }
 
+  return <SettingsBody key={access.org ?? ""} />;
+}
+
+// SettingsBody — the live control: three cards, the fatigue channel,
+// correlation and dependencies, each with its own endpoint and save.
+function SettingsBody() {
   return (
-    <Shell>
-      <SettingsBody key={access.org ?? ""} />
-    </Shell>
+    <>
+      <section data-testid="alert-fatigue-channel-config" className="space-y-4">
+        <FatigueChannelForm />
+      </section>
+      <CorrelationSection />
+      <DependencySection />
+    </>
   );
 }
 
-// SettingsBody — the live control. The fatigue-channel form, correlation, and
-// dependency sections each own their endpoint; there is no shared config read
-// here anymore (the master Enable / Require-review toggles live on the
-// AlertFatigue page).
-function SettingsBody() {
+// ChannelCard is the Fatigue channel card every channel state renders in.
+function ChannelCard({
+  children,
+  meta,
+  footer,
+  muted,
+}: {
+  children: React.ReactNode;
+  meta?: React.ReactNode;
+  footer?: React.ReactNode;
+  muted?: boolean;
+}) {
   return (
-    <div className="grid gap-4">
-      <section data-testid="alert-fatigue-channel-config">
-        <FatigueChannelForm />
-      </section>
-
-      <CorrelationSection />
-      <DependencySection />
-
-      <p className="text-2xs text-ink-400">
-        Changes take effect on the next alert.
-      </p>
-    </div>
+    <SettingsCard
+      testId="alert-fatigue-custom-channel"
+      icon={<BellOff size={15} />}
+      title="Fatigue channel"
+      description="Send fatigued alerts to a channel instead of dropping them"
+      meta={meta}
+      footer={footer}
+      muted={muted}
+    >
+      {children}
+    </SettingsCard>
   );
 }
 
@@ -161,12 +180,14 @@ function FatigueChannelForm() {
 
   if (q.isPending) {
     return (
-      <div className="rounded-control border border-ink-600/60 bg-ink-700/30 p-3 text-2xs text-ink-400">
-        <span className="inline-flex items-center gap-2">
-          <Loader2 size={12} className="animate-spin" />
-          Reading fatigue channel…
-        </span>
-      </div>
+      <ChannelCard>
+        <CardPad>
+          <span role="status" className="inline-flex items-center gap-2 text-2xs text-ink-400">
+            <Loader2 size={12} className="animate-spin" aria-hidden />
+            Reading fatigue channel…
+          </span>
+        </CardPad>
+      </ChannelCard>
     );
   }
   if (q.isError || !q.data) {
@@ -175,27 +196,30 @@ function FatigueChannelForm() {
     // alerts are suppressed. Surface it as an informational note, not an error.
     if (s === 503) {
       return (
-        <div
-          className="rounded-control border border-ink-600/60 bg-ink-700/30 p-3 text-2xs text-ink-400"
-          data-testid="alert-fatigue-custom-unavailable"
-        >
-          Sending fatigued alerts to a channel requires a Postgres backend.
-          Fatigued (“spam”) alerts are currently suppressed and not sent
-          anywhere.
-        </div>
+        <ChannelCard>
+          <CardPad className="text-2xs text-ink-400">
+            <span data-testid="alert-fatigue-custom-unavailable">
+              Sending fatigued alerts to a channel requires a Postgres backend.
+              Fatigued (“spam”) alerts are currently suppressed and not sent
+              anywhere.
+            </span>
+          </CardPad>
+        </ChannelCard>
       );
     }
     return (
-      <div className="flex items-center justify-between gap-3 rounded-control border border-ink-600/60 bg-ink-700/30 p-3 text-xs">
-        <span className="text-sev-critical">
-          {q.error instanceof Error
-            ? q.error.message
-            : "Couldn't read the fatigue channel."}
-        </span>
-        <button className="btn" onClick={() => q.refetch()}>
-          Retry
-        </button>
-      </div>
+      <ChannelCard>
+        <CardPad className="flex items-center justify-between gap-3 text-xs">
+          <span className="text-sev-critical">
+            {q.error instanceof Error
+              ? q.error.message
+              : "Couldn't read the fatigue channel."}
+          </span>
+          <button className="btn" onClick={() => q.refetch()}>
+            Retry
+          </button>
+        </CardPad>
+      </ChannelCard>
     );
   }
 
@@ -332,66 +356,67 @@ function FatigueChannelBody({
   };
 
   return (
-    <div
-      className="rounded-control border border-ink-600/60 bg-ink-700/30 p-4"
-      data-testid="alert-fatigue-custom-channel"
-    >
-      <div className="flex flex-wrap items-start gap-3">
-        <button
-          type="button"
-          role="switch"
-          aria-checked={open}
-          aria-label="Send fatigued alerts to a channel"
-          disabled={busy}
-          data-testid="alert-fatigue-send-toggle"
-          onClick={onToggle}
-          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition ${
-            open ? "bg-link" : "bg-ink-600"
-          } ${busy ? "opacity-70" : ""}`}
-        >
-          <span
-            className={`inline-block h-4 w-4 transform rounded-full bg-white transition ${
-              open ? "translate-x-4" : "translate-x-0.5"
-            }`}
-          />
-        </button>
-        <div className="min-w-0 max-w-2xl">
-          <div className="flex items-center gap-2 text-xs font-semibold text-ink-100">
-            <BellOff size={14} className="text-link" aria-hidden />
-            Send fatigued alerts to a channel
-          </div>
-          {!open && (
-            <div
-              className="mt-0.5 text-2xs text-ink-400"
-              data-testid="alert-fatigue-suppress-note"
+    <ChannelCard
+      meta={
+        configured && (
+          <span className="pill pill-accent" data-testid="alert-fatigue-custom-status">
+            {view.enabled ? "Channel active" : "Channel set (suppressed)"}:{" "}
+            {customChannelLabel(view.channel_type ?? "")}
+          </span>
+        )
+      }
+      footer={
+        open && (
+          <SettingsFooter>
+            {configured && (
+              <button
+                type="button"
+                className="btn max-lg:h-10"
+                data-testid="alert-fatigue-custom-clear"
+                disabled={busy}
+                onClick={() => clear.mutate()}
+                title="Remove the fatigue channel — fatigued alerts are suppressed"
+              >
+                Remove channel
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-primary max-lg:h-10"
+              data-testid="alert-fatigue-custom-save"
+              disabled={!canSave}
+              onClick={() => save.mutate()}
             >
-              When off, fatigued (“spam”) alerts are silently suppressed and not
-              sent anywhere.
-            </div>
-          )}
-        </div>
-      </div>
+              {save.isPending ? "Saving…" : "Save channel"}
+            </button>
+          </SettingsFooter>
+        )
+      }
+    >
+      <FormRow
+        label="Send to a channel"
+        htmlFor="alert-fatigue-send"
+        align="center"
+        help={<span data-testid={open ? undefined : "alert-fatigue-suppress-note"}>Off suppresses fatigued alerts</span>}
+      >
+        <Switch
+          button
+          id="alert-fatigue-send"
+          checked={open}
+          disabled={busy}
+          testId="alert-fatigue-send-toggle"
+          onChange={onToggle}
+        />
+      </FormRow>
 
       {open && (
-        <div className="mt-4 grid gap-4 border-t border-ink-700 pt-4">
-          {configured && (
-            <div
-              className="inline-flex w-fit items-center gap-1.5 rounded-full border border-link/30 bg-link/10 px-2.5 py-1 text-2xs text-ink-200"
-              data-testid="alert-fatigue-custom-status"
-            >
-              <BellOff size={11} aria-hidden className="text-link" />
-              {view.enabled ? "Channel active" : "Channel set (suppressed)"} —{" "}
-              {customChannelLabel(view.channel_type ?? "")}
-            </div>
-          )}
-
-          <div>
-            <span className="field-label">Channel type</span>
+        <>
+          <FormRow label="Channel type" labelId="alert-fatigue-type-label" help="One channel receives them">
             <div
               role="tablist"
-              aria-label="Fatigue channel type"
+              aria-labelledby="alert-fatigue-type-label"
               data-testid="alert-fatigue-custom-type"
-              className="mt-1 flex flex-wrap gap-1 border-b border-ink-600"
+              className="inline-flex max-w-full flex-wrap gap-0.5 rounded-control border border-ink-500 p-0.5"
             >
               {CUSTOM_CHANNEL_TYPES.map((t) => {
                 const active = t === channelType;
@@ -405,17 +430,17 @@ function FatigueChannelBody({
                     disabled={busy}
                     onClick={() => onTypeChange(t)}
                     className={clsx(
-                      "inline-flex items-center gap-1.5 rounded-t-control border-b-2 px-3 py-2 text-xs font-medium",
+                      "inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs max-lg:py-2",
                       active
-                        ? "border-link text-ink-50"
-                        : "border-transparent text-ink-300 hover:text-ink-100",
+                        ? "bg-surface-raised text-ink-50 shadow-card"
+                        : "text-ink-300 hover:text-ink-100",
                     )}
                   >
                     <ChannelIcon id={t} size={13} />
                     {customChannelLabel(t)}
                     {isConfigured && (
                       <span
-                        className="h-1.5 w-1.5 rounded-full bg-link"
+                        className="size-1.5 rounded-full bg-link"
                         aria-label="configured channel"
                       />
                     )}
@@ -423,149 +448,99 @@ function FatigueChannelBody({
                 );
               })}
             </div>
-          </div>
+          </FormRow>
 
-          {/* Field grid (one schema drives every type) */}
-          <div className="grid gap-2 sm:grid-cols-2">
+          {/* One row per field; one schema drives every type. */}
+          <div data-testid="alert-fatigue-custom-fields" className="divide-y divide-ink-500/30">
             {gridFields.map((f) => {
               const inputId = `alert-fatigue-custom-field-${f.name}`;
               if (f.bool) {
                 return (
-                  <label
-                    key={f.name}
-                    htmlFor={inputId}
-                    className="flex cursor-pointer items-center gap-2 text-xs text-ink-200"
-                  >
+                  <FormRow key={f.name} label={f.label} htmlFor={inputId} align="center">
+                    <Switch
+                      id={inputId}
+                      testId={inputId}
+                      checked={values[f.name] === "true"}
+                      disabled={busy}
+                      onChange={(on) => setValues((v) => ({ ...v, [f.name]: on ? "true" : "false" }))}
+                    />
+                  </FormRow>
+                );
+              }
+              const stored = sameType ? view.fields?.[f.name] : undefined;
+              const revealed = !!reveal[f.name];
+              return (
+                <FormRow
+                  key={f.name}
+                  htmlFor={inputId}
+                  label={
+                    <>
+                      {f.label}
+                      {f.required && (
+                        <span className="ml-1 text-sev-critical" aria-hidden>
+                          *
+                        </span>
+                      )}
+                    </>
+                  }
+                  help={f.secret ? customFieldSetLabel(!!stored?.set, stored?.hint ?? "") : undefined}
+                >
+                  <div className="relative max-w-md">
                     <input
                       id={inputId}
-                    data-testid={inputId}
-                    type="checkbox"
-                    checked={values[f.name] === "true"}
-                    disabled={busy}
-                    onChange={(e) =>
-                      setValues((v) => ({
-                        ...v,
-                        [f.name]: e.target.checked ? "true" : "false",
-                      }))
-                    }
-                    className="h-4 w-4 accent-link"
-                  />
-                  {f.label}
-                </label>
+                      data-testid={inputId}
+                      type={f.secret && !revealed ? "password" : "text"}
+                      autoComplete="off"
+                      placeholder={f.secret && stored?.set ? "•••• stored" : ""}
+                      value={values[f.name] ?? ""}
+                      disabled={busy}
+                      onChange={(e) => setValues((v) => ({ ...v, [f.name]: e.target.value }))}
+                      className={clsx(SETTINGS_INPUT, f.secret && "pr-9")}
+                    />
+                    {f.secret && (
+                      <button
+                        type="button"
+                        aria-label={revealed ? `Hide ${f.label}` : `Show ${f.label}`}
+                        aria-pressed={revealed}
+                        className="absolute right-1 top-1/2 -translate-y-1/2 rounded-control p-1.5 text-ink-300 hover:bg-ink-600 hover:text-ink-100"
+                        onClick={() => setReveal((r) => ({ ...r, [f.name]: !r[f.name] }))}
+                      >
+                        {revealed ? <EyeOff size={13} aria-hidden /> : <Eye size={13} aria-hidden />}
+                      </button>
+                    )}
+                  </div>
+                </FormRow>
               );
-            }
-            const stored = sameType ? view.fields?.[f.name] : undefined;
-            const revealed = !!reveal[f.name];
-            return (
-              <div key={f.name} className="min-w-0">
-                <label className="field-label" htmlFor={inputId}>
-                  {f.label}
-                  {f.required && (
-                    <span className="ml-1 text-sev-critical" aria-hidden>
-                      *
-                    </span>
-                  )}
-                  {f.secret && (
-                    <span className="ml-1 font-normal text-ink-400">
-                      ({customFieldSetLabel(!!stored?.set, stored?.hint ?? "")})
-                    </span>
-                  )}
-                </label>
-                <div className="relative">
-                  <input
-                    id={inputId}
-                    data-testid={inputId}
-                    type={f.secret && !revealed ? "password" : "text"}
-                    autoComplete="off"
-                    placeholder={
-                      f.secret && stored?.set ? "•••• stored" : ""
-                    }
-                    value={values[f.name] ?? ""}
-                    disabled={busy}
-                    aria-label={f.label}
-                    onChange={(e) =>
-                      setValues((v) => ({ ...v, [f.name]: e.target.value }))
-                    }
-                    className={clsx("input h-9 text-sm", f.secret && "pr-9")}
-                  />
-                  {f.secret && (
-                    <button
-                      type="button"
-                      aria-label={revealed ? `Hide ${f.label}` : `Show ${f.label}`}
-                      aria-pressed={revealed}
-                      className="absolute right-1 top-1/2 -translate-y-1/2 rounded-control p-1.5 text-ink-300 hover:bg-ink-600 hover:text-ink-100"
-                      onClick={() =>
-                        setReveal((r) => ({ ...r, [f.name]: !r[f.name] }))
-                      }
-                    >
-                      {revealed ? (
-                        <EyeOff size={13} aria-hidden />
-                      ) : (
-                        <Eye size={13} aria-hidden />
-                      )}
-                    </button>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-
-          {/* Use proxy — on its OWN line, not inline in the grid. When checked
-              it reveals the proxy reference (below). Only proxy-capable types
-              (telegram/lark/viber) carry the field. */}
-          {proxyField && (
-            <div className="mt-3 border-t border-ink-600/60 pt-3">
-              <label
-                htmlFor={`alert-fatigue-custom-field-${PROXY_FIELD}`}
-                className="flex w-fit cursor-pointer items-center gap-2 text-xs text-ink-200"
-              >
-                <input
-                  id={`alert-fatigue-custom-field-${PROXY_FIELD}`}
-                  data-testid={`alert-fatigue-custom-field-${PROXY_FIELD}`}
-                  type="checkbox"
-                  checked={proxyOn}
-                  disabled={busy}
-                  onChange={(e) =>
-                    setValues((v) => ({
-                      ...v,
-                      [PROXY_FIELD]: e.target.checked ? "true" : "false",
-                    }))
-                  }
-                  className="h-4 w-4 accent-link"
-                />
-                {proxyField.label}
-              </label>
-              {proxyOn && <ProxyReference />}
-            </div>
-          )}
-
-          <div className="mt-3 flex flex-wrap gap-2">
-            <button
-              type="button"
-              className="btn btn-primary"
-              data-testid="alert-fatigue-custom-save"
-              disabled={!canSave}
-              onClick={() => save.mutate()}
-            >
-              {save.isPending ? "Saving…" : "Save channel"}
-            </button>
-            {configured && (
-              <button
-                type="button"
-                className="btn"
-                data-testid="alert-fatigue-custom-clear"
-                disabled={busy}
-                onClick={() => clear.mutate()}
-                title="Remove the fatigue channel — fatigued alerts are suppressed"
-              >
-                Remove channel
-              </button>
-            )}
+            })}
           </div>
-        </div>
+
+          {/* Use proxy — its own row after the fields. When on it reveals the
+              proxy reference. Only proxy-capable types (telegram/lark/viber)
+              carry the field. */}
+          {proxyField && (
+            <FormRow
+              label={proxyField.label}
+              htmlFor={`alert-fatigue-custom-field-${PROXY_FIELD}`}
+              align="center"
+              help="Sends through the shared proxy config"
+            >
+              <Switch
+                id={`alert-fatigue-custom-field-${PROXY_FIELD}`}
+                testId={`alert-fatigue-custom-field-${PROXY_FIELD}`}
+                checked={proxyOn}
+                disabled={busy}
+                onChange={(on) => setValues((v) => ({ ...v, [PROXY_FIELD]: on ? "true" : "false" }))}
+              />
+            </FormRow>
+          )}
+          {proxyField && proxyOn && (
+            <CardPad>
+              <ProxyReference />
+            </CardPad>
+          )}
+        </>
       )}
-    </div>
+    </ChannelCard>
   );
 }
 
@@ -577,7 +552,7 @@ function FatigueChannelBody({
 // not editable at runtime, rather than fabricating per-channel proxy fields.
 function ProxyReference() {
   return (
-    <div className="mt-2 flex items-start gap-2 rounded-control border border-ink-600/60 bg-ink-800/40 p-2.5 text-2xs text-ink-300">
+    <div className="flex items-start gap-2 rounded-control border border-ink-600/60 bg-ink-800/40 p-2.5 text-2xs text-ink-300">
       <Info size={13} className="mt-0.5 shrink-0 text-ink-400" aria-hidden />
       <div className="space-y-1">
         <p className="text-ink-200">
@@ -597,144 +572,152 @@ function ProxyReference() {
 }
 
 // ---------------------------------------------------------------------------
-// Shared section building blocks (moved from AlertFatiguePage)
+// Shared building blocks for the correlation and dependency cards
 // ---------------------------------------------------------------------------
 
-// SwitchToggle is the role="switch" control reused by the correlation and
-// dependency sections.
-function SwitchToggle({
-  checked,
-  onToggle,
-  disabled,
-  label,
-  testId,
-}: {
-  checked: boolean;
-  onToggle: () => void;
-  disabled?: boolean;
-  label: string;
-  testId?: string;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      aria-label={label}
-      disabled={disabled}
-      data-testid={testId}
-      onClick={onToggle}
-      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition ${
-        checked ? "bg-link" : "bg-ink-600"
-      } ${disabled ? "opacity-70" : ""}`}
-    >
-      <span
-        className={`inline-block h-4 w-4 transform rounded-full bg-white transition ${
-          checked ? "translate-x-4" : "translate-x-0.5"
-        }`}
-      />
-    </button>
-  );
-}
-
-// SecondsSetting is a labelled number input (seconds) with an Apply button and a
-// read-only "effective" echo of the value the interceptor actually applies.
-function SecondsSetting({
-  label,
-  help,
-  stored,
-  effective,
-  onApply,
-  saving,
-  inputTestId,
-  applyTestId,
-}: {
-  label: string;
-  help: string;
-  stored: number;
-  effective: number;
-  onApply: (seconds: number) => void;
-  saving: boolean;
-  inputTestId?: string;
-  applyTestId?: string;
-}) {
-  const [raw, setRaw] = useState(stored ? String(stored) : "");
+// useSecondsDraft holds a seconds field's draft against the stored value: the
+// card footer's "Unsaved changes" cue and Apply follow it. The draft is null
+// until the user types, so the field shows the stored value from the first
+// frame and no cue flashes on load; reset() drops it (after a save, or when
+// the card's switch is turned off).
+function useSecondsDraft(stored: number) {
+  const storedText = stored ? String(stored) : "";
+  const [draft, setDraft] = useState<string | null>(null);
+  useEffect(() => {
+    setDraft(null);
+  }, [stored]);
+  const raw = draft ?? storedText;
   const parsed = Number(raw);
   const valid = raw.trim() !== "" && Number.isInteger(parsed) && parsed > 0;
   const changed = valid && parsed !== stored;
+  return {
+    raw,
+    setRaw: setDraft,
+    reset: () => setDraft(null),
+    parsed,
+    valid,
+    changed,
+    dirty: draft !== null && draft !== storedText,
+  };
+}
 
+// SecondsRow is a labelled seconds input with a read-only "effective" echo of
+// the value the interceptor actually applies. Its Apply sits in the card
+// footer.
+function SecondsRow({
+  label,
+  help,
+  draft,
+  effective,
+  saving,
+  inputTestId,
+}: {
+  label: string;
+  help: string;
+  draft: ReturnType<typeof useSecondsDraft>;
+  effective: number;
+  saving: boolean;
+  inputTestId: string;
+}) {
   return (
-    <div className="flex flex-wrap items-end gap-3">
-      <div>
-        <label className="field-label" htmlFor={inputTestId}>
-          {label}
-        </label>
-        <div className="max-w-md text-2xs text-ink-400">{help}</div>
+    <FormRow label={label} htmlFor={inputTestId} help={help}>
+      <div className="flex flex-wrap items-center gap-3">
+        <NumberField
+          id={inputTestId}
+          data-testid={inputTestId}
+          unit="s"
+          min={1}
+          className="w-40"
+          value={draft.raw}
+          disabled={saving}
+          onChange={(e) => draft.setRaw(e.target.value)}
+        />
+        <span className="text-2xs text-ink-400">
+          Effective: <span className="tabular-nums text-ink-200">{effective}s</span>
+        </span>
       </div>
-      <input
-        id={inputTestId}
-        data-testid={inputTestId}
-        type="number"
-        min={1}
-        className="input h-9 w-32 text-sm"
-        value={raw}
-        disabled={saving}
-        placeholder={String(effective)}
-        onChange={(e) => setRaw(e.target.value)}
-      />
+    </FormRow>
+  );
+}
+
+// ApplyFooter is the footer of a card whose switch saves on change and whose
+// seconds field applies on demand.
+function ApplyFooter({
+  draft,
+  saving,
+  applyTestId,
+  onApply,
+}: {
+  draft: ReturnType<typeof useSecondsDraft>;
+  saving: boolean;
+  applyTestId: string;
+  onApply: (seconds: number) => void;
+}) {
+  return (
+    <SettingsFooter dirty={draft.dirty}>
       <button
         type="button"
-        className="btn"
+        className="btn btn-primary max-lg:h-10"
         data-testid={applyTestId}
-        disabled={saving || !changed}
-        onClick={() => valid && onApply(parsed)}
+        disabled={saving || !draft.changed}
+        onClick={() => draft.valid && onApply(draft.parsed)}
       >
         Apply
       </button>
-      <span className="text-2xs text-ink-400">
-        Effective:{" "}
-        <span className="tabular-nums text-ink-200">{effective}s</span>
-      </span>
+    </SettingsFooter>
+  );
+}
+
+// Band is a sub-group divider inside a card body (a table title and count).
+function Band({ title, count }: { title: string; count?: string }) {
+  return (
+    <div className="flex items-center justify-between gap-3 bg-surface-raised/40 px-4 py-2">
+      <h4 className="text-2xs font-medium uppercase tracking-wider text-ink-300">{title}</h4>
+      {count && <span className="text-2xs tabular-nums text-ink-300">{count}</span>}
     </div>
   );
 }
 
-// SectionShell is the card + heading wrapper the correlation / dependency
-// sections share. It mirrors the AgentChannelsSettingsControl inner-card
-// treatment (subtle bordered panel, medium-weight title) so the two Enterprise
-// settings surfaces read consistently.
-function SectionShell({
-  title,
-  icon,
-  children,
-  testId,
-}: {
-  title: string;
-  icon?: React.ReactNode;
-  children: React.ReactNode;
-  testId?: string;
-}) {
+const SAVES_ON_CHANGE = <span className="text-2xs text-ink-300">Switch saves on change</span>;
+
+function CardState({ loading, error, onRetry, what }: { loading: boolean; error: unknown; onRetry: () => void; what: string }) {
+  if (loading) {
+    return (
+      <CardPad>
+        <div role="status" className="flex items-center gap-2 text-xs text-ink-400">
+          <Loader2 size={14} className="animate-spin" aria-hidden />
+          Reading {what}…
+        </div>
+      </CardPad>
+    );
+  }
   return (
-    <div
-      className="rounded-control border border-ink-600/60 bg-ink-700/30 p-4"
-      data-testid={testId}
-    >
-      <h2 className="mb-3 flex items-center gap-2 text-sm font-medium text-ink-100">
-        {icon}
-        {title}
-      </h2>
-      {children}
-    </div>
+    <CardPad className="flex items-center justify-between gap-3 text-xs">
+      <span className="text-sev-critical">
+        {error instanceof Error ? error.message : `Couldn't read ${what}.`}
+      </span>
+      <button className="btn" onClick={onRetry}>
+        Retry
+      </button>
+    </CardPad>
+  );
+}
+
+function ErrorLine({ text }: { text: string }) {
+  return (
+    <CardPad className="py-2.5 text-2xs text-sev-critical">
+      <span role="status">{text}</span>
+    </CardPad>
   );
 }
 
 // ---------------------------------------------------------------------------
-// Correlation section (same-service grouping)
+// Correlation (same-service grouping)
 // ---------------------------------------------------------------------------
 
 function CorrelationSection() {
   const qc = useQueryClient();
-  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
 
   const corr = useQuery({
     queryKey: ["alert-fatigue-correlation"],
@@ -752,112 +735,76 @@ function CorrelationSection() {
       setMsg(null);
     },
     onError: (err: unknown) => {
-      setMsg({
-        ok: false,
-        text:
-          err instanceof ApiError ? err.message : "Could not update correlation",
-      });
+      setMsg(err instanceof ApiError ? err.message : "Could not update correlation");
     },
   });
 
-  if (corr.isPending) {
-    return (
-      <SectionShell
-        title="Alert grouping"
-        testId="alert-fatigue-correlation"
-      >
-        <div className="flex items-center gap-2 text-xs text-ink-400">
-          <Loader2 size={14} className="animate-spin" />
-          Reading correlation settings…
-        </div>
-      </SectionShell>
-    );
-  }
-  if (corr.isError || !corr.data) {
-    return (
-      <SectionShell
-        title="Alert grouping"
-        testId="alert-fatigue-correlation"
-      >
-        <div className="flex items-center justify-between gap-3 text-xs">
-          <span className="text-sev-critical">
-            {corr.error instanceof Error
-              ? corr.error.message
-              : "Couldn't read correlation settings."}
-          </span>
-          <button className="btn" onClick={() => corr.refetch()}>
-            Retry
-          </button>
-        </div>
-      </SectionShell>
-    );
-  }
-
+  const draft = useSecondsDraft(corr.data?.correlation_window_seconds ?? 0);
   const c = corr.data;
   const busy = save.isPending;
 
   return (
-    <SectionShell
-      title="Alert grouping"
+    <SettingsCard
       testId="alert-fatigue-correlation"
-    >
-      <div className="flex flex-wrap items-start gap-3">
-        <SwitchToggle
-          checked={c.correlation_enabled}
-          disabled={busy}
-          label="Enable same-service correlation"
-          testId="alert-fatigue-correlation-toggle"
-          onToggle={() =>
-            save.mutate({
-              correlation_enabled: !c.correlation_enabled,
-              correlation_window_seconds: c.correlation_window_seconds,
-            })
-          }
-        />
-        <div className="min-w-0 max-w-2xl">
-          <div className="text-xs font-semibold text-ink-100">
-            Fold a storm of same-service alerts into one parent
-          </div>
-          <div className="text-2xs text-ink-400">
-            Off by default. The first alert for a service still pages; later
-            same-service alerts inside the window fold in as members and do not
-            page. Critical/high-priority alerts are never grouped.
-          </div>
-        </div>
-      </div>
-
-      {c.correlation_enabled && (
-        <div className="mt-4 grid gap-4 border-t border-ink-700 pt-4">
-          <SecondsSetting
-            label="Correlation window"
-            help="How long after the first same-service alert later alerts fold into the parent group."
-            stored={c.correlation_window_seconds}
-            effective={c.effective_window_seconds}
+      icon={<Layers size={15} />}
+      title="Correlation"
+      description="Fold a storm of same-service alerts into one parent"
+      meta={SAVES_ON_CHANGE}
+      footer={
+        c?.correlation_enabled && (
+          <ApplyFooter
+            draft={draft}
             saving={busy}
-            inputTestId="alert-fatigue-correlation-window"
             applyTestId="alert-fatigue-correlation-window-apply"
             onApply={(seconds) =>
-              save.mutate({
-                correlation_enabled: true,
-                correlation_window_seconds: seconds,
-              })
+              save.mutate({ correlation_enabled: true, correlation_window_seconds: seconds })
             }
           />
-          <CorrelationGroupsList />
-        </div>
+        )
+      }
+    >
+      {!c ? (
+        <CardState loading={corr.isPending} error={corr.error} onRetry={() => corr.refetch()} what="correlation settings" />
+      ) : (
+        <>
+          <FormRow
+            label="Same-service correlation"
+            htmlFor="alert-fatigue-correlation-switch"
+            align="center"
+            help="Critical and high alerts never group"
+          >
+            <Switch
+              button
+              id="alert-fatigue-correlation-switch"
+              checked={c.correlation_enabled}
+              disabled={busy}
+              testId="alert-fatigue-correlation-toggle"
+              onChange={(on) => {
+                draft.reset();
+                save.mutate({
+                  correlation_enabled: on,
+                  correlation_window_seconds: c.correlation_window_seconds,
+                });
+              }}
+            />
+          </FormRow>
+          {c.correlation_enabled && (
+            <>
+              <SecondsRow
+                label="Correlation window"
+                help="Later alerts fold in within this time"
+                draft={draft}
+                effective={c.effective_window_seconds}
+                saving={busy}
+                inputTestId="alert-fatigue-correlation-window"
+              />
+              <CorrelationGroupsList />
+            </>
+          )}
+          {msg && <ErrorLine text={msg} />}
+        </>
       )}
-
-      {msg && (
-        <div
-          className={`mt-3 text-2xs ${
-            msg.ok ? "text-sev-ok" : "text-sev-critical"
-          }`}
-          role="status"
-        >
-          {msg.text}
-        </div>
-      )}
-    </SectionShell>
+    </SettingsCard>
   );
 }
 
@@ -881,29 +828,17 @@ function CorrelationGroupsList() {
   const total = q.data?.pages[0]?.total;
 
   return (
-    <div
-      className="overflow-hidden rounded-md border border-ink-700"
-      data-testid="alert-fatigue-correlation-groups"
-    >
-      <div className="border-b border-ink-700 px-3 py-2">
-        <div className="text-2xs font-semibold uppercase tracking-wide text-ink-400">
-          Correlation groups
-          {total !== undefined && (
-            <span className="ml-2 font-normal normal-case text-ink-500">
-              {total.toLocaleString()} total
-            </span>
-          )}
-        </div>
-      </div>
+    <div data-testid="alert-fatigue-correlation-groups">
+      <Band title="Correlation groups" count={total !== undefined ? `${total.toLocaleString()} total` : undefined} />
       {q.isError ? (
-        <div className="flex items-center justify-between gap-3 p-3 text-xs">
+        <CardPad className="flex items-center justify-between gap-3 text-xs">
           <span className="text-sev-critical">
             {q.error instanceof Error ? q.error.message : "Couldn't load groups."}
           </span>
           <button className="btn" onClick={() => q.refetch()}>
             Retry
           </button>
-        </div>
+        </CardPad>
       ) : q.isPending ? (
         <table className="ddt">
           <tbody>
@@ -920,11 +855,11 @@ function CorrelationGroupsList() {
           <table className="ddt">
             <thead>
               <tr>
-                <th className="w-8" />
-                <th>Service</th>
+                <th className="!pl-4">Service</th>
                 <th className="w-24">Severity</th>
                 <th className="w-20 text-right">Members</th>
                 <th className="w-40">Window</th>
+                <th className="w-10" />
               </tr>
             </thead>
             <tbody>
@@ -934,7 +869,7 @@ function CorrelationGroupsList() {
             </tbody>
           </table>
           {q.hasNextPage && (
-            <div className="border-t border-ink-700 p-2 text-center">
+            <div className="border-t border-ink-500/30 p-2 text-center">
               <button
                 type="button"
                 className="btn text-xs"
@@ -963,10 +898,26 @@ function CorrelationGroupRow({ group }: { group: AlertFatigueCorrelationGroup })
   return (
     <>
       <tr>
+        <td className="!pl-4 font-medium text-ink-100">
+          {displayService(group.service)}
+        </td>
         <td>
+          <SeverityBadge severity={group.parent_severity} />
+        </td>
+        <td className="text-right tabular-nums text-ink-200">
+          {group.member_count}
+        </td>
+        <td
+          className="text-2xs text-ink-300"
+          title={`${fmtAbs(group.window_start)} → ${fmtAbs(group.window_end)}`}
+          data-testid={`alert-fatigue-group-window-${group.id}`}
+        >
+          {fmtWindowEnd(group.window_end)}
+        </td>
+        <td className="text-right">
           <button
             type="button"
-            className="text-ink-400 hover:text-link"
+            className="text-ink-300 hover:text-link"
             aria-expanded={open}
             aria-label={open ? "Collapse members" : "Expand members"}
             data-testid={`alert-fatigue-group-expand-${group.id}`}
@@ -978,18 +929,6 @@ function CorrelationGroupRow({ group }: { group: AlertFatigueCorrelationGroup })
               <ChevronRight size={14} aria-hidden />
             )}
           </button>
-        </td>
-        <td className="font-medium text-ink-100">
-          {displayService(group.service)}
-        </td>
-        <td>
-          <SeverityBadge severity={group.parent_severity} />
-        </td>
-        <td className="text-right tabular-nums text-ink-200">
-          {group.member_count}
-        </td>
-        <td className="text-2xs text-ink-300" title={fmtAbs(group.window_start)}>
-          {fmtRel(group.window_start)} → {fmtRel(group.window_end)}
         </td>
       </tr>
       {open && (
@@ -1025,7 +964,7 @@ function CorrelationGroupRow({ group }: { group: AlertFatigueCorrelationGroup })
                       {m.child_fingerprint}
                     </span>
                     <span
-                      className="ml-auto shrink-0 text-ink-500"
+                      className="ml-auto shrink-0 text-ink-400"
                       title={fmtAbs(m.created_at)}
                     >
                       {fmtRel(m.created_at)}
@@ -1042,12 +981,12 @@ function CorrelationGroupRow({ group }: { group: AlertFatigueCorrelationGroup })
 }
 
 // ---------------------------------------------------------------------------
-// Dependency-suppression section
+// Dependencies (dependency-aware suppression)
 // ---------------------------------------------------------------------------
 
 function DependencySection() {
   const qc = useQueryClient();
-  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
 
   const dep = useQuery({
     queryKey: ["alert-fatigue-dependency"],
@@ -1065,113 +1004,76 @@ function DependencySection() {
       setMsg(null);
     },
     onError: (err: unknown) => {
-      setMsg({
-        ok: false,
-        text:
-          err instanceof ApiError ? err.message : "Could not update dependency",
-      });
+      setMsg(err instanceof ApiError ? err.message : "Could not update dependency");
     },
   });
 
-  if (dep.isPending) {
-    return (
-      <SectionShell
-        title="Downstream suppression"
-        testId="alert-fatigue-dependency"
-      >
-        <div className="flex items-center gap-2 text-xs text-ink-400">
-          <Loader2 size={14} className="animate-spin" />
-          Reading dependency settings…
-        </div>
-      </SectionShell>
-    );
-  }
-  if (dep.isError || !dep.data) {
-    return (
-      <SectionShell
-        title="Downstream suppression"
-        testId="alert-fatigue-dependency"
-      >
-        <div className="flex items-center justify-between gap-3 text-xs">
-          <span className="text-sev-critical">
-            {dep.error instanceof Error
-              ? dep.error.message
-              : "Couldn't read dependency settings."}
-          </span>
-          <button className="btn" onClick={() => dep.refetch()}>
-            Retry
-          </button>
-        </div>
-      </SectionShell>
-    );
-  }
-
+  const draft = useSecondsDraft(dep.data?.dependency_lookback_seconds ?? 0);
   const d = dep.data;
   const busy = save.isPending;
 
   return (
-    <SectionShell
-      title="Downstream suppression"
+    <SettingsCard
       testId="alert-fatigue-dependency"
-    >
-      <div className="flex flex-wrap items-start gap-3">
-        <SwitchToggle
-          checked={d.dependency_suppress_enabled}
-          disabled={busy}
-          label="Enable dependency-aware suppression"
-          testId="alert-fatigue-dependency-toggle"
-          onToggle={() =>
-            save.mutate({
-              dependency_suppress_enabled: !d.dependency_suppress_enabled,
-              dependency_lookback_seconds: d.dependency_lookback_seconds,
-            })
-          }
-        />
-        <div className="min-w-0 max-w-2xl">
-          <div className="text-xs font-semibold text-ink-100">
-            Hold downstream symptoms while an upstream cause is firing
-          </div>
-          <div className="text-2xs text-ink-400">
-            Off by default. When a declared downstream service pages while its
-            upstream has an open incident in the lookback window, the symptom is
-            held (diverted) and released automatically when the cause clears. A
-            cause and any escalation always page.
-          </div>
-        </div>
-      </div>
-
-      {d.dependency_suppress_enabled && (
-        <div className="mt-4 grid gap-4 border-t border-ink-700 pt-4">
-          <SecondsSetting
-            label="Open-incident lookback"
-            help="How far back an open upstream incident counts as an active cause for holding downstream symptoms."
-            stored={d.dependency_lookback_seconds}
-            effective={d.effective_lookback_seconds}
+      icon={<Network size={15} />}
+      title="Dependencies"
+      description="Hold downstream symptoms while an upstream cause is firing"
+      meta={SAVES_ON_CHANGE}
+      footer={
+        d?.dependency_suppress_enabled && (
+          <ApplyFooter
+            draft={draft}
             saving={busy}
-            inputTestId="alert-fatigue-dependency-lookback"
             applyTestId="alert-fatigue-dependency-lookback-apply"
             onApply={(seconds) =>
-              save.mutate({
-                dependency_suppress_enabled: true,
-                dependency_lookback_seconds: seconds,
-              })
+              save.mutate({ dependency_suppress_enabled: true, dependency_lookback_seconds: seconds })
             }
           />
-          <DependencyEdgeEditor />
-        </div>
+        )
+      }
+    >
+      {!d ? (
+        <CardState loading={dep.isPending} error={dep.error} onRetry={() => dep.refetch()} what="dependency settings" />
+      ) : (
+        <>
+          <FormRow
+            label="Dependency suppression"
+            htmlFor="alert-fatigue-dependency-switch"
+            align="center"
+            help="A cause and escalations always page"
+          >
+            <Switch
+              button
+              id="alert-fatigue-dependency-switch"
+              checked={d.dependency_suppress_enabled}
+              disabled={busy}
+              testId="alert-fatigue-dependency-toggle"
+              onChange={(on) => {
+                draft.reset();
+                save.mutate({
+                  dependency_suppress_enabled: on,
+                  dependency_lookback_seconds: d.dependency_lookback_seconds,
+                });
+              }}
+            />
+          </FormRow>
+          {d.dependency_suppress_enabled && (
+            <>
+              <SecondsRow
+                label="Open-incident lookback"
+                help="How far back an open upstream incident counts"
+                draft={draft}
+                effective={d.effective_lookback_seconds}
+                saving={busy}
+                inputTestId="alert-fatigue-dependency-lookback"
+              />
+              <DependencyEdgeEditor />
+            </>
+          )}
+          {msg && <ErrorLine text={msg} />}
+        </>
       )}
-
-      {msg && (
-        <div
-          className={`mt-3 text-2xs ${
-            msg.ok ? "text-sev-ok" : "text-sev-critical"
-          }`}
-          role="status"
-        >
-          {msg.text}
-        </div>
-      )}
-    </SectionShell>
+    </SettingsCard>
   );
 }
 
@@ -1232,45 +1134,36 @@ function DependencyEdgeEditor() {
   };
 
   return (
-    <div
-      className="overflow-hidden rounded-md border border-ink-700"
-      data-testid="alert-fatigue-dependency-edges"
-    >
-      <div className="border-b border-ink-700 px-3 py-2">
-        <div className="text-2xs font-semibold uppercase tracking-wide text-ink-400">
-          Dependency map
-          {total !== undefined && (
-            <span className="ml-2 font-normal normal-case text-ink-500">
-              {total.toLocaleString()} edge{total === 1 ? "" : "s"}
-            </span>
-          )}
-        </div>
-      </div>
+    <div data-testid="alert-fatigue-dependency-edges">
+      <Band
+        title="Dependency map"
+        count={total !== undefined ? `${total.toLocaleString()} edge${total === 1 ? "" : "s"}` : undefined}
+      />
 
-      <div className="flex flex-wrap items-end gap-2 border-b border-ink-700 px-3 py-3">
+      <div className="flex flex-wrap items-end gap-3 border-t border-ink-500/30 px-4 py-3">
         <div>
-          <label className="field-label" htmlFor="alert-fatigue-edge-downstream">
+          <label className="mb-1 block text-2xs text-ink-300" htmlFor="alert-fatigue-edge-downstream">
             Downstream
           </label>
           <input
             id="alert-fatigue-edge-downstream"
             data-testid="alert-fatigue-edge-downstream"
-            className="input h-8 w-40 text-sm"
+            className={`${SETTINGS_INPUT} w-40`}
             placeholder="e.g. checkout"
             value={downstream}
             disabled={add.isPending}
             onChange={(e) => setDownstream(e.target.value)}
           />
         </div>
-        <span className="pb-1.5 text-2xs text-ink-400">depends on</span>
+        <span className="pb-2 text-2xs text-ink-400">depends on</span>
         <div>
-          <label className="field-label" htmlFor="alert-fatigue-edge-upstream">
+          <label className="mb-1 block text-2xs text-ink-300" htmlFor="alert-fatigue-edge-upstream">
             Upstream
           </label>
           <input
             id="alert-fatigue-edge-upstream"
             data-testid="alert-fatigue-edge-upstream"
-            className="input h-8 w-40 text-sm"
+            className={`${SETTINGS_INPUT} w-40`}
             placeholder="e.g. postgres"
             value={upstream}
             disabled={add.isPending}
@@ -1279,7 +1172,7 @@ function DependencyEdgeEditor() {
         </div>
         <button
           type="button"
-          className="btn inline-flex items-center gap-1"
+          className="btn max-lg:h-10"
           data-testid="alert-fatigue-edge-add"
           disabled={!canAdd}
           onClick={submit}
@@ -1290,20 +1183,20 @@ function DependencyEdgeEditor() {
       </div>
 
       {msg && (
-        <div className="px-3 py-2 text-2xs text-sev-critical" role="alert">
+        <div className="px-4 py-2 text-2xs text-sev-critical" role="alert">
           {msg}
         </div>
       )}
 
       {q.isError ? (
-        <div className="flex items-center justify-between gap-3 p-3 text-xs">
+        <CardPad className="flex items-center justify-between gap-3 text-xs">
           <span className="text-sev-critical">
             {q.error instanceof Error ? q.error.message : "Couldn't load edges."}
           </span>
           <button className="btn" onClick={() => q.refetch()}>
             Retry
           </button>
-        </div>
+        </CardPad>
       ) : q.isPending ? (
         <table className="ddt">
           <tbody>
@@ -1320,7 +1213,7 @@ function DependencyEdgeEditor() {
           <table className="ddt">
             <thead>
               <tr>
-                <th>Downstream</th>
+                <th className="!pl-4">Downstream</th>
                 <th className="w-8" />
                 <th>Upstream</th>
                 <th className="w-32">Added</th>
@@ -1330,15 +1223,17 @@ function DependencyEdgeEditor() {
             <tbody>
               {edges.map((e) => (
                 <tr key={e.id}>
-                  <td className="font-medium text-ink-100">
+                  <td className="!pl-4 font-medium text-ink-100">
                     {displayService(e.downstream)}
                   </td>
-                  <td className="text-2xs text-ink-500">→</td>
+                  <td className="text-ink-400">
+                    <ArrowRight size={14} aria-label="depends on" />
+                  </td>
                   <td className="text-ink-200">{displayService(e.upstream)}</td>
                   <td className="text-2xs text-ink-300" title={fmtAbs(e.created_at)}>
                     {fmtRel(e.created_at)}
                   </td>
-                  <td className="text-right">
+                  <td className="!pr-4 text-right">
                     <button
                       type="button"
                       className="btn px-2 py-1 text-2xs"
@@ -1355,7 +1250,7 @@ function DependencyEdgeEditor() {
             </tbody>
           </table>
           {q.hasNextPage && (
-            <div className="border-t border-ink-700 p-2 text-center">
+            <div className="border-t border-ink-500/30 p-2 text-center">
               <button
                 type="button"
                 className="btn text-xs"
@@ -1373,16 +1268,12 @@ function DependencyEdgeEditor() {
 }
 
 // ---------------------------------------------------------------------------
-// Card chrome + locked upsell
+// Locked upsell
 // ---------------------------------------------------------------------------
-
-function Shell({ children }: { children: React.ReactNode }) {
-  return <SettingsCard>{children}</SettingsCard>;
-}
 
 function LockedBody() {
   return (
-    <EnterpriseLockedBody title="Alert fatigue settings are an Enterprise capability">
+    <EnterpriseLockedBody as="h4" title="Alert fatigue settings are an Enterprise capability">
       Configure where fatigued (&ldquo;spam&rdquo;) alerts are diverted — a named
       channel or a dedicated custom channel that overrides it — plus same-service
       correlation and dependency-aware suppression, all at runtime without

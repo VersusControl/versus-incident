@@ -7,6 +7,7 @@ import { ApiError, kubernetesAllContainers, type KubernetesBreakLogPage, type Ku
 import { useKubernetesCluster } from "@/lib/useKubernetesCluster";
 import { BreakLogsContext, maximumLogWindow as maximumWindow, useBreakLogs, useBreakLogsState } from "@/lib/useKubernetesBreakLogs";
 import { kubernetesAccessLost } from "@/lib/kubernetesContinuity";
+import { mergedLogGaps } from "@/lib/kubernetesBreakLogMerge";
 import { clockLabel, fullClock } from "@/lib/kubernetesClock";
 
 const minimumWindow = 30_000;
@@ -76,7 +77,9 @@ function sourceName(source: KubernetesBreakLogPage["sources"][number]) {
 
 const sidePanelLimit = 5;
 
-function BreakLogSidePanel({ page, paneHeight }: { page?: KubernetesBreakLogPage; paneHeight: string }) {
+// The summary is as tall as its content, up to the log pane's height, and
+// scrolls past that; it never stretches to the pane with empty space below.
+function BreakLogSidePanel({ page, maxHeight }: { page?: KubernetesBreakLogPage; maxHeight: string }) {
   const [allMessages, setAllMessages] = useState(false);
   const [allSources, setAllSources] = useState(false);
   const patterns = page?.patterns ?? [];
@@ -84,7 +87,7 @@ function BreakLogSidePanel({ page, paneHeight }: { page?: KubernetesBreakLogPage
   const peak = Math.max(1, ...patterns.map((item) => item.count));
   const shownPatterns = allMessages ? patterns : patterns.slice(0, sidePanelLimit);
   const shownSources = allSources ? sources : sources.slice(0, sidePanelLimit);
-  return <aside aria-label="Log window summary" aria-busy={!page} data-break-log-side className={`${paneHeight} min-w-0 space-y-4 overflow-y-auto overscroll-contain pr-1 text-xs`}>
+  return <aside aria-label="Log window summary" aria-busy={!page} data-break-log-side className={`${maxHeight} min-w-0 space-y-4 self-start overflow-y-auto overscroll-contain pr-1 text-xs`}>
     <section aria-label="Top messages"><h4 className="flex items-baseline justify-between gap-2 font-semibold text-ink-100">Top messages{page && <span className="text-2xs font-normal text-ink-400">{patterns.length} unique</span>}</h4>
       {!page ? <SidePanelSkeleton /> : <>
         <ul className="mt-3 space-y-3">{shownPatterns.map((pattern, index) => <li key={index}><div className="flex items-start gap-2"><i aria-hidden="true" className={`mt-1 size-1.5 shrink-0 rounded-full ${pattern.level === "error" ? "bg-sev-critical" : pattern.level === "warning" ? "bg-sev-warn" : "bg-accent"}`} /><span title={pattern.template} className="line-clamp-2 min-w-0 flex-1 break-words text-ink-200">{pattern.template}</span><span className="tabular-nums text-ink-100">{pattern.count}</span></div><div className="ml-3.5 mt-1 h-1 bg-ink-600"><div className={pattern.level === "error" ? "h-full bg-sev-critical" : pattern.level === "warning" ? "h-full bg-sev-warn" : "h-full bg-accent"} style={{ width: `${pattern.count / peak * 100}%` }} /></div></li>)}</ul>
@@ -98,7 +101,7 @@ function BreakLogSidePanel({ page, paneHeight }: { page?: KubernetesBreakLogPage
         {sources.length > sidePanelLimit && <button type="button" aria-expanded={allSources} className="mt-2 text-link" onClick={() => setAllSources(!allSources)}>{allSources ? `Show top ${sidePanelLimit}` : `Show all (${sources.length})`}</button>}
         {!sources.some((source) => source.kind === "linked") && <p className="mt-2 text-ink-300">No linked-source lines in this window.</p>}
         <p className="mt-2 text-ink-300">Coverage: {page.coverage.state}</p>
-        {(page.coverage.gaps ?? []).map((gap, index) => <p key={index} className="mt-1 font-mono text-2xs text-ink-300">Gap {time(gap.from)} - {time(gap.to)}</p>)}
+        {mergedLogGaps(page.coverage.gaps ?? []).map((gap, index) => <p key={index} className="mt-1 font-mono text-2xs text-ink-300">Gap {time(gap.from)} - {time(gap.to)}</p>)}
       </>}
     </section>
   </aside>;
@@ -140,7 +143,7 @@ function BreakLogViewer({ expanded }: { expanded: boolean }) {
         {!state.lines.length && page && <p role="status" className="p-3 text-ink-300">No lines match this window and filters. Coverage: {page.coverage.state}.</p>}
       </>}
     </div><footer className="flex min-h-14 flex-wrap items-center justify-between gap-2 py-3 text-2xs text-ink-300">{page ? <><span>{page.counts.all.toLocaleString()} lines from {page.pods?.length ?? 0} pods in this window; {state.lines.length} matching lines loaded</span>{query.hasNextPage && <button type="button" className="min-h-8 text-link" disabled={query.isFetchingNextPage} onClick={() => void query.fetchNextPage()}>{query.isFetchingNextPage ? "Loading..." : "Load more logs"}</button>}</> : <span aria-hidden="true" className="sk h-3 w-48" />}</footer></div>
-      <BreakLogSidePanel key={JSON.stringify(state.window)} page={page} paneHeight={paneHeight} />
+      <BreakLogSidePanel key={JSON.stringify(state.window)} page={page} maxHeight={expanded ? "max-h-[60vh]" : "max-h-80"} />
     </div>}
   </div>;
 }
@@ -170,6 +173,20 @@ function ContainerSelect() {
       {known && <option value={kubernetesAllContainers}>All containers</option>}
     </select>
   </label>;
+}
+
+// Below sm the break log actions sit in a bar fixed to the bottom of the
+// screen: a 1px border, 8px top padding, a 30px button row and the bottom
+// padding below. The page keeps the same height free under its last content,
+// so the bar never covers the end of the page.
+const barBottomPadding = "pb-[max(0.5rem,env(safe-area-inset-bottom))]";
+const barHeight = "h-[calc(2.4375rem_+_max(0.5rem,env(safe-area-inset-bottom)))]";
+
+/** Room under the page for the fixed phone action bar, shown while the bar is. */
+export function BreakLogActionsSpace() {
+  const state = useBreakLogs();
+  if (!state?.validIssue || !state.window) return null;
+  return <div aria-hidden="true" data-break-log-actions-space className={`${barHeight} sm:hidden`} />;
 }
 
 export function KubernetesBreakLogs({ pending = false, mounted = false }: { pending?: boolean; mounted?: boolean }) {
@@ -222,7 +239,7 @@ export function KubernetesBreakLogs({ pending = false, mounted = false }: { pend
   const loading = pending || ready && state.query.isFetching && !state.query.isFetchingNextPage;
   const spinner = (announce: boolean) => <span data-break-log-spinner className="inline-flex size-4 shrink-0 items-center justify-center text-ink-300">{loading && <Loader2 size={14} {...announce ? { role: "status", "aria-label": "Loading logs at break" } : { "aria-hidden": true }} className="animate-spin motion-reduce:animate-none" />}</span>;
   const actions = <><button type="button" className="btn" disabled={!ready} onClick={state.ask}><MessageSquare size={14} />Ask chat</button><button type="button" className="btn" disabled={!ready || !state.liveAvailable} title={state.liveAvailable ? `Open ${state.issue?.root.name}` : "Live logs are unavailable for this resource kind"} onClick={state.live}><Activity size={14} />Open live logs</button></>;
-  return <section id="kubernetes-break-logs" aria-label="Logs at break" aria-busy={loading} className="min-w-0 border-t border-ink-600 px-3 pb-16 pt-3 sm:px-4 sm:pb-3">
+  return <section id="kubernetes-break-logs" aria-label="Logs at break" aria-busy={loading} className="min-w-0 border-t border-ink-600 px-3 py-3 sm:px-4">
     <header className="flex min-w-0 flex-wrap items-center gap-2 text-xs"><FileText size={16} aria-hidden="true" /><h3 className="text-sm font-semibold text-ink-50">Logs at break</h3>{state.window ? <span className="break-log-window-chip font-mono">{time(state.window.from)} - {time(state.window.to)}</span> : pending ? <span aria-hidden="true" className="sk h-5 w-36" /> : <span className="text-ink-400">Time unavailable</span>}
       {state.issue?.broke_at_source === "observed_at" && ready && <span className="text-ink-400">Observation time; finish time unknown</span>}
       <ContainerSelect />
@@ -231,7 +248,7 @@ export function KubernetesBreakLogs({ pending = false, mounted = false }: { pend
     </header>
     {!ready && !pending && <p role="status" className="py-4 text-xs text-ink-300">Log time range is unavailable for this observation.</p>}
     {!expanded && (ready || pending) && <div ref={attachReader} />}
-    {!expanded && ready && createPortal(<div role="toolbar" aria-label="Break log actions" className="fixed inset-x-0 bottom-0 z-overlay flex flex-wrap items-center justify-center gap-2 border-t border-ink-600 bg-surface-raised px-2 py-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:hidden">{spinner(false)}{actions}</div>, document.body)}
+    {!expanded && ready && createPortal(<div role="toolbar" aria-label="Break log actions" className={`fixed inset-x-0 bottom-0 z-overlay flex flex-wrap items-center justify-center gap-2 border-t border-ink-600 bg-surface-raised px-2 pt-2 ${barBottomPadding} sm:hidden`}>{spinner(false)}{actions}</div>, document.body)}
     {expanded && <Modal title="Logs at break" size="2xl" onClose={closeExpanded} footer={<>{spinner(false)}{actions}</>}><div ref={attachReader} /></Modal>}
     {(ready || pending) && createPortal(<BreakLogViewer expanded={expanded} />, readerHost)}
   </section>;

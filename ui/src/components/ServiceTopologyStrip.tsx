@@ -16,6 +16,7 @@ import {
 } from "@/lib/api";
 import { isServiceHealthAccessDenied, useServiceTopologyQuery } from "@/lib/useServiceHealth";
 import { topologyErrorCopy } from "@/lib/serviceTopologyPresentation";
+import { busyButtonProps } from "@/lib/busyButton";
 
 const impactLabels: Record<string, string> = {
   degraded: "Degraded",
@@ -129,7 +130,7 @@ export function ServiceTopologyStrip({
   } else if (query.isError && !query.data) {
     body = <div className="flex flex-wrap items-center gap-2">
       <p className="topology-state"><AlertCircle size={13} aria-hidden />{topologyErrorCopy(query.error)}</p>
-      <button type="button" className="btn h-7 px-2 text-2xs" disabled={query.isRefetching} onClick={() => query.refetch()}>Retry</button>
+      <button type="button" className="btn h-7 px-2 text-2xs" {...busyButtonProps(query.isRefetching, () => void query.refetch())}>Retry</button>
     </div>;
   } else {
     const topology = query.data;
@@ -150,7 +151,7 @@ export function ServiceTopologyStrip({
 
     const refreshWarning = query.isError && <div className="mb-2 flex flex-wrap items-center gap-2" role="status">
       <p className="topology-state"><AlertCircle size={13} aria-hidden />Showing saved topology. Refresh failed.</p>
-      <button type="button" className="btn h-7 px-2 text-2xs" disabled={query.isRefetching} onClick={() => query.refetch()}>Retry</button>
+      <button type="button" className="btn h-7 px-2 text-2xs" {...busyButtonProps(query.isRefetching, () => void query.refetch())}>Retry</button>
     </div>;
 
     body = hasGraph ? <>

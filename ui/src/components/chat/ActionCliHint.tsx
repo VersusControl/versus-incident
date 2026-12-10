@@ -121,7 +121,7 @@ export function ActionCliHint({ approvalId }: { approvalId: string }) {
         onClick={onClick}
         className={clsx(
           "inline-flex size-8 items-center justify-center rounded-control hover:bg-ink-700/50",
-          open ? "text-accent" : "text-ink-400 hover:text-ink-100",
+          open ? "text-link" : "text-ink-400 hover:text-ink-100",
         )}
       >
         <Lightbulb size={16} aria-hidden />

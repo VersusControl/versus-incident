@@ -141,9 +141,9 @@ describe("AlertFatigueSettingsControl — moved config renders + saves (manager)
     expect(await screen.findByTestId("alert-fatigue-send-toggle")).toBeTruthy();
     expect(await screen.findByTestId("alert-fatigue-correlation")).toBeTruthy();
     expect(await screen.findByTestId("alert-fatigue-dependency")).toBeTruthy();
-    // The two config sections use the plain-language headings.
-    expect(await screen.findByText("Alert grouping")).toBeTruthy();
-    expect(await screen.findByText("Downstream suppression")).toBeTruthy();
+    // The two config cards use the plain-language headings.
+    expect(await screen.findByRole("heading", { name: "Correlation" })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "Dependencies" })).toBeTruthy();
     // The old named-default picker is gone.
     expect(screen.queryByTestId("alert-fatigue-channel-select")).toBeNull();
   });
@@ -202,7 +202,7 @@ describe("AlertFatigueSettingsControl — custom fatigue channel form", () => {
     const toggle = await screen.findByTestId("alert-fatigue-send-toggle");
     expect(toggle.getAttribute("aria-checked")).toBe("false");
     expect(screen.getByTestId("alert-fatigue-suppress-note").textContent).toContain(
-      "silently suppressed",
+      "Off suppresses fatigued alerts",
     );
     expect(screen.queryByTestId("alert-fatigue-custom-save")).toBeNull();
     expect(screen.queryByTestId("alert-fatigue-custom-type")).toBeNull();
@@ -257,10 +257,10 @@ describe("AlertFatigueSettingsControl — custom fatigue channel form", () => {
     )) as HTMLInputElement;
     expect(proxy.type).toBe("checkbox");
 
-    // It lives on its own line below the field grid, not inside sm:grid-cols-2.
-    const grid = document.querySelector(".grid.sm\\:grid-cols-2");
-    expect(grid).toBeTruthy();
-    expect(grid?.contains(proxy)).toBe(false);
+    // It lives on its own row after the field rows, not among them.
+    const grid = screen.getByTestId("alert-fatigue-custom-fields");
+    expect(grid.contains(screen.getByTestId("alert-fatigue-custom-field-bot_token"))).toBe(true);
+    expect(grid.contains(proxy)).toBe(false);
 
     // Off by default → no proxy reference. Turning it on reveals the read-only
     // shared-proxy reference.

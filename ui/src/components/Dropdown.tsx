@@ -177,7 +177,7 @@ export function Dropdown({
               >
                 <span className="truncate">{opt.label}</span>
                 {isSelected && (
-                  <Check size={13} className="shrink-0 text-accent" aria-hidden />
+                  <Check size={13} className="shrink-0 text-link" aria-hidden />
                 )}
               </li>
             );

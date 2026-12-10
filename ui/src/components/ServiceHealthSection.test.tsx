@@ -137,6 +137,19 @@ describe("ServiceHealthSection", () => {
     },
   );
 
+  it("counts down to the next collection instead of reading it as past", async () => {
+    vi.mocked(api.getServiceHealth).mockResolvedValue(snapshot({
+      next_collection_at: new Date(Date.now() + 5 * 60_000).toISOString(),
+      capabilities: [
+        { family: "logs", measures: { activity: availability("collecting") } },
+        { family: "internal", measures: { incidents: availability("ready") } },
+      ],
+    }));
+    renderSection();
+    expect(await screen.findByText("Next update in 5 minutes")).toBeTruthy();
+    expect(screen.queryByText(/Next update just now|Next update .* ago/)).toBeNull();
+  });
+
   it("renders internal-only evidence and never contaminates it with preview data or premium KPI placeholders", async () => {
     vi.mocked(api.getServiceHealth).mockResolvedValue(snapshot({
       services: [service({
@@ -344,6 +357,26 @@ describe("ServiceHealthSection", () => {
     if (status === 401 || status === 403) {
       expect(document.body.textContent).not.toContain("private health failure");
     }
+  });
+
+  it("keeps focus on Refresh while it refreshes and ignores a second press", async () => {
+    vi.mocked(api.getServiceHealth).mockResolvedValue(snapshot({ services: [service()] }));
+    renderSection();
+    expect(await screen.findByRole("button", { name: "Inspect checkout" })).toBeTruthy();
+    const refresh = screen.getByRole("button", { name: "Refresh service health" });
+    let answer!: (value: ServiceHealthSnapshot) => void;
+    vi.mocked(api.getServiceHealth).mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+    const asked = vi.mocked(api.getServiceHealth).mock.calls.length;
+    refresh.focus();
+    fireEvent.click(refresh);
+    await waitFor(() => expect(refresh.getAttribute("aria-disabled")).toBe("true"));
+    expect(refresh.hasAttribute("disabled")).toBe(false);
+    expect(document.activeElement).toBe(refresh);
+    fireEvent.click(refresh);
+    expect(vi.mocked(api.getServiceHealth).mock.calls.length).toBe(asked + 1);
+    answer(snapshot({ services: [service()] }));
+    await waitFor(() => expect(refresh.hasAttribute("aria-disabled")).toBe(false));
+    expect(document.activeElement).toBe(refresh);
   });
 
   it("keeps real evidence on refresh failure but hides it when access is revoked", async () => {

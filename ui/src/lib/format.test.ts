@@ -1,6 +1,8 @@
 import { describe, it, expect } from "vitest";
 import {
   compactCount,
+  fmtRel,
+  fmtUntil,
   formatNormalValue,
   formatWiggle,
   humanSignal,
@@ -107,5 +109,39 @@ describe("compactCount", () => {
     expect(compactCount(999999)).toBe("999k");
     expect(compactCount(1_000_000)).toBe("1M");
     expect(compactCount(1_234_567)).toBe("1.2M");
+  });
+});
+
+describe("fmtRel", () => {
+  it("reads a past stamp as an age", () => {
+    const past = new Date(Date.now() - 5 * 60_000).toISOString();
+    expect(fmtRel(past)).toBe("5 minutes ago");
+  });
+
+  it("reads a stamp ahead of the browser clock as just now", () => {
+    const ahead = new Date(Date.now() + 2 * 60_000).toISOString();
+    expect(fmtRel(ahead)).toBe("just now");
+  });
+
+  it("shows a dash for a missing stamp", () => {
+    expect(fmtRel(undefined)).toBe("—");
+    expect(fmtRel("")).toBe("—");
+  });
+});
+
+describe("fmtUntil", () => {
+  it("reads a future stamp as time remaining", () => {
+    const ahead = new Date(Date.now() + 5 * 60_000 + 5_000).toISOString();
+    expect(fmtUntil(ahead)).toBe("in 5 minutes");
+  });
+
+  it("reads a stamp that has passed as now", () => {
+    const past = new Date(Date.now() - 3 * 60_000).toISOString();
+    expect(fmtUntil(past)).toBe("now");
+  });
+
+  it("shows a dash for a missing stamp", () => {
+    expect(fmtUntil(undefined)).toBe("—");
+    expect(fmtUntil("")).toBe("—");
   });
 });

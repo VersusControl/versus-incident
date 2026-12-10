@@ -3,6 +3,7 @@ import { AlertTriangle, RefreshCw, ShieldAlert } from "lucide-react";
 import { historyStoreFailure, syncDuration, syncHealthStateLabel, syncSince, type KubernetesSyncHealth as Health } from "@/lib/kubernetesSyncHealth";
 import { KubernetesPreparingPanel } from "@/components/KubernetesPreparingPanel";
 import type { KubernetesConnectorDetail } from "@/lib/kubernetesNamespaceAccess";
+import { busyButtonProps } from "@/lib/busyButton";
 
 const stateTone: Record<Health["state"], string> = {
   ready: "pill pill-good",
@@ -82,7 +83,7 @@ export function KubernetesSyncHealthSurface({ health, onRetry, retrying, cluster
               : "Some resource types did not finish their first sync. Cluster data appears here once they do."}
         </p>
       </div>
-      {onRetry && <button type="button" className="btn" onClick={onRetry} disabled={retrying} data-sync-retry>
+      {onRetry && <button type="button" className="btn" {...busyButtonProps(Boolean(retrying), onRetry)} data-sync-retry>
         <RefreshCw size={13} aria-hidden="true" className={retrying ? "animate-spin motion-reduce:animate-none" : undefined} />Retry sync
       </button>}
     </div>

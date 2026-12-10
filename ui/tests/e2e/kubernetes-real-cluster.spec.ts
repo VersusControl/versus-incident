@@ -660,30 +660,50 @@ test.describe("Live partial Kubernetes warnings", () => {
 });
 
 test.describe("Live untracked Kubernetes warnings", () => {
-  test.skip(process.env.E2E_KUBERNETES_UNTRACKED !== "1", "requires the triage upstream fixture");
-  test("unmocked untracked kind stays distinct from history completeness", async ({ page }) => {
+  // Needs the fake API started with FAKEKUBE_SCENARIO=fault-forbidden-secret: the
+  // triage fixture with every Secret read refused.
+  test.skip(process.env.E2E_KUBERNETES_UNTRACKED !== "1", "requires the triage upstream fixture with Secret reads refused");
+  test("a refused Secret reference shows as incomplete data, never kinds that are not tracked by design", async ({ page }) => {
     const original = await fakeRuntimeJSON("/api/v1/namespaces/payments/pods/checkout-api-0") as { spec: Record<string, unknown> };
+    // Saved history binds to the kube-system namespace, which every real cluster
+    // has; the triage fixture lacks it, so it is added and kept: removing it
+    // again would stop history saving for whatever runs next on this stack.
+    const addedClusterIdentity = await fakeRuntimeJSON("/api/v1/namespaces/kube-system").then(() => false, () => true);
+    if (addedClusterIdentity) await fakeRuntimeJSON("/_fake/mutate", { operation: "upsert", resource: "namespaces", namespace: "", name: "kube-system", object: { kind: "Namespace", metadata: { uid: "kube-system-uid" } } });
     try {
-      const changed = { ...original, spec: { ...original.spec, serviceAccountName: "untracked-account", volumes: [{ name: "data", persistentVolumeClaim: { claimName: "database" } }] } };
+      // The Pod now uses the default ServiceAccount, a PersistentVolumeClaim and a
+      // Secret. Changes to ServiceAccounts and PersistentVolumeClaims are never
+      // tracked, so they are no coverage gap; the Secret is tracked but unreadable.
+      const volumes = [{ name: "data", persistentVolumeClaim: { claimName: "database" } }, { name: "credentials", secret: { secretName: "checkout-credentials" } }];
+      const changed = { ...original, spec: { ...original.spec, serviceAccountName: "default", volumes } };
       await fakeRuntimeJSON("/_fake/mutate", { operation: "upsert", resource: "pods", namespace: "payments", name: "checkout-api-0", object: changed });
-      await openApp(page, "/agent/kubernetes?view=issues");
+      await openApp(page, "/agent/kubernetes?view=overview");
       await expect.poll(async () => {
+        // The first authorized collection establishes the saved history; until then the read is refused.
         const response = await page.request.get("/api/admin/kubernetes/issues?root_uid=deployment-checkout&include=changes&namespace=payments");
-        expect(response.status()).toBe(200);
+        if (response.status() !== 200) return `status ${response.status()}: ${(await response.text()).slice(0, 160)}`;
         const body = await response.json() as { items: Array<{ untracked?: string[] }> };
-        return body.items[0]?.untracked?.slice().sort();
-      }, { timeout: 45_000 }).toEqual(["PersistentVolumeClaim", "ServiceAccount"]);
-      const row = page.getByRole("region", { name: "Kubernetes issues", exact: true }).getByRole("article", { name: "Deployment checkout-api", exact: true }).filter({ hasText: "CrashLoopBackOff" });
-      await row.getByRole("button", { name: "Expand checkout-api", exact: true }).click();
-      const warnings = row.getByRole("button", { name: /^Warnings \(\d+\)$/ });
-      await warnings.click();
-      await expect(row.getByText("Not tracked: PersistentVolumeClaim.", { exact: true })).toBeVisible();
-      await expect(row.getByText("Not tracked: ServiceAccount.", { exact: true })).toBeVisible();
-      await expect(row.getByText(/History incomplete/)).toBeVisible();
+        return body.items[0]?.untracked;
+      }, { timeout: 120_000 }).toEqual(["Secret"]);
+      // The Overview's Break timeline lists broken roots with their changes, and the
+      // page's "Incomplete data" marker carries their coverage caveats. A refused
+      // first read is not retried by the page, so the view is opened only now.
+      await page.goto("/agent/kubernetes?view=overview");
+      const row = page.getByRole("region", { name: "Break timeline", exact: true }).getByRole("article", { name: "Deployment checkout-api", exact: true });
+      await expect(row.getByText("No recorded change in available evidence", { exact: true })).toBeVisible({ timeout: 30_000 });
       await expect(row).not.toContainText("No change on it, its config or its nodes");
-      const texts = await row.locator("ul[id] > li").allTextContents();
-      expect(new Set(texts).size).toBe(texts.length);
-      await expect(warnings).toHaveText(`Warnings (${texts.length})`);
+      const marker = page.locator("button[data-coverage-marker]");
+      await expect(marker).toHaveText("Incomplete data");
+      await marker.click();
+      await expect(marker).toHaveAttribute("aria-expanded", "true");
+      const reasons = page.getByRole("region", { name: "Resource coverage details", exact: true }).getByRole("list", { name: "Coverage reasons", exact: true }).getByRole("listitem");
+      await expect(reasons.filter({ hasText: "Secret history is not tracked" })).toHaveCount(1);
+      const texts = await reasons.allTextContents();
+      expect(new Set(texts).size, "each reason is listed once").toBe(texts.length);
+      expect(texts.join("\n")).not.toMatch(/ServiceAccount|PersistentVolumeClaim/);
+      await shot(page, "live-untracked-secret-refused.png");
+      await page.keyboard.press("Escape");
+      await expect(marker).toHaveAttribute("aria-expanded", "false");
     } finally {
       await fakeRuntimeJSON("/_fake/mutate", { operation: "upsert", resource: "pods", namespace: "payments", name: "checkout-api-0", object: original });
     }
@@ -825,6 +845,8 @@ async function apiText(page: Page, url: string) {
 test.describe("Kubernetes on the harness kind cluster", () => {
   test.skip(backend !== "kind" && backend !== "real", "requires the harness kind cluster (harness.sh up oss-kind or enterprise-kind)");
   test.setTimeout(180_000);
+  // Documentation captures run at 2x (E2E_KUBERNETES_CAPTURE_SCALE=2).
+  test.use({ deviceScaleFactor: Number(process.env.E2E_KUBERNETES_CAPTURE_SCALE || "1") });
 
   for (const workload of [
     { kind: "Deployment", name: "deploy-multi", message: "steady-line" },
@@ -909,7 +931,9 @@ test.describe("Kubernetes on the harness kind cluster", () => {
         const restoredAfter = await sequences();
         // Automatic stream retries are allowed; no Refresh or Reload control is used.
         expect(streamRequests.length).toBeGreaterThanOrEqual(3);
-        await logs.getByRole("button", { name: "Jump to latest", exact: true }).click();
+        // Jump to latest only shows while scrolled up; at the newest line there is nothing to jump to.
+        const jump = logs.getByRole("button", { name: "Jump to latest", exact: true });
+        if (await jump.count()) await jump.click();
         if (viewport.width === 390) await logs.getByRole("button", { name: "More", exact: true }).click();
         await podSelect.blur();
         await expect(podSelect).toHaveValue("");
@@ -4063,7 +4087,7 @@ test.describe("Kubernetes Overview watched over time on the harness kind cluster
           syncState: indicator?.getAttribute("data-sync-state") ?? null,
           syncLabel: norm(indicator?.textContent).replace(/\d+s ago/, "Ns ago") || null,
           unreadable: norm(document.querySelector("[data-unreadable-note]")?.textContent) || null,
-          coverageMarker: Boolean(document.querySelector('[aria-label="Resource coverage"]')),
+          coverageMarker: Boolean(document.querySelector("button[data-coverage-marker]")),
           clusterHealth: Boolean(document.querySelector('[aria-label="Cluster health"]')),
           loading: [...document.querySelectorAll('[aria-label^="Loading"],[aria-label^="Checking"]')].map((element) => element.getAttribute("aria-label") ?? ""),
           alerts: [...document.querySelectorAll('[role="alert"]')].map((element) => norm(element.textContent).slice(0, 200)).filter(Boolean),
@@ -4165,7 +4189,7 @@ test.describe("Kubernetes Overview watched over time on the harness kind cluster
       window.dispatchEvent(new Event(value ? "blur" : "focus"));
     }, hidden);
     const checkCoverage = async (page: Page, viewport: number, theme: string, state: string) => {
-      const marker = page.getByRole("button", { name: "Resource coverage", exact: true });
+      const marker = page.locator("button[data-coverage-marker]");
       const present = await marker.count() > 0;
       let popover: string | null = null;
       if (present) {

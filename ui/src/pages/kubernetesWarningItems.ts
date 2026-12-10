@@ -90,6 +90,9 @@ function discoveryWarning(failureClass: string): string {
   }
 }
 
+/** The note for a break whose changes were only partly read. */
+export const changesNotLoaded = "Some changes before this break were not loaded";
+
 export function issueWarnings(issue?: KubernetesIssue): KubernetesWarning[] {
   if (!issue) return [];
   const warnings: KubernetesWarning[] = [];
@@ -98,7 +101,9 @@ export function issueWarnings(issue?: KubernetesIssue): KubernetesWarning[] {
   }
 
   for (const kind of [...new Set(issue.untracked ?? [])].sort()) warnings.push({ id: `untracked:${kind}`, content: `${kind} history is not tracked` });
-  if (issue.history_truncated) warnings.push({ id: "history-truncated", content: "Some changes before this break were not loaded" });
+  // A capped history read and a change read that ran out of time leave the
+  // same gap for the reader, so they share one note.
+  if (issue.history_truncated || issue.changes_partial) warnings.push({ id: "history-truncated", content: changesNotLoaded });
   return warnings;
 }
 

@@ -585,7 +585,7 @@ func TestCorrelateUntrackedReferencesAndRootLocalOmissions(t *testing.T) {
 		history.Coverage[kind] = changes.Gap{From: now.Add(-time.Hour), To: now}
 	}
 	result := Correlate(item, records, graph.Graph{}, history, false)
-	if result.History != "complete" || result.Partial || len(result.Untracked) != 2 || result.Untracked[0] != "PersistentVolumeClaim" || result.Untracked[1] != "ServiceAccount" {
+	if result.History != "complete" || result.Partial || len(result.Untracked) != 0 {
 		t.Fatalf("demand-only references invalidated tracked coverage: %+v", result)
 	}
 	records[0].References["config_maps"] = []string{"unavailable"}
@@ -629,5 +629,55 @@ func TestCorrelateLifecycleCannotDisplaceConfigAndScaling(t *testing.T) {
 	result := Correlate(item, []index.Record{root, pod, config, hpa}, edges, history, false)
 	if len(result.Changes) != 2 || result.MoreChanges != 0 {
 		t.Fatalf("lifecycle displaced meaningful changes: %+v", result)
+	}
+}
+
+// Mid-rollout a Deployment that wants one replica runs an old and a new Pod,
+// and both crash. The row counts two broken Pods, so it says two of two, not
+// two of one. A workload running fewer Pods than it wants keeps the desired
+// replicas as its total.
+func TestBrokenCountNeverExceedsItsTotalDuringARollout(t *testing.T) {
+	now := time.Now().UTC()
+	crashing := []index.ContainerState{{Name: "app", WaitingReason: "CrashLoopBackOff", RestartCount: 3}}
+	root := index.Record{Kind: "Deployment", UID: "root", Replicas: 1, Available: 0, Summary: map[string]string{"available_replicas": "0"}}
+	owners := []index.OwnerRef{{Kind: "Deployment", UID: "root"}}
+	old := index.Record{Kind: "Pod", UID: "old", Owners: owners, Containers: crashing}
+	surge := index.Record{Kind: "Pod", UID: "surge", Owners: owners, Containers: crashing}
+	items := Classify([]index.Record{root, old, surge}, now)
+	if len(items) != 1 || items[0].Count != 2 || items[0].Of != 2 {
+		t.Fatalf("a rollout with two crashing Pods of one replica = %+v, want 2 of 2", items)
+	}
+	scaled := root
+	scaled.Replicas = 3
+	items = Classify([]index.Record{scaled, old}, now)
+	if len(items) != 1 || items[0].Count < 1 || items[0].Of != 3 || items[0].Count > items[0].Of {
+		t.Fatalf("a workload with fewer Pods than it wants = %+v, want a total of the 3 desired", items)
+	}
+}
+
+func TestCorrelateDefaultServiceAccountIsNotUntracked(t *testing.T) {
+	now := time.Now().UTC()
+	root := index.Record{UID: "root", Kind: "Deployment", Namespace: "shop", Name: "api"}
+	item := Break{Root: Ref(root), BrokeAt: now.Add(-5 * time.Minute)}
+	records := []index.Record{root, {UID: "rs", Kind: "ReplicaSet", Namespace: "shop", Name: "api-1", Owners: []index.OwnerRef{{UID: "root", Kind: "Deployment", Name: "api"}}}}
+	for _, name := range []string{"api-1-a", "api-1-b"} {
+		records = append(records, index.Record{UID: name, Kind: "Pod", Namespace: "shop", Name: name, Owners: []index.OwnerRef{{UID: "rs", Kind: "ReplicaSet", Name: "api-1"}}, References: map[string][]string{"service_accounts": {"default"}, "secrets": {"api-token"}}})
+	}
+	withSecret := append(append([]index.Record(nil), records...), index.Record{UID: "secret", Kind: "Secret", Namespace: "shop", Name: "api-token"})
+	history := changes.Page{Coverage: map[string]changes.Gap{}}
+	for _, kind := range []string{"Pod", "ReplicaSet", "Deployment", "Event", "HorizontalPodAutoscaler", "Secret"} {
+		history.Coverage[kind] = changes.Gap{From: now.Add(-time.Hour), To: now}
+	}
+	result := Correlate(item, withSecret, graph.Graph{}, history, false)
+	if len(result.Untracked) != 0 || result.Partial || result.History != "complete" {
+		t.Fatalf("an unlisted default ServiceAccount marked the history incomplete: %+v", result)
+	}
+	result = Correlate(item, withSecret, graph.Graph{}, history, false, map[string]bool{"ServiceAccount": true})
+	if len(result.Untracked) != 1 || result.Untracked[0] != "ServiceAccount" {
+		t.Fatalf("a refused ServiceAccount read hid its unseen changes: %v", result.Untracked)
+	}
+	result = Correlate(item, records, graph.Graph{}, history, false, map[string]bool{"Secret": true})
+	if len(result.Untracked) != 1 || result.Untracked[0] != "Secret" {
+		t.Fatalf("a refused tracked kind must stay untracked: %v", result.Untracked)
 	}
 }

@@ -52,7 +52,7 @@ The [AIOps Kubernetes Quickstart](/agent/kubernetes/quickstart) walks through
 this install step by step: the permissions you need, signing in, the first
 sync, and what to check. The result is the Kubernetes Overview:
 
-![The Kubernetes Overview after the first sync: Last synced in the top bar, two broken workloads with their changes on the timeline, CPU and memory capacity, and resource counts](../docs/images/kubernetes-quickstart-overview-dark.png)
+![The Kubernetes Overview after the first sync: Last synced in the top bar, two broken workloads with their changes on the timeline, CPU and memory capacity, top pod usage, Helm releases feature-flags and versus, a Topology mini-map of namespaces with counts for six resource kinds plus 14 more kinds, and Service traffic not connected](../docs/images/kubernetes-quickstart-overview-dark.png)
 
 *The Overview after the first sync.*
 

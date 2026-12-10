@@ -398,12 +398,14 @@ func TestReferenceOmissionPreventsCompleteCorrelation(t *testing.T) {
 }
 
 func TestReferenceChangesCompareBeyondDisplayPrefix(t *testing.T) {
-	old := kubeindex.Record{Kind: "Pod", UID: "pod", Name: "api", References: map[string][]string{"config_maps": {}}}
+	old := kubeindex.Record{Kind: "Pod", UID: "pod", Name: "api", ReferencesVersion: kubeindex.ReferencesProjection, References: map[string][]string{"config_maps": {}}}
 	for position := range 10 {
 		old.References["config_maps"] = append(old.References["config_maps"], "a"+strconv.Itoa(position)+strings.Repeat("x", 120))
 	}
+	old.SetReferences(kubeindex.CanonicalReferenceSet(old.References))
 	updated := old
 	updated.References = map[string][]string{"config_maps": append(append([]string(nil), old.References["config_maps"]...), "z-new")}
+	updated.SetReferences(kubeindex.CanonicalReferenceSet(updated.References))
 	items := kubechanges.DetectAll("cluster", kubeindex.Delta{Old: &old, New: &updated}, time.Now().UTC())
 	for _, item := range items {
 		if item.Type == kubechanges.ConfigRefChanged && item.FieldsTruncated && len(item.Fields[0].From) <= 1024 && len(item.Fields[0].To) <= 1024 {
@@ -411,4 +413,186 @@ func TestReferenceChangesCompareBeyondDisplayPrefix(t *testing.T) {
 		}
 	}
 	t.Fatal("different bounded reference sets with identical display prefix compared equal")
+}
+
+// largeDeployment is a Deployment whose ConfigMap names outgrow what one index
+// record holds, plus a status large enough to move where the record is cut.
+func largeDeployment(configMaps []string, conditions int) map[string]any {
+	var sources []any
+	for _, name := range configMaps {
+		sources = append(sources, map[string]any{"configMapRef": map[string]any{"name": name}})
+	}
+	var statusConditions []any
+	for position := range conditions {
+		statusConditions = append(statusConditions, map[string]any{"type": "Extra" + strconv.Itoa(position), "status": "True", "reason": strings.Repeat("r", 60)})
+	}
+	return map[string]any{"apiVersion": "apps/v1", "kind": "Deployment",
+		"metadata": map[string]any{"name": "accounts", "namespace": "vault", "uid": "root", "generation": float64(7), "resourceVersion": "100"},
+		"spec":     map[string]any{"template": map[string]any{"spec": map[string]any{"containers": []any{map[string]any{"name": "app", "envFrom": sources}}}}},
+		"status":   map[string]any{"conditions": statusConditions},
+	}
+}
+
+func largeConfigMapNames(count, padding int) []string {
+	names := make([]string, 0, count)
+	for position := range count {
+		names = append(names, "accounts-settings-"+strconv.Itoa(1000+position)+"-"+strings.Repeat("c", padding))
+	}
+	return names
+}
+
+func referenceChanges(old, updated kubeindex.Record) []kubechanges.Change {
+	var found []kubechanges.Change
+	for _, change := range kubechanges.DetectAll("cluster", kubeindex.Delta{Old: &old, New: &updated}, time.Now().UTC()) {
+		if change.Type == kubechanges.ConfigRefChanged {
+			found = append(found, change)
+		}
+	}
+	return found
+}
+
+func changeField(change kubechanges.Change, path string) (kubechanges.FieldChange, bool) {
+	for _, field := range change.Fields {
+		if field.Path == path {
+			return field, true
+		}
+	}
+	return kubechanges.FieldChange{}, false
+}
+
+// A Deployment with more ConfigMaps than its index record can hold gains one
+// that sorts into the middle of the list, where the trimmed record no longer
+// keeps names. Exactly one reference change is recorded, naming it.
+func TestAddedReferenceOnTrimmedObjectIsOneNamedChange(t *testing.T) {
+	service := NewService(nil, Scope{ClusterID: "cluster"}, 0)
+	definition := ResourceDefinition{ID: "apps~v1~deployments", Kind: "Deployment"}
+	names := largeConfigMapNames(48, 16)
+	before := service.projectIndexRecord(definition, largeDeployment(names, 0))
+	if before.Summary["references_partial"] != "true" || len(before.References["config_maps"]) >= len(names) {
+		t.Fatalf("the fixture must be trimmed to exercise the bound: kept %d of %d", len(before.References["config_maps"]), len(names))
+	}
+	added := "accounts-settings-1040-added"
+	after := service.projectIndexRecord(definition, largeDeployment(append(append([]string(nil), names...), added), 0))
+	found := referenceChanges(before, after)
+	if len(found) != 1 {
+		t.Fatalf("reference changes = %+v, want exactly one", found)
+	}
+	field, ok := changeField(found[0], "references.added")
+	if !ok || field.To != "config_maps/"+added {
+		t.Fatalf("added field = %+v, want config_maps/%s", found[0].Fields, added)
+	}
+	if _, removed := changeField(found[0], "references.removed"); removed {
+		t.Fatalf("an addition also reported a removal: %+v", found[0].Fields)
+	}
+	if found := referenceChanges(after, before); len(found) != 1 {
+		t.Fatalf("removing the reference again = %+v, want one change", found)
+	} else if field, ok := changeField(found[0], "references.removed"); !ok || field.From != "config_maps/"+added {
+		t.Fatalf("removed field = %+v, want config_maps/%s", found[0].Fields, added)
+	}
+}
+
+// The same large Deployment listed with its ConfigMaps in another order, and
+// with a status that cuts its record at a different place, is not a change.
+func TestReorderedReferencesOnTrimmedObjectAreNoChange(t *testing.T) {
+	service := NewService(nil, Scope{ClusterID: "cluster"}, 0)
+	definition := ResourceDefinition{ID: "apps~v1~deployments", Kind: "Deployment"}
+	names := largeConfigMapNames(48, 16)
+	reversed := make([]string, 0, len(names))
+	for position := len(names) - 1; position >= 0; position-- {
+		reversed = append(reversed, names[position])
+	}
+	before := service.projectIndexRecord(definition, largeDeployment(names, 0))
+	after := service.projectIndexRecord(definition, largeDeployment(reversed, 12))
+	if found := referenceChanges(before, after); len(found) != 0 {
+		t.Fatalf("reordered references were recorded as a change: %+v", found)
+	}
+}
+
+// A record stored by a build before the reference digest holds whatever part
+// of its references it kept. The first record of the current build is the
+// baseline, even though its references differ, and a change after it counts.
+func TestReferencesStoredBeforeTheDigestAreABaseline(t *testing.T) {
+	service := NewService(nil, Scope{ClusterID: "cluster"}, 0)
+	definition := ResourceDefinition{ID: "apps~v1~deployments", Kind: "Deployment"}
+	names := largeConfigMapNames(48, 16)
+	var stored kubeindex.Record
+	if err := json.Unmarshal([]byte(`{"UID":"root","Kind":"Deployment","Namespace":"vault","Name":"accounts","ReferencesVersion":1,"References":{"config_maps":["accounts-settings-1000"]},"Summary":{"references_partial":"true"}}`), &stored); err != nil {
+		t.Fatal(err)
+	}
+	current := service.projectIndexRecord(definition, largeDeployment(names, 0))
+	if found := referenceChanges(stored, current); len(found) != 0 {
+		t.Fatalf("the first record after the upgrade recorded a reference change: %+v", found)
+	}
+	next := service.projectIndexRecord(definition, largeDeployment(names[1:], 0))
+	if found := referenceChanges(current, next); len(found) != 1 {
+		t.Fatalf("a removal after the baseline = %+v, want one change", found)
+	}
+}
+
+// Every record kind is stored as its JSON encoding by the memory, file and
+// Postgres inventory stores alike, so the digest and the full list must
+// survive that encoding and still compare exactly.
+func TestReferenceDigestSurvivesStoredEncoding(t *testing.T) {
+	service := NewService(nil, Scope{ClusterID: "cluster"}, 0)
+	definition := ResourceDefinition{ID: "apps~v1~deployments", Kind: "Deployment"}
+	record := service.projectIndexRecord(definition, largeDeployment(largeConfigMapNames(48, 16), 0))
+	if record.ReferencesDigest == "" || len(record.ReferenceSet) != 48 || !kubeindex.RecordFits(record) {
+		t.Fatalf("trimmed record kept digest=%q set=%d fits=%v", record.ReferencesDigest, len(record.ReferenceSet), kubeindex.RecordFits(record))
+	}
+	raw, err := json.Marshal(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded kubeindex.Record
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if names, complete := decoded.FullReferences(); !complete || len(names) != 48 {
+		t.Fatalf("decoded full references = %d complete=%v", len(names), complete)
+	}
+	if found := referenceChanges(decoded, record); len(found) != 0 {
+		t.Fatalf("a stored record compared with its live copy changed: %+v", found)
+	}
+}
+
+// A reference list longer than a record can keep beside itself still records
+// a real change, marked as not naming everything, and never a false one.
+func TestReferenceListBeyondTheBoundStillRecordsOnlyRealChanges(t *testing.T) {
+	service := NewService(nil, Scope{ClusterID: "cluster"}, 0)
+	definition := ResourceDefinition{ID: "apps~v1~deployments", Kind: "Deployment"}
+	names := largeConfigMapNames(128, 200)
+	before := service.projectIndexRecord(definition, largeDeployment(names, 0))
+	if !before.ReferenceSetPartial || !kubeindex.RecordFits(before) {
+		t.Fatalf("the fixture must exceed the kept-list bound: partial=%v fits=%v", before.ReferenceSetPartial, kubeindex.RecordFits(before))
+	}
+	if found := referenceChanges(before, service.projectIndexRecord(definition, largeDeployment(names, 12))); len(found) != 0 {
+		t.Fatalf("an unchanged list beyond the bound was recorded as a change: %+v", found)
+	}
+	changed := append(append([]string(nil), names[:127]...), "zz-replaced")
+	found := referenceChanges(before, service.projectIndexRecord(definition, largeDeployment(changed, 0)))
+	if len(found) != 1 || !found[0].FieldsTruncated {
+		t.Fatalf("a change beyond the bound = %+v, want one change marked as not naming everything", found)
+	}
+}
+
+// A reference name with surrounding spaces names no object, and the index
+// cannot hold it. It is dropped, so the workload still enters the index
+// with the names it can keep.
+func TestReferenceNameWithSpacesNeverKeepsTheWorkloadOutOfTheIndex(t *testing.T) {
+	service := NewService(nil, Scope{ClusterID: "cluster"}, 0)
+	for _, name := range []string{" lead", "trail ", " both "} {
+		raw := map[string]any{"apiVersion": "apps/v1", "kind": "Deployment",
+			"metadata": map[string]any{"name": "accounts", "namespace": "vault", "uid": "root"},
+			"spec": map[string]any{"template": map[string]any{"spec": map[string]any{
+				"containers": []any{map[string]any{"name": "app"}},
+				"volumes":    []any{map[string]any{"name": "a", "secret": map[string]any{"secretName": name}}, map[string]any{"name": "b", "secret": map[string]any{"secretName": "kept"}}},
+			}}}}
+		record := service.projectIndexRecord(ResourceDefinition{ID: "apps~v1~deployments", Kind: "Deployment"}, raw)
+		if !kubeindex.RecordFits(record) {
+			t.Fatalf("secretName %q left the workload out of the index: %+v", name, record.References)
+		}
+		if got := record.References["secrets"]; len(got) != 1 || got[0] != "kept" {
+			t.Fatalf("secretName %q kept secrets %q, want only kept", name, got)
+		}
+	}
 }

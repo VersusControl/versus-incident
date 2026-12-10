@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -30,6 +31,11 @@ type projectedTokenVerifier struct {
 }
 
 type projectedVerificationStatus = kubeindex.CaptureVerificationStatus
+
+// errProjectedVerificationSuperseded is the answer of a check whose
+// credential generation moved for a rebuild while it ran: the credential is
+// unavailable for now, not refused.
+var errProjectedVerificationSuperseded = fmt.Errorf("%w: projected verification superseded by a credential rebuild", ErrCredentialUnavailable)
 
 func (verifier *projectedTokenVerifier) verificationStatus() projectedVerificationStatus {
 	verifier.mu.Lock()
@@ -57,7 +63,7 @@ func (verifier *projectedTokenVerifier) verify(ctx context.Context, raw string) 
 	now := time.Now().UTC()
 	freshUntil := now.Add(maxProjectedPositiveFreshness)
 	verifier.client.authMu.Lock()
-	generation := verifier.client.authGeneration.Load()
+	generation, rejections := verifier.client.authGeneration.Load(), verifier.client.authRejections.Load()
 	digest := sha256.Sum256([]byte(raw))
 	if digest == verifier.digest && generation == verifier.generation && verifier.principal != "" && now.Before(verifier.until) {
 		verifier.client.authMu.Unlock()
@@ -68,7 +74,18 @@ func (verifier *projectedTokenVerifier) verify(ctx context.Context, raw string) 
 		verifier.client.authMu.Lock()
 		defer verifier.client.authMu.Unlock()
 		if verifier.client.authGeneration.Load() != generation {
-			principal, err = "", ErrUnauthorized
+			// A credential that moved on while this check ran proves nothing
+			// for it. Only a refusal by the cluster names it unauthorized; a
+			// timeout or another failure keeps its own retryable answer, and
+			// a rebuild that only fenced the credential is unavailable.
+			principal = ""
+			switch {
+			case err != nil:
+			case verifier.client.authRejections.Load() != rejections:
+				err = ErrUnauthorized
+			default:
+				err = errProjectedVerificationSuperseded
+			}
 		}
 		if err == nil && principal != "" {
 			verifier.digest, verifier.principal, verifier.generation = digest, principal, generation

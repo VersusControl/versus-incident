@@ -940,9 +940,9 @@ func indexRecord(resource ProjectedResource) kubeindex.Record {
 		uid = "projected:" + hex.EncodeToString(digest[:])
 	}
 	record := kubeindex.Record{
-		APIVersion: resource.APIVersion,
-		CreatedAt:  resource.CreatedAt,
-		UID:        uid, Kind: resource.Kind, Namespace: resource.Namespace, Name: resource.Name,
+		APIVersion: resource.APIVersion, ReferencesVersion: kubeindex.ReferencesProjection,
+		CreatedAt: resource.CreatedAt,
+		UID:       uid, Kind: resource.Kind, Namespace: resource.Namespace, Name: resource.Name,
 		ResourceVersion: summaryString(resource.Summary, "resource_version"),
 		Labels:          resource.Labels, Phase: summaryString(resource.Summary, "phase"),
 		EventType: summaryString(resource.Summary, "type"), NodeName: summaryString(resource.Summary, "node"),
@@ -963,7 +963,7 @@ func indexRecord(resource ProjectedResource) kubeindex.Record {
 		UpdateRevision: summary["update_revision"], CurrentRevision: summary["current_revision"], Revision: summary["revision"], Updated: summaryInt32(summary, "updated_replicas"),
 		EventFirstAt: indexedTimestamp(summary, "firstTimestamp"), EventLastAt: indexedTimestamp(summary, "lastTimestamp"), EventCount: summaryInt32(summary, "count"),
 	}
-	for _, key := range []string{"services", "gateways", "config_maps", "secrets", "persistent_volume_claims", "pods", "service_accounts"} {
+	for _, key := range []string{"services", "gateways", "config_maps", "secrets", "persistent_volume_claims", "pods", "service_accounts", "linked_refs"} {
 		if names, ok := resource.Summary[key].([]string); ok && len(names) > 32 {
 			summary["references_partial"] = "true"
 		}
@@ -977,6 +977,9 @@ func indexRecord(resource ProjectedResource) kubeindex.Record {
 			record.References[key] = names
 		}
 	}
+	// A caller holding the raw object replaces this with its full set; a
+	// record built from the projection alone covers what it kept.
+	record.SetReferences(kubeindex.CanonicalReferenceSet(record.References))
 	if target, ok := resource.Summary["target"].(ObjectRef); ok {
 		record.Target = &kubeindex.OwnerRef{Kind: target.Kind, Namespace: target.Namespace, Name: target.Name, UID: target.UID}
 	}
@@ -1125,8 +1128,10 @@ func indexStringSlice(value any) []string {
 		values = values[:32]
 	}
 	result := make([]string, 0, len(values))
+	// A name the index cannot hold (such as one with surrounding spaces, which
+	// no Kubernetes object has) is dropped, never kept to fail the record.
 	for _, value := range values {
-		if value != "" && len(value) <= 253 && !strings.ContainsAny(value, "\x00\r\n") {
+		if value != "" && len(value) <= 253 && strings.TrimSpace(value) == value && !strings.ContainsAny(value, "\x00\r\n") {
 			result = append(result, value)
 		}
 	}

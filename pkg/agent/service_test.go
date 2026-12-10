@@ -500,3 +500,69 @@ func TestThreadNameGuard_ConnectorExec(t *testing.T) {
 		}
 	}
 }
+
+// TestServiceMatcherBrowserParity runs the case table that the Settings page's
+// browser port of Extract (ui/src/lib/serviceMatcher.ts) runs in
+// ui/src/lib/serviceMatcher.test.ts. Both tables hold the same patterns, lines
+// and expected services; a guard added to either side needs a case in both.
+func TestServiceMatcherBrowserParity(t *testing.T) {
+	permissive := []string{
+		`(?m)^([A-Za-z][A-Za-z0-9._-]*)\b`,
+		`(?i)\b(?:service|svc|app|component)\s*=\s*"?([A-Za-z0-9._-]+)`,
+	}
+	paddedBracket := []string{`\[\s*([A-Za-z0-9._-]+)\s*\]`}
+	levelFirst := []string{
+		`^\s*\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?\s+([A-Za-z][A-Za-z0-9._-]*)`,
+		`(?i)\b(?:service|svc|app|component)\s*=\s*"?([A-Za-z0-9._-]+)`,
+	}
+	const springDefault = "2026-07-03 09:15:02.114  INFO 1210 --- [nio-8080-exec-8] c.example.OrderController : handled request"
+
+	cases := []struct {
+		name     string
+		patterns []string
+		line     string
+		want     string
+	}{
+		{"ANSI-wrapped Spring console app name", servicePatterns, springConsoleLine, "lead-service"},
+		{"MDC bracket context", servicePatterns, mdcBracketLine, "account-service"},
+		{"bracketed thread id only", servicePatterns, "WARN [1210] error while fetching metadata", ""},
+		{"bracketed pid only", servicePatterns, "[1431] application starting up", ""},
+		{"second bracket holds the service", servicePatterns, "ERROR [1210] [account-service] boom", "account-service"},
+		{"syslog tag, not the pid", servicePatterns, "myapp[1210]: connection refused", "myapp"},
+		{"service.name with a digit", servicePatterns, "service.name=s3", "s3"},
+		{"service= with a dash and digit", servicePatterns, "service=api-v2", "api-v2"},
+		{"svc= key", servicePatterns, "svc=v2-gateway ready", "v2-gateway"},
+		{"upper-case key under (?i)", servicePatterns, "SERVICE=Billing started", "Billing"},
+		{"JSON service key", servicePatterns, `{"level":"error","service":"payments","msg":"boom"}`, "payments"},
+		{"Django two brackets", servicePatterns, "ERROR [django.request] [orders] boom", "orders"},
+		{"Tomcat exec thread only", servicePatterns, "WARN [nio-8080-exec-8] handling request", ""},
+		{"pool thread only", servicePatterns, "WARN [pool-2-thread-1] task ran", ""},
+		{"fork/join worker only", servicePatterns, "DEBUG [ForkJoinPool-1-worker-3] split", ""},
+		{"reactor event loop only", servicePatterns, "WARN [reactor-http-nio-4] request", ""},
+		{"Spring default layout names the logger", servicePatterns, springDefault, "c.example.OrderController"},
+		{"nio- prefix that is a service", servicePatterns, "service.name=nio-gateway routing", "nio-gateway"},
+		{"padded MDC with requestId", servicePatterns, "[ order-service , requestId = abc ] parsing", "order-service"},
+		{"syslog line with svc= (the Settings mockup)", servicePatterns, `2026-12-08T09:14:03Z node-7 checkout[4127]: level=error svc=checkout msg="payment timeout"`, "checkout"},
+		{"empty line", servicePatterns, "", ""},
+		{"level word falls through", levelFirst, "2026-07-01 05:08:04.661 DEBUG service=account-service parsing", "account-service"},
+		{"abbreviated logger falls through", permissive, "o.s.boot.SpringApplication started service=order-service", "order-service"},
+		{"HTTP method falls through", permissive, "POST /api/orders 200 service=order-service", "order-service"},
+		{"connector exec falls through", permissive, "io-8080-exec-10 handling service=order-service", "order-service"},
+		{"Nest context falls through", permissive, "Nest starting up service=order-service", "order-service"},
+		{"main thread falls through", permissive, "main bootstrapping service=order-service", "order-service"},
+		{"dotted host kept", permissive, "api.prod healthy", "api.prod"},
+		{"padded ip skipped", paddedBracket, "peer [ 10.0.0.1 ]", ""},
+		{"padded name with digit kept", paddedBracket, "worker [ api2 ]", "api2"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, errs := NewServiceMatcher(tc.patterns)
+			if len(errs) > 0 {
+				t.Fatalf("patterns did not compile: %v", errs)
+			}
+			if got := m.Extract(tc.line); got != tc.want {
+				t.Errorf("Extract(%q) = %q, want %q", tc.line, got, tc.want)
+			}
+		})
+	}
+}

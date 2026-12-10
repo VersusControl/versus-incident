@@ -189,6 +189,9 @@ func TestInventoryHydrationFailureRetriesAndWorkerCancels(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	service.startInventory(ctx)
+	// The worker, not a reader, takes the damaged read: the test proves the
+	// worker's own retry, in every run.
+	eventually(t, "the worker to read the damaged stored generation", func() bool { return !probe.corruptOnce.Load() })
 	for wait := polling(t, "registered worker did not recover"); ; wait.next() {
 		view, status, err := service.CachedIndexSnapshot(t.Context(), "Pod")
 		if err != nil {

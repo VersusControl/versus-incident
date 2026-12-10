@@ -192,7 +192,8 @@ func SeedScenario(store *Store, name string, seed int64) error {
 		fixtures[name] = append(fixtures["triage"], fixtures["helm"]...)
 		fixtures[name] = append(fixtures[name], fixtures["gitops"]...)
 		fixtures[name] = append(fixtures[name], fixtures["graph"]...)
-		for _, namespace := range []string{"shop", "argocd", "flux-system"} {
+		// kube-system names the cluster identity that saved history binds to.
+		for _, namespace := range []string{"shop", "argocd", "flux-system", "kube-system"} {
 			if err := putObject(store, "namespaces", "", namespace, map[string]any{"kind": "Namespace"}); err != nil {
 				return err
 			}

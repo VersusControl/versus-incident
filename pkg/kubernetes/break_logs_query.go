@@ -158,6 +158,9 @@ func (service *Service) BreakLogs(ctx context.Context, query breaklogs.Query) (B
 	if query.From.After(now) && query.OccurrenceID == "" && query.Center.IsZero() && query.Cursor == "" {
 		return BreakLogPage{Window: BreakLogWindow{query.From, query.To}, Pods: []BreakLogPod{}, Lines: []BreakLogLine{}, Markers: []BreakLogMarker{}, Rate: []BreakLogRate{}, Patterns: []BreakLogPattern{}, Sources: []BreakLogSource{}, Containers: []BreakLogContainer{}, Container: breaklogs.AllContainers, Coverage: breaklogs.Coverage{State: "pending", Reason: "pending", Gaps: []breaklogs.Gap{{From: query.From, To: query.To, Reason: "pending"}}}}, nil
 	}
+	if err := service.authorizeStoredRead(ctx); err != nil {
+		return BreakLogPage{}, err
+	}
 	if err := service.authorizeBreakLogHistory(ctx, query.Namespace); err != nil {
 		return BreakLogPage{}, err
 	}

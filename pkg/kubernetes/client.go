@@ -111,8 +111,12 @@ type Client struct {
 	systemBackoffUntil time.Time
 	authMu             sync.Mutex
 	authGeneration     atomic.Uint64
-	authContext        context.Context
-	authCancel         context.CancelFunc
+	// authRejections counts the generation moves the cluster caused by
+	// refusing the credential, as against a rebuild that only fences
+	// delayed answers.
+	authRejections atomic.Uint64
+	authContext    context.Context
+	authCancel     context.CancelFunc
 	// proofs caches identity proofs per token for sources whose renewals
 	// are proved; it is created on first use.
 	proofsMu sync.Mutex
@@ -136,6 +140,7 @@ func (client *Client) credentialEpochContext() (context.Context, context.CancelF
 func (client *Client) rejectCredential() {
 	client.authMu.Lock()
 	defer client.authMu.Unlock()
+	client.authRejections.Add(1)
 	client.authGeneration.Add(1)
 	if client.authCancel != nil {
 		client.authCancel()
@@ -157,6 +162,7 @@ func (client *Client) rejectRequestCredential(header string, generation uint64, 
 		// A rejected bearer belongs to the credential every read scope shares.
 		recoveries[0].failed(ErrUnauthorized, client, "")
 	}
+	client.authRejections.Add(1)
 	client.authGeneration.Add(1)
 	if client.authCancel != nil {
 		client.authCancel()

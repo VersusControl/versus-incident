@@ -187,7 +187,7 @@ func (service *Service) storedHistoryScope(ctx context.Context, store storage.Ev
 		}
 	}
 	if scope.ClusterUID == "" {
-		raw, err := service.usageProvider().ReadBlob(service.historyScopeKey())
+		raw, err := storage.ReadBlobContext(ctx, service.usageProvider(), service.historyScopeKey())
 		if err != nil {
 			return scope, historyReadError(err)
 		}
@@ -257,6 +257,12 @@ func (service *Service) persistedHistoryQuery(ctx context.Context, query storage
 	if err != nil {
 		return storage.EvidencePage{}, err
 	}
+	return service.persistedHistoryRead(ctx, scope, checkpoint, query)
+}
+
+// persistedHistoryRead answers query under a checkpoint already read for
+// scope, then rechecks that the authority it was read under still holds.
+func (service *Service) persistedHistoryRead(ctx context.Context, scope storage.EvidenceScope, checkpoint storage.EvidenceCheckpoint, query storage.EvidenceQuery) (storage.EvidencePage, error) {
 	query, authority, namespace, err := historyAuthorityQuery(checkpoint, query)
 	if err != nil {
 		return storage.EvidencePage{}, err

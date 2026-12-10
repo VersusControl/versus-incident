@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { api, ApiError, type ServiceHealthSnapshot, type ServiceTopology } from "@/lib/api";
 import { topologyErrorCopy } from "@/lib/serviceTopologyPresentation";
@@ -164,7 +164,20 @@ describe("ServiceTopologyStrip", () => {
     expect(await screen.findByText("Showing saved topology. Refresh failed.")).toBeTruthy();
     expect(screen.getByRole("listitem", { name: "web depends on db" })).toBeTruthy();
     expect(screen.queryByText("private upstream response")).toBeNull();
-    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    const retry = screen.getByRole("button", { name: "Retry" });
+
+    // Retrying keeps the button enabled and focused, and a second press waits for the first.
+    const again = deferred<ServiceTopology>();
+    vi.mocked(api.getServiceTopology).mockReturnValueOnce(again.promise);
+    const asked = vi.mocked(api.getServiceTopology).mock.calls.length;
+    retry.focus();
+    fireEvent.click(retry);
+    await waitFor(() => expect(retry.getAttribute("aria-disabled")).toBe("true"));
+    expect(retry.hasAttribute("disabled")).toBe(false);
+    expect(document.activeElement).toBe(retry);
+    fireEvent.click(retry);
+    expect(vi.mocked(api.getServiceTopology).mock.calls.length).toBe(asked + 1);
+    await act(async () => { again.resolve(graph()); });
   });
 
   it.each([401, 403])("removes all prior topology presentation after an explicit %s refetch failure", async (status) => {

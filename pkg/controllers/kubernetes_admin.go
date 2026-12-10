@@ -73,6 +73,7 @@ func (controller *KubernetesAdminController) Register(router fiber.Router) {
 	group.Get("/graph/overview", controller.overviewGraph)
 	group.Get("/graph/neighborhood", controller.neighborhood)
 	group.Get("/graph/related", controller.related)
+	controller.registerTopologyRoutes(group)
 	group.Get("/issues", controller.issues)
 	group.Get("/top", controller.top)
 	group.Get("/gitops/apps", controller.gitOpsApps)
@@ -581,8 +582,18 @@ func (controller *KubernetesAdminController) issues(ctx *fiber.Ctx) error {
 		}
 	}
 	include := strings.Clone(ctx.Query("include"))
-	if args.Has("include") && include != "changes" {
-		return writeKubernetes(ctx, nil, kubernetes.ErrInvalidArguments)
+	includeChanges, includeCurrentTotals := false, false
+	if args.Has("include") {
+		for _, part := range strings.Split(include, ",") {
+			switch {
+			case part == "changes" && !includeChanges:
+				includeChanges = true
+			case part == "current_totals" && !includeCurrentTotals:
+				includeCurrentTotals = true
+			default:
+				return writeKubernetes(ctx, nil, kubernetes.ErrInvalidArguments)
+			}
+		}
 	}
 	broken := false
 	if args.Has("broken") {
@@ -602,7 +613,7 @@ func (controller *KubernetesAdminController) issues(ctx *fiber.Ctx) error {
 	if centerErr != nil || (args.Has("occurrence_id") || args.Has("center")) && contextMode != "persisted" || args.Has("occurrence_id") && occurrenceID == "" || args.Has("center") && center.IsZero() {
 		return writeKubernetes(ctx, nil, kubernetes.ErrInvalidArguments)
 	}
-	if args.Has("root_uid") && (root == "" || include != "changes" && contextMode != "persisted") {
+	if args.Has("root_uid") && (root == "" || !includeChanges && contextMode != "persisted") {
 		return writeKubernetes(ctx, nil, kubernetes.ErrInvalidArguments)
 	}
 	since, timeErr := parseKubernetesTime(ctx.Query("since"))
@@ -615,7 +626,7 @@ func (controller *KubernetesAdminController) issues(ctx *fiber.Ctx) error {
 	}
 	value, err := requestKubernetesService(ctx).Issues(ctx.UserContext(), kubernetes.IssueOptions{
 		Since: since, Until: until, Namespace: ctx.Query("namespace"), Severity: ctx.Query("severity"), Kind: ctx.Query("kind"), Limit: queryInt(ctx, "limit"), Cursor: ctx.Query("cursor"),
-		Broken: broken, IncludeChanges: include == "changes", RootUID: root, Context: contextMode, OccurrenceID: occurrenceID, Center: center,
+		Broken: broken, IncludeChanges: includeChanges, IncludeCurrentTotals: includeCurrentTotals, RootUID: root, Context: contextMode, OccurrenceID: occurrenceID, Center: center,
 	})
 	return writeKubernetes(ctx, value, err)
 }
@@ -781,6 +792,9 @@ func writeKubernetes(ctx *fiber.Ctx, value any, err error) error {
 		ctx.Set(fiber.HeaderRetryAfter, "2")
 	case errors.Is(err, kubernetes.ErrClusterUnavailable):
 		status = fiber.StatusServiceUnavailable
+		if wait := kubernetes.RestoreCheckRetryAfter(err); wait > 0 {
+			ctx.Set(fiber.HeaderRetryAfter, strconv.Itoa(max(1, int(wait.Seconds()))))
+		}
 	case errors.Is(err, kubernetes.ErrConnectorNotConfigured):
 		status = fiber.StatusServiceUnavailable
 	case errors.Is(err, kubernetes.ErrConnectorCredentialUnresolved):
@@ -809,8 +823,15 @@ func writeKubernetes(ctx *fiber.Ctx, value any, err error) error {
 	case "history_store_timeout", "history_store_unavailable", "server_timeout":
 		status = fiber.StatusServiceUnavailable
 		ctx.Set(fiber.HeaderRetryAfter, "5")
-	case "history_not_established", "history_upgrading":
+	case "history_not_established":
+		// History is established by the first saved collection, seconds after
+		// a first start, so a client asks again soon.
 		status = fiber.StatusServiceUnavailable
+		ctx.Set(fiber.HeaderRetryAfter, "1")
+	case "history_upgrading":
+		// A storage format conversion runs longer than a first collection.
+		status = fiber.StatusServiceUnavailable
+		ctx.Set(fiber.HeaderRetryAfter, "5")
 	case "connector_reconnecting":
 		status = fiber.StatusServiceUnavailable
 		ctx.Set(fiber.HeaderRetryAfter, "5")

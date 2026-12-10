@@ -32,10 +32,10 @@ metadata:
   name: versus-incident
   namespace: versus
   labels:
-    helm.sh/chart: versus-incident-1.4.36
+    helm.sh/chart: versus-incident-1.4.37
     app.kubernetes.io/name: versus-incident
     app.kubernetes.io/instance: versus-incident
-    app.kubernetes.io/version: "1.4.36"
+    app.kubernetes.io/version: "1.4.37"
     app.kubernetes.io/managed-by: Helm
 ---
 # Source: versus-incident/templates/secret.yaml
@@ -45,10 +45,10 @@ metadata:
   name: versus-incident-secrets
   namespace: versus
   labels:
-    helm.sh/chart: versus-incident-1.4.36
+    helm.sh/chart: versus-incident-1.4.37
     app.kubernetes.io/name: versus-incident
     app.kubernetes.io/instance: versus-incident
-    app.kubernetes.io/version: "1.4.36"
+    app.kubernetes.io/version: "1.4.37"
     app.kubernetes.io/managed-by: Helm
 type: Opaque
 data:
@@ -61,10 +61,10 @@ metadata:
   name: versus-incident-config
   namespace: versus
   labels:
-    helm.sh/chart: versus-incident-1.4.36
+    helm.sh/chart: versus-incident-1.4.37
     app.kubernetes.io/name: versus-incident
     app.kubernetes.io/instance: versus-incident
-    app.kubernetes.io/version: "1.4.36"
+    app.kubernetes.io/version: "1.4.37"
     app.kubernetes.io/managed-by: Helm
 data:
   config.yaml: |
@@ -238,10 +238,10 @@ metadata:
   name: versus-incident-data
   namespace: versus
   labels:
-    helm.sh/chart: versus-incident-1.4.36
+    helm.sh/chart: versus-incident-1.4.37
     app.kubernetes.io/name: versus-incident
     app.kubernetes.io/instance: versus-incident
-    app.kubernetes.io/version: "1.4.36"
+    app.kubernetes.io/version: "1.4.37"
     app.kubernetes.io/managed-by: Helm
 spec:
   accessModes:
@@ -257,10 +257,10 @@ metadata:
   name: versus-incident
   namespace: versus
   labels:
-    helm.sh/chart: versus-incident-1.4.36
+    helm.sh/chart: versus-incident-1.4.37
     app.kubernetes.io/name: versus-incident
     app.kubernetes.io/instance: versus-incident
-    app.kubernetes.io/version: "1.4.36"
+    app.kubernetes.io/version: "1.4.37"
     app.kubernetes.io/managed-by: Helm
 spec:
   type: ClusterIP
@@ -280,10 +280,10 @@ metadata:
   name: versus-incident
   namespace: versus
   labels:
-    helm.sh/chart: versus-incident-1.4.36
+    helm.sh/chart: versus-incident-1.4.37
     app.kubernetes.io/name: versus-incident
     app.kubernetes.io/instance: versus-incident
-    app.kubernetes.io/version: "1.4.36"
+    app.kubernetes.io/version: "1.4.37"
     app.kubernetes.io/managed-by: Helm
 spec:
   replicas: 1
@@ -301,8 +301,8 @@ spec:
         app.kubernetes.io/name: versus-incident
         app.kubernetes.io/instance: versus-incident
       annotations:
-        checksum/config: 79df5379ce275eca6bade3a7b3fee262baa96909736a78129842df9f05bde4dc
-        checksum/secret: 1bbae06c42104dcc2bf3571635413ba7a461f6639b9b95bae74639c9aa777863
+        checksum/config: 86968c2c59264f817b99a2f03172dd96cf8414b187c6a71149bef25c19b759ab
+        checksum/secret: 19d852262216b388e326cb8e115ba00d25d7462612c4fb3907ac16ca96dc2bcd
     spec:
       serviceAccountName: versus-incident
       terminationGracePeriodSeconds: 30

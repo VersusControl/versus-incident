@@ -774,7 +774,7 @@ function AgentPulse({
               <Lock size={12} className="shrink-0" />
               <span>
                 Metrics &amp; Traces learning requires an{" "}
-                <Link to="/agent/metrics" className="text-link hover:underline">Enterprise license</Link>.
+                <Link to="/agent/metrics" className="text-link underline">Enterprise license</Link>.
               </span>
             </div>
         )}
@@ -815,10 +815,10 @@ function PulseSignalStat({
       <div className="min-w-0">
         <div className="flex flex-wrap items-baseline gap-x-1.5">
           <span className="text-xl font-semibold tabular-nums text-ink-50">{total.toLocaleString()}</span>
-          <span className="text-2xs text-ink-400">{unit}</span>
+          <span data-pulse-unit className="text-2xs text-ink-300">{unit}</span>
         </div>
         {ready !== undefined && total > 0 && (
-          <span className="block text-2xs text-ink-400">{ready.toLocaleString()} ready</span>
+          <span className="block text-2xs text-ink-300">{ready.toLocaleString()} ready</span>
         )}
       </div>
     </Link>

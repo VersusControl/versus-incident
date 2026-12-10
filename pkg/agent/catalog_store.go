@@ -1,6 +1,10 @@
 package agent
 
-import "sync"
+import (
+	"fmt"
+	"strings"
+	"sync"
+)
 
 // catalog_store.go — the optional pattern-catalog load/persist/read strategy
 // seam.
@@ -70,12 +74,88 @@ const DefaultCatalogPageSize = 1000
 // non-positive Limit means DefaultCatalogPageSize; a negative Offset is
 // treated as 0. Search is a case-insensitive substring matched against the
 // pattern template/id/service (patterns) or the service name (services); an
-// empty Search returns the unfiltered ordering.
+// empty Search returns the unfiltered ordering. Sort orders the pattern list
+// (the service list ignores it); its zero value is Count descending, the order
+// every caller had before the option existed.
 type CatalogPageOptions struct {
 	Offset  int
 	Limit   int
 	Search  string
 	Service string
+	Sort    PatternSort
+}
+
+// PatternSortKey names the column a pattern page is ordered by.
+type PatternSortKey string
+
+const (
+	// PatternSortCount orders by the pattern's total match count.
+	PatternSortCount PatternSortKey = "count"
+	// PatternSortLastSeen orders by when the agent last matched a log line to
+	// the pattern (the newest stamp across the read scope).
+	PatternSortLastSeen PatternSortKey = "last_seen"
+)
+
+// PatternSortKeys and PatternSortDirections are the values ParsePatternSort
+// accepts, in the order an error message lists them.
+var (
+	PatternSortKeys       = []string{string(PatternSortCount), string(PatternSortLastSeen)}
+	PatternSortDirections = []string{"desc", "asc"}
+)
+
+// PatternSort is the order of a pattern page. The zero value is Count
+// descending. Rows with equal sort values always fall back to id ascending in
+// both directions, so offset pages never repeat or skip a row.
+type PatternSort struct {
+	Key       PatternSortKey
+	Ascending bool
+}
+
+// ParsePatternSort turns the list API's sort and direction values into a
+// PatternSort. An empty value means the default (count, desc); any other value
+// outside PatternSortKeys / PatternSortDirections is an error, so a caller can
+// reject it instead of silently falling back.
+func ParsePatternSort(key, dir string) (PatternSort, error) {
+	var out PatternSort
+	switch PatternSortKey(key) {
+	case "", PatternSortCount:
+		out.Key = PatternSortCount
+	case PatternSortLastSeen:
+		out.Key = PatternSortLastSeen
+	default:
+		return PatternSort{}, fmt.Errorf("sort must be one of %s", strings.Join(PatternSortKeys, ", "))
+	}
+	switch dir {
+	case "", "desc":
+	case "asc":
+		out.Ascending = true
+	default:
+		return PatternSort{}, fmt.Errorf("dir must be one of %s", strings.Join(PatternSortDirections, ", "))
+	}
+	return out, nil
+}
+
+// lessPattern reports whether a sorts before b under s. It is the in-memory
+// twin of the Postgres page ORDER BY variants: the chosen column in the chosen
+// direction, then id ascending. An unknown key orders by count.
+func (s PatternSort) lessPattern(a, b *Pattern) bool {
+	switch s.Key {
+	case PatternSortLastSeen:
+		if !a.LastSeen.Equal(b.LastSeen) {
+			if s.Ascending {
+				return a.LastSeen.Before(b.LastSeen)
+			}
+			return a.LastSeen.After(b.LastSeen)
+		}
+	default:
+		if a.Count != b.Count {
+			if s.Ascending {
+				return a.Count < b.Count
+			}
+			return a.Count > b.Count
+		}
+	}
+	return a.ID < b.ID
 }
 
 // ServiceRow is one ordered service list row: the service name plus its
@@ -98,9 +178,10 @@ type ServiceRow struct {
 // Postgres store implements it directly. Consumers discover it via a type
 // assertion, exactly like the storage pagers.
 type CatalogPager interface {
-	// ListPatternsPage returns one bounded page of patterns ordered by Count
-	// descending (id ascending as a stable tie-break) — the same order
-	// Catalog.All sorts by — filtered to opts.Search when set, plus the
+	// ListPatternsPage returns one bounded page of patterns ordered by
+	// opts.Sort (zero value: Count descending, the same order Catalog.All
+	// sorts by) with id ascending as a stable tie-break in both directions,
+	// filtered to opts.Search when set, plus the
 	// whole-(filtered-)set total computed without materializing the page.
 	ListPatternsPage(opts CatalogPageOptions) (patterns []*Pattern, total int, err error)
 	// ListServicesPage returns one bounded page of services ordered by

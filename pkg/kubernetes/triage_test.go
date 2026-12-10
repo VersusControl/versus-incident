@@ -5,7 +5,6 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -285,12 +284,12 @@ func TestIssuesEvidencePartialIsRootLocalAndTotalsRemainKnown(t *testing.T) {
 		t.Fatal(err)
 	}
 	page, err := service.Issues(t.Context(), IssueOptions{Broken: true, IncludeChanges: true, RootUID: "third-root"})
-	if err != nil || len(page.Items) != 1 || page.Sync.Partial || page.Items[0].Partial || page.Items[0].History != "complete" || len(page.Items[0].Gaps) != 0 || len(page.Items[0].Untracked) != 2 || !slices.Contains(page.Items[0].Untracked, "PersistentVolumeClaim") || !slices.Contains(page.Items[0].Untracked, "ServiceAccount") {
+	if err != nil || len(page.Items) != 1 || page.Sync.Partial || page.Items[0].Partial || page.Items[0].History != "complete" || len(page.Items[0].Gaps) != 0 || len(page.Items[0].Untracked) != 0 {
 		t.Fatalf("untracked response semantics: %+v %v", page, err)
 	}
 	service.SetChangeStorage(storage.NewMemory())
 	page, err = service.Issues(t.Context(), IssueOptions{Broken: true, IncludeChanges: true, RootUID: "third-root"})
-	if err != nil || len(page.Items) != 1 || page.Sync.Partial || page.Items[0].Partial || page.Items[0].History != "gap" || len(page.Items[0].Gaps) == 0 || len(page.Items[0].Untracked) != 2 || !slices.Contains(page.Items[0].Untracked, "PersistentVolumeClaim") || !slices.Contains(page.Items[0].Untracked, "ServiceAccount") {
+	if err != nil || len(page.Items) != 1 || page.Sync.Partial || page.Items[0].Partial || page.Items[0].History != "gap" || len(page.Items[0].Gaps) == 0 || len(page.Items[0].Untracked) != 0 {
 		t.Fatalf("missing tracked coverage response semantics: %+v %v", page, err)
 	}
 }

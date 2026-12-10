@@ -58,7 +58,7 @@ describe("ServiceHealthSettingsControl", () => {
     fireEvent.change((await screen.findAllByRole("spinbutton"))[0], { target: { value: "90" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     expect((await screen.findByRole("alert")).textContent).toMatch(/changed in another session/i);
-    fireEvent.click(screen.getByRole("button", { name: "Reload values" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
     await waitFor(() => expect(api.getServiceHealthSettings).toHaveBeenCalledTimes(2));
   });
 

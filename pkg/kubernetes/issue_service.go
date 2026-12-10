@@ -3,6 +3,7 @@ package kubernetes
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sort"
 	"strings"
 	"time"
@@ -12,6 +13,7 @@ import (
 	kubegraph "github.com/VersusControl/versus-incident/pkg/kubernetes/graph"
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
 	"github.com/VersusControl/versus-incident/pkg/kubernetes/kref"
+	"github.com/VersusControl/versus-incident/pkg/storage"
 )
 
 func objectRef(ref kref.Ref) ObjectRef {
@@ -22,6 +24,7 @@ func (service *Service) issuesSnapshot(ctx context.Context, options IssueOptions
 	if service == nil || options.Namespace != "" && !safeSegment(options.Namespace) || options.Severity != "" && options.Severity != "critical" && options.Severity != "warning" && options.Severity != "info" || options.Kind != "" && !safeSegment(options.Kind) || options.RootUID != "" && (!safeSegment(options.RootUID) || len(options.RootUID) > 256 || !options.IncludeChanges) {
 		return IssuePage{}, ErrInvalidArguments
 	}
+	times := options.stages
 	if err := service.validateCredential(ctx); err != nil {
 		return IssuePage{}, err
 	}
@@ -29,6 +32,16 @@ func (service *Service) issuesSnapshot(ctx context.Context, options IssueOptions
 	defer cancelIdentity()
 	ctx, cancel := ensureOperationBudgetRequests(ctx, overviewOperationRequests)
 	defer cancel()
+	// An answer that reads history reads the checkpoint before the
+	// inventory, and its history reads and its generation stamp both use it:
+	// a commit landing after the inventory was read can then never stamp
+	// rows of an older inventory as current. The read waits at most
+	// historyGenerationWait. An answer whose read failed carries no stamp;
+	// one whose store was slow or down reads no more history this request.
+	history, historyDown := (*historyView)(nil), error(nil)
+	if options.readsHistory || options.IncludeChanges {
+		history, historyDown = service.earlyHistoryView(ctx)
+	}
 	generation, err := service.readInventory(ctx)
 	if err != nil {
 		return IssuePage{}, err
@@ -42,18 +55,28 @@ func (service *Service) issuesSnapshot(ctx context.Context, options IssueOptions
 	if err != nil {
 		return IssuePage{}, err
 	}
+	times.mark("snapshot")
+	// The whole view, before it is narrowed to the namespaces this read may
+	// see: a kept issue set is built from it and narrowed when it is read.
+	whole := snapshot
+	var proved map[string]bool
 	if !options.captureOnly && len(snapshot.Records) > 0 {
 		// Share the established scoped control-read lane with Workloads. It
 		// distinguishes partial authority from total revocation without
 		// requiring unsupported or still-loading correlation kinds. Positive
 		// per-kind collection denials remain enforced below.
-		proved, err := service.authorizeWorkloadScope(ctx, options.Namespace)
+		proved, err = service.authorizeWorkloadScope(ctx, options.Namespace)
 		if err != nil {
 			return IssuePage{}, err
 		}
 		snapshot.Records = keepProvedNamespaces(snapshot.Records, proved)
 	}
+	times.mark("authority")
 	page := IssuePage{Items: []Issue{}, Totals: map[string]int{}, Broken: BrokenTotals{BySeverity: map[string]int{}}, Sync: SyncStatus{State: status.State, AgeSeconds: status.AgeSeconds, Progress: status.Progress, Pending: status.Pending, PendingKinds: status.PendingKinds}}
+	page.historyDown = historyDown
+	if history != nil {
+		page.history, page.Revision, page.EvidenceSequence = history, history.revision(), history.sequence()
+	}
 	// failed tracks real coverage failures; kinds still loading keep the page
 	// partial (so nothing is resolved or claimed complete) but are not failures.
 	failed := false
@@ -146,123 +169,48 @@ func (service *Service) issuesSnapshot(ctx context.Context, options IssueOptions
 			return IssuePage{}, ErrNotFound
 		}
 	}
-	broken := kubebreaks.Classify(records, now)
-	if !options.captureOnly {
-		service.rememberBreaks(broken, options.Namespace, now, page.Sync.Partial)
-	}
+	// The first page of the unfiltered broken list is answered from the
+	// generation's issue set: the capture cycle keeps one, and a read that
+	// finds none builds it once for the generation. The set is narrowed to
+	// the namespaces proved for this read, never to those of its builder.
 	brokenByRoot := map[string]kubebreaks.Break{}
-	matches := func(root ObjectRef, severity string) bool {
-		return (options.RootUID == "" || root.UID == options.RootUID) && (options.Kind == "" || root.Kind == options.Kind) && (options.Severity == "" || severity == options.Severity) && (options.Namespace == "" || root.Namespace == options.Namespace)
-	}
-	for _, item := range broken {
-		brokenByRoot[item.Root.UID] = item
-		if matches(objectRef(item.Root), item.Severity) {
-			page.Broken.Total++
-			page.Broken.BySeverity[item.Severity]++
+	served := false
+	if issueSetRead(options) {
+		key := issueSetKey(generation.Revision, snapshot.Kinds)
+		set := service.keptIssueSet(key)
+		page.source = "issue_set"
+		if set == nil {
+			set = service.buildIssueSet(key, whole, page.Sync.Partial, historyCaptureInterval())
+			page.source = "issue_set_built"
 		}
-	}
-	if options.Broken || options.RootUID != "" && brokenByRoot[options.RootUID].Root.UID != "" {
-		for _, item := range broken {
-			issue := breakIssue(item, now)
-			if matches(issue.Root, issue.Severity) {
-				page.Items = append(page.Items, issue)
-			}
-		}
-	} else {
-		groups := map[string]*Issue{}
-		for _, record := range records {
-			findings := classifyIssue(recordProjection(record))
-			if rule := kubebreaks.Rule(record, now); rule == "pod.crash_loop" || rule == "pod.image_pull" || rule == "pod.config_error" || rule == "pod.evicted" || rule == "pod.unschedulable" || rule == "workload.rollout_stalled" {
-				findings = append(findings, issueFinding{rule: rule, count: 1, severity: "warning", example: objectRef(kubebreaks.Ref(record))})
-			}
-			for _, finding := range findings {
-				rootRecord := record
-				if record.Kind == "Event" && record.Target != nil {
-					if target, exists := byUID[record.Target.UID]; exists {
-						rootRecord = target
-					}
+		if set != nil {
+			if items, bySeverity, total, ok := set.serve(proved, normalizePageLimit(options.Limit)); ok {
+				served = true
+				page.Items = items
+				page.Total, page.Broken.Total = total, total
+				for severity, count := range bySeverity {
+					page.Totals[severity], page.Broken.BySeverity[severity] = count, count
 				}
-				root := objectRef(kubebreaks.Root(rootRecord, byUID))
-				if record.Kind == "Event" && record.Target != nil && record.Target.UID != "" && rootRecord.Kind == "Event" {
-					root = ObjectRef{Kind: record.Target.Kind, Name: record.Target.Name, Namespace: record.Target.Namespace, UID: record.Target.UID}
+				if options.IncludeCurrentTotals {
+					page.CurrentTotals = set.allTotals(proved)
 				}
-				key := root.UID + "\x00" + root.Kind + "\x00" + root.Namespace + "\x00" + root.Name + "\x00" + finding.rule
-				issue := groups[key]
-				if issue == nil {
-					issue = &Issue{Root: root, Rule: finding.rule, Severity: finding.severity}
-					groups[key] = issue
+				for _, issue := range items {
+					brokenByRoot[issue.Root.UID] = set.breaks[issue.Root.UID]
 				}
-				issue.Count += finding.count
-				if len(issue.Examples) < 5 {
-					issue.Examples = append(issue.Examples, finding.example)
-				}
-				if !finding.at.IsZero() {
-					if issue.FirstSeen.IsZero() || finding.at.Before(issue.FirstSeen) {
-						issue.FirstSeen = finding.at
-					}
-					if finding.at.After(issue.LastSeen) {
-						issue.LastSeen = finding.at
-					}
-				}
-				if kubebreaks.Priority(finding.rule) < 99 {
-					if item, exists := brokenByRoot[root.UID]; exists {
-						enriched := breakIssue(item, now)
-						issue.Broken, issue.Of, issue.BrokeAt, issue.BrokeAtSource, issue.Evidence = true, enriched.Of, enriched.BrokeAt, enriched.BrokeAtSource, enriched.Evidence
-						issue.Severity = enriched.Severity
-					}
-				}
-			}
-		}
-		for _, issue := range groups {
-			if matches(issue.Root, issue.Severity) {
-				page.Items = append(page.Items, *issue)
+				capturedAt := set.capturedAt
+				page.CapturedAt = &capturedAt
 			}
 		}
 	}
-	for _, issue := range page.Items {
-		page.Totals[issue.Severity]++
+	if !served {
+		page.source = "classified"
+		page.Total = service.classifyIssues(&page, options, records, byUID, brokenByRoot, now)
 	}
 	for position := range page.Items {
 		page.Items[position].Partial = partialRoots[page.Items[position].Root.UID]
 	}
-	sort.Slice(page.Items, func(left, right int) bool {
-		first, second := page.Items[left], page.Items[right]
-		if severityRank(first.Severity) != severityRank(second.Severity) {
-			return severityRank(first.Severity) < severityRank(second.Severity)
-		}
-		if first.Broken != second.Broken {
-			return first.Broken
-		}
-		// Newest break first within a severity; issues without a break time
-		// follow those with one.
-		if (first.BrokeAt == nil) != (second.BrokeAt == nil) {
-			return first.BrokeAt != nil
-		}
-		if first.BrokeAt != nil && second.BrokeAt != nil && !first.BrokeAt.Equal(*second.BrokeAt) {
-			return first.BrokeAt.After(*second.BrokeAt)
-		}
-		if first.Count != second.Count {
-			return first.Count > second.Count
-		}
-		// The rest is a total order over issue identity, so issues that tie on
-		// everything above (a Deployment and a StatefulSet both named "web")
-		// keep one order on every read and offset pages never overlap.
-		if first.Root.Kind != second.Root.Kind {
-			return first.Root.Kind < second.Root.Kind
-		}
-		if first.Root.Namespace != second.Root.Namespace {
-			return first.Root.Namespace < second.Root.Namespace
-		}
-		if first.Root.Name != second.Root.Name {
-			return first.Root.Name < second.Root.Name
-		}
-		if first.Root.UID != second.Root.UID {
-			return first.Root.UID < second.Root.UID
-		}
-		return first.Rule < second.Rule
-	})
+	times.mark("issues")
 	start, end, next := 0, len(page.Items), ""
-	page.Total = len(page.Items)
 	if !options.unpaged {
 		page.Limit = normalizePageLimit(options.Limit)
 		rows := make([]string, len(page.Items))
@@ -277,7 +225,7 @@ func (service *Service) issuesSnapshot(ctx context.Context, options IssueOptions
 		if err != nil {
 			return IssuePage{}, err
 		}
-		start, end, next, err = cursor.window(options.Cursor, page.Limit, len(page.Items))
+		start, end, next, err = cursor.window(options.Cursor, page.Limit, page.Total)
 		if err != nil {
 			return IssuePage{}, err
 		}
@@ -331,12 +279,18 @@ func (service *Service) issuesSnapshot(ctx context.Context, options IssueOptions
 		for _, index := range windowOf {
 			ownWindow[index] = true
 		}
+		var readErrs []error
+		if service.evidenceStore() != nil {
+			readErrs = service.readIssueChangeWindows(ctx, &page, windows)
+		}
+		var enrichmentErr error
+		enrichmentRead := false
 		for index := range windows {
 			window := &windows[index]
 			var readErr error
 			switch {
 			case service.evidenceStore() != nil:
-				window.page, readErr = service.evidenceChangeWindow(ctx, window.from, window.to, window.namespace, window.kind)
+				readErr = readErrs[index]
 			case store != nil && !ownWindow[index]:
 				continue
 			case store != nil:
@@ -347,17 +301,33 @@ func (service *Service) issuesSnapshot(ctx context.Context, options IssueOptions
 					window.page.Items = changesOfKind(window.page.Items, window.kind)
 				}
 			}
-			if readErr != nil {
-				page.Partial = append(page.Partial, PartialFailure{ResourceID: "kubernetes.history", Class: errorClass(readErr)})
-				page.Sync.Partial = true
-				failed = true
+			if readErr != nil && service.historyOffForNamespaceAccess(ctx, readErr) {
+				// An identity that reads only inside namespaces keeps no
+				// history by design: its issues have no recorded changes,
+				// and nothing failed.
 				continue
 			}
+			if readErr != nil {
+				// The rows stay and the answer stays complete: only the
+				// issues that use this window are marked as missing changes.
+				// A history read that failed says nothing about the cluster
+				// or about the issue counts.
+				window.failed = true
+				// The first window the store really failed is what the log
+				// names; a window whose history is only not saved yet must
+				// not hide a later one that failed.
+				if enrichmentErr == nil || issueChangesReadQuiet(ctx, enrichmentErr) && !issueChangesReadQuiet(ctx, readErr) {
+					enrichmentErr = readErr
+				}
+				continue
+			}
+			enrichmentRead = true
 			// A full window is a bounded read, not a failure: only the issue, or
 			// the same-instant issues, that use this window are marked as
 			// missing some changes.
 			window.truncated = window.page.Next != ""
 		}
+		service.logIssueChangesRead(ctx, enrichmentErr, enrichmentRead)
 		for position := range enriched {
 			issue := &page.Items[position]
 			item := breaks[position]
@@ -372,6 +342,10 @@ func (service *Service) issuesSnapshot(ctx context.Context, options IssueOptions
 				issue.HistoryTruncated = true
 				issue.Partial = true
 			}
+			changesFailed := window.failed || nodeWindowOf[position] >= 0 && !wholeCluster && windows[nodeWindowOf[position]].failed
+			if changesFailed {
+				issue.ChangesPartial = true
+			}
 			denied := map[string]bool{}
 			for _, kind := range []string{"Secret", "ConfigMap", "ServiceAccount", "PersistentVolumeClaim"} {
 				denied[kind] = snapshot.Kinds[kind].Error == "forbidden"
@@ -384,21 +358,122 @@ func (service *Service) issuesSnapshot(ctx context.Context, options IssueOptions
 				for kind, id := range indexedResourceIDs {
 					loading[kind] = containsString(page.Sync.Pending, id)
 				}
-				linked := kubebreaks.CorrelateLoading(item, records, edges, history, issue.Partial || failed || !complete, denied, loading)
+				linked := kubebreaks.CorrelateLoading(item, records, edges, history, issue.Partial || changesFailed || failed || !complete, denied, loading)
 				issue.Changes, issue.MoreChanges, issue.History, issue.Gaps, issue.Rebuilt, issue.Untracked = linked.Changes, linked.MoreChanges, linked.History, linked.Gaps, linked.Rebuilt, linked.Untracked
 				issue.Pending = page.Sync.Pending
 				issue.Partial = issue.Partial || failed || !complete || linked.Partial
 			} else {
-				linked := kubebreaks.Correlate(item, records, edges, history, issue.Partial || page.Sync.Partial || !complete, denied)
+				linked := kubebreaks.Correlate(item, records, edges, history, issue.Partial || changesFailed || page.Sync.Partial || !complete, denied)
 				issue.Changes, issue.MoreChanges, issue.History, issue.Gaps, issue.Rebuilt, issue.Untracked = linked.Changes, linked.MoreChanges, linked.History, linked.Gaps, linked.Rebuilt, linked.Untracked
 				issue.Partial = issue.Partial || page.Sync.Partial || !complete || linked.Partial
 			}
 		}
+		times.mark("enrichment")
 	}
 	if err := service.validateCredential(ctx); err != nil {
 		return IssuePage{}, err
 	}
 	return page, nil
+}
+
+// classifyIssues fills page with every live issue of records that options
+// match, in list order, and with their totals. It returns how many there are.
+func (service *Service) classifyIssues(page *IssuePage, options IssueOptions, records []kubeindex.Record, byUID map[string]kubeindex.Record, brokenByRoot map[string]kubebreaks.Break, now time.Time) int {
+	broken := kubebreaks.Classify(records, now)
+	if !options.captureOnly {
+		service.rememberBreaks(broken, options.Namespace, now, page.Sync.Partial)
+	}
+	matches := func(root ObjectRef, severity string) bool {
+		return (options.RootUID == "" || root.UID == options.RootUID) && (options.Kind == "" || root.Kind == options.Kind) && (options.Severity == "" || severity == options.Severity) && (options.Namespace == "" || root.Namespace == options.Namespace)
+	}
+	for _, item := range broken {
+		brokenByRoot[item.Root.UID] = item
+		if matches(objectRef(item.Root), item.Severity) {
+			page.Broken.Total++
+			page.Broken.BySeverity[item.Severity]++
+		}
+	}
+	if options.Broken || options.RootUID != "" && brokenByRoot[options.RootUID].Root.UID != "" {
+		for _, item := range broken {
+			issue := breakIssue(item, now)
+			if matches(issue.Root, issue.Severity) {
+				page.Items = append(page.Items, issue)
+			}
+		}
+	} else {
+		groups := groupIssues(records, byUID, brokenByRoot, now)
+		for _, issue := range groups {
+			if matches(issue.Root, issue.Severity) {
+				page.Items = append(page.Items, *issue)
+			}
+		}
+	}
+	for _, issue := range page.Items {
+		page.Totals[issue.Severity]++
+	}
+	if options.IncludeCurrentTotals {
+		// Asked for only: every current issue, broken or not, by severity,
+		// counted as the unfiltered list counts them.
+		page.CurrentTotals = map[string]int{}
+		for _, issue := range groupIssues(issueKindRecords(records), byUID, brokenByRoot, now) {
+			if matches(issue.Root, issue.Severity) {
+				page.CurrentTotals[issue.Severity]++
+			}
+		}
+	}
+	sort.Slice(page.Items, func(left, right int) bool { return issueListLess(page.Items[left], page.Items[right]) })
+	return len(page.Items)
+}
+
+// groupIssues returns every current issue of records, one per root and rule:
+// each finding of a record grouped under its root, carrying the break of that
+// root when it has one.
+func groupIssues(records []kubeindex.Record, byUID map[string]kubeindex.Record, brokenByRoot map[string]kubebreaks.Break, now time.Time) map[string]*Issue {
+	groups := map[string]*Issue{}
+	for _, record := range records {
+		findings := classifyIssue(recordProjection(record))
+		if rule := kubebreaks.Rule(record, now); rule == "pod.crash_loop" || rule == "pod.image_pull" || rule == "pod.config_error" || rule == "pod.evicted" || rule == "pod.unschedulable" || rule == "workload.rollout_stalled" {
+			findings = append(findings, issueFinding{rule: rule, count: 1, severity: "warning", example: objectRef(kubebreaks.Ref(record))})
+		}
+		for _, finding := range findings {
+			rootRecord := record
+			if record.Kind == "Event" && record.Target != nil {
+				if target, exists := byUID[record.Target.UID]; exists {
+					rootRecord = target
+				}
+			}
+			root := objectRef(kubebreaks.Root(rootRecord, byUID))
+			if record.Kind == "Event" && record.Target != nil && record.Target.UID != "" && rootRecord.Kind == "Event" {
+				root = ObjectRef{Kind: record.Target.Kind, Name: record.Target.Name, Namespace: record.Target.Namespace, UID: record.Target.UID}
+			}
+			key := root.UID + "\x00" + root.Kind + "\x00" + root.Namespace + "\x00" + root.Name + "\x00" + finding.rule
+			issue := groups[key]
+			if issue == nil {
+				issue = &Issue{Root: root, Rule: finding.rule, Severity: finding.severity}
+				groups[key] = issue
+			}
+			issue.Count += finding.count
+			if len(issue.Examples) < 5 {
+				issue.Examples = append(issue.Examples, finding.example)
+			}
+			if !finding.at.IsZero() {
+				if issue.FirstSeen.IsZero() || finding.at.Before(issue.FirstSeen) {
+					issue.FirstSeen = finding.at
+				}
+				if finding.at.After(issue.LastSeen) {
+					issue.LastSeen = finding.at
+				}
+			}
+			if kubebreaks.Priority(finding.rule) < 99 {
+				if item, exists := brokenByRoot[root.UID]; exists {
+					enriched := breakIssue(item, now)
+					issue.Broken, issue.Of, issue.BrokeAt, issue.BrokeAtSource, issue.Evidence = true, enriched.Of, enriched.BrokeAt, enriched.BrokeAtSource, enriched.Evidence
+					issue.Severity = enriched.Severity
+				}
+			}
+		}
+	}
+	return groups
 }
 
 func breakIssue(item kubebreaks.Break, observed time.Time) Issue {
@@ -510,6 +585,78 @@ type issueChangeWindow struct {
 	namespace, kind string
 	page            kubechanges.Page
 	truncated       bool
+	// failed is set when the window could not be read.
+	failed bool
+}
+
+// readIssueChangeWindows reads every change window of an issue page from the
+// history store at once: one checkpoint read for all of them (shared with the
+// page's occurrence lookup), one page read per window not already kept for
+// that checkpoint, and one authority recheck after the reads. The reads share
+// one time bound; a window that fails or runs out of time is returned as an
+// error at its position, and the others keep their changes.
+func (service *Service) readIssueChangeWindows(ctx context.Context, page *IssuePage, windows []issueChangeWindow) []error {
+	failures := make([]error, len(windows))
+	view := page.history
+	if view == nil && page.historyDown != nil {
+		// The store did not answer the checkpoint read this request already
+		// made; the windows fail with that outcome instead of waiting again.
+		for index := range failures {
+			failures[index] = evidenceReadFailure(evidenceStoreQuery, page.historyDown)
+		}
+		return failures
+	}
+	if view == nil {
+		read, err := service.readHistoryView(ctx)
+		if err != nil {
+			for index := range failures {
+				failures[index] = evidenceReadFailure(evidenceStoreQuery, err)
+			}
+			return failures
+		}
+		view = &read
+		// Read after the inventory: used for the reads, never as the stamp.
+		page.history = view
+	}
+	answers := service.historyAnswers()
+	keys := make([]string, len(windows))
+	queries, positions := []storage.EvidenceQuery{}, []int{}
+	for index := range windows {
+		window := &windows[index]
+		query := issueChangeQuery(window.from, window.to, window.namespace, window.kind)
+		if err := service.checkEvidenceQuery(query); err != nil {
+			failures[index] = evidenceReadFailure(evidenceStoreQuery, err)
+			continue
+		}
+		if _, authority, _, err := historyAuthorityQuery(view.checkpoint, query); err == nil {
+			keys[index] = service.historyAnswerKey("issue_change_window", authority, window.from.Format(time.RFC3339Nano), window.to.Format(time.RFC3339Nano), window.namespace, window.kind)
+			if kept, found := answers.find(keys[index], view.stamp); found {
+				window.page = kept.(kubechanges.Page)
+				continue
+			}
+		}
+		queries, positions = append(queries, query), append(positions, index)
+	}
+	if len(queries) == 0 {
+		return failures
+	}
+	read, cancel := context.WithTimeout(ctx, persistedHistoryReadTimeout)
+	pages, readFailures := service.persistedHistoryWindows(read, *view, queries)
+	cancel()
+	for position, index := range positions {
+		if readFailures[position] != nil {
+			failures[index] = evidenceReadFailure(evidenceStoreQuery, readFailures[position])
+			continue
+		}
+		decoded, err := changeWindowPage(pages[position], windows[index].from)
+		if err != nil {
+			failures[index] = err
+			continue
+		}
+		windows[index].page = decoded
+		answers.keep(keys[index], view.stamp, decoded)
+	}
+	return failures
 }
 
 // issueChangeWindows returns one correlation window per distinct break time
@@ -599,4 +746,37 @@ func mergeIssueChangeWindows(own, cluster kubechanges.Page) kubechanges.Page {
 		merged.Next = cluster.Next
 	}
 	return merged
+}
+
+// issueChangesReadQuiet reports whether a failed change read needs no word
+// to the operator: the request ended; the store is converting its read models
+// on an upgrade and answers once that finishes; or history starts with the
+// first saved collection and none is saved yet, so there are no recent
+// changes to attach and the store is not at fault.
+func issueChangesReadQuiet(ctx context.Context, err error) bool {
+	return ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, errHistoryUpgrading) || historyNotYetEstablished(err)
+}
+
+// logIssueChangesRead warns, at most once per throttle window while it lasts,
+// when the history store fails the reads that attach recent changes to
+// issues, or the connector is not authorized for that history: the issues
+// still show, only without those changes, so the page alone does not tell the
+// user what to fix. The first window read
+// after the store answers again clears the warning.
+func (service *Service) logIssueChangesRead(ctx context.Context, err error, read bool) {
+	key := problemKey(service.scope.OrgID, service.scope.ClusterID, "issue_changes")
+	switch {
+	case err == nil:
+		if read {
+			problems().Clear(key, "kubernetes: cluster %q issue changes read again", service.scope.ClusterID)
+		}
+	case issueChangesReadQuiet(ctx, err):
+		// Nothing to act on.
+	case errors.Is(err, errHistoryAuthority) || errors.Is(err, errHistoryMismatch) || errors.Is(err, ErrForbidden) || errors.Is(err, ErrUnauthorized):
+		problems().Fail(slog.LevelWarn, key, "history not authorized", "kubernetes: cluster %q: the recent changes of these issues could not be read: the saved history of these resources is not authorized for the connector (history not authorized); check that the connector identity can still list the kinds and namespaces these issues are about", service.scope.ClusterID)
+	case storageTimedOut(err) || errors.Is(err, errHistoryTimeout):
+		problems().Fail(slog.LevelWarn, key, "database timeout", "kubernetes: cluster %q issues are shown without their recent changes: the history store did not answer in time (database timeout); check the database's load and free connections", service.scope.ClusterID)
+	default:
+		problems().Fail(slog.LevelWarn, key, "storage unavailable", "kubernetes: cluster %q issues are shown without their recent changes: the history store failed the read (storage unavailable); check that the database, or the data directory, Versus stores history in is reachable", service.scope.ClusterID)
+	}
 }

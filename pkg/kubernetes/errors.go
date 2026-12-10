@@ -135,6 +135,11 @@ const (
 	// inventoryRetryAfter is the bounded backoff hint returned with a not-ready
 	// answer. The next inventory cycle is always sooner than this.
 	inventoryRetryAfter = 5 * time.Second
+	// restoreCheckRetryAfter is the hint while a stored inventory's restore
+	// check runs: the check is retried every proof interval and a read waits
+	// for it at most readerProofWait, so a read asked again a second later
+	// finds the answer as soon as the cluster gives it.
+	restoreCheckRetryAfter = inventoryAuthorityProbeInterval
 	// forbiddenStatusLimit bounds how much of a 403 response body is read.
 	forbiddenStatusLimit = 4096
 )
@@ -207,6 +212,9 @@ func inventoryAgeText(age time.Duration) string {
 // InventoryRetryAfter returns the bounded retry hint for a not-ready answer,
 // falling back to the default when the error carries none.
 func InventoryRetryAfter(err error) time.Duration {
+	if isRestoreCheckPending(err) {
+		return restoreCheckRetryAfter
+	}
 	var notReady *inventoryNotReadyError
 	if errors.As(err, &notReady) {
 		if hint := notReady.RetryAfter(); hint > 0 && hint <= time.Minute {
@@ -496,12 +504,14 @@ func DiagnoseError(err error) ErrorDetail {
 		return refused.detail()
 	case errors.Is(err, errHelmNeedsSecretList):
 		return ErrorDetail{Code: "helm_needs_secret_list", Message: helmSecretAccessMessage, Action: "Grant the connector identity list on secrets to show Helm releases. See " + HelmSecretAccessDocsURL, Retryable: false}
-	case errors.Is(err, errHistoryNotEstablished):
-		return ErrorDetail{Code: "history_not_established", Message: "Saved history authority has not been established yet.", Action: "Wait for the first authorized collection and retry.", Retryable: true}
 	case errors.Is(err, errHistoryMismatch):
 		return ErrorDetail{Code: "authority_mismatch", Message: "The saved occurrence does not match the requested resource.", Action: "Select the occurrence from the current authorized history.", Retryable: false}
 	case errors.Is(err, errHistoryAuthority):
 		return ErrorDetail{Code: "history_authority_denied", Message: "Authority for this saved evidence is denied or has not been established.", Action: "Wait for a successful authorized collection or restore the connector's read permissions.", Retryable: false}
+	// Checked after every denial: an error that carries a denial and an
+	// unestablished history is a denial, never a reason to retry.
+	case historyNotYetEstablished(err):
+		return ErrorDetail{Code: "history_not_established", Message: "Saved history authority has not been established yet.", Action: "Wait for the first authorized collection and retry.", Retryable: true}
 	case errors.Is(err, errHistoryUpgrading):
 		return ErrorDetail{Code: "history_upgrading", Message: "Saved history is being converted to the current storage format.", Action: "Retry shortly; history becomes available when the conversion finishes.", Retryable: true}
 	case errors.Is(err, errHistoryTimeout):
@@ -535,6 +545,11 @@ func DiagnoseError(err error) ErrorDetail {
 		return ErrorDetail{Code: "cluster_required", Message: "Select a Kubernetes cluster.", Action: "Supply the cluster parameter."}
 	case errors.Is(err, ErrClusterNotFound):
 		return ErrorDetail{Code: "cluster_not_found", Message: "The Kubernetes cluster is unavailable.", Action: "Select a visible cluster."}
+	case restoreCheckTimeoutCause(err) != nil:
+		// A restore check the cluster did not answer in time after a restart:
+		// the cluster fault, with advice for a passing state, not the
+		// connector setup.
+		return ErrorDetail{Code: "connector_unreachable", Message: "The cluster did not respond.", Action: "Versus asks again in a second. If this continues, check that the cluster's API server is reachable from Versus.", Retryable: true}
 	case errors.Is(err, ErrClusterUnavailable):
 		return ErrorDetail{Code: "connector_unreachable", Message: "The cluster did not respond.", Action: "Check the cluster connector configuration.", Retryable: true}
 	case errors.Is(err, ErrLogStreamBusy):

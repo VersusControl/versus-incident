@@ -10,7 +10,7 @@ Review an example: in the `shop` namespace, the **Deployment** `checkout` is in 
 
 Open **Issues** to review the severity, resource kind, namespace/name, issue description, affected count, and break or first-seen time. Start with critical issues, then examine warnings such as unavailable Pods or a stalled rollout.
 
-![Issues list with critical checkout and other affected workloads](../../docs/images/kubernetes-auto-detect-issues-overview.png)
+![Issues list with severity counts, critical shop/checkout and kube-system/node-agent, warnings for payments/ledger-api and shop/cart, and Incomplete data buttons on two rows](../../docs/images/kubernetes-auto-detect-issues-overview.png)
 
 *Issues brings the affected workloads together before you open individual Pods.*
 
@@ -18,7 +18,7 @@ Open **Issues** to review the severity, resource kind, namespace/name, issue des
 
 Expand `checkout` with the row's chevron. Review the preceding changes and how long before or after the break each was recorded. On a narrow screen, **more changes** opens the focused Timeline instead of listing every change in the row.
 
-![Expanded checkout issue showing preceding changes and crash evidence](../../docs/images/kubernetes-auto-detect-issues-details.png)
+![Expanded shop/checkout issue showing the HPA, ConfigMap and image changes 2 to 4 minutes before the break, OOMKilled on 6 pods, Error exit 1 on 1 pod, and restart and warning-event counts](../../docs/images/kubernetes-auto-detect-issues-details.png)
 
 *The expanded row connects workload identity, change timing, and crash evidence without declaring a cause.*
 
@@ -26,7 +26,7 @@ Expand `checkout` with the row's chevron. Review the preceding changes and how l
 
 **Alert on new issues** is off by default for each cluster and requires continuous change capture. **Critical** sends critical issues only; **Warning** sends warning and critical issues.
 
-![Kubernetes Issues with alerts enabled and Critical selected, using synthetic demonstration data](../../docs/images/kubernetes-auto-detect-issue-alerts.png)
+![Issues with Alert on new issues switched on and Critical selected, noting that Critical sends critical issues only](../../docs/images/kubernetes-auto-detect-issue-alerts.png)
 
 *Synthetic demonstration data: alerts are enabled for critical issues only; warning issues remain visible in the list.*
 
@@ -54,21 +54,21 @@ Historical issue observations may include repeated observations and resolved
 occurrences; historical totals are not current active counts. History remains
 subject to current product permissions and Kubernetes cluster/namespace authority.
 
-![Timeline overview with separate resource lanes and change markers](../../docs/images/kubernetes-auto-detect-timeline-overview.png)
+![Timeline Breaks and changes list for the shop namespace over one hour: three changes and one break, newest first, with All and Breaks only](../../docs/images/kubernetes-auto-detect-timeline-overview.png)
 
-*Resource lanes show when changes occurred across the selected scope.*
+*The list shows when changes and breaks occurred across the selected scope.*
 
 ### Read Lanes And Markers
 
 Each lane identifies a resource kind, name, and namespace. Change markers, crash markers, the **break** line, and **now** share a time axis. Select a marker or its label to inspect details; closely spaced events may be grouped together.
 
-![Focused checkout Timeline with break line, suspect window, and crash markers](../../docs/images/kubernetes-auto-detect-timeline-focus.png)
+![Timeline focused on Deployment shop/checkout with change markers, the break line, the suspect window, crash markers, the log window, and the Log lines lane](../../docs/images/kubernetes-auto-detect-timeline-focus.png)
 
 *Focus on checkout to compare the image and configuration changes with the recorded break and terminations.*
 
 An image-change marker can show `v41` to `v42`. Open its details and **Open resource** to inspect the resource's **Timeline** history. Compare the recorded fields' before/after values with the last known healthy version.
 
-![Resource change comparison for the checkout image update](../../docs/images/kubernetes-auto-detect-change-compare.png)
+![Change details for the checkout image update from v41 to v42, with its time and Open resource](../../docs/images/kubernetes-auto-detect-change-compare.png)
 
 *Compare the recorded image change before deciding whether the rollout needs further investigation.*
 
@@ -76,7 +76,7 @@ An image-change marker can show `v41` to `v42`. Open its details and **Open reso
 
 Select a crash marker to see the container, Pod, termination reason, exit code, and time. **Open pod** opens that specific Pod. **Logs before crash** selects that Pod, switches to **Previous container**, and sets the log window to the five minutes ending at the selected crash.
 
-![Crash popover with Logs before crash and Open pod actions](../../docs/images/kubernetes-auto-detect-crash-actions.png)
+![Crash popover for api OOMKilled, exit 137 on checkout-removed-pod-0, with Logs before crash and Open pod actions](../../docs/images/kubernetes-auto-detect-crash-actions.png)
 
 *Go directly from a termination to the previous container's available output.*
 
@@ -84,7 +84,7 @@ Select a crash marker to see the container, Pod, termination reason, exit code, 
 
 In a focused workload Timeline with an available break time, **Logs at break** shows a bounded window, initially five minutes before through two minutes after the break. The **Log lines** lane shows per-minute volume with errors in red. Use it to locate a burst, then read the actual messages before drawing a conclusion.
 
-![Logs at break toolbar with Pod, container mode, severity, and search filters](../../docs/images/kubernetes-auto-detect-log-filters.png)
+![Logs at break with one Pod and Previous container selected, Errors and Warnings filters, search, Top messages, Sources, and Captured crash evidence with an Incomplete data button](../../docs/images/kubernetes-auto-detect-log-filters.png)
 
 *Narrow the logs to the Pods, container output, and messages relevant to the failure.*
 
@@ -102,13 +102,13 @@ In a focused workload Timeline with an available break time, **Logs at break** s
 
 Open **Log coverage tip** when the lightbulb appears. It explains why part of the requested interval is unavailable, such as repeated restarts, a deleted Pod, rotated logs, a late capture, or missing read permission. Kubernetes may retain only the last previous container's output; selecting an older crash cannot recreate logs that are no longer available.
 
-![Logs at break with the coverage tip explaining unavailable history](../../docs/images/kubernetes-auto-detect-break-logs.png)
+![Logs at break with the coverage tip open: some logs are not available from Kubernetes because the container restarted more than once since the break, with Link a source in Agent tab](../../docs/images/kubernetes-auto-detect-break-logs.png)
 
 *Check the coverage tip before treating missing messages as evidence that nothing failed.*
 
 The tip's **Link a source in Agent tab** opens this cluster's existing source settings. Select a configured log source, check its Kubernetes field mapping and workload scope, then use **Test link** and save. A successful preview does not guarantee complete incident history. See [linked-source settings](configuration.md#linked-break-log-source) and the [Kubernetes connector guide](../connectors/kubernetes.md).
 
-![Agent tab with linked log source settings and Test link preview](../../docs/images/kubernetes-auto-detect-agent-link.png)
+![Agent tab with a linked Loki source, its read order at break, namespace, Pod and container label mapping, Test link, and the ingestion delay override](../../docs/images/kubernetes-auto-detect-agent-link.png)
 
 *The Agent tab is a secondary step when the incident window needs an additional log source.*
 
@@ -148,9 +148,9 @@ independent of longer Timeline history or the linked source's retention.
 
 ## Check The Workload Now
 
-Use **Open live logs** to open the workload drawer's **Logs** tab. The workload **Live** view reads the last hour, up to 500 lines per Pod: it is a bounded snapshot, not a continuously streaming tail.
+Use **Open live logs** to open the workload drawer's **Logs** tab. The workload logs view reads the last hour, up to 500 lines per Pod: it is a bounded snapshot, not a continuously streaming tail, and its status shows **Ended** once the snapshot has been read.
 
-![Workload Logs drawer with the Live snapshot selected](../../docs/images/kubernetes-auto-detect-live-logs.png)
+![Logs tab of Deployment checkout in shop, status Ended, with All pods, Current output and Since 1h selected](../../docs/images/kubernetes-auto-detect-live-logs.png)
 
 *Compare recent workload output with the messages captured around the break.*
 

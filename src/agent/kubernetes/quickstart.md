@@ -136,9 +136,9 @@ cluster** with four steps:
 
 When the first sync is done, the page switches to the **Overview**.
 
-![The Kubernetes Overview after the first sync: Last synced in the top bar, two broken workloads with their changes on the timeline, CPU and memory capacity, and resource counts](../../docs/images/kubernetes-quickstart-overview-dark.png)
+![The Kubernetes Overview after the first sync: Last synced in the top bar, two broken workloads with their changes on the timeline, CPU and memory capacity, top pod usage, Helm releases feature-flags and versus, a Topology mini-map of namespaces with counts for six resource kinds plus 14 more kinds, and Service traffic not connected](../../docs/images/kubernetes-quickstart-overview-dark.png)
 
-*The Overview after the first sync: a crash-looping worker and a failed rollout show up as issues on the timeline.*
+*The Overview after the first sync: a worker with unavailable Pods and a rollout stuck on ImagePullBackOff show up as issues on the timeline.*
 
 ## Check it works
 
@@ -167,6 +167,7 @@ Helm, pass `--set connectors.kubernetes.enabled=true` again.
 | Limit Versus to some namespaces | Bind your own Roles in each namespace, then `--set kubernetesReaderRBAC.external=true --set 'connectors.kubernetes.namespaces={shop,payments}'`. History is off for namespace-only access. See [Namespace-only access](/agent/kubernetes/configuration#namespace-only-access). |
 | Turn the Kubernetes connector off | `--set connectors.kubernetes.enabled=false` |
 | Read several clusters | [Multi-Cluster](/agent/kubernetes/multi-cluster) |
+| See how resources connect | [Topology](/agent/kubernetes/topology) |
 
 Apply a setting with `helm upgrade`, for example:
 

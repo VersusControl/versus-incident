@@ -23,7 +23,7 @@ workloads, and warnings. Start with **Timeline** to review breaks and related
 changes; CPU and memory capacity, inventory, and topology summaries appear below.
 Usage and requests are separate; missing metrics are **Unavailable**.
 
-![Full dark Overview with populated synthetic cluster health, three broken workloads, CPU and memory, top Pods, Helm releases, resource counts, and Enterprise Traffic](../../docs/images/kubernetes-harness-overview.png)
+![Kubernetes Overview with cluster health showing 3 broken and 2 warnings, a timeline of shop/checkout, payments/ledger-api and kube-system/node-agent, CPU and memory capacity, top pod usage, Helm releases, a Topology card with resource counts, and Service traffic](../../docs/images/kubernetes-harness-overview.png)
 
 ### Issues
 
@@ -31,10 +31,10 @@ Issues use the same workload rows as Overview, collapsed by default. Expand a
 row to load its related changes and crash evidence. Filter by severity or
 namespace and use pagination to browse more results. Select a workload name to
 open details. **Timeline** focuses on that workload's break, and **Investigate**
-opens Chat with its cluster and resource context. Expand **Warnings (N)** before
-interpreting incomplete history as an absence of changes.
+opens Chat with its cluster and resource context. Open **Incomplete data** on a row
+before interpreting incomplete history as an absence of changes.
 
-![Dark synthetic UI fixture Issues with checkout expanded, OOMKilled x6 and Error exit 1 x1, severity and namespace filters](../../docs/images/kubernetes-harness-issues.png)
+![Issues with severity and namespace filters, shop/checkout expanded to show three preceding changes, OOMKilled on 6 pods and Error exit 1 on 1 pod, and Incomplete data buttons on the payments/ledger-api and kube-system/node-agent rows](../../docs/images/kubernetes-harness-issues.png)
 
 ### Timeline
 
@@ -45,30 +45,36 @@ Resource rows share a horizontal time axis with projected change labels, a red
 timestamps. Counts do not imply distinct crash times. The shaded suspect window
 spans break minus 30 minutes through plus 2 minutes; **now** appears only when in
 view. Select a marker, then **Open resource** to inspect a change. History warnings remain available through
-**Warnings (N)**, including when no markers are recorded in the selected window.
+**Incomplete data**, including when no markers are recorded in the selected window.
 
-![Dark synthetic UI fixture checkout Timeline with Deployment, ConfigMap checkout-cfg and HPA checkout lanes, changes, break and last-termination markers](../../docs/images/kubernetes-harness-timeline.png)
+![Timeline focused on Deployment shop/checkout with Deployment, ConfigMap checkout-cfg and HPA checkout-hpa lanes, change markers, the break line, crash markers, the suspect window, and Logs at break below](../../docs/images/kubernetes-harness-timeline.png)
 
 ### Topology
 
-Start with the namespace blocks. Search for a namespace and select it to explore
-its connected resources; this graph is not paginated.
+Start with the namespace cards. Each card lists the resource kinds it holds and
+marks broken workloads with a count. Select a card to open that namespace's map,
+or use **Find a resource** to jump to one resource. **Map** and **List** switch
+the view; the map is not paginated.
 
-![Populated Kubernetes namespace explorer with clickable namespace blocks and header namespace selection and refresh controls](../../docs/images/kubernetes-harness-namespaces.png)
+![Topology at cluster level: Find a resource search, Map and List toggle, the Filters panel with Refresh and kind counts, and namespace cards with payments marking 2 broken workloads](../../docs/images/kubernetes-harness-namespaces.png)
 
 The filter sidebar groups resource kinds and shows their counts. Ingress,
-Service, Deployment, and Pod are visible by default. Use the eye icons to show
-or hide other kinds, or reveal all kinds at once. Choose a namespace and refresh
-the graph in the header; **Namespaces** returns to the namespace blocks. Use
-pan, zoom, and **Fit to view** to navigate the graph.
+Gateway, HTTPRoute, Service, Deployment, and Pod are visible by default. Use
+the eye icons to show or hide other kinds, or reveal all kinds at once.
+**Refresh** in the filter panel reloads the map, and **Cluster** in the path
+above it returns to the namespace cards. Drag or use the pan arrows, zoom, and
+**Fit all** to navigate the map.
 
 Connections show which resources manage, expose, route to, or configure others.
-Select a resource to open its details. Resources without relationships are not
-shown; use **Workloads** to browse workloads outside the graph. If permissions
-or collection limits prevent a complete graph, the dashboard shows an error
-instead of presenting partial results as complete.
+Select a resource to open its details. ConfigMaps, Secrets and volumes that no
+app uses are grouped in one **Unattached config and volumes** card; use
+**Workloads** to browse every workload as a list. Kinds the connector cannot
+read are greyed out with **no access** in the filter panel and are not drawn,
+and a very large view draws the most relevant cards first. See
+[Kubernetes Topology](/agent/kubernetes/topology) for filters, access limits
+and large namespaces.
 
-![Populated namespace topology with connected resources, grouped visibility filters, and header namespace and refresh controls](../../docs/images/kubernetes-harness-topology.png)
+![Topology map of the shop namespace: the checkout Ingress connected by a traffic line to the checkout app with its Pod and Service, an Unattached config and volumes card, and the Cluster > shop path above the map](../../docs/images/kubernetes-harness-topology.png)
 
 ### Workloads
 
@@ -76,7 +82,7 @@ Search workloads and filter by kind, including Deployments, StatefulSets,
 DaemonSets, Jobs, CronJobs, and Pods. Select a row to open its details. The list
 scrolls within the panel and loads additional pages as requested.
 
-![Kubernetes resource inventory with name and kind filters](../../docs/images/kubernetes-harness-resources.png)
+![Workloads list with name search, namespace filter, kind tabs with counts, and rows showing namespace, kind and readiness](../../docs/images/kubernetes-harness-resources.png)
 
 ### Live logs
 
@@ -89,11 +95,11 @@ previous container instances, not a live stream. **Download** saves the retained
 lines currently displayed, including active filters, rather than a complete log
 archive.
 
-![Deployment merged live logs](../../docs/images/kubernetes-deployment-live-logs.png)
+![Logs tab of Deployment deploy-multi in namespace storefront, Live with All pods selected, merging lines from three Pods with Pod-name prefixes](../../docs/images/kubernetes-deployment-live-logs.png)
 
 *Deployment live logs captured from a real local kind cluster with synthetic workloads.*
 
-![StatefulSet merged live logs](../../docs/images/kubernetes-statefulset-live-logs.png)
+![Logs tab of StatefulSet sts-ordinals in namespace storefront, Live with All pods selected, merging lines from sts-ordinals-0, -1 and -2](../../docs/images/kubernetes-statefulset-live-logs.png)
 
 *StatefulSet live logs captured from a real local kind cluster with synthetic workloads.*
 
@@ -102,7 +108,7 @@ archive.
 Browse cluster nodes, readiness, and capacity. Select a node to inspect its
 scheduled Pods across namespaces; both inventories use server pagination.
 
-![Kubernetes node inventory showing node-a as NotReady, with capacity and metrics unavailable](../../docs/images/kubernetes-harness-nodes.png)
+![Nodes list showing three Ready nodes (versus-docs-control-plane, versus-docs-worker, versus-docs-worker2), each with 8 cores and 7.65 GiB](../../docs/images/kubernetes-harness-nodes.png)
 
 ### Helm
 
@@ -110,7 +116,7 @@ Inspect release status, health, namespace, and revision. Expand a release to
 view its revision history. This view shows release metadata, not chart values
 or rendered manifests, and does not run Helm operations.
 
-![Populated Helm release inventory with status, health, namespace, and an expanded release showing two revisions](../../docs/images/kubernetes-harness-helm.png)
+![Helm releases with the checkout release in shop, deployed and healthy at revision 2, expanded to show revision 2 deployed and revision 1 failed](../../docs/images/kubernetes-harness-helm.png)
 
 ### GitOps
 
@@ -121,7 +127,7 @@ Rollouts and their strategy, progress, and canary weight.
 If the relevant APIs are not installed or cannot be read, the page explains
 what is unavailable instead of showing an empty successful result.
 
-![Populated GitOps applications with health and sync states, plus an Argo Rollout showing 50% canary weight and resource references](../../docs/images/kubernetes-harness-gitops.png)
+![GitOps applications with an Argo CD and a Flux checkout application and their sync, health and revision, plus an Argo Rollout for shop/checkout at canary step 1 of 2 with 50% weight and its stable and canary ReplicaSets](../../docs/images/kubernetes-harness-gitops.png)
 
 ### Traffic
 
@@ -134,7 +140,7 @@ supported telemetry, the page shows an unavailable state rather than inventing
 connections. Individual metrics remain **Unavailable** when unsupported by
 the source.
 
-![Observed Istio service traffic with request rates, error rates, and p95 latency; unsupported Bytes/s metrics are unavailable](../../docs/images/kubernetes-harness-traffic.png)
+![Service traffic from Istio, Fresh, with namespace and time-window filters and a shop/checkout to payments/checkout-api flow showing rate, errors and p95 latency; Bytes/s is Unavailable](../../docs/images/kubernetes-harness-traffic.png)
 
 ## Settings 
 

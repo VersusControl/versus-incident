@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/VersusControl/versus-incident/pkg/logging"
 )
 
 type historySQLArgs []any
@@ -362,6 +364,120 @@ func (w journalWalk) run(ctx context.Context, tx *sql.Tx, cap int) ([]journalRow
 	return collected, nil
 }
 
+// count counts up to cap candidates of the walk, by type, the way run would
+// return them, without returning them: each step is one statement that
+// answers one row per type. A candidate the reader may not see counts as a
+// coverage gap. exact is false when the count cannot be told without the rows
+// themselves: an observation-ordered walk, or a later scope's candidate that
+// needs the first-scope journal check. The caller then counts the rows of run.
+//
+// tally, when set, also counts the candidates into the query's intervals: by
+// the same statement, grouped by interval, over the same capped candidates.
+func (w journalWalk) count(ctx context.Context, tx *sql.Tx, cap int, tally *evidenceBucketTally) (map[string]int, int, bool, error) {
+	counts, total := map[string]int{}, 0
+	if w.q.ByObservation || w.q.WithGaps && !w.q.GapsApart {
+		return nil, 0, false, nil
+	}
+	step := func(shape journalShape, need int) (bool, error) {
+		args := historySQLArgs{}
+		condition := ""
+		if w.condition != nil {
+			var err error
+			if condition, err = w.condition(&args); err != nil {
+				return false, err
+			}
+		}
+		candidates := journalCandidates(w.keys, w.q, w.c, need, w.next, condition, shape, &args)
+		values := []any(args)
+		authority, err := evidenceAuthoritySQL(w.q, &values, "m.authorization_kind", "m.namespace")
+		if err != nil {
+			return false, err
+		}
+		interval := "0"
+		if tally != nil {
+			values = append(values, tally.since, tally.width.Microseconds())
+			interval = "floor(extract(epoch FROM (m.event_at-$" + strconv.Itoa(len(values)-1) + "::timestamptz))*1000000/$" + strconv.Itoa(len(values)) + "::bigint)::bigint"
+		}
+		rows, err := tx.QueryContext(ctx, `WITH candidates AS MATERIALIZED(`+candidates+`)
+ SELECT CASE WHEN m.event_type='coverage_gap' OR COALESCE(`+authority+`,FALSE) THEN m.event_type ELSE 'coverage_gap' END,`+interval+`,bool_or(m.recheck),count(*),min(m.event_at)
+ FROM candidates m GROUP BY 1,2`, values...)
+		if err != nil {
+			return false, err
+		}
+		recheck := false
+		for rows.Next() {
+			var kind string
+			var bucket int64
+			var shadowed bool
+			var count int
+			var oldest time.Time
+			if err = rows.Scan(&kind, &bucket, &shadowed, &count, &oldest); err != nil {
+				rows.Close()
+				return false, err
+			}
+			recheck = recheck || shadowed
+			counts[kind] += count
+			total += count
+			if tally != nil {
+				tally.addAt(int(bucket), oldest, count)
+			}
+		}
+		if err = rows.Err(); err != nil {
+			rows.Close()
+			return false, err
+		}
+		rows.Close()
+		return !recheck, nil
+	}
+	if len(w.months) == 0 {
+		exact, err := step(w.shape, cap)
+		return counts, total, exact, err
+	}
+	low, top, ok := w.timeBounds()
+	if !ok {
+		return counts, total, true, nil
+	}
+	span := 1
+	for top.After(low) && total < cap {
+		from := top.AddDate(0, -span, 0)
+		if from.Before(monthStart(low)) {
+			from = monthStart(low)
+		}
+		shape := w.shape
+		shape.windowFrom, shape.windowTo = from, top
+		shape.leaves = journalLeaves(w.months, from, top)
+		if len(shape.leaves) > 0 {
+			exact, err := step(shape, cap-total)
+			if err != nil || !exact {
+				return counts, total, exact, err
+			}
+		}
+		top = from
+		span = min(span*2, journalWindowMonths)
+	}
+	return counts, total, true, nil
+}
+
+// timeBounds is the stored range an event-time walk reads, from low up to
+// top, both month-aligned at the top; ok is false when the range is empty.
+func (w journalWalk) timeBounds() (time.Time, time.Time, bool) {
+	low, high := w.q.Since, w.q.Until
+	oldest, newestEnd := w.months[0], w.months[len(w.months)-1].AddDate(0, 1, 0)
+	if low.Before(oldest) {
+		low = oldest
+	}
+	top := newestEnd
+	if !high.IsZero() && high.Before(newestEnd) {
+		top = monthStart(high).AddDate(0, 1, 0)
+	}
+	if w.next && !w.c.At.IsZero() {
+		if after := monthStart(w.c.At).AddDate(0, 1, 0); after.Before(top) {
+			top = after
+		}
+	}
+	return low, top, top.After(low)
+}
+
 // window reads up to need candidates of one step, continuing inside the
 // step when rows the first-scope check removes leave it short.
 func (w journalWalk) window(ctx context.Context, tx *sql.Tx, shape journalShape, need int) ([]journalRow, error) {
@@ -594,7 +710,7 @@ func (p *postgresProvider) queryJournalPage(ctx context.Context, tx *sql.Tx, key
 	}
 	walk := journalWalk{keys: keys, q: q, c: c, next: true, shape: shape, months: months, lag: lag, lagKnown: lagKnown,
 		condition: func(args *historySQLArgs) (string, error) { return historyListableSQL(q, args) }}
-	cacheKey := evidenceDigest(c.Binding, fmt.Sprint(c.Generations), fmt.Sprint(c.PruneRevisions), fmt.Sprint(q.Authorities), fmt.Sprint(q.AllowedKinds), fmt.Sprint(page.Checkpoint.CommitRevision))
+	cacheKey := evidenceDigest(c.Binding, fmt.Sprint(c.Generations), fmt.Sprint(c.PruneRevisions), fmt.Sprint(q.Authorities), fmt.Sprint(q.AllowedKinds), fmt.Sprint(page.Checkpoint.CommitRevision), strconv.Itoa(q.Buckets), q.BucketWidth.String())
 	unfiltered := p.evidenceRetention <= 0 && len(keys) == 1 && page.Checkpoint.Saving == "" && !q.EnforceAuthority && q.Type != "timeline" && q.Type != "break" && q.Namespace == "" && q.Kind == "" && q.RootUID == "" && q.UID == "" && q.ResourceUID == "" && q.PodUID == "" && q.Name == "" && q.Rule == "" && !q.Since.After(page.Checkpoint.StartedAt) && !q.Until.Before(page.Checkpoint.At)
 	counting := false
 	if q.Cursor == "" && unfiltered {
@@ -604,36 +720,53 @@ func (p *postgresProvider) queryJournalPage(ctx context.Context, tx *sql.Tx, key
 				page.Counts[kind] = count
 			}
 		}
-	} else if q.Cursor == "" {
-		if total, counts, ok := p.evidenceCounts(cacheKey, countGeneration); ok {
-			page.Total, page.Counts = total, counts
+	} else if q.Cursor == "" && !q.ItemsOnly {
+		if kept, ok := p.evidenceCountSnapshotFor(cacheKey, countGeneration); ok {
+			page.Total, page.Counts = kept.Total, kept.Counts
+			page.Buckets, page.BucketsCounted = kept.Buckets, kept.BucketsCounted
 		} else {
 			counting = true
 		}
 		page.CountCapped = page.Total > 1000
 	}
-	// The first page's count and its rows come from one walk: without a
-	// cursor both read the same candidates in the same order.
-	need := q.Limit + 1
+	started := time.Now()
 	if counting {
-		need = max(need, 1001)
+		// The count is its own capped read of at most 1,001 candidates, kept
+		// for the same scope, window, authority and commit revision, so the
+		// page read below asks only for the rows it shows.
+		tally := newEvidenceBucketTally(q)
+		counts, total, exact, err := walk.count(ctx, tx, 1001, tally)
+		if err != nil {
+			return page, err
+		}
+		if !exact {
+			rows, err := walk.run(ctx, tx, 1001)
+			if err != nil {
+				return page, err
+			}
+			counts, total, tally = map[string]int{}, 0, newEvidenceBucketTally(q)
+			for _, row := range rows {
+				kind := "coverage_gap"
+				if row.permitted {
+					kind = row.record.Type
+				}
+				total++
+				counts[kind]++
+				tally.add(row.record.At, 1)
+			}
+		}
+		p.evidenceCountRows.Add(uint64(total))
+		page.Total, page.Counts = total, counts
+		page.CountCapped = page.Total > 1000
+		page.Buckets, page.BucketsCounted = tally.finish(page.CountCapped)
+		p.rememberEvidenceCountSnapshot(cacheKey, evidenceCountSnapshot{Total: page.Total, Counts: page.Counts, Buckets: page.Buckets, BucketsCounted: page.BucketsCounted}, countGeneration)
 	}
-	rows, err := walk.run(ctx, tx, need)
+	counted := time.Now()
+	rows, err := walk.run(ctx, tx, q.Limit+1)
 	if err != nil {
 		return page, err
 	}
-	if counting {
-		for _, row := range rows[:min(len(rows), 1001)] {
-			kind := "coverage_gap"
-			if row.permitted {
-				kind = row.record.Type
-			}
-			page.Total++
-			page.Counts[kind]++
-		}
-		p.rememberEvidenceCounts(cacheKey, page.Total, page.Counts, countGeneration)
-		page.CountCapped = page.Total > 1000
-	}
+	logging.Debugf("storage: history page type=%s count=%s counted=%t page=%s rows=%d", q.Type, counted.Sub(started).Round(time.Microsecond), counting, time.Since(counted).Round(time.Microsecond), len(rows))
 	rows = rows[:min(len(rows), q.Limit+1)]
 	bodies, err := journalBodies(ctx, tx, rows, months, func(row journalRow) bool { return row.permitted })
 	if err != nil {

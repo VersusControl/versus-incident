@@ -105,19 +105,21 @@ func warmScenarioInventory(t *testing.T, services ...*kubernetes.Service) {
 	defer ticker.Stop()
 	for _, service := range services {
 		for {
+			// A cold start answers inventory not ready until its restore check
+			// ends; that is the event to wait for, not a failure.
 			overview, err := service.Overview(ctx)
-			if err != nil {
+			if err != nil && kubernetes.DiagnoseError(err).Code != "inventory_not_ready" {
 				t.Fatal(err)
 			}
 			capture := service.CaptureStatus()
 			// Warm means the full inventory: the core generation is ready first and
 			// the remaining kinds fill in on the next cycle.
-			if overview.Sync.State == "ready" && overview.Sync.PendingKinds == 0 && (capture.Mode != "continuous" || capture.LastCycleAt != nil) {
+			if err == nil && overview.Sync.State == "ready" && overview.Sync.PendingKinds == 0 && (capture.Mode != "continuous" || capture.LastCycleAt != nil) {
 				break
 			}
 			select {
 			case <-ctx.Done():
-				t.Fatalf("background inventory did not become ready: %+v", overview.Sync)
+				t.Fatalf("background inventory did not become ready: sync=%+v err=%v", overview.Sync, err)
 			case <-ticker.C:
 			}
 		}

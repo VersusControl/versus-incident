@@ -152,6 +152,17 @@ func externalAccountToken(ctx context.Context, client *http.Client, endpoints go
 		"subject_token":        {subject},
 		"scope":                {googleCloudPlatformScope},
 	}
+	// A client timeout bounds the whole exchange, both hops together, not
+	// each hop on its own: net/http applies Client.Timeout per request, so
+	// it is turned into one deadline that both requests carry.
+	if client != nil && client.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, client.Timeout)
+		defer cancel()
+		shared := *client
+		shared.Timeout = 0
+		client = &shared
+	}
 	token, err := requestGoogleToken(ctx, client, endpoints.sts, values, "")
 	if err != nil || account.ServiceAccountImpersonationURL == "" {
 		return token, err

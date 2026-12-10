@@ -167,202 +167,143 @@ const (
 		    updated_at = NOW()
 		WHERE vs_services.reset_shadow`
 
-	// Snapshot: fleet-wide read view. Fleet-additive counters (count and the
-	// per-second-rate baseline_frequency) are SUMmed across every instance's
-	// partition, first/last-seen are MIN/MAX across them, and the remaining
-	// scalar attributes — template, source, rule_name, samples AND the learned
-	// dispersion baselines (baseline_variance, baseline_avg, spike_baseline_mode,
-	// seasonal) — are all taken from the single lowest-instance_index partition.
-	// Under the single-writer-per-partition model each instance owns its own
-	// partition, so those non-additive learned stats cannot be meaningfully
-	// summed; reading them all from the same lowest-index partition keeps them
-	// mutually consistent, and for the common single-instance case
-	// (instance_index = 0, one row per pattern) this makes Snapshot return the
-	// exact same baseline columns as the per-partition Load.
-	sqlCatalogSnapshotLogs = `
+	// The fleet read view shared by Snapshot, LookupPattern, the Logs list
+	// page and its count: the highest-precedence curated root per id
+	// (tombstones hidden), the highest-precedence learned partition per
+	// instance, and the reset cutoff (a learned row from another org counts
+	// only when persisted after the root's reset), folded to one row per
+	// visible pattern. Fleet-additive counters (count and the per-second-rate
+	// baseline_frequency) are SUMmed across every instance's partition,
+	// first/last-seen are MIN/MAX across them, and the remaining scalar
+	// attributes — template, source, rule_name, samples AND the learned
+	// dispersion baselines (baseline_variance, baseline_avg,
+	// spike_baseline_mode, seasonal) — are all taken from the single
+	// lowest-instance_index partition. Under the single-writer-per-partition
+	// model each instance owns its own partition, so those non-additive
+	// learned stats cannot be meaningfully summed; reading them all from the
+	// same lowest-index partition keeps them mutually consistent, and for the
+	// common single-instance case (instance_index = 0, one row per pattern)
+	// Snapshot returns the exact same baseline columns as the per-partition
+	// Load.
+	//
+	// The totals and the lowest-instance partition are computed in ONE window
+	// pass over chosen_logs, so the cost grows with the number of learned rows
+	// rather than patterns × rows. The pass carries only narrow columns; the
+	// wide learned columns (samples, seasonal) are read for the chosen
+	// partition by primary key afterwards. chosen_patterns is MATERIALIZED so
+	// that, when the planner has no table statistics yet and picks a nested
+	// loop for the root join, each rescan reads a stored result instead of
+	// re-sorting vs_patterns.
+	//
+	// The view is split around its two scope predicates so the single-pattern
+	// lookup can narrow both scans to one id ($2) without a second copy.
+	sqlCatalogFleetRankedPatterns = `
 		WITH ranked_patterns AS (
 		    SELECT p.*, ROW_NUMBER() OVER (
 		        PARTITION BY p.id ORDER BY array_position($1::text[], p.org_id)
 		    ) AS precedence
 		    FROM vs_patterns p
-		    WHERE p.org_id = ANY($1) AND p.kind = 'log'
-		), chosen_patterns AS (
+		    WHERE p.org_id = ANY($1) AND p.kind = 'log'`
+	sqlCatalogFleetRankedLogs = `
+		), chosen_patterns AS MATERIALIZED (
 		    SELECT * FROM ranked_patterns WHERE precedence = 1 AND deleted = FALSE
 		), ranked_logs AS (
-		    SELECT l.*, ROW_NUMBER() OVER (
-		        PARTITION BY l.pattern_id, l.instance_index
-		        ORDER BY array_position($1::text[], l.org_id)
-		    ) AS precedence
+		    SELECT l.org_id, l.pattern_id, l.instance_index, l.template, l.count,
+		           l.baseline_frequency, l.first_seen, l.last_seen, l.persisted_at,
+		           ROW_NUMBER() OVER (
+		               PARTITION BY l.pattern_id, l.instance_index
+		               ORDER BY array_position($1::text[], l.org_id)
+		           ) AS precedence
 		    FROM vs_logs l
-		    WHERE l.org_id = ANY($1)
+		    WHERE l.org_id = ANY($1)`
+	sqlCatalogFleetChosen = `
 		), chosen_logs AS (
-		    SELECT l.* FROM ranked_logs l
+		    SELECT l.*, p.org_id AS root_org_id, p.service, p.verdict, p.tags
+		    FROM ranked_logs l
 		    JOIN chosen_patterns p ON p.id = l.pattern_id
 		    WHERE l.precedence = 1
 		      AND (l.org_id = p.org_id OR p.reset_at IS NULL OR l.persisted_at > p.reset_at)
-		)
-		SELECT p.org_id, p.id, COALESCE(p.service, ''), COALESCE(p.verdict, ''), p.tags,
-		       agg.total_count, agg.first_seen, agg.last_seen, agg.total_baseline,
-		       lo.template, COALESCE(lo.source, ''), COALESCE(lo.rule_name, ''),
-		       lo.baseline_variance, lo.baseline_avg,
-		       COALESCE(lo.spike_baseline_mode, ''), lo.seasonal, lo.samples
-		FROM chosen_patterns p
-		JOIN LATERAL (
-		    SELECT SUM(count) AS total_count, MIN(first_seen) AS first_seen,
-		           MAX(last_seen) AS last_seen, SUM(baseline_frequency) AS total_baseline
-		    FROM chosen_logs
-		    WHERE pattern_id = p.id
-		) agg ON agg.total_count IS NOT NULL
-		JOIN LATERAL (
-		    SELECT template, source, rule_name,
-		           baseline_variance, baseline_avg, spike_baseline_mode, seasonal, samples
-		    FROM chosen_logs
-		    WHERE pattern_id = p.id
-		    ORDER BY instance_index ASC
-		    LIMIT 1
-		) lo ON TRUE
-		WHERE TRUE`
+		), fleet_patterns AS (
+		    SELECT l.root_org_id AS org_id, l.pattern_id AS id, l.service, l.verdict, l.tags,
+		           l.org_id AS log_org_id, l.instance_index, l.template,
+		           SUM(l.count) OVER per_pattern AS total_count,
+		           MIN(l.first_seen) OVER per_pattern AS first_seen,
+		           MAX(l.last_seen) OVER per_pattern AS last_seen,
+		           SUM(l.baseline_frequency) OVER per_pattern AS total_baseline,
+		           ROW_NUMBER() OVER (per_pattern ORDER BY l.instance_index ASC) AS instance_rank
+		    FROM chosen_logs l
+		    WINDOW per_pattern AS (PARTITION BY l.pattern_id)
+		)`
 
-	// Page: one bounded slice of the SAME fleet read view Snapshot returns —
-	// identical org scope (p.org_id = $1, kind='log', deleted=FALSE, and the
-	// logs-present filter the agg join enforces) so a page can never cross a
-	// tenant boundary or surface a pattern Snapshot would hide. The optional
-	// case-insensitive search ($2) matches template / id / service; an empty
-	// $2 expands to '%%' and matches every row. Ordered by fleet count
-	// descending with id as a stable tie-break — the SAME order Catalog.All /
-	// pagePatterns sort by — so pages never drift between requests.
-	sqlCatalogPageLogs = `
-		WITH ranked_patterns AS (
-		    SELECT p.*, ROW_NUMBER() OVER (
-		        PARTITION BY p.id ORDER BY array_position($1::text[], p.org_id)
-		    ) AS precedence
-		    FROM vs_patterns p
-		    WHERE p.org_id = ANY($1) AND p.kind = 'log'
-		), chosen_patterns AS (
-		    SELECT * FROM ranked_patterns WHERE precedence = 1 AND deleted = FALSE
-		), ranked_logs AS (
-		    SELECT l.*, ROW_NUMBER() OVER (
-		        PARTITION BY l.pattern_id, l.instance_index
-		        ORDER BY array_position($1::text[], l.org_id)
-		    ) AS precedence
-		    FROM vs_logs l
-		    WHERE l.org_id = ANY($1)
-		), chosen_logs AS (
-		    SELECT l.* FROM ranked_logs l
-		    JOIN chosen_patterns p ON p.id = l.pattern_id
-		    WHERE l.precedence = 1
-		      AND (l.org_id = p.org_id OR p.reset_at IS NULL OR l.persisted_at > p.reset_at)
-		)
+	// sqlCatalogFleetLogsCTE is the whole fleet view in the read scope.
+	sqlCatalogFleetLogsCTE = sqlCatalogFleetRankedPatterns + sqlCatalogFleetRankedLogs + sqlCatalogFleetChosen
+
+	// sqlCatalogFleetSelect reads one fleet row per pattern with its
+	// lowest-instance partition's wide columns. sqlCatalogFleetVisible keeps
+	// that row for every pattern that has learned rows.
+	sqlCatalogFleetSelect = `
 		SELECT p.org_id, p.id, COALESCE(p.service, ''), COALESCE(p.verdict, ''), p.tags,
-		       agg.total_count, agg.first_seen, agg.last_seen, agg.total_baseline,
-		       lo.template, COALESCE(lo.source, ''), COALESCE(lo.rule_name, ''),
+		       p.total_count, p.first_seen, p.last_seen, p.total_baseline,
+		       p.template, COALESCE(lo.source, ''), COALESCE(lo.rule_name, ''),
 		       lo.baseline_variance, lo.baseline_avg,
 		       COALESCE(lo.spike_baseline_mode, ''), lo.seasonal, lo.samples
-		FROM chosen_patterns p
-		JOIN LATERAL (
-		    SELECT SUM(count) AS total_count, MIN(first_seen) AS first_seen,
-		           MAX(last_seen) AS last_seen, SUM(baseline_frequency) AS total_baseline
-		    FROM chosen_logs
-		    WHERE pattern_id = p.id
-		) agg ON agg.total_count IS NOT NULL
-		JOIN LATERAL (
-		    SELECT template, source, rule_name,
-		           baseline_variance, baseline_avg, spike_baseline_mode, seasonal, samples
-		    FROM chosen_logs
-		    WHERE pattern_id = p.id
-		    ORDER BY instance_index ASC
-		    LIMIT 1
-		) lo ON TRUE
-		WHERE (lo.template ILIKE '%' || $2 || '%' ESCAPE '\'
+		FROM fleet_patterns p
+		JOIN vs_logs lo
+		  ON lo.org_id = p.log_org_id AND lo.pattern_id = p.id
+		 AND lo.instance_index = p.instance_index`
+	sqlCatalogFleetVisible = `
+		WHERE p.instance_rank = 1 AND p.total_count IS NOT NULL`
+
+	// Snapshot: the whole fleet read view.
+	sqlCatalogSnapshotLogs = sqlCatalogFleetLogsCTE + sqlCatalogFleetSelect + sqlCatalogFleetVisible
+
+	// LookupPattern: the fleet read view of one pattern id ($2), with both
+	// scans narrowed to that id before ranking.
+	sqlCatalogLookupPattern = sqlCatalogFleetRankedPatterns + ` AND p.id = $2` +
+		sqlCatalogFleetRankedLogs + ` AND l.pattern_id = $2` +
+		sqlCatalogFleetChosen + sqlCatalogFleetSelect + sqlCatalogFleetVisible
+
+	// sqlCatalogFleetLogsFilter keeps the visible fleet rows, then applies the
+	// optional case-insensitive search ($2) over template / id / service and
+	// the exact service filter ($3). An empty $2 expands to '%%' and matches
+	// every row.
+	sqlCatalogFleetLogsFilter = sqlCatalogFleetVisible + `
+		  AND (p.template ILIKE '%' || $2 || '%' ESCAPE '\'
 		       OR p.id ILIKE '%' || $2 || '%' ESCAPE '\'
 		       OR COALESCE(p.service, '') ILIKE '%' || $2 || '%' ESCAPE '\')
 		  AND ($3 = '' OR COALESCE(p.service, '') = $3)
-		ORDER BY agg.total_count DESC, p.id ASC
+		`
+
+	// Page: one bounded slice of the SAME fleet read view Snapshot returns —
+	// identical org scope (kind='log', deleted=FALSE, and only patterns with
+	// learned rows) so a page can never cross a tenant boundary or surface a
+	// pattern Snapshot would hide. Ordered by opts.Sort (fleet count
+	// descending by default, or last seen, in either direction) with id
+	// ascending as a stable tie-break — the SAME order pagePatterns sorts
+	// by — so pages never drift between requests. The four sqlCatalogPageLogs*
+	// constants share this body and differ only in a fixed ORDER BY; the sort
+	// option picks one of them, so request input never reaches the SQL text.
+	sqlCatalogPageLogsBody = sqlCatalogFleetLogsCTE + sqlCatalogFleetSelect + sqlCatalogFleetLogsFilter
+
+	// sqlCatalogPageLogs is the default page order: count descending.
+	sqlCatalogPageLogs = sqlCatalogPageLogsBody + `ORDER BY p.total_count DESC, p.id ASC
+		LIMIT $4 OFFSET $5`
+	sqlCatalogPageLogsCountAsc = sqlCatalogPageLogsBody + `ORDER BY p.total_count ASC, p.id ASC
+		LIMIT $4 OFFSET $5`
+	// Last seen is the newest last_seen over chosen_logs, after the reset
+	// rule, so a read over several orgs orders by the newest match anywhere
+	// in the scope.
+	sqlCatalogPageLogsLastSeenDesc = sqlCatalogPageLogsBody + `ORDER BY p.last_seen DESC, p.id ASC
+		LIMIT $4 OFFSET $5`
+	sqlCatalogPageLogsLastSeenAsc = sqlCatalogPageLogsBody + `ORDER BY p.last_seen ASC, p.id ASC
 		LIMIT $4 OFFSET $5`
 
 	// Count: the whole-(filtered-)set pattern total the page reports, computed
-	// without materializing rows. It shares the page's FROM/WHERE verbatim (the
-	// same org scope and logs-present filter) so the total always matches the
-	// page's population.
-	sqlCatalogCountLogs = `
-		WITH ranked_patterns AS (
-		    SELECT p.*, ROW_NUMBER() OVER (
-		        PARTITION BY p.id ORDER BY array_position($1::text[], p.org_id)
-		    ) AS precedence
-		    FROM vs_patterns p
-		    WHERE p.org_id = ANY($1) AND p.kind = 'log'
-		), chosen_patterns AS (
-		    SELECT * FROM ranked_patterns WHERE precedence = 1 AND deleted = FALSE
-		), ranked_logs AS (
-		    SELECT l.*, ROW_NUMBER() OVER (
-		        PARTITION BY l.pattern_id, l.instance_index
-		        ORDER BY array_position($1::text[], l.org_id)
-		    ) AS precedence
-		    FROM vs_logs l
-		    WHERE l.org_id = ANY($1)
-		), chosen_logs AS (
-		    SELECT l.* FROM ranked_logs l
-		    JOIN chosen_patterns p ON p.id = l.pattern_id
-		    WHERE l.precedence = 1
-		      AND (l.org_id = p.org_id OR p.reset_at IS NULL OR l.persisted_at > p.reset_at)
-		)
+	// without materializing rows. It shares the page's fleet view and filter
+	// verbatim so the total always matches the page's population.
+	sqlCatalogCountLogs = sqlCatalogFleetLogsCTE + `
 		SELECT COUNT(*)
-		FROM chosen_patterns p
-		JOIN LATERAL (
-		    SELECT SUM(count) AS total_count
-		    FROM chosen_logs
-		    WHERE pattern_id = p.id
-		) agg ON agg.total_count IS NOT NULL
-		JOIN LATERAL (
-		    SELECT template FROM chosen_logs
-		    WHERE pattern_id = p.id
-		    ORDER BY instance_index ASC
-		    LIMIT 1
-		) lo ON TRUE
-		WHERE (lo.template ILIKE '%' || $2 || '%' ESCAPE '\'
-		       OR p.id ILIKE '%' || $2 || '%' ESCAPE '\'
-		       OR COALESCE(p.service, '') ILIKE '%' || $2 || '%' ESCAPE '\')
-		  AND ($3 = '' OR COALESCE(p.service, '') = $3)`
-
-	sqlCatalogLookupPattern = `
-		WITH ranked_patterns AS (
-		    SELECT p.*, ROW_NUMBER() OVER (
-		        PARTITION BY p.id ORDER BY array_position($1::text[], p.org_id)
-		    ) AS precedence
-		    FROM vs_patterns p
-		    WHERE p.org_id = ANY($1) AND p.kind = 'log' AND p.id = $2
-		), chosen_patterns AS (
-		    SELECT * FROM ranked_patterns WHERE precedence = 1 AND deleted = FALSE
-		), ranked_logs AS (
-		    SELECT l.*, ROW_NUMBER() OVER (
-		        PARTITION BY l.pattern_id, l.instance_index
-		        ORDER BY array_position($1::text[], l.org_id)
-		    ) AS precedence
-		    FROM vs_logs l
-		    WHERE l.org_id = ANY($1) AND l.pattern_id = $2
-		), chosen_logs AS (
-		    SELECT l.* FROM ranked_logs l
-		    JOIN chosen_patterns p ON p.id = l.pattern_id
-		    WHERE l.precedence = 1
-		      AND (l.org_id = p.org_id OR p.reset_at IS NULL OR l.persisted_at > p.reset_at)
-		)
-		SELECT p.org_id, p.id, COALESCE(p.service, ''), COALESCE(p.verdict, ''), p.tags,
-		       agg.total_count, agg.first_seen, agg.last_seen, agg.total_baseline,
-		       lo.template, COALESCE(lo.source, ''), COALESCE(lo.rule_name, ''),
-		       lo.baseline_variance, lo.baseline_avg,
-		       COALESCE(lo.spike_baseline_mode, ''), lo.seasonal, lo.samples
-		FROM chosen_patterns p
-		JOIN LATERAL (
-		    SELECT SUM(count) AS total_count, MIN(first_seen) AS first_seen,
-		           MAX(last_seen) AS last_seen, SUM(baseline_frequency) AS total_baseline
-		    FROM chosen_logs WHERE pattern_id = p.id
-		) agg ON agg.total_count IS NOT NULL
-		JOIN LATERAL (
-		    SELECT template, source, rule_name, baseline_variance, baseline_avg,
-		           spike_baseline_mode, seasonal, samples
-		    FROM chosen_logs WHERE pattern_id = p.id
-		    ORDER BY instance_index ASC LIMIT 1
-		) lo ON TRUE`
+		FROM fleet_patterns p` + sqlCatalogFleetLogsFilter
 
 	sqlCatalogSnapshotServices = `
 		WITH ranked_services AS (
@@ -809,8 +750,9 @@ func scanCatalogPatternRows(rows *sql.Rows) ([]*Pattern, error) {
 // page of the fleet read view plus the whole-(filtered-)set total, both pushed
 // into SQL so an unbounded catalog is never loaded whole to render one list
 // page. It applies the EXACT org scope Snapshot uses (org_id, kind='log',
-// deleted=FALSE, logs-present), ordered by fleet count descending with id as a
-// stable tie-break so pages never drift between requests.
+// deleted=FALSE, logs-present), ordered by opts.Sort (default fleet count
+// descending) with id ascending as a stable tie-break so pages never drift
+// between requests.
 func (s *pgCatalogStore) ListPatternsPage(opts CatalogPageOptions) ([]*Pattern, int, error) {
 	search := escapeCatalogLikePattern(strings.TrimSpace(opts.Search))
 	service := strings.TrimSpace(opts.Service)
@@ -826,7 +768,7 @@ func (s *pgCatalogStore) ListPatternsPage(opts CatalogPageOptions) ([]*Pattern, 
 	if offset < 0 {
 		offset = 0
 	}
-	rows, err := s.db.Query(sqlCatalogPageLogs, s.orgScope.OrgIDs(), search, service, limit, offset)
+	rows, err := s.db.Query(catalogPageLogsQuery(opts.Sort), s.orgScope.OrgIDs(), search, service, limit, offset)
 	if err != nil {
 		return nil, 0, fmt.Errorf("agent: pg catalog page logs: %w", err)
 	}
@@ -875,6 +817,21 @@ func (s *pgCatalogStore) ListPatternsPage(opts CatalogPageOptions) ([]*Pattern, 
 		return nil, 0, fmt.Errorf("agent: pg catalog page logs rows: %w", err)
 	}
 	return out, total, nil
+}
+
+// catalogPageLogsQuery picks the fixed page statement for a sort. An unknown
+// key falls back to the default count order, matching pagePatterns.
+func catalogPageLogsQuery(sort PatternSort) string {
+	switch {
+	case sort.Key == PatternSortLastSeen && sort.Ascending:
+		return sqlCatalogPageLogsLastSeenAsc
+	case sort.Key == PatternSortLastSeen:
+		return sqlCatalogPageLogsLastSeenDesc
+	case sort.Ascending:
+		return sqlCatalogPageLogsCountAsc
+	default:
+		return sqlCatalogPageLogs
+	}
 }
 
 // ListServicesPage implements the optional CatalogPager capability for

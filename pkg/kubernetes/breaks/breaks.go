@@ -306,6 +306,13 @@ func Classify(records []index.Record, observed time.Time) []Break {
 			}
 		}
 	}
+	// counted is the number of Pods each root has in this inventory.
+	counted := map[string]int{}
+	for _, record := range records {
+		if record.Kind == "Pod" {
+			counted[Root(record, byUID).UID]++
+		}
+	}
 	result := []Break{}
 	for _, record := range records {
 		if record.Kind != "Event" || record.EventType != "Warning" || record.Target == nil {
@@ -344,6 +351,12 @@ func Classify(records []index.Record, observed time.Time) []Break {
 		}
 		if item.Of > 0 && item.Count > item.Of/2 {
 			item.Severity = "critical"
+		}
+		// Of is the desired replicas, raised to the Pods counted for the
+		// root: mid-rollout a workload runs more Pods than it wants, and a
+		// row must never say more Pods are broken than it has.
+		if item.Of > 0 {
+			item.Of = max(item.Of, counted[uid], item.Count)
 		}
 		acc[uid].conditions(byUID[uid])
 		item.Evidence = acc[uid].evidence(item.BrokeAt, observed)

@@ -294,6 +294,16 @@ describe("IncidentsPage row actions", () => {
     expect(await screen.findByText("WARN")).toBeTruthy();
   });
 
+  it("reads an unattributed service as Unknown and an empty channel list as None", async () => {
+    vi.mocked(api.listIncidentsIndex).mockResolvedValue(index([incident({ service: "_unknown", channels_notified: [] })]));
+    renderPage();
+    const row = (await screen.findByLabelText(/View incident/)).closest("tr") as HTMLTableRowElement;
+    const labels = [...row.querySelectorAll("[data-empty-value] .sr-only")].map((node) => node.textContent);
+    expect(labels).toEqual(expect.arrayContaining(["Unknown", "None"]));
+    expect(row.textContent).not.toContain("_unknown");
+    expect(row.querySelector("[aria-label='none']")).toBeNull();
+  });
+
   it("shows nothing sent when no channel was enabled", async () => {
     vi.mocked(api.listIncidentsIndex).mockResolvedValue(index([incident({ notify_status: "none" })]));
     renderPage();

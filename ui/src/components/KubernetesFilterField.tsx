@@ -6,7 +6,7 @@ import type { ReactNode } from "react";
  * control itself, so label baseline, control top, control height and border box
  * are identical in every column at every width.
  */
-export const filterFieldClass = "min-w-0 text-2xs text-ink-400";
+export const filterFieldClass = "min-w-0 text-2xs text-ink-300";
 export const filterFieldControlClass = "input mt-1 w-full";
 
 /**

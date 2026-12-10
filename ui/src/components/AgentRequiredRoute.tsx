@@ -3,6 +3,7 @@ import { AlertTriangle, RefreshCw } from "lucide-react";
 import { api } from "@/lib/api";
 import { TopBar } from "@/components/TopBar";
 import { Spinner } from "@/components/feedback";
+import { busyButtonProps } from "@/lib/busyButton";
 
 export function AgentRequiredRoute({ title, children }: { title: string; children: React.ReactNode }) {
   const config = useQuery({
@@ -33,7 +34,7 @@ export function AgentRequiredRoute({ title, children }: { title: string; childre
               <p className="mt-2 text-sm leading-6 text-ink-200">
                 Enable the AI Agent with <code>AGENT_ENABLE=true</code>, restart Versus, then check again.
               </p>
-              <button type="button" className="btn mt-4" onClick={() => config.refetch()} disabled={config.isFetching}>
+              <button type="button" className="btn mt-4" {...busyButtonProps(config.isFetching, () => void config.refetch())}>
                 <RefreshCw size={13} className={config.isFetching ? "animate-spin" : undefined} aria-hidden />
                 {config.isFetching ? "Checking…" : "Check again"}
               </button>

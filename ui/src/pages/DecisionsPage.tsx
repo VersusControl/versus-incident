@@ -592,7 +592,7 @@ function DetectRow({
         </div>
       </td>
       <td className="text-2xs text-ink-200">
-        {e.service && e.service !== "_unknown" ? e.service : <EmptyValue />}
+        {e.service && e.service !== "_unknown" ? e.service : <EmptyValue label="Unknown" />}
       </td>
       <td className="text-2xs text-ink-300" title={fmtAbs(e.timestamp)}>
         {fmtRel(e.timestamp)}
@@ -820,7 +820,7 @@ function ShadowEventsTable({
                     {e.service && e.service !== "_unknown" ? (
                       e.service
                     ) : (
-                      <EmptyValue />
+                      <EmptyValue label="Unknown" />
                     )}
                   </td>
                   <td>
@@ -1175,7 +1175,7 @@ function SpikeTable({
                   {r.service && r.service !== "_unknown" ? (
                     r.service
                   ) : (
-                    <EmptyValue />
+                    <EmptyValue label="Unknown" />
                   )}
                 </td>
                 <td>
