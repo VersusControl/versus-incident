@@ -72,7 +72,7 @@ describe("ServiceTopologyStrip", () => {
     ]);
     expect(screen.queryByText("Configured")).toBeNull();
     expect(screen.getAllByText("Learned").length).toBeGreaterThan(0);
-    expect(screen.getAllByRole("button", { name: "Inspect api, health Critical" })[0].getAttribute("data-impact")).toBe("critical");
+    expect(screen.getAllByRole("button", { name: "api, Critical" })[0].getAttribute("data-impact")).toBe("critical");
     expect(screen.getByTestId("service-topology-strip").getAttribute("tabindex")).toBe("0");
   });
 
@@ -133,7 +133,7 @@ describe("ServiceTopologyStrip", () => {
       nodes: [...graph().nodes, { service: "worker" }],
     }));
     renderStrip();
-    const unmatchedNode = await screen.findByRole("button", { name: "worker, no health snapshot available" });
+    const unmatchedNode = await screen.findByRole("button", { name: "worker, No health snapshot" });
     const status = screen.getByTestId("service-topology-announcement");
     vi.useFakeTimers();
 
@@ -192,7 +192,7 @@ describe("ServiceTopologyStrip", () => {
     const { client } = renderStrip();
 
     expect(await screen.findByRole("listitem", { name: "web depends on db" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "worker, no health snapshot available" }));
+    fireEvent.click(screen.getByRole("button", { name: "worker, No health snapshot" }));
     expect(await screen.findByText("worker is not represented in the current health snapshot.")).toBeTruthy();
     expect(screen.queryByText("Configured")).toBeNull();
     expect(screen.getByText("2 services and 3 relationships omitted.")).toBeTruthy();

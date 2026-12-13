@@ -4,7 +4,8 @@
 //   Canvas.tsx       Canvas, CanvasProps, Legend, LegendKey
 //   MapNode.tsx      NodeShell, NodeShellProps, NodeVariant, Tag, Icon
 //   viewport.ts      Box, MapEdge, MapFrame, MapLayout, Direction, Sides,
-//                    LineStyle, LineState, Viewport, Corner, plainLine,
+//                    LineStyle, LineState, Viewport, Corner, plainLine, panProps,
+//                    drawerViewport, PaneRect,
 //                    openingViewport, freeCorner, revealViewport, pickLayout,
 //                    canvasHeight, labelWidth, lineStates, besidePointer,
 //                    bounds, NODE_W, NODE_H, FIT_PAD, DRAWER_WIDTH,
@@ -48,15 +49,17 @@ import {
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Download, Map as MapIcon, Scan, ZoomIn, ZoomOut } from "lucide-react";
 import { useToast } from "@/components/toastContext";
 import { downloadMap, MapExportError, mapSvg, readPalette, type CardInfo } from "./exportMap";
-import { canvasHeight, DRAWER_WIDTH, besidePointer, freeCorner, labelWidth, lineStates, openingViewport, pickLayout, plainLine, revealViewport, type LineState, type LineStyle, type MapEdge, type MapFrame, type MapLayout, type Viewport } from "./viewport";
+import { canvasHeight, DRAWER_WIDTH, besidePointer, drawerViewport, freeCorner, labelWidth, lineStates, openingViewport, panProps, pickLayout, plainLine, revealViewport, type LineState, type LineStyle, type MapEdge, type MapFrame, type MapLayout, type Viewport } from "./viewport";
 import { mapHeight } from "./useMapView";
 
 // The drawing surface every map level shares, on React Flow: a dot grid,
 // cards as real HTML (buttons and links stay keyboard reachable), smooth
 // lines under them, and soft frames round sets of cards.
-// The map opens fitted (or centred on the Focus resource); drag pans,
-// pinch or Ctrl+wheel zooms, and a bar above the map zooms, fits, shows the
-// overview and downloads the map, so no control ever covers a card. A line's words show on hover, or when one of its
+// The map opens fitted (or centred on the Focus resource); drag pans (or,
+// with `wheel="pan"`, the wheel and two-finger scroll do, and drag only on a
+// touch screen), pinch or Ctrl+wheel zooms, and a bar above the map zooms,
+// fits, shows the overview and downloads the map, so no control ever covers
+// a card. A line's words show on hover, or when one of its
 // cards is hovered or selected, so the map is not covered in labels.
 
 type CardNode = Node<Record<string, never>, "card">;
@@ -250,18 +253,42 @@ export interface CanvasProps {
   drawerOpen?: boolean;
   /** The card the drawer shows: it is panned into the part of the map the drawer leaves visible. */
   reveal?: string | null;
-  /** Controls of the level's own (Focus's hops), at the start of the map's toolbar. */
+  /** The level's own words or controls (the shown count), at the start of the map's toolbar. */
   toolbarStart?: ReactNode;
   /** How each line is drawn; solid and plain when left out. */
   lineStyle?: (edge: MapEdge) => LineStyle;
   /** Pan arrows before the zoom buttons, and the zoom as a percentage between them. */
   navigation?: boolean;
   /**
+   * What the wheel does over the map. "page" (the default) scrolls the page
+   * and drag pans the map. "pan" moves the map with the wheel and a
+   * trackpad's two-finger scroll, and drag no longer pans, except on a
+   * touch screen, which has no wheel. Pinch or Ctrl + wheel zooms either way.
+   */
+  wheel?: "page" | "pan";
+  /**
+   * The map opens fitted again only when this changes (or the width does),
+   * so a refresh that brings a new layout of the same place keeps the
+   * reader's view. Left out, every new layout opens fitted.
+   */
+  fitKey?: string;
+  /**
+   * Whether the answer drawn is complete. When an incomplete one (a sync
+   * still running) gives way to a complete one, the map fits again once,
+   * unless the reader has moved it since it last opened fitted.
+   */
+  settled?: boolean;
+  /**
    * On a screen wide enough for a side panel, the pane is never shorter than
    * the window has room for below the page's header (up to the tallest a map
    * gets), however small the map.
    */
   tall?: boolean;
+}
+
+/** A touch screen's pointer: no wheel, so drag has to pan. */
+function isCoarsePointer(): boolean {
+  return typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
 }
 
 /** Wide enough for a side panel beside the map (Tailwind's `md`). */
@@ -294,7 +321,7 @@ export function Canvas(props: CanvasProps) {
   );
 }
 
-function Surface({ layout: primary, alternative, wholeZoom = 0, label, renderNode, describe, active = null, fileName, readable, drawerOpen = false, reveal = null, toolbarStart, lineStyle = plainLine, navigation = false, tall = false }: CanvasProps) {
+function Surface({ layout: primary, alternative, wholeZoom = 0, label, renderNode, describe, active = null, fileName, readable, drawerOpen = false, reveal = null, toolbarStart, lineStyle = plainLine, navigation = false, tall = false, wheel = "page", fitKey, settled = true }: CanvasProps) {
   const wrap = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
   // The pane's drawn height: taller than the map needs when its parent stretches it (beside a tall Filters panel).
@@ -309,6 +336,9 @@ function Surface({ layout: primary, alternative, wholeZoom = 0, label, renderNod
   const [cursor, setCursor] = useState<{ x: number; y: number } | null>(null);
   const flow = useReactFlow();
   const zoom = useStore((s) => s.transform[2]);
+  // Read once: a pointer does not change kind while the map is open.
+  const [coarse] = useState(isCoarsePointer);
+  const pans = panProps(wheel, coarse);
 
   useLayoutEffect(() => {
     const el = wrap.current;
@@ -361,9 +391,10 @@ function Surface({ layout: primary, alternative, wholeZoom = 0, label, renderNod
   const corner = useMemo(() => freeCorner(layout, opening, size, MINIMAP_SIZE), [layout, opening, size]);
   const miniShown = !drawerOpen && (miniChoice ?? ((partial || layout.boxes.size >= MINIMAP_FROM) && corner !== null));
 
-  // With the drawer open, the map fits whole in the part the drawer leaves
-  // visible when its cards stay readable there; otherwise only the card the
-  // drawer shows is brought whole into that part. Closing the drawer returns
+  // With the drawer open, the map fits whole in a part the drawer leaves
+  // visible (left of it, or below a short drawer) when its cards stay
+  // readable there; otherwise only the card the drawer shows is brought whole
+  // into the part left of it. Closing the drawer returns
   // the view it had before, unless the map itself changed meanwhile.
   const beforeDrawer = useRef<{ layout: MapLayout; viewport: Viewport } | null>(null);
   useEffect(() => {
@@ -384,17 +415,37 @@ function Surface({ layout: primary, alternative, wholeZoom = 0, label, renderNod
     const coveredRight = !measured ? DRAWER_WIDTH : sheet ? 0 : Math.max(0, pane!.right - drawer!.left);
     const coveredBottom = sheet ? Math.max(0, pane!.bottom - drawer!.top) : 0;
     const size = { width: fitWidth, height: heightNow() };
+    // The part of the pane the drawer covers: as measured, or, unmeasured, a column the drawer's width down the right side.
+    const covered = measured
+      ? { x: Math.max(0, drawer!.left - pane!.left), y: Math.max(0, drawer!.top - pane!.top), w: Math.min(drawer!.width, size.width), h: Math.min(drawer!.height, size.height) }
+      : { x: Math.max(0, size.width - DRAWER_WIDTH), y: 0, w: DRAWER_WIDTH, h: size.height };
     const current = flow.getViewport();
     if (!beforeDrawer.current) beforeDrawer.current = { layout, viewport: current };
-    const fitted = openingViewport(layout, { width: Math.max(1, size.width - coveredRight), height: Math.max(1, size.height - coveredBottom) });
-    const next = fitted.zoom >= Math.min(current.zoom, DRAWER_FIT_ZOOM) ? fitted : revealViewport(box, current, size, coveredRight, 16, coveredBottom);
+    const next = drawerViewport(layout, current, size, covered, DRAWER_FIT_ZOOM) ?? revealViewport(box, current, size, coveredRight, 16, coveredBottom);
     if (next) void flow.setViewport(next);
   }, [drawerOpen, reveal, layout, flow, fitWidth]);
 
-  // Open fitted, again for a new answer and when the map area changes width (the side panel opens or closes).
+  // Open fitted, again for a new answer (or a new `fitKey`) and when the map area changes width (the side panel opens or closes).
+  const layoutNow = useRef(layout);
+  useLayoutEffect(() => {
+    layoutNow.current = layout;
+  });
+  const fitOn = fitKey ?? layout;
+  // Whether the reader has moved the map (wheel, drag, pinch or the bar's buttons) since it last opened fitted.
+  const moved = useRef(false);
   useEffect(() => {
-    void flow.setViewport(openingViewport(layout, { width: fitWidth, height: heightNow() }, { readable: floor }));
-  }, [flow, layout, fitWidth, floor]);
+    moved.current = false;
+    void flow.setViewport(openingViewport(layoutNow.current, { width: fitWidth, height: heightNow() }, { readable: floor }));
+  }, [flow, fitOn, fitWidth, floor]);
+  // An incomplete answer replaced by a complete one for the same place fits once more, unless the reader moved the map
+  // or the details drawer is open: the drawer's own reveal keeps the card it shows clear of it, and a refit would undo that.
+  const settledBefore = useRef(settled);
+  useEffect(() => {
+    const was = settledBefore.current;
+    settledBefore.current = settled;
+    if (!settled || was || moved.current || drawerOpen) return;
+    void flow.setViewport(openingViewport(layoutNow.current, { width: fitWidth, height: heightNow() }, { readable: floor }));
+  }, [flow, settled, fitWidth, floor, drawerOpen]);
 
   const nodes = useMemo(() => toNodes(layout), [layout]);
   const lit = hover ?? active;
@@ -493,6 +544,7 @@ function Surface({ layout: primary, alternative, wholeZoom = 0, label, renderNod
 
   // The height belongs to the map's pane alone; the bar of controls sits above it.
   const pan = (dx: number, dy: number) => {
+    moved.current = true;
     const v = flow.getViewport();
     void flow.setViewport({ ...v, x: v.x - dx, y: v.y - dy });
   };
@@ -536,7 +588,10 @@ function Surface({ layout: primary, alternative, wholeZoom = 0, label, renderNod
             </div>
           )}
           <div role="group" aria-label="Zoom" className="flex items-center rounded-control border border-ink-500/60 bg-surface-raised p-0.5" data-zoom>
-            <button type="button" className={tool} aria-label="Zoom out" title="Zoom out" disabled={zoom <= minZoom + 0.001} onClick={() => void flow.zoomOut({ duration: 0 })}>
+            <button type="button" className={tool} aria-label="Zoom out" title="Zoom out" disabled={zoom <= minZoom + 0.001} onClick={() => {
+                moved.current = true;
+                void flow.zoomOut({ duration: 0 });
+              }}>
               <ZoomOut size={15} aria-hidden="true" />
             </button>
             {navigation && (
@@ -544,10 +599,16 @@ function Surface({ layout: primary, alternative, wholeZoom = 0, label, renderNod
                 {Math.round(zoom * 100)}%
               </span>
             )}
-            <button type="button" className={tool} aria-label="Zoom in" title="Zoom in" disabled={zoom >= 2} onClick={() => void flow.zoomIn({ duration: 0 })}>
+            <button type="button" className={tool} aria-label="Zoom in" title="Zoom in" disabled={zoom >= 2} onClick={() => {
+                moved.current = true;
+                void flow.zoomIn({ duration: 0 });
+              }}>
               <ZoomIn size={15} aria-hidden="true" />
             </button>
-            <button type="button" className={tool} aria-label="Fit all cards in view" title="Fit all" onClick={() => void flow.setViewport(whole)}>
+            <button type="button" className={tool} aria-label="Fit all cards in view" title="Fit all" onClick={() => {
+                moved.current = true;
+                void flow.setViewport(whole);
+              }}>
               <Scan size={15} aria-hidden="true" />
             </button>
           </div>
@@ -640,11 +701,14 @@ function Surface({ layout: primary, alternative, wholeZoom = 0, label, renderNod
             nodesFocusable={false}
             edgesFocusable={false}
             elementsSelectable={false}
-            // The page scrolls under the wheel; pinch or Ctrl+wheel zooms the map.
-            zoomOnScroll={false}
-            preventScrolling={false}
+            // The wheel scrolls the page or pans the map (`wheel`); pinch or Ctrl+wheel zooms the map.
+            {...pans}
             zoomOnDoubleClick={false}
             onlyRenderVisibleElements={layout.boxes.size >= VISIBLE_ONLY_FROM}
+            // A move with an event is the reader's own (a programmatic fit has none).
+            onMoveStart={(event) => {
+              if (event) moved.current = true;
+            }}
             onNodeMouseEnter={(_, n) => n.type === "card" && setHover(n.id)}
             onNodeMouseLeave={() => setHover(null)}
             onEdgeMouseEnter={(ev, e) => {
@@ -698,8 +762,14 @@ export interface LegendKey {
   box?: boolean;
 }
 
-/** The line key under a map; each level names only the styles it draws (`keys`) out of the page's `legend`. */
-export function Legend({ keys, legend }: { keys: string[]; legend: LegendKey[] }) {
+/** The hint at the end of the line key when the wheel pans the map. */
+export const SCROLL_HINT = "Scroll to move, pinch or Ctrl + scroll to zoom";
+const DRAG_HINT = "Drag to move, pinch or Ctrl + scroll to zoom";
+
+/** The line key under a map; each level names only the styles it draws (`keys`) out of the page's `legend`. `wheel` matches the map's, for the hint. */
+export function Legend({ keys, legend, wheel = "page" }: { keys: string[]; legend: LegendKey[]; wheel?: "page" | "pan" }) {
+  // A touch screen still drags the map, so it keeps the drag hint.
+  const [coarse] = useState(isCoarsePointer);
   return (
     <ul className="flex flex-wrap items-center gap-x-5 gap-y-1.5 border-t border-ink-500/40 px-4 py-2.5 text-2xs text-ink-200" aria-label="Line key" data-legend>
       {legend.filter((k) => keys.includes(k.id)).map((k) => (
@@ -714,7 +784,9 @@ export function Legend({ keys, legend }: { keys: string[]; legend: LegendKey[] }
           {k.label}
         </li>
       ))}
-      <li className="ml-auto hidden md:block">Drag to move, pinch or Ctrl + scroll to zoom</li>
+      <li className="ml-auto hidden md:block" data-map-hint>
+        {wheel === "pan" && !coarse ? SCROLL_HINT : DRAG_HINT}
+      </li>
     </ul>
   );
 }

@@ -3,8 +3,8 @@ import "./flowTestEnv";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ToastCtx } from "@/components/toastContext";
-import { Canvas, Legend } from "./Canvas";
-import { NODE_H, NODE_W, type LineStyle, type MapEdge, type MapLayout } from "./viewport";
+import { Canvas, Legend, SCROLL_HINT } from "./Canvas";
+import { drawerViewport, NODE_H, NODE_W, openingViewport, panProps, type LineStyle, type MapEdge, type MapLayout } from "./viewport";
 
 afterEach(cleanup);
 
@@ -382,6 +382,74 @@ describe("Canvas beside the details drawer", () => {
   });
 });
 
+describe("Canvas drawer over a three-column chain", () => {
+  /** A Service, its Deployment and three Pods, as a Deployment's focus map draws them: three columns, about 1,100 px wide. */
+  function chain(): MapLayout {
+    const col = (i: number) => 24 + i * (NODE_W + 96);
+    const boxes = new Map([
+      ["svc", { id: "svc", x: col(0), y: 132, w: NODE_W, h: NODE_H }],
+      ["dep", { id: "dep", x: col(1), y: 132, w: NODE_W, h: NODE_H }],
+      ...[0, 1, 2].map((i): [string, { id: string; x: number; y: number; w: number; h: number }] => [`pod${i}`, { id: `pod${i}`, x: col(2), y: 24 + i * (NODE_H + 20), w: NODE_W, h: NODE_H }]),
+    ]);
+    return { width: col(2) + NODE_W + 24, height: 24 + 3 * NODE_H + 2 * 20 + 24, boxes, edges: [], frames: [], center: "dep" };
+  }
+  const layout = chain();
+  const tree = (drawerOpen: boolean) => (
+    <ToastCtx.Provider value={{ push: vi.fn() }}>
+      <Canvas layout={layout} label="Focus" renderNode={(id) => <div>{id}</div>} describe={() => undefined} fileName="t" drawerOpen={drawerOpen} reveal={drawerOpen ? "svc" : null} active={drawerOpen ? "svc" : null} />
+      {drawerOpen && <div data-drawer-panel />}
+    </ToastCtx.Provider>
+  );
+  const viewportOf = () => {
+    const m = /translate\((-?[\d.]+)px, ?(-?[\d.]+)px\) scale\(([\d.]+)\)/.exec((document.querySelector(".react-flow__viewport") as HTMLElement).style.transform);
+    return m ? { x: Number(m[1]), y: Number(m[2]), zoom: Number(m[3]) } : null;
+  };
+
+  it("keeps every card clear of a short drawer on a 1440 px window, where the part left of it is too narrow to read the map", async () => {
+    // At 1440 px the Filters panel leaves the map a 958 px pane, 600 px tall; the drawer is a 360 by 168 px panel at its top right.
+    const pane = { left: 457, top: 200, width: 958, height: 600 };
+    const drawer = { left: 457 + 958 - 12 - 360, top: 200 + 12, width: 360, height: 168 };
+    const rect = HTMLElement.prototype.getBoundingClientRect;
+    const spy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.hasAttribute("data-map-pane")) return new DOMRect(pane.left, pane.top, pane.width, pane.height);
+      if (this.hasAttribute("data-drawer-panel")) return new DOMRect(drawer.left, drawer.top, drawer.width, drawer.height);
+      return rect.call(this);
+    });
+    const width = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (this: HTMLElement) {
+      return this.hasAttribute("data-map-pane") ? pane.width : 0;
+    });
+    const height = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this.hasAttribute("data-map-pane") ? pane.height : 0;
+    });
+    try {
+      const { rerender } = render(tree(false));
+      await waitFor(() => expect(viewportOf()).not.toBeNull());
+      const opened = viewportOf()!;
+      rerender(tree(true));
+      await waitFor(() => expect(viewportOf()).not.toEqual(opened));
+      const v = viewportOf()!;
+      const free = { x: drawer.left - pane.left, y: drawer.top - pane.top, r: drawer.left - pane.left + drawer.width, b: drawer.top - pane.top + drawer.height };
+      for (const b of layout.boxes.values()) {
+        const left = b.x * v.zoom + v.x;
+        const top = b.y * v.zoom + v.y;
+        const right = left + b.w * v.zoom;
+        const bottom = top + b.h * v.zoom;
+        // Whole in the pane, and outside the drawer's rectangle.
+        expect(left, b.id).toBeGreaterThanOrEqual(0);
+        expect(right, b.id).toBeLessThanOrEqual(pane.width);
+        expect(top, b.id).toBeGreaterThanOrEqual(0);
+        expect(bottom, b.id).toBeLessThanOrEqual(pane.height);
+        expect(right <= free.x || bottom <= free.y || left >= free.r || top >= free.b, `${b.id} under the drawer`).toBe(true);
+      }
+      expect(v.zoom).toBeGreaterThanOrEqual(0.5);
+    } finally {
+      spy.mockRestore();
+      width.mockRestore();
+      height.mockRestore();
+    }
+  });
+});
+
 describe("Canvas line words for a selected card", () => {
   it("shows the selected card's words only where they overlap no other words", async () => {
     const boxes = new Map([
@@ -415,5 +483,112 @@ describe("Legend", () => {
     const items = [...document.querySelectorAll("[data-key]")].map((el) => el.getAttribute("data-key"));
     expect(items).toEqual(["traffic", "unread"]);
     expect(document.querySelector('[data-key="unread"] line')?.getAttribute("stroke-dasharray")).toBe("3 3");
+  });
+});
+
+describe("Canvas wheel and drag", () => {
+  const original = Object.getOwnPropertyDescriptor(window, "matchMedia");
+  /** A mouse or trackpad, or a touch screen (coarse pointer). */
+  const pointer = (coarse: boolean) =>
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: (q: string) => ({ matches: coarse && q.includes("pointer: coarse"), media: q, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} }),
+    });
+  afterEach(() => {
+    if (original) Object.defineProperty(window, "matchMedia", original);
+    else Reflect.deleteProperty(window, "matchMedia");
+  });
+  const pane = () => document.querySelector(".react-flow__pane") as HTMLElement;
+  const transform = () => (document.querySelector(".react-flow__viewport") as HTMLElement).style.transform;
+  const scale = () => document.querySelector("[data-canvas]")?.getAttribute("data-scale");
+  const wheel = (init: WheelEventInit) => {
+    const ev = new WheelEvent("wheel", { bubbles: true, cancelable: true, ...init });
+    act(() => {
+      pane().dispatchEvent(ev);
+    });
+    return ev;
+  };
+
+  it("sets React Flow's pan and scroll for each wheel mode and pointer", () => {
+    expect(panProps("pan", false)).toEqual({ panOnScroll: true, preventScrolling: true, panOnDrag: false, zoomOnScroll: false, zoomOnPinch: true });
+    expect(panProps("pan", true)).toEqual({ panOnScroll: true, preventScrolling: true, panOnDrag: true, zoomOnScroll: false, zoomOnPinch: true });
+    for (const coarse of [false, true]) expect(panProps("page", coarse)).toEqual({ panOnScroll: false, preventScrolling: false, panOnDrag: true, zoomOnScroll: false, zoomOnPinch: true });
+  });
+
+  it("moves the map on the wheel, keeps the wheel from the page, and no longer drags, with a mouse or trackpad", async () => {
+    pointer(false);
+    draw(null, { wheel: "pan" });
+    await waitFor(() => expect(pane()).toBeTruthy());
+    expect(pane().classList.contains("draggable")).toBe(false);
+    const before = transform();
+    const zoom = scale();
+    const ev = wheel({ deltaY: 120 });
+    expect(ev.defaultPrevented).toBe(true);
+    await waitFor(() => expect(transform()).not.toBe(before));
+    expect(scale()).toBe(zoom);
+  });
+
+  it("zooms on Ctrl + wheel (a trackpad's pinch) when the wheel moves the map", async () => {
+    pointer(false);
+    draw(null, { wheel: "pan" });
+    await waitFor(() => expect(pane()).toBeTruthy());
+    const zoom = scale();
+    wheel({ deltaY: -120, ctrlKey: true, clientX: 100, clientY: 100 });
+    await waitFor(() => expect(scale()).not.toBe(zoom));
+  });
+
+  it("keeps drag on a touch screen, which has no wheel", async () => {
+    pointer(true);
+    draw(null, { wheel: "pan" });
+    await waitFor(() => expect(pane()).toBeTruthy());
+    expect(pane().classList.contains("draggable")).toBe(true);
+  });
+
+  it("leaves the wheel to the page and drags the map by default", async () => {
+    pointer(false);
+    draw();
+    await waitFor(() => expect(pane()).toBeTruthy());
+    expect(pane().classList.contains("draggable")).toBe(true);
+    const before = transform();
+    const ev = wheel({ deltaY: 120 });
+    expect(ev.defaultPrevented).toBe(false);
+    expect(transform()).toBe(before);
+  });
+
+  it("says scroll moves the map when it does, and keeps the drag hint on a touch screen and by default", () => {
+    pointer(false);
+    const { unmount } = render(<Legend keys={[]} legend={[]} wheel="pan" />);
+    expect(document.querySelector("[data-map-hint]")?.textContent).toBe(SCROLL_HINT);
+    expect(SCROLL_HINT).toBe("Scroll to move, pinch or Ctrl + scroll to zoom");
+    unmount();
+    pointer(true);
+    const touch = render(<Legend keys={[]} legend={[]} wheel="pan" />);
+    expect(document.querySelector("[data-map-hint]")?.textContent).toBe("Drag to move, pinch or Ctrl + scroll to zoom");
+    touch.unmount();
+    pointer(false);
+    render(<Legend keys={[]} legend={[]} />);
+    expect(document.querySelector("[data-map-hint]")?.textContent).toBe("Drag to move, pinch or Ctrl + scroll to zoom");
+  });
+});
+
+describe("drawerViewport", () => {
+  const layout = { width: 1100, height: 350 };
+  const size = { width: 958, height: 600 };
+  it("fits left of the drawer when that reads at the floor, as before", () => {
+    const wide = { width: 1600, height: 600 };
+    const v = drawerViewport(layout, { x: 0, y: 0, zoom: 1 }, wide, { x: 1228, y: 12, w: 360, h: 168 }, 0.5)!;
+    expect(v).toEqual(openingViewport(layout, { width: 1228, height: 600 }));
+  });
+
+  it("fits below a short drawer when the part left of it is too narrow", () => {
+    const v = drawerViewport(layout, { x: 0, y: 0, zoom: 0.8 }, size, { x: 586, y: 12, w: 360, h: 168 }, 0.5)!;
+    const below = openingViewport(layout, { width: 958, height: 420 });
+    expect(v).toEqual({ zoom: below.zoom, x: below.x, y: below.y + 180 });
+  });
+
+  it("fits above a phone's bottom sheet, and gives up when no part reads at the floor", () => {
+    const v = drawerViewport(layout, { x: 0, y: 0, zoom: 1 }, { width: 390, height: 600 }, { x: 0, y: 240, w: 390, h: 360 }, 0.2)!;
+    expect(v).toEqual(openingViewport(layout, { width: 390, height: 240 }));
+    expect(drawerViewport(layout, { x: 0, y: 0, zoom: 0.8 }, size, { x: 586, y: 12, w: 360, h: 580 }, 0.5)).toBeNull();
   });
 });

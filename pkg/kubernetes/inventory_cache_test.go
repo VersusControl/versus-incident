@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -1537,5 +1538,120 @@ func TestFirstReadyPublicationDoesNotWaitForOptionalUsage(t *testing.T) {
 	close(release)
 	if err := <-finished; err != nil {
 		t.Fatal(err)
+	}
+}
+
+// ownerChainService holds a shop Deployment, its ReplicaSet and the Pod the
+// ReplicaSet controls, all listed.
+func ownerChainService(t *testing.T) *Service {
+	t.Helper()
+	service := newTestService(t, inventoryProjectionEndpoint(t), Scope{OrgID: "default", ClusterID: "cluster"})
+	controlledBy := func(kind, name, uid string) []kubeindex.OwnerRef {
+		return []kubeindex.OwnerRef{{Kind: kind, Name: name, UID: uid, Namespace: "shop", Controller: true, ControllerKnown: true}}
+	}
+	seedInventory(t, service, []kubeindex.Record{
+		{UID: "deploy", Kind: "Deployment", Namespace: "shop", Name: "api"},
+		{UID: "rs", Kind: "ReplicaSet", Namespace: "shop", Name: "api-1", Owners: controlledBy("Deployment", "api", "deploy")},
+		{UID: "pod", Kind: "Pod", Namespace: "shop", Name: "api-1-x", Owners: controlledBy("ReplicaSet", "api-1", "rs")},
+	})
+	return service
+}
+
+var apiOwner = WorkloadListOptions{Namespace: "shop", Owner: "Deployment/api"}
+
+func TestOwnerFilterFindsPodsThroughListedReplicaSets(t *testing.T) {
+	page, err := ownerChainService(t).Workloads(t.Context(), apiOwner)
+	if err != nil || len(page.Items) != 1 || page.Items[0].UID != "pod" || page.Counts["Pod"] != 1 || len(page.Partial) != 0 {
+		t.Fatalf("owner filter over a listed chain: rows=%+v counts=%v partial=%+v err=%v", page.Items, page.Counts, page.Partial, err)
+	}
+}
+
+// A connector that does not collect ReplicaSets cannot walk a Deployment's
+// Pods: the owner filter says the chain is not collected instead of counting
+// no Pods.
+func TestOwnerFilterReportsUncollectedReplicaSets(t *testing.T) {
+	service := ownerChainService(t)
+	service.SetCollectionScope([]string{"replicasets"}, nil)
+	page, err := service.Workloads(t.Context(), apiOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count, counted := page.Counts["Pod"]; counted {
+		t.Fatalf("counted %d Pods through ReplicaSets the connector does not collect", count)
+	}
+	if !slices.ContainsFunc(page.Partial, func(item PartialFailure) bool {
+		return item.ResourceID == indexedResourceIDs["ReplicaSet"] && item.Class == "not_collected"
+	}) {
+		t.Fatalf("the uncollected ReplicaSet chain is not reported: %+v", page.Partial)
+	}
+}
+
+// ReplicaSets read only inside some namespaces leave the chain incomplete, as
+// they do for a listed kind: the Pod count is unknown, not what was found.
+func TestOwnerFilterDropsThePodCountForNamespaceScopedReplicaSets(t *testing.T) {
+	service := ownerChainService(t)
+	cache := service.changes.inventories[service.indexScope()]
+	state := cache.generation.View.Kinds["ReplicaSet"]
+	state.State, state.Partial, state.Error = "partial", true, "namespace_scope"
+	cache.generation.View.Kinds["ReplicaSet"] = state
+	page, err := service.Workloads(t.Context(), apiOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count, counted := page.Counts["Pod"]; counted {
+		t.Fatalf("counted %d Pods through ReplicaSets read only in some namespaces", count)
+	}
+	if !slices.ContainsFunc(page.Partial, func(item PartialFailure) bool {
+		return item.ResourceID == indexedResourceIDs["ReplicaSet"] && item.Class == "namespace_scope"
+	}) {
+		t.Fatalf("the namespace-scoped ReplicaSet chain is not reported: %+v", page.Partial)
+	}
+}
+
+// A CronJob reaches its Pods through Jobs. When Jobs are refused or not
+// collected, the CronJob's Pods are unknown, not none.
+func TestOwnerFilterReportsAnUnreadJobChainForCronJobs(t *testing.T) {
+	for _, test := range []struct {
+		name, class string
+		exclude     bool
+	}{
+		{"refused", "forbidden", false},
+		{"not collected", "not_collected", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			service := newTestService(t, inventoryProjectionEndpoint(t), Scope{OrgID: "default", ClusterID: "cluster"})
+			controlledBy := func(kind, name, uid string) []kubeindex.OwnerRef {
+				return []kubeindex.OwnerRef{{Kind: kind, Name: name, UID: uid, Namespace: "shop", Controller: true, ControllerKnown: true}}
+			}
+			seedInventory(t, service, []kubeindex.Record{
+				{UID: "cron", Kind: "CronJob", Namespace: "shop", Name: "report"},
+				{UID: "job", Kind: "Job", Namespace: "shop", Name: "report-1", Owners: controlledBy("CronJob", "report", "cron")},
+				{UID: "job-pod", Kind: "Pod", Namespace: "shop", Name: "report-1-x", Owners: controlledBy("Job", "report-1", "job")},
+			})
+			owner := WorkloadListOptions{Namespace: "shop", Owner: "CronJob/report"}
+			if page, err := service.Workloads(t.Context(), owner); err != nil || page.Counts["Pod"] != 1 {
+				t.Fatalf("before the Jobs went unread the CronJob owned %d Pods: %v", page.Counts["Pod"], err)
+			}
+			if test.exclude {
+				service.SetCollectionScope([]string{"jobs"}, nil)
+			} else {
+				cache := service.changes.inventories[service.indexScope()]
+				state := cache.generation.View.Kinds["Job"]
+				state.State, state.Partial, state.Error = "error", true, "forbidden"
+				cache.generation.View.Kinds["Job"] = state
+			}
+			page, err := service.Workloads(t.Context(), owner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if count, counted := page.Counts["Pod"]; counted {
+				t.Fatalf("counted %d Pods through Jobs that were not read", count)
+			}
+			if !slices.ContainsFunc(page.Partial, func(item PartialFailure) bool {
+				return item.ResourceID == indexedResourceIDs["Job"] && item.Class == test.class
+			}) {
+				t.Fatalf("the unread Job chain is not reported as %s: %+v", test.class, page.Partial)
+			}
+		})
 	}
 }

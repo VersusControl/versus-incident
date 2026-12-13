@@ -219,9 +219,12 @@ export function ResourceTimelineChart({ issue, issues = [], changes, crashes, si
                     const previousAnchor = previous ? position(Date.parse(previous.at(-1)!.at)) : 0;
                     const nextAnchor = next ? position(Date.parse(next[0].at)) : 100;
                     const budget = crash ? (next?.[0].type === "change" ? (nextAnchor - anchor) / 2 : nextAnchor - anchor) : anchor - (previous?.[0].type === "crash" ? (previousAnchor + anchor) / 2 : previousAnchor);
+                    // The label button's name starts from the text it shows, so speech input
+                    // can name it; a group also lists every event behind it.
+                    const shown = crash ? group.map((marker) => marker.label).join(", ") : `${group[0].label}${group.length > 1 ? ` +${group.length - 1}` : ""}`;
                     return <div key={group[0].id}>
                       {group.map((marker, index) => <button key={marker.id} type="button" data-event-id={marker.id} data-at={marker.at} data-x={position(Date.parse(marker.at))} data-marker={marker.type} className={`resource-timeline-marker resource-timeline-${marker.type}`} style={{ left: `${position(Date.parse(marker.at))}%`, top: `${group.length >= 3 ? Math.min(index, 2) * 9 : 10 + index * 7}px`, display: index > 2 ? "none" : undefined }} aria-label={`${marker.detail} at ${clock(marker.at)}`} title={`${marker.detail} at ${clock(marker.at)}`} aria-expanded={selected?.some((item) => item.id === marker.id) ?? false} aria-controls={selected?.length ? detailID : undefined} onClick={(event) => openDetails(group, event.currentTarget)}><span aria-hidden="true">{marker.type === "crash" ? "×" : ""}</span></button>)}
-                      <button type="button" className={`resource-timeline-event-label ${crash ? "resource-timeline-crash-label text-sev-critical" : group[0].change?.kind === "ConfigMap" || group[0].change?.kind === "Secret" ? "resource-timeline-config-label text-ink-200" : "text-ink-200"}`} style={{ left: `${anchor}%`, maxWidth: `min(220px, max(0px, ${budget}% - 18px))` }} onClick={(event) => openDetails(group, event.currentTarget)} title={group.map((marker) => marker.detail).join("; ")} aria-label={group.length > 1 ? `${group.length} events: ${group.map((marker) => marker.detail).join("; ")}` : `Show event details: ${group[0].label}`}>{crash ? group.map((marker) => marker.label).join(", ") : <>{group[0].label}{group.length > 1 && ` +${group.length - 1}`}</>}</button>
+                      <button type="button" className={`resource-timeline-event-label ${crash ? "resource-timeline-crash-label text-sev-critical" : group[0].change?.kind === "ConfigMap" || group[0].change?.kind === "Secret" ? "resource-timeline-config-label text-ink-200" : "text-ink-200"}`} style={{ left: `${anchor}%`, maxWidth: `min(220px, max(0px, ${budget}% - 18px))` }} onClick={(event) => openDetails(group, event.currentTarget)} title={group.map((marker) => marker.detail).join("; ")} aria-label={group.length > 1 ? `${shown}, ${group.length} events: ${group.map((marker) => marker.detail).join("; ")}` : `Show event details: ${shown}`}>{shown}</button>
                     </div>;
                   })}
                 </div>
@@ -243,11 +246,42 @@ export function ResourceTimelineChart({ issue, issues = [], changes, crashes, si
   </div>;
 }
 
-function crashObservationDetail(event: KubernetesCrashEvent) {
-  const status = event.type === "termination"
+function crashStatus(event: KubernetesCrashEvent) {
+  return event.type === "termination"
     ? `${event.reason || "Terminated"}, exit ${event.exit_code}${event.signal ? `, signal ${event.signal}` : ""}${event.exit_code === 137 ? ", exit hint: 137 conventionally means 128 + 9; not proof of SIGKILL" : ""}, ${event.termination_slot || "unknown"} termination`
     : event.waiting_reason || "Container status observed";
-  return `${event.cluster} / ${event.namespace} / ${event.root_kind} ${event.root_name} / Pod ${event.pod} / ${event.init ? "Init " : ""}container ${event.container}: ${status}; ${counted(event.restart_count, "lifetime restart")}`;
+}
+
+function crashObservationDetail(event: KubernetesCrashEvent) {
+  return `${event.cluster} / ${event.namespace} / ${event.root_kind} ${event.root_name} / Pod ${event.pod} / ${event.init ? "Init " : ""}container ${event.container}: ${crashStatus(event)}; ${counted(event.restart_count, "lifetime restart")}`;
+}
+
+/** One label/value row of a crash observation. Names and IDs are mono, cut to one line, with the full value in the tooltip. */
+function CrashFact({ label, value, mono = false, children }: { label: string; value?: string; mono?: boolean; children?: ReactNode }) {
+  return <div className="grid gap-x-4 gap-y-0.5 py-1 sm:grid-cols-[9rem_minmax(0,1fr)]">
+    <dt className="text-ink-400">{label}</dt>
+    <dd className={`m-0 min-w-0 text-ink-100 ${mono ? "truncate font-mono" : ""}`} title={mono ? value : undefined}>{children ?? value}</dd>
+  </div>;
+}
+
+function CrashFacts({ event }: { event: KubernetesCrashEvent }) {
+  return <div className="pb-2 pl-5">
+    {event.ancestry_partial && <p className="py-1 text-sev-warning">Capture-time ancestry is incomplete.</p>}
+    <dl className="m-0">
+      <CrashFact label="Cluster" value={event.cluster} mono />
+      <CrashFact label="Namespace" value={event.namespace} mono />
+      {!(event.root_uid && event.root_uid === event.pod_uid) && <CrashFact label={event.root_kind || "Owner"} value={event.root_name} mono />}
+      <CrashFact label="Pod" value={event.pod} mono />
+      <CrashFact label={event.init ? "Init container" : "Container"} value={event.container} mono />
+      <CrashFact label="Reason" value={crashStatus(event)} />
+      <CrashFact label="Lifetime restarts"><span className="tabular-nums">{event.restart_count.toLocaleString()}</span></CrashFact>
+      <CrashFact label="Event time"><time dateTime={event.at}>{journalTime(event.at)}</time> <span className="text-ink-400">{event.time_source === "finished_at" ? "reported finish time" : "observation time; finish time unknown"}</span></CrashFact>
+      <CrashFact label="Observed"><time dateTime={event.observed_at}>{journalTime(event.observed_at)}</time></CrashFact>
+      <CrashFact label="Root UID" value={event.root_uid} mono />
+      <CrashFact label="Pod UID" value={event.pod_uid} mono />
+      <CrashFact label="Observation ID" value={event.id} mono />
+    </dl>
+  </div>;
 }
 
 const journalTime = (value: string) => Number.isFinite(Date.parse(value)) && !value.startsWith("0001-") ? new Date(value).toLocaleString() : "unavailable";
@@ -276,9 +310,20 @@ export function CrashJournal({ journal, reasons = [] }: { journal: ReturnType<ty
         <p>Capture started: {journalTime(page.started_at)}</p>
       </div></details>
       {!page.items.length && <p role="status" className="px-4 pb-3 text-ink-300">No captured observations in the loaded range.</p>}
-      <ul className="max-h-96 divide-y divide-ink-700 overflow-y-auto" aria-label="Crash observations">{page.items.map((event) => <li key={event.id} className="min-w-0 px-4 py-2 [overflow-wrap:anywhere]">
-        <details><summary className="cursor-pointer py-1 text-ink-200"><span className="font-medium">{event.type === "termination" ? event.reason || "Terminated" : event.waiting_reason || "Status observation"}</span>{" - "}{event.namespace}/{event.pod}{" / "}{event.init ? "Init " : ""}{event.container}{" / "}Observed: <time dateTime={event.observed_at}>{journalTime(event.observed_at)}</time>{event.time_source === "finished_at" && (Date.parse(event.at) < Date.parse(page.since) || Date.parse(event.at) > Date.parse(page.until)) && <span className="ml-2 text-sev-warning">Reported finish outside observed window</span>}</summary>
-          <div className="space-y-1 py-2 text-ink-300"><p>{crashObservationDetail(event)}</p><p>Root UID: {event.root_uid}; Pod UID: {event.pod_uid}</p><p>Event time: <time dateTime={event.at}>{journalTime(event.at)}</time> ({event.time_source === "finished_at" ? "reported finish time" : "observation time; finish time unknown"})</p><p>Observed: <time dateTime={event.observed_at}>{journalTime(event.observed_at)}</time></p>{event.ancestry_partial && <p className="text-sev-warning">Capture-time ancestry is incomplete.</p>}<p className="text-ink-400">Observation ID: {event.id}</p></div>
+      <ul className="max-h-96 divide-y divide-ink-700 overflow-y-auto" aria-label="Crash observations">{page.items.map((event) => <li key={event.id} className="min-w-0 px-4 py-1.5">
+        {/* The summary is a plain block holding its own flex row: a truncating span directly inside a flex <summary> paints no "…" in Chromium. */}
+        <details className="group"><summary className="block min-w-0 cursor-pointer list-none py-1 text-ink-200 [&::-webkit-details-marker]:hidden">
+          <span className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5" data-crash-summary-row>
+          <ChevronRight size={12} className="shrink-0 text-ink-400 transition-transform group-open:rotate-90" aria-hidden="true" />
+          <span className="font-semibold text-ink-50">{event.type === "termination" ? event.reason || "Terminated" : event.waiting_reason || "Status observation"}</span>
+          {/* One text run in a block box inside a clipping flex item, so the browser paints "…" where it cuts the path. */}
+          <span className="min-w-0 max-w-full overflow-hidden" data-crash-pod-clip><span className="block min-w-0 truncate font-mono" title={`${event.namespace}/${event.pod}`} data-crash-pod>{`${event.namespace}/${event.pod}`}</span></span>
+          <span className="min-w-0 max-w-full truncate font-mono text-ink-300" title={`${event.init ? "Init container " : ""}${event.container}`}>{event.init ? "Init " : ""}{event.container}</span>
+          {event.time_source === "finished_at" && (Date.parse(event.at) < Date.parse(page.since) || Date.parse(event.at) > Date.parse(page.until)) && <span className="text-sev-warning">Reported finish outside observed window</span>}
+          <span className="ml-auto whitespace-nowrap text-ink-400">Observed <time dateTime={event.observed_at} className="text-ink-200">{journalTime(event.observed_at)}</time></span>
+          </span>
+        </summary>
+          <CrashFacts event={event} />
         </details>
       </li>)}</ul>
     </>}

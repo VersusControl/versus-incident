@@ -64,10 +64,11 @@ function NodeButton({
       type="button"
       className="topology-node"
       data-impact={health?.severity ?? "unmatched"}
-      aria-label={health ? `Inspect ${name}, health ${status}` : `${name}, no health snapshot available`}
+      aria-label={`${name}, ${status}`}
       onClick={() => health ? onSelect(name) : onUnavailable(name)}
     >
-      <span className="topology-node-name">{name}</span>
+      {/* The space keeps name and status apart in the button's text; flex ignores it. */}
+      <span className="topology-node-name">{name}</span>{" "}
       <span className="topology-node-status"><Icon size={12} aria-hidden />{status}</span>
     </button>
   );

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -96,7 +97,27 @@ func TestKubernetesTopologyRoutesOverASyncedCluster(t *testing.T) {
 	if namespace == "" {
 		t.Fatalf("no namespace holds a Deployment: %s", ids)
 	}
-	status, body, _ := getTopology(t, app, "/api/admin/kubernetes/topology?level=groups&namespace="+namespace)
+	// The Workloads list narrows to one workload's ReplicaSets and Pods.
+	status, body, _ := getTopology(t, app, "/api/admin/kubernetes/workloads?kind=Deployment&namespace="+namespace)
+	var deployments kubernetes.WorkloadPage
+	if status != fiber.StatusOK || json.Unmarshal(body, &deployments) != nil || len(deployments.Items) == 0 {
+		t.Fatalf("deployments status=%d body=%.300s", status, body)
+	}
+	owner := deployments.Items[0].Name
+	status, body, _ = getTopology(t, app, "/api/admin/kubernetes/workloads?namespace="+namespace+"&owner=Deployment/"+owner)
+	var owned kubernetes.WorkloadPage
+	if status != fiber.StatusOK || json.Unmarshal(body, &owned) != nil || len(owned.Items) == 0 {
+		t.Fatalf("owned workloads status=%d body=%.300s", status, body)
+	}
+	for _, item := range owned.Items {
+		if item.Kind != "ReplicaSet" && item.Kind != "Pod" || !strings.HasPrefix(item.Name, owner+"-") {
+			t.Fatalf("Deployment/%s lists %s/%s", owner, item.Kind, item.Name)
+		}
+	}
+	if status, body, _ := getTopology(t, app, "/api/admin/kubernetes/workloads?owner=Deployment/"+owner); status != fiber.StatusBadRequest {
+		t.Fatalf("an owner without a namespace status=%d body=%.200s", status, body)
+	}
+	status, body, _ = getTopology(t, app, "/api/admin/kubernetes/topology?level=groups&namespace="+namespace)
 	var groups kubernetes.Topology
 	if status != fiber.StatusOK || json.Unmarshal(body, &groups) != nil || len(groups.Cards) == 0 {
 		t.Fatalf("groups status=%d body=%s", status, body)
@@ -107,9 +128,21 @@ func TestKubernetesTopologyRoutesOverASyncedCluster(t *testing.T) {
 		t.Fatalf("search status=%d body=%s", status, body)
 	}
 	focus := search.Items[0].Ref
-	status, body, _ = getTopology(t, app, "/api/admin/kubernetes/topology?level=focus&hops=2&ref="+focus)
-	if status != fiber.StatusOK || !strings.Contains(string(body), `"hop":0`) {
-		t.Fatalf("focus on %s status=%d body=%s", focus, status, body)
+	status, direct, _ := getTopology(t, app, "/api/admin/kubernetes/topology?level=focus&ref="+focus)
+	if status != fiber.StatusOK || !strings.Contains(string(direct), `"hop":0`) || strings.Contains(string(direct), `"hops"`) {
+		t.Fatalf("focus on %s status=%d body=%s", focus, status, direct)
+	}
+	// A link saved while the focus level had hops still opens the direct view.
+	var want kubernetes.Topology
+	if err := json.Unmarshal(direct, &want); err != nil {
+		t.Fatal(err)
+	}
+	for _, hops := range []string{"0", "1", "2", "3", "4", "two"} {
+		status, body, _ = getTopology(t, app, "/api/admin/kubernetes/topology?level=focus&hops="+hops+"&ref="+focus)
+		var got kubernetes.Topology
+		if status != fiber.StatusOK || json.Unmarshal(body, &got) != nil || !slices.Equal(topologyIDs(got), topologyIDs(want)) {
+			t.Fatalf("focus with hops=%s status=%d body=%.300s", hops, status, body)
+		}
 	}
 	status, body, _ = getTopology(t, app, "/api/admin/kubernetes/topology?level=focus&ref=Deployment/"+namespace+"/no-longer-here")
 	var gone struct {
@@ -120,8 +153,7 @@ func TestKubernetesTopologyRoutesOverASyncedCluster(t *testing.T) {
 		t.Fatalf("deleted focus status=%d body=%s", status, body)
 	}
 	for _, query := range []string{
-		"level=flat", "level=focus&ref=Deployment/" + namespace + "/web&hops=0", "level=focus&ref=Deployment/" + namespace + "/web&hops=4",
-		"level=focus&ref=Deployment/" + namespace + "/web&hops=two", "level=groups", "level=groups&namespace=" + namespace + "&namespace=other",
+		"level=flat", "level=focus&ref=" + focus + "&hops=2&hops=3", "level=groups", "level=groups&namespace=" + namespace + "&namespace=other",
 		"unknown=1", "kinds=Widget",
 	} {
 		if status, body, _ := getTopology(t, app, "/api/admin/kubernetes/topology?"+query); status != fiber.StatusBadRequest {
@@ -186,4 +218,13 @@ func TestKubernetesTopologyNamesAStalledStore(t *testing.T) {
 			}
 		})
 	}
+}
+
+// topologyIDs lists an answer's card ids, in answer order.
+func topologyIDs(topology kubernetes.Topology) []string {
+	ids := make([]string, 0, len(topology.Cards))
+	for _, card := range topology.Cards {
+		ids = append(ids, card.ID)
+	}
+	return ids
 }

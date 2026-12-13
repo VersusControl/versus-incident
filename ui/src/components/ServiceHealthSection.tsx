@@ -331,11 +331,11 @@ export function ServiceHealthSection() {
 
       <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-ink-300" data-testid="service-health-coverage-summary">
         <span>{snapshot.coverage.total_services} services</span>
-        <span className={affected ? "font-medium text-sev-warn" : ""}>{realEvidence ? `${affected} need attention` : "Not yet assessed"}</span>
+        <span className={affected ? "font-medium text-sev-warning-text" : ""}>{realEvidence ? `${affected} need attention` : "Not yet assessed"}</span>
         <span>{snapshot.coverage.observed_services} with data</span>
-        {(snapshot.coverage.partial || snapshot.coverage.observed_services < snapshot.coverage.total_services) && <span className="text-sev-warn">Incomplete data</span>}
+        {(snapshot.coverage.partial || snapshot.coverage.observed_services < snapshot.coverage.total_services) && <span className="text-sev-warning-text">Incomplete data</span>}
       </div>
-      {query.isError && <p className="mt-3 text-xs text-sev-warn" role="status">Refresh failed. Showing the last assessment.</p>}
+      {query.isError && <p className="mt-3 text-xs text-sev-warning-text" role="status">Refresh failed. Showing the last assessment.</p>}
       {snapshot.pending_settings && <p className="mt-2 text-xs text-ink-400">New timing applies on the next collection</p>}
 
       {snapshot.services.length > 0 && <ServiceHealthExplorer snapshot={snapshot} selectedService={selectedService} onSelectedServiceChange={setSelectedService} />}

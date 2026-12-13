@@ -49,11 +49,11 @@ func TestTopologyAnswerSizeOnLargeViews(t *testing.T) {
 		{"305 apps: groups", topologyApps("shop", 305, 2), TopologyQuery{Level: TopologyLevelGroups, Namespace: "shop"}},
 		{"305 apps: groups filtered", topologyApps("shop", 305, 2), TopologyQuery{Level: TopologyLevelGroups, Namespace: "shop", Kinds: []string{"Deployment", "Service"}}},
 		{"305 apps: open app", topologyApps("shop", 305, 2), TopologyQuery{Level: TopologyLevelGroups, Namespace: "shop", Group: "app-0100"}},
-		{"305 apps: focus 3 hops", topologyApps("shop", 305, 2), TopologyQuery{Level: TopologyLevelFocus, Ref: "Service/shop/app-0100", Hops: 3}},
+		{"305 apps: focus", topologyApps("shop", 305, 2), TopologyQuery{Level: TopologyLevelFocus, Ref: "Service/shop/app-0100"}},
 		{"1100 pods: namespaces", cluster, TopologyQuery{Level: TopologyLevelNamespaces}},
 		{"1100 pods: groups", cluster, TopologyQuery{Level: TopologyLevelGroups, Namespace: "team-03"}},
 		{"1100 pods: open app", cluster, TopologyQuery{Level: TopologyLevelGroups, Namespace: "team-03", Group: "app-0010"}},
-		{"1100 pods: focus 3 hops", cluster, TopologyQuery{Level: TopologyLevelFocus, Ref: "Service/team-03/app-0010", Hops: 3}},
+		{"1100 pods: focus", cluster, TopologyQuery{Level: TopologyLevelFocus, Ref: "Deployment/team-03/app-0010"}},
 		{"6000 standalone pods: groups", standalonePods("batch", 6000), TopologyQuery{Level: TopologyLevelGroups, Namespace: "batch"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {

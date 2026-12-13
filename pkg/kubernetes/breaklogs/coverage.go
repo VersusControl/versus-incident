@@ -10,6 +10,50 @@ type Coverage struct {
 	Gaps   []Gap  `json:"gaps"`
 	Reason string `json:"reason,omitempty"`
 	Tip    bool   `json:"tip"`
+	// LinkedCannotFill is true when every open gap is one that linking a log
+	// source cannot fill, so the coverage tip should not offer linking.
+	LinkedCannotFill bool `json:"linked_cannot_fill,omitempty"`
+}
+
+// MarkLinkedFill decides, for each restarted_since gap, whether a linked log
+// source could fill it. Linked lines are accepted only inside the
+// AttributableWindows that ResolveLinkedLine uses, so a gap no such window
+// overlaps cannot be filled, and neither can one where the source already
+// returned lines it refused. It recomputes the answer from the
+// given Pods on every call, so a lifetime reported later reopens the offer.
+func MarkLinkedFill(coverage *Coverage, pods []ManifestPod, refused []RefusedLine) {
+	coverage.LinkedCannotFill = false
+	open, unfillable := 0, 0
+	for i := range coverage.Gaps {
+		gap := &coverage.Gaps[i]
+		gap.LinkedCannotFill = false
+		if gap.Reason == "pending" {
+			continue
+		}
+		open++
+		if gap.Reason != "restarted_since" || gap.PodUID == "" || gap.Container == "" {
+			continue
+		}
+		reported, name := false, ""
+		for _, pod := range pods {
+			if pod.UID != gap.PodUID {
+				continue
+			}
+			name = pod.Name
+			for _, window := range AttributableWindows(pods, pod, gap.Container) {
+				reported = reported || window.Overlaps(gap.From, gap.To)
+			}
+		}
+		refusedInside := false
+		for _, line := range refused {
+			refusedInside = refusedInside || name != "" && line.Pod == name && line.Container == gap.Container && !line.At.Before(gap.From) && !line.At.After(gap.To)
+		}
+		if !reported || refusedInside {
+			gap.LinkedCannotFill = true
+			unfillable++
+		}
+	}
+	coverage.LinkedCannotFill = coverage.State != "complete" && open > 0 && unfillable == open
 }
 
 type ContainerObservation struct {

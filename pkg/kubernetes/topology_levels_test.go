@@ -299,44 +299,42 @@ func TestTopologyOpenAppShowsItsResourcesFoldedAndTheirNeighbours(t *testing.T) 
 	}
 }
 
-func TestTopologyFocusReachesHopsAndKeepsTheFocusUnfolded(t *testing.T) {
+func TestTopologyFocusDrawsDirectLinksAndTheChain(t *testing.T) {
 	service := topologyService(t)
 	ctx := pinInventory(t.Context(), topologyGeneration(topologyShop(), nil))
-	one, err := service.Topology(ctx, TopologyQuery{Level: TopologyLevelFocus, Ref: "Deployment/shop/web"})
+	focus, err := service.Topology(ctx, TopologyQuery{Level: TopologyLevelFocus, Ref: "Deployment/shop/web"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(topologyCardIDs(one), ","); got != "res:ConfigMap/shop/web-config,res:Deployment/shop/web,res:Service/shop/web" || one.Hops != 1 {
-		t.Fatalf("one hop = %s hops=%d", got, one.Hops)
+	// One line each way: the Service and ConfigMap, never the Ingress or
+	// route behind the Service; then the ReplicaSet and both Pods.
+	if got := strings.Join(topologyCardIDs(focus), ","); got != "res:ConfigMap/shop/web-config,res:Deployment/shop/web,res:Pod/shop/web-7d9-a,res:Pod/shop/web-7d9-b,res:ReplicaSet/shop/web-7d9,res:Service/shop/web" {
+		t.Fatalf("focus cards = %s", got)
 	}
-	if hop := cardByID(t, one, "res:Deployment/shop/web").Hop; hop == nil || *hop != 0 {
+	if hop := cardByID(t, focus, "res:Deployment/shop/web").Hop; hop == nil || *hop != 0 {
 		t.Fatalf("focus hop = %v", hop)
 	}
-	two, err := service.Topology(ctx, TopologyQuery{Level: TopologyLevelFocus, Ref: "Deployment/shop/web", Hops: 2})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.Join(topologyCardIDs(two), ","); got != "res:ConfigMap/shop/web-config,res:Deployment/shop/web,res:HTTPRoute/payments/checkout,res:HTTPRoute/shop/web,res:Ingress/shop/storefront,res:Service/payments/storefront,res:Service/shop/web" {
-		t.Fatalf("two hops = %s", got)
-	}
-	three, err := service.Topology(ctx, TopologyQuery{Level: TopologyLevelFocus, Ref: "Deployment/shop/web", Hops: 3})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if hop := cardByID(t, three, "res:Gateway/shop/edge").Hop; hop == nil || *hop != 3 {
-		t.Fatalf("gateway three hops away = %v", hop)
+	if hop := cardByID(t, focus, "res:Pod/shop/web-7d9-a").Hop; hop == nil || *hop != 1 {
+		t.Fatalf("chain hop = %v", hop)
 	}
 	pod, err := service.Topology(ctx, TopologyQuery{Level: TopologyLevelFocus, Ref: "Pod/shop/web-7d9-b"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	focus := cardByID(t, pod, "res:Pod/shop/web-7d9-b")
+	pick := cardByID(t, pod, "res:Pod/shop/web-7d9-b")
 	owner := cardByID(t, pod, "res:Deployment/shop/web")
-	if focus.Health != "warning" || focus.Collapsed != nil || owner.Collapsed == nil || owner.Collapsed.Count != 2 {
-		t.Fatalf("pod focus = %+v owner collapsed = %+v", focus, owner.Collapsed)
+	// The owner folds what the chain does not draw: the other Pod.
+	if pick.Health != "warning" || pick.Collapsed != nil || owner.Collapsed == nil || owner.Collapsed.Count != 1 || owner.Collapsed.Kinds["Pod"] != 1 {
+		t.Fatalf("pod focus = %+v owner collapsed = %+v", pick, owner.Collapsed)
 	}
-	if edges := topologyEdgeIDs(pod); edges["res:Deployment/shop/web>res:Pod/shop/web-7d9-b:manages"] != 1 {
-		t.Fatalf("pod focus lines = %v", edges)
+	edges := topologyEdgeIDs(pod)
+	for _, id := range []string{"res:Deployment/shop/web>res:ReplicaSet/shop/web-7d9:owns", "res:ReplicaSet/shop/web-7d9>res:Pod/shop/web-7d9-b:owns", "res:Deployment/shop/web>res:Pod/shop/web-7d9-b:owns:via"} {
+		if edges[id] != 1 {
+			t.Fatalf("pod focus lacks %s: %v", id, edges)
+		}
+	}
+	if _, drawn := edges["res:Deployment/shop/web>res:Pod/shop/web-7d9-b:manages"]; drawn {
+		t.Fatalf("the ownership is drawn twice: %v", edges)
 	}
 }
 
@@ -518,7 +516,7 @@ func TestTopologyOrderIsStableAcrossCallsAndInputOrder(t *testing.T) {
 	}
 	reversed := slices.Clone(records)
 	slices.Reverse(reversed)
-	queries := []TopologyQuery{{}, {Level: TopologyLevelGroups, Namespace: "shop"}, {Level: TopologyLevelGroups, Namespace: "shop", Group: "storefront"}, {Level: TopologyLevelFocus, Ref: "Deployment/shop/web", Hops: 3}}
+	queries := []TopologyQuery{{}, {Level: TopologyLevelGroups, Namespace: "shop"}, {Level: TopologyLevelGroups, Namespace: "shop", Group: "storefront"}, {Level: TopologyLevelFocus, Ref: "Deployment/shop/web"}}
 	for _, query := range queries {
 		var first []byte
 		for call := range 10 {
@@ -676,7 +674,6 @@ func TestTopologyQueryValidation(t *testing.T) {
 		{Level: TopologyLevelFocus, Ref: "Deployment/shop"},
 		{Level: TopologyLevelFocus, Ref: "Node//node-1"},
 		{Level: TopologyLevelFocus, Ref: "Deployment/shop/web", Namespace: "payments"},
-		{Level: TopologyLevelFocus, Ref: "Deployment/shop/web", Hops: 4},
 		{Kinds: []string{"Widget"}},
 	} {
 		if _, err := service.Topology(ctx, query); !errors.Is(err, ErrInvalidArguments) {
@@ -708,7 +705,7 @@ func TestProjectionNamesCrossNamespaceRouteAndExternalNameTargets(t *testing.T) 
 // of the generation that was published.
 func TestTopologyFromStoredInventoryMatchesAcrossStores(t *testing.T) {
 	generation := topologyGeneration(topologyShop(), map[string]kubeindex.KindStatus{"Secret": {State: "error", Error: "forbidden", Partial: true, ObservedAt: time.Now().UTC()}})
-	queries := []TopologyQuery{{}, {Level: TopologyLevelGroups, Namespace: "shop"}, {Level: TopologyLevelGroups, Namespace: "shop", Group: "storefront"}, {Level: TopologyLevelFocus, Ref: "Pod/shop/web-7d9-b", Hops: 3}}
+	queries := []TopologyQuery{{}, {Level: TopologyLevelGroups, Namespace: "shop"}, {Level: TopologyLevelGroups, Namespace: "shop", Group: "storefront"}, {Level: TopologyLevelFocus, Ref: "Pod/shop/web-7d9-b"}}
 	service := topologyService(t)
 	answer := func(generation inventoryGeneration) []string {
 		t.Helper()
@@ -861,7 +858,7 @@ func TestTopologyFocusStopsAtNotReadCards(t *testing.T) {
 	}
 	service := topologyService(t)
 	ctx := pinInventory(t.Context(), topologyGeneration(records, map[string]kubeindex.KindStatus{"Secret": {State: "error", Error: "forbidden", Partial: true, ObservedAt: time.Now().UTC()}}))
-	focus, err := service.Topology(ctx, TopologyQuery{Level: TopologyLevelFocus, Ref: "Deployment/shop/web", Hops: 2})
+	focus, err := service.Topology(ctx, TopologyQuery{Level: TopologyLevelFocus, Ref: "Deployment/shop/web"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -881,7 +878,7 @@ func TestTopologyFocusStopsAtNotReadCards(t *testing.T) {
 	}
 	records = append(records, kubeindex.Record{UID: "Service-shop-billing", Kind: "Service", Namespace: "shop", Name: "billing"})
 	service, ctx = namespaceOnlyTopology(t, records)
-	focus, err = service.Topology(ctx, TopologyQuery{Level: TopologyLevelFocus, Ref: "Service/shop/web", Hops: 2})
+	focus, err = service.Topology(ctx, TopologyQuery{Level: TopologyLevelFocus, Ref: "Service/shop/web"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1229,7 +1226,7 @@ func TestTopologyKindCountsCoverTheWholeView(t *testing.T) {
 			records[position].Labels = map[string]string{"app": "worker"}
 		}
 	}
-	focus, err := service.Topology(pinInventory(t.Context(), topologyGeneration(records, nil)), TopologyQuery{Level: TopologyLevelFocus, Ref: "Service/batch/workers", Hops: 1, Kinds: []string{"Service"}})
+	focus, err := service.Topology(pinInventory(t.Context(), topologyGeneration(records, nil)), TopologyQuery{Level: TopologyLevelFocus, Ref: "Service/batch/workers", Kinds: []string{"Service"}})
 	if err != nil || !maps.Equal(focus.KindCounts, map[string]int{"Pod": 304, "Service": 1}) {
 		t.Fatalf("focus kind_counts = %v (%v), want the Service and every Pod it selects", focus.KindCounts, err)
 	}
@@ -1266,5 +1263,591 @@ func TestTopologyNotReadKindsNameWhatTheCredentialCannotRead(t *testing.T) {
 	encoded, _ := json.Marshal(readable)
 	if err != nil || !strings.Contains(string(encoded), `"not_read_kinds":[]`) {
 		t.Fatalf("a fully readable view encodes %.300s (%v), want an empty not_read_kinds", encoded, err)
+	}
+}
+
+// chainRecord builds a record in namespace chain, owned by owner when given.
+func chainRecord(kind, name string, owner *kubeindex.Record) kubeindex.Record {
+	record := kubeindex.Record{UID: kind + "-" + name, Kind: kind, Namespace: "chain", Name: name, Phase: "Running", ReadyStatus: "True"}
+	if owner != nil {
+		record.Owners = []kubeindex.OwnerRef{{Kind: owner.Kind, Namespace: owner.Namespace, Name: owner.Name, UID: owner.UID, Controller: true, ControllerKnown: true}}
+	}
+	return record
+}
+
+// crashing marks a Pod as crash-looping, which the broken marker reports.
+func crashing(record kubeindex.Record) kubeindex.Record {
+	record.Containers = []kubeindex.ContainerState{{Name: "app", WaitingReason: "CrashLoopBackOff", RestartCount: 7}}
+	return record
+}
+
+// topologyCardsOf returns the answer's cards of one type, by id.
+func topologyCardsOf(topology Topology, kind, cardType string) map[string]TopologyCard {
+	cards := map[string]TopologyCard{}
+	for _, card := range topology.Cards {
+		if card.Kind == kind && card.Type == cardType {
+			cards[card.ID] = card
+		}
+	}
+	return cards
+}
+
+// A workload with hundreds of Pods draws at most 30 of them, every broken one
+// kept, and one card that counts the rest; the view still counts every Pod.
+func TestTopologyFocusChainBoundsPodsAndKeepsTheBrokenOnes(t *testing.T) {
+	service := topologyService(t)
+	deployment := chainRecord("Deployment", "big", nil)
+	deployment.Replicas, deployment.Ready = 500, 497
+	replicaSet := chainRecord("ReplicaSet", "big-5f6", &deployment)
+	replicaSet.Replicas = 500
+	daemonSet := chainRecord("DaemonSet", "agent", nil)
+	records := []kubeindex.Record{deployment, replicaSet, daemonSet}
+	broken := map[string]bool{}
+	for position := range 500 {
+		pod := chainRecord("Pod", fmt.Sprintf("big-5f6-%03d", position), &replicaSet)
+		if position == 100 || position == 250 || position == 499 {
+			pod = crashing(pod)
+			broken["res:Pod/chain/"+pod.Name] = true
+		}
+		records = append(records, pod)
+	}
+	for position := range 300 {
+		pod := chainRecord("Pod", fmt.Sprintf("agent-%03d", position), &daemonSet)
+		if position == 299 {
+			pod = crashing(pod)
+			broken["res:Pod/chain/"+pod.Name] = true
+		}
+		records = append(records, pod)
+	}
+	ctx := pinInventory(t.Context(), topologyGeneration(records, nil))
+	for _, test := range []struct {
+		ref, more string
+		hidden    int
+		broken    []string
+	}{
+		{"Deployment/chain/big", "more:Deployment/chain/big/Pod", 470, []string{"res:Pod/chain/big-5f6-100", "res:Pod/chain/big-5f6-250", "res:Pod/chain/big-5f6-499"}},
+		{"DaemonSet/chain/agent", "more:DaemonSet/chain/agent/Pod", 270, []string{"res:Pod/chain/agent-299"}},
+	} {
+		view, err := service.Topology(ctx, TopologyQuery{Level: TopologyLevelFocus, Ref: test.ref})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pods := topologyCardsOf(view, "Pod", TopologyCardResource)
+		if len(pods) != TopologyMaxChainItems {
+			t.Fatalf("%s draws %d Pods, want %d", test.ref, len(pods), TopologyMaxChainItems)
+		}
+		for _, id := range test.broken {
+			if card, ok := pods[id]; !ok || card.Broken != 1 || card.Status != "CrashLoopBackOff" || card.Restarts == nil || *card.Restarts != 7 {
+				t.Fatalf("%s left out or misdrew the broken Pod %s: %+v", test.ref, id, card)
+			}
+		}
+		more := cardByID(t, view, test.more)
+		if more.Type != TopologyCardMore || more.Kind != "Pod" || more.Count != test.hidden || more.Broken != 0 || more.Parent != "res:"+test.ref {
+			t.Fatalf("%s more card = %+v, want %d healthy Pods", test.ref, more, test.hidden)
+		}
+		if topologyEdgeIDs(view)["res:"+test.ref+">"+test.more+":owns"] != 1 {
+			t.Fatalf("%s draws no line to its more card", test.ref)
+		}
+		if view.KindCounts["Pod"] != TopologyMaxChainItems+test.hidden {
+			t.Fatalf("%s kind_counts = %v, want every Pod counted once", test.ref, view.KindCounts)
+		}
+	}
+}
+
+// A Deployment's chain draws its live ReplicaSets, both during a rollout, and
+// folds the ones scaled to zero into one older revisions card. Each Pod names
+// its ReplicaSet and has a line from it, and one from the Deployment that a
+// map hiding ReplicaSets draws instead.
+func TestTopologyFocusChainDrawsLiveReplicaSetsAndFoldsOlderRevisions(t *testing.T) {
+	service := topologyService(t)
+	build := func(live map[int]int32) []kubeindex.Record {
+		deployment := chainRecord("Deployment", "web", nil)
+		records := []kubeindex.Record{deployment}
+		for position := range 10 {
+			replicaSet := chainRecord("ReplicaSet", fmt.Sprintf("web-rs%d", position), &deployment)
+			replicaSet.CreatedAt = time.Date(2026, 1, 1+position, 0, 0, 0, 0, time.UTC)
+			replicaSet.Replicas = live[position]
+			records = append(records, replicaSet)
+			for pod := range int(live[position]) {
+				records = append(records, chainRecord("Pod", fmt.Sprintf("web-rs%d-%d", position, pod), &replicaSet))
+			}
+		}
+		return records
+	}
+	for _, test := range []struct {
+		name  string
+		live  map[int]int32
+		drawn []string
+		older int
+	}{
+		{"one live and nine old", map[int]int32{9: 2}, []string{"res:ReplicaSet/chain/web-rs9"}, 9},
+		{"a rollout in progress", map[int]int32{8: 1, 9: 2}, []string{"res:ReplicaSet/chain/web-rs8", "res:ReplicaSet/chain/web-rs9"}, 8},
+		{"scaled to zero: the newest", map[int]int32{}, []string{"res:ReplicaSet/chain/web-rs9"}, 9},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			view, err := service.Topology(pinInventory(t.Context(), topologyGeneration(build(test.live), nil)), TopologyQuery{Level: TopologyLevelFocus, Ref: "Deployment/chain/web"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			replicaSets := slices.Sorted(maps.Keys(topologyCardsOf(view, "ReplicaSet", TopologyCardResource)))
+			if !slices.Equal(replicaSets, test.drawn) {
+				t.Fatalf("ReplicaSets drawn = %v, want %v", replicaSets, test.drawn)
+			}
+			older := cardByID(t, view, "older:Deployment/chain/web")
+			if older.Type != TopologyCardOlderRevisions || older.Kind != "ReplicaSet" || older.Count != test.older {
+				t.Fatalf("older revisions = %+v, want %d", older, test.older)
+			}
+			edges := topologyEdgeIDs(view)
+			if edges["res:Deployment/chain/web>older:Deployment/chain/web:owns"] != 1 {
+				t.Fatalf("no line to the older revisions: %v", edges)
+			}
+			if focus := cardByID(t, view, "res:Deployment/chain/web"); focus.Collapsed != nil {
+				t.Fatalf("the focus still folds what its chain draws: %+v", focus.Collapsed)
+			}
+			pods := topologyCardsOf(view, "Pod", TopologyCardResource)
+			want := 0
+			for _, count := range test.live {
+				want += int(count)
+			}
+			if len(pods) != want {
+				t.Fatalf("Pods drawn = %d, want %d", len(pods), want)
+			}
+			for id, pod := range pods {
+				parent := "res:ReplicaSet/chain/" + strings.Join(strings.Split(pod.Name, "-")[:2], "-")
+				if pod.Parent != parent || edges[parent+">"+id+":owns"] != 1 || edges["res:Deployment/chain/web>"+id+":owns:via"] != 1 {
+					t.Fatalf("Pod %s parent=%s lines=%v", id, pod.Parent, edges)
+				}
+			}
+			for _, edge := range view.Edges {
+				if strings.HasSuffix(edge.ID, ":via") && edge.Via != pods[edge.To].Parent {
+					t.Fatalf("line %s passes via %q, want its Pod's ReplicaSet", edge.ID, edge.Via)
+				}
+			}
+		})
+	}
+}
+
+// Workload cards carry their ready and desired replicas, from the projected
+// object through the index, on an open app and at focus. A value the object
+// does not report reads 0. Pod cards carry their status and restarts.
+func TestTopologyCardsCarryReplicaCountsFromTheIndex(t *testing.T) {
+	service := topologyService(t)
+	project := func(kind, resource string, spec, status map[string]any) kubeindex.Record {
+		return indexRecord(service.projectResource(ResourceDefinition{ID: "apps~v1~" + resource, Group: "apps", Version: "v1", Resource: resource, Kind: kind, Namespaced: true},
+			map[string]any{"apiVersion": "apps/v1", "kind": kind, "metadata": map[string]any{"name": "app-" + resource, "namespace": "chain", "uid": kind, "labels": map[string]any{"app": "app"}}, "spec": spec, "status": status}))
+	}
+	records := []kubeindex.Record{
+		project("Deployment", "deployments", map[string]any{"replicas": float64(3)}, map[string]any{"readyReplicas": float64(2)}),
+		project("StatefulSet", "statefulsets", map[string]any{"replicas": float64(2)}, map[string]any{"readyReplicas": float64(2)}),
+		project("DaemonSet", "daemonsets", map[string]any{}, map[string]any{"desiredNumberScheduled": float64(5), "numberReady": float64(4)}),
+		project("Job", "jobs", map[string]any{"completions": float64(3)}, map[string]any{"succeeded": float64(1), "failed": float64(2)}),
+		project("ReplicaSet", "replicasets", map[string]any{}, map[string]any{}),
+	}
+	want := map[string]TopologyReplicas{
+		"res:Deployment/chain/app-deployments": {Ready: 2, Desired: 3}, "res:StatefulSet/chain/app-statefulsets": {Ready: 2, Desired: 2},
+		"res:DaemonSet/chain/app-daemonsets": {Ready: 4, Desired: 5}, "res:Job/chain/app-jobs": {Ready: 1, Desired: 3},
+		"res:ReplicaSet/chain/app-replicasets": {Ready: 0, Desired: 0},
+	}
+	ctx := pinInventory(t.Context(), topologyGeneration(records, nil))
+	app, err := service.Topology(ctx, TopologyQuery{Level: TopologyLevelGroups, Namespace: "chain", Group: "app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	same := func(got *TopologyReplicas, want TopologyReplicas) bool {
+		if got == nil || got.Ready != want.Ready || got.Desired != want.Desired || (got.Failed == nil) != (want.Failed == nil) {
+			return false
+		}
+		return got.Failed == nil || *got.Failed == *want.Failed
+	}
+	failed := 2
+	job := want["res:Job/chain/app-jobs"]
+	job.Failed = &failed
+	want["res:Job/chain/app-jobs"] = job
+	for id, replicas := range want {
+		if card := cardByID(t, app, id); !same(card.Replicas, replicas) {
+			t.Errorf("open app %s replicas = %+v, want %+v", id, card.Replicas, replicas)
+		}
+		focus, err := service.Topology(ctx, TopologyQuery{Level: TopologyLevelFocus, Ref: strings.TrimPrefix(id, "res:")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if card := cardByID(t, focus, id); !same(card.Replicas, replicas) {
+			t.Errorf("focus %s replicas = %+v, want %+v", id, card.Replicas, replicas)
+		}
+	}
+	// A Job that reports no failed Pods still says 0, so the map can tell it
+	// from a kind that has no failed count.
+	quiet, err := service.Topology(pinInventory(t.Context(), topologyGeneration(topologyShop(), nil)), TopologyQuery{Level: TopologyLevelFocus, Ref: "Job/shop/nightly-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if encoded, _ := json.Marshal(cardByID(t, quiet, "res:Job/shop/nightly-1")); !strings.Contains(string(encoded), `"replicas":{"ready":0,"desired":0,"failed":0}`) {
+		t.Fatalf("a Job with no failed count encodes %s", encoded)
+	}
+	encoded, _ := json.Marshal(cardByID(t, app, "res:ReplicaSet/chain/app-replicasets"))
+	if !strings.Contains(string(encoded), `"replicas":{"ready":0,"desired":0}`) {
+		t.Fatalf("a missing count is not encoded as 0: %s", encoded)
+	}
+	shop, err := service.Topology(pinInventory(t.Context(), topologyGeneration(topologyShop(), nil)), TopologyQuery{Level: TopologyLevelFocus, Ref: "Deployment/shop/web"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pod := cardByID(t, shop, "res:Pod/shop/web-7d9-b"); pod.Status != "CrashLoopBackOff" || pod.Restarts == nil || *pod.Restarts != 4 || pod.Health != "warning" {
+		t.Fatalf("crash-looping Pod card = %+v", pod)
+	}
+	if pod := cardByID(t, shop, "res:Pod/shop/web-7d9-a"); pod.Status != "Running" || pod.Restarts == nil || *pod.Restarts != 0 || pod.Health != "ok" {
+		t.Fatalf("running Pod card = %+v", pod)
+	}
+}
+
+// A chain kind the credential cannot read is one not-read card under the
+// workload, never a workload with no Pods.
+func TestTopologyFocusChainNamesKindsTheCredentialCannotRead(t *testing.T) {
+	service := topologyService(t)
+	records := slices.DeleteFunc(topologyShop(), func(record kubeindex.Record) bool { return record.Kind == "Pod" || record.Kind == "ReplicaSet" })
+	now := time.Now().UTC()
+	ctx := pinInventory(t.Context(), topologyGeneration(records, map[string]kubeindex.KindStatus{
+		"Pod":        {State: "error", Error: "forbidden", Partial: true, ObservedAt: now},
+		"ReplicaSet": {State: "error", Error: "unauthorized", Partial: true, ObservedAt: now},
+	}))
+	for ref, want := range map[string][]string{
+		"Deployment/shop/web": {"ReplicaSet", "Pod"}, "StatefulSet/shop/db": {"Pod"}, "CronJob/shop/nightly": {"Pod"},
+	} {
+		view, err := service.Topology(ctx, TopologyQuery{Level: TopologyLevelFocus, Ref: ref})
+		if err != nil {
+			t.Fatal(err)
+		}
+		edges := topologyEdgeIDs(view)
+		for _, kind := range want {
+			card := cardByID(t, view, "notread:shop/"+kind)
+			if card.Type != TopologyCardNotRead || card.Reason == "" || card.Ref != "" || edges["res:"+ref+">notread:shop/"+kind+":owns"] != 1 {
+				t.Fatalf("%s: not-read %s card = %+v lines=%v", ref, kind, card, edges)
+			}
+		}
+		if pods := topologyCardsOf(view, "Pod", TopologyCardResource); len(pods) != 0 {
+			t.Fatalf("%s drew Pods it cannot read: %v", ref, pods)
+		}
+	}
+}
+
+// Each owner shape draws its chain: a CronJob its Jobs then their Pods; a Job
+// its CronJob above and its Pods below; a StatefulSet its Pods; a Pod with no
+// owner, or an owner the inventory lacks, no chain at all.
+func TestTopologyFocusChainForEachOwnerShape(t *testing.T) {
+	service := topologyService(t)
+	records := append(topologyShop(),
+		kubeindex.Record{UID: "Pod-shop-bare", Kind: "Pod", Namespace: "shop", Name: "bare", Phase: "Pending"},
+		kubeindex.Record{UID: "Pod-shop-lost", Kind: "Pod", Namespace: "shop", Name: "lost-abc", Phase: "Running",
+			Owners: []kubeindex.OwnerRef{{Kind: "ReplicaSet", Name: "lost", UID: "ReplicaSet-shop-lost", Controller: true, ControllerKnown: true}}},
+	)
+	ctx := pinInventory(t.Context(), topologyGeneration(records, nil))
+	for _, test := range []struct {
+		ref   string
+		lines []string
+	}{
+		{"CronJob/shop/nightly", []string{"res:CronJob/shop/nightly>res:Job/shop/nightly-1:owns", "res:Job/shop/nightly-1>res:Pod/shop/nightly-1-x:owns", "res:CronJob/shop/nightly>res:Pod/shop/nightly-1-x:owns:via"}},
+		{"Job/shop/nightly-1", []string{"res:CronJob/shop/nightly>res:Job/shop/nightly-1:owns", "res:Job/shop/nightly-1>res:Pod/shop/nightly-1-x:owns"}},
+		{"Pod/shop/nightly-1-x", []string{"res:CronJob/shop/nightly>res:Job/shop/nightly-1:owns", "res:Job/shop/nightly-1>res:Pod/shop/nightly-1-x:owns", "res:CronJob/shop/nightly>res:Pod/shop/nightly-1-x:owns:via"}},
+		{"StatefulSet/shop/db", []string{"res:StatefulSet/shop/db>res:Pod/shop/db-0:owns"}},
+		{"Pod/shop/bare", nil},
+		{"Pod/shop/lost-abc", nil},
+	} {
+		view, err := service.Topology(ctx, TopologyQuery{Level: TopologyLevelFocus, Ref: test.ref})
+		if err != nil {
+			t.Fatal(err)
+		}
+		owns := []string{}
+		for _, edge := range view.Edges {
+			if edge.Type == TopologyOwns {
+				owns = append(owns, edge.ID)
+			}
+		}
+		slices.Sort(owns)
+		want := slices.Sorted(slices.Values(test.lines))
+		if !slices.Equal(owns, want) {
+			t.Errorf("%s owns lines = %v, want %v", test.ref, owns, want)
+		}
+	}
+	via := cardByID(t, func() Topology {
+		view, _ := service.Topology(ctx, TopologyQuery{Level: TopologyLevelFocus, Ref: "CronJob/shop/nightly"})
+		return view
+	}(), "res:Pod/shop/nightly-1-x")
+	if via.Parent != "res:Job/shop/nightly-1" {
+		t.Fatalf("a CronJob's Pod names its parent %q, want its Job", via.Parent)
+	}
+}
+
+// One resource is one card: a focused Pod or ReplicaSet draws its owners
+// above it once, the Pods its owner folds stay folded, and the focus keeps
+// its own card.
+func TestTopologyFocusChainDrawsEachResourceOnce(t *testing.T) {
+	service := topologyService(t)
+	ctx := pinInventory(t.Context(), topologyGeneration(topologyShop(), nil))
+	for ref, want := range map[string]string{
+		"Pod/shop/web-7d9-b":      "res:Deployment/shop/web,res:Pod/shop/web-7d9-b,res:ReplicaSet/shop/web-7d9",
+		"ReplicaSet/shop/web-7d9": "res:Deployment/shop/web,res:Pod/shop/web-7d9-a,res:Pod/shop/web-7d9-b,res:ReplicaSet/shop/web-7d9",
+	} {
+		view, err := service.Topology(ctx, TopologyQuery{Level: TopologyLevelFocus, Ref: ref})
+		if err != nil {
+			t.Fatal(err)
+		}
+		encoded, _ := json.Marshal(view)
+		var decoded struct {
+			Cards []struct {
+				ID  string `json:"id"`
+				Hop *int   `json:"hop"`
+			} `json:"cards"`
+		}
+		if err := json.Unmarshal(encoded, &decoded); err != nil {
+			t.Fatal(err)
+		}
+		seen := map[string]int{}
+		chain := []string{}
+		for _, card := range decoded.Cards {
+			seen[card.ID]++
+			if seen[card.ID] > 1 {
+				t.Fatalf("%s draws %s twice", ref, card.ID)
+			}
+			if strings.HasPrefix(card.ID, "res:Pod/") || strings.HasPrefix(card.ID, "res:ReplicaSet/") || strings.HasPrefix(card.ID, "res:Deployment/") {
+				chain = append(chain, card.ID)
+			}
+			if card.ID == "res:"+ref && (card.Hop == nil || *card.Hop != 0) {
+				t.Fatalf("%s focus card hop = %v", ref, card.Hop)
+			}
+		}
+		if got := strings.Join(chain, ","); got != want {
+			t.Errorf("%s chain = %s, want %s", ref, got, want)
+		}
+	}
+}
+
+// The focus folds the configuration the cluster injects, and any ConfigMap or
+// Secret five or more workloads use, into one card with no line out to other
+// apps. A ConfigMap two apps share stays its own card.
+func TestTopologyFocusFoldsSharedConfigOnly(t *testing.T) {
+	service := topologyService(t)
+	deployment := func(name string, configMaps []string, secrets []string) []kubeindex.Record {
+		workload := chainRecord("Deployment", name, nil)
+		replicaSet := chainRecord("ReplicaSet", name+"-1", &workload)
+		replicaSet.Replicas = 1
+		records := []kubeindex.Record{workload, replicaSet}
+		for _, suffix := range []string{"a", "b"} {
+			pod := chainRecord("Pod", name+"-1-"+suffix, &replicaSet)
+			pod.References = map[string][]string{"config_maps": configMaps}
+			if len(secrets) > 0 {
+				pod.References["secrets"] = secrets
+			}
+			records = append(records, pod)
+		}
+		return records
+	}
+	records := []kubeindex.Record{
+		chainRecord("ConfigMap", "kube-root-ca.crt", nil), chainRecord("ConfigMap", "istio-ca-root-cert", nil),
+		chainRecord("ConfigMap", "pair-settings", nil), chainRecord("Secret", "common", nil),
+	}
+	records = append(records, deployment("web", []string{"kube-root-ca.crt", "istio-ca-root-cert", "pair-settings"}, []string{"common"})...)
+	records = append(records, deployment("api", []string{"kube-root-ca.crt", "pair-settings"}, []string{"common"})...)
+	for _, name := range []string{"cart", "mail", "search", "stock"} {
+		records = append(records, deployment(name, []string{"kube-root-ca.crt"}, []string{"common"})...)
+	}
+	ctx := pinInventory(t.Context(), topologyGeneration(records, nil))
+	view, err := service.Topology(ctx, TopologyQuery{Level: TopologyLevelFocus, Ref: "Deployment/chain/web"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared := cardByID(t, view, "shared:chain")
+	members := []string{}
+	for _, member := range shared.Members {
+		members = append(members, member.Ref)
+	}
+	if shared.Type != TopologyCardSharedConfig || shared.Count != 3 || strings.Join(members, ",") != "ConfigMap/chain/istio-ca-root-cert,ConfigMap/chain/kube-root-ca.crt,Secret/chain/common" {
+		t.Fatalf("shared config card = %+v", shared)
+	}
+	edges := topologyEdgeIDs(view)
+	if edges["shared:chain>res:Deployment/chain/web:configures"] == 0 || edges["res:ConfigMap/chain/pair-settings>res:Deployment/chain/web:configures"] == 0 {
+		t.Fatalf("focus lines = %v", edges)
+	}
+	for _, id := range topologyCardIDs(view) {
+		if strings.Contains(id, "kube-root-ca.crt") || strings.Contains(id, "Secret/chain/common") || id == "res:Deployment/chain/api" {
+			t.Fatalf("the focus drew %s, which shared config reaches: %v", id, topologyCardIDs(view))
+		}
+	}
+	if view.KindCounts["ConfigMap"] != 3 || view.KindCounts["Secret"] != 1 {
+		t.Fatalf("kind_counts = %v, want the folded members counted", view.KindCounts)
+	}
+	// From a Pod, the Deployment above it is drawn too; shared config still
+	// draws a line to the focus only.
+	pod, err := service.Topology(ctx, TopologyQuery{Level: TopologyLevelFocus, Ref: "Pod/chain/web-1-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cardByID(t, pod, "res:Deployment/chain/web")
+	for _, edge := range pod.Edges {
+		if (edge.From == "shared:chain" || edge.To == "shared:chain") && edge.To != "res:Pod/chain/web-1-a" {
+			t.Fatalf("shared config draws a line out to %s", edge.ID)
+		}
+	}
+	if topologyEdgeIDs(pod)["shared:chain>res:Pod/chain/web-1-a:configures"] == 0 {
+		t.Fatalf("shared config draws no line to the focus Pod: %v", topologyEdgeIDs(pod))
+	}
+	// The shared Secret itself, in focus, shows every workload that uses it.
+	common, err := service.Topology(ctx, TopologyQuery{Level: TopologyLevelFocus, Ref: "Secret/chain/common"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deployments := topologyCardsOf(common, "Deployment", TopologyCardResource); len(deployments) != 6 {
+		t.Fatalf("the shared Secret in focus shows %d workloads, want 6", len(deployments))
+	}
+}
+
+// A CronJob with more Jobs than the chain draws keeps the newest Jobs, one
+// card for the rest, and counts the Pods of those Jobs in the Pod "more" card.
+func TestTopologyFocusChainBoundsJobsAndCountsTheirPods(t *testing.T) {
+	service := topologyService(t)
+	cronJob := chainRecord("CronJob", "report", nil)
+	records := []kubeindex.Record{cronJob}
+	total := TopologyMaxChainItems + 5
+	for position := range total {
+		job := chainRecord("Job", fmt.Sprintf("report-%03d", position), &cronJob)
+		job.CreatedAt = time.Date(2026, 1, 1, position, 0, 0, 0, time.UTC)
+		records = append(records, job, chainRecord("Pod", fmt.Sprintf("report-%03d-x", position), &job))
+	}
+	view, err := service.Topology(pinInventory(t.Context(), topologyGeneration(records, nil)), TopologyQuery{Level: TopologyLevelFocus, Ref: "CronJob/chain/report"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs := topologyCardsOf(view, "Job", TopologyCardResource)
+	if len(jobs) != TopologyMaxChainItems {
+		t.Fatalf("Jobs drawn = %d, want %d", len(jobs), TopologyMaxChainItems)
+	}
+	for position := range 5 {
+		if _, drawn := jobs[fmt.Sprintf("res:Job/chain/report-%03d", position)]; drawn {
+			t.Fatalf("an old Job report-%03d is drawn before a newer one", position)
+		}
+	}
+	if more := cardByID(t, view, "more:CronJob/chain/report/Job"); more.Type != TopologyCardMore || more.Count != 5 {
+		t.Fatalf("Job more card = %+v, want 5", more)
+	}
+	pods := topologyCardsOf(view, "Pod", TopologyCardResource)
+	for id, pod := range pods {
+		if _, drawn := jobs[pod.Parent]; !drawn {
+			t.Fatalf("Pod %s hangs under %s, which is not drawn", id, pod.Parent)
+		}
+	}
+	if more := cardByID(t, view, "more:CronJob/chain/report/Pod"); len(pods) != TopologyMaxChainItems || more.Count != 5 {
+		t.Fatalf("Pods drawn = %d, Pod more card = %+v; want 30 and 5", len(pods), more)
+	}
+	if view.KindCounts["Job"] != total || view.KindCounts["Pod"] != total {
+		t.Fatalf("kind_counts = %v, want %d Jobs and Pods", view.KindCounts, total)
+	}
+}
+
+// Namespace and app cards count, by kind, the cards the next level draws: a
+// Pod with no owner, or with an owner the inventory lacks, is its own card;
+// a Pod its DaemonSet holds is not.
+func TestTopologyUnitCountsNameWhatTheNextLevelDraws(t *testing.T) {
+	service := topologyService(t)
+	labelled := func(record kubeindex.Record, namespace, app string) kubeindex.Record {
+		record.UID = namespace + "-" + record.UID
+		record.Namespace, record.Labels = namespace, map[string]string{"app": app}
+		record.Owners = slices.Clone(record.Owners)
+		for position := range record.Owners {
+			record.Owners[position].Namespace = namespace
+			if record.Owners[position].UID != "missing" {
+				record.Owners[position].UID = namespace + "-" + record.Owners[position].UID
+			}
+		}
+		return record
+	}
+	agent := chainRecord("DaemonSet", "agent", nil)
+	records := []kubeindex.Record{labelled(agent, "mix", "agent"), labelled(agent, "solo", "agent")}
+	for position := range 33 {
+		pod := chainRecord("Pod", fmt.Sprintf("agent-%02d", position), &agent)
+		records = append(records, labelled(pod, "mix", "agent"), labelled(pod, "solo", "agent"))
+	}
+	lost := chainRecord("Pod", "spark-driver", nil)
+	lost.Owners = []kubeindex.OwnerRef{{Kind: "ReplicaSet", Name: "gone", UID: "missing", Controller: true, ControllerKnown: true}}
+	records = append(records, labelled(chainRecord("Pod", "debug", nil), "mix", "agent"), labelled(lost, "mix", "agent"))
+	ctx := pinInventory(t.Context(), topologyGeneration(records, nil))
+	for _, test := range []struct {
+		namespace string
+		counts    map[string]int
+		units     map[string]int
+	}{
+		{"mix", map[string]int{"DaemonSet": 1, "Pod": 35}, map[string]int{"DaemonSet": 1, "Pod": 2}},
+		{"solo", map[string]int{"DaemonSet": 1, "Pod": 33}, map[string]int{"DaemonSet": 1}},
+	} {
+		groups, err := service.Topology(ctx, TopologyQuery{Level: TopologyLevelGroups, Namespace: test.namespace})
+		if err != nil {
+			t.Fatal(err)
+		}
+		app := cardByID(t, groups, "app:"+test.namespace+"/agent")
+		if !maps.Equal(app.Counts, test.counts) || !maps.Equal(app.UnitCounts, test.units) {
+			t.Fatalf("%s app counts=%v unit_counts=%v, want %v and %v", test.namespace, app.Counts, app.UnitCounts, test.counts, test.units)
+		}
+		namespaces, err := service.Topology(ctx, TopologyQuery{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if card := cardByID(t, namespaces, "ns:"+test.namespace); !maps.Equal(card.UnitCounts, test.units) {
+			t.Fatalf("namespace %s unit_counts=%v, want %v", test.namespace, card.UnitCounts, test.units)
+		}
+		// The open app with only Pods shown draws exactly the Pod units.
+		open, err := service.Topology(ctx, TopologyQuery{Level: TopologyLevelGroups, Namespace: test.namespace, Group: "agent", Kinds: []string{"Pod"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pods := topologyCardsOf(open, "Pod", TopologyCardResource); len(pods) != test.units["Pod"] {
+			t.Fatalf("%s open app draws %d Pod cards, unit_counts says %d", test.namespace, len(pods), test.units["Pod"])
+		}
+	}
+}
+
+// The Workloads list narrows to the resources a workload owns, through its
+// ReplicaSets, matching the owner's whole name only.
+func TestWorkloadsListFiltersByOwner(t *testing.T) {
+	service := topologyService(t)
+	records := []kubeindex.Record{}
+	for _, name := range []string{"web", "api", "api-gateway"} {
+		deployment := chainRecord("Deployment", name, nil)
+		replicaSet := chainRecord("ReplicaSet", name+"-1", &deployment)
+		records = append(records, deployment, replicaSet, chainRecord("Pod", name+"-1-a", &replicaSet), chainRecord("Pod", name+"-1-b", &replicaSet))
+	}
+	records = append(records, chainRecord("Pod", "web-debug", nil))
+	for position := range records {
+		records[position].Namespace = "web"
+		for owner := range records[position].Owners {
+			records[position].Owners[owner].Namespace = "web"
+		}
+	}
+	ctx := pinInventory(t.Context(), topologyGeneration(records, nil))
+	names := func(page WorkloadPage) string {
+		out := []string{}
+		for _, item := range page.Items {
+			out = append(out, item.Kind+"/"+item.Name)
+		}
+		return strings.Join(out, ",")
+	}
+	for owner, want := range map[string]string{
+		"Deployment/web":  "Pod/web-1-a,Pod/web-1-b",
+		"Deployment/api":  "Pod/api-1-a,Pod/api-1-b",
+		"Deployment/gone": "",
+	} {
+		page, err := service.Workloads(ctx, WorkloadListOptions{Namespace: "web", Owner: owner})
+		if err != nil || names(page) != want || page.Total != len(page.Items) {
+			t.Fatalf("owner %s lists %s (total %d, %v), want %s", owner, names(page), page.Total, err, want)
+		}
+	}
+	all, err := service.Workloads(ctx, WorkloadListOptions{Namespace: "web"})
+	if err != nil || !strings.Contains(names(all), "Deployment/web") || !strings.Contains(names(all), "Pod/web-debug") || strings.Contains(names(all), "ReplicaSet/") {
+		t.Fatalf("with no owner the list = %s (%v)", names(all), err)
+	}
+	for _, options := range []WorkloadListOptions{
+		{Owner: "Deployment/web"}, {Namespace: "web", Owner: "Deployment"}, {Namespace: "web", Owner: "Widget/web"},
+		{Namespace: "web", Owner: "Deployment/"}, {Namespace: "web", Owner: "Deployment/web/x"},
+	} {
+		if _, err := service.Workloads(ctx, options); !errors.Is(err, ErrInvalidArguments) {
+			t.Errorf("%+v answered %v, want invalid arguments", options, err)
+		}
 	}
 }

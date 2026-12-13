@@ -7,7 +7,7 @@ COPY ui/ ./
 RUN npm run build
 
 # --- Build stage: cross-compile natively (no QEMU) ---
-FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS build
 ARG TARGETOS
 ARG TARGETARCH
 
@@ -28,7 +28,7 @@ COPY --from=ui-build /ui/dist ./ui/dist
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -installsuffix cgo -o /build/run ./cmd
 
 # --- Final image ---
-FROM alpine:3.24
+FROM alpine:3.25
 RUN apk add --no-cache ca-certificates tzdata
 WORKDIR /app
 COPY --from=build /build/config config

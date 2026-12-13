@@ -37,5 +37,6 @@ export function cardIcon(c: KubernetesTopologyCard): Icon {
   if (isOtherNamespaces(c)) return Unplug;
   if (c.type === "namespace") return BY_KIND.Namespace;
   if (c.type === "group") return kindIcon(soleKind(c) ?? "App");
+  if (c.type === "shared_config") return BY_KIND.ConfigMap;
   return kindIcon(c.kind ?? "");
 }

@@ -1,11 +1,17 @@
 import { expect, test, type Page, type Route } from "@playwright/test";
 import * as path from "node:path";
 import { captureDir, capturePath } from "./support/capture";
+import { AXE_MISSING, axeScript, seriousAxeFindings } from "./support/axe";
 
 const screenshotDir = captureDir();
 const fixedTime = "2026-09-10T12:00:00Z";
 
 type Snapshot = Record<string, unknown>;
+
+// A heatmap tile is named by what it shows: the impact, then the service.
+const impacts = "(Degraded|Critical|Warning|Worsening|Unknown|Normal)";
+const anyTile = new RegExp(`^${impacts} \\S`);
+const tileName = (service: string) => new RegExp(`^${impacts} ${service.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}( |$)`);
 
 function emptySnapshot(): Snapshot {
   return {
@@ -174,6 +180,9 @@ async function installApi(page: Page, health: Snapshot) {
     if (requestPath === "/api/auth/gateway-session" && request.method() === "POST") {
       return route.fulfill({ status: 204, headers: { "Set-Cookie": "versus_gateway_session=service-health-test; Path=/; HttpOnly; SameSite=Strict" }, body: "" });
     }
+    // A licensed deployment reaches the baselines route even when it fails; only
+    // a community answer (403/404) makes the app skip it and show the upsell.
+    if (requestPath === "/enterprise/api/sso/deployment" && state.baselinesStatus !== 403 && state.baselinesStatus !== 404) return json(route, { org: "default" });
     if (requestPath.endsWith("/deployment") || requestPath.includes("/sso/")) return json(route, { error: "community" }, 403);
     if (requestPath === "/api/admin/config/agent") return json(route, state.agentConfig);
     if (requestPath === "/api/incidents") return json(route, []);
@@ -366,10 +375,10 @@ test("overview heatmap wraps many services without widening the page", async ({ 
       await openAuthenticated(page, "/agent");
       const main = page.locator("main.agent-overview");
       const canvas = page.getByTestId("service-health-domains");
-      const tiles = canvas.getByRole("button", { name: /^Inspect / });
+      const tiles = canvas.getByRole("button", { name: anyTile });
       await expect(tiles).toHaveCount(36);
       await expectNoHorizontalOverflow(page);
-      const widths = await page.locator("html, body, #main, main.agent-overview, .agent-overview-sections, .agent-overview-content, .heatmap-canvas, .heatmap-canvas > section, .heatmap-grid").evaluateAll((elements) =>
+      const widths = await page.locator("html, body, #main, main.agent-overview, .agent-overview-content, .heatmap-canvas, .heatmap-canvas > section, .heatmap-grid").evaluateAll((elements) =>
         elements.map((element) => ({
           element: element.className || element.tagName,
           scrollWidth: element.scrollWidth,
@@ -380,7 +389,7 @@ test("overview heatmap wraps many services without widening the page", async ({ 
       for (const measurement of widths) {
         expect(measurement.scrollWidth, `${width}px ${measurement.element}`).toBeLessThanOrEqual(measurement.clientWidth);
       }
-      const last = canvas.getByRole("button", { name: `Inspect ${names[35]}`, exact: true });
+      const last = canvas.getByRole("button", { name: tileName(names[35]) });
       await last.scrollIntoViewIfNeeded();
       await expect(last).toBeInViewport();
       await last.focus();
@@ -403,7 +412,7 @@ test("overview heatmap wraps many services without widening the page", async ({ 
     }
   }
   await page.setViewportSize({ width: 1440, height: 900 });
-  await expect(page.locator(".agent-overview-sections > section").last().getByRole("heading", { name: "Service Heatmap", exact: true })).toHaveCount(1);
+  await expect(page.getByRole("tabpanel").getByRole("heading", { name: "Service Heatmap", exact: true })).toHaveCount(1);
   await testInfo.attach("layout-measurements", { body: JSON.stringify(measurements, null, 2), contentType: "application/json" });
 });
 
@@ -436,18 +445,18 @@ test("no-source preview is labeled, isolated, and responsive", async ({ page }) 
 test("live OSS evidence supports mode, facet, domain drill-down, and service navigation", async ({ page }) => {
   await installApi(page, liveSnapshot());
   await openAuthenticated(page, "/agent");
-  await expect(page.getByRole("button", { name: "Inspect catalog", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: tileName("catalog") })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Service Heatmap", exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Service dependencies" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Inspect catalog, health Normal" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "payments-database-with-a-long-production-name, no health snapshot available" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "catalog, Normal" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "payments-database-with-a-long-production-name, No health snapshot" })).toBeVisible();
   await expect(page.getByText("Impact based on combined evidence")).toHaveCount(0);
   await expect(page.getByText("Patterns + incidents")).toHaveCount(0);
   await page.getByRole("heading", { name: "Service Heatmap", exact: true }).scrollIntoViewIfNeeded();
-  await expect(page.getByRole("button", { name: "Inspect catalog", exact: true })).toBeInViewport();
+  await expect(page.getByRole("button", { name: tileName("catalog") })).toBeInViewport();
   await expect(page.getByRole("heading", { name: "Lifetime totals" })).not.toBeVisible();
   await page.screenshot({ path: path.join(screenshotDir, "live-grid-desktop.png"), fullPage: true });
-  const checkoutTile = page.getByRole("button", { name: "Inspect checkout-service-with-a-long-production-name", exact: true });
+  const checkoutTile = page.getByRole("button", { name: tileName("checkout-service-with-a-long-production-name") });
   await checkoutTile.click();
   let dialog = page.getByRole("dialog", { name: "checkout-service-with-a-long-production-name" });
   await expect(dialog.getByText("Log events")).toBeVisible();
@@ -482,7 +491,7 @@ test("live OSS evidence supports mode, facet, domain drill-down, and service nav
   const lightSwitch = page.getByRole("button", { name: "Switch to light theme" });
   if (await lightSwitch.isVisible()) await lightSwitch.click();
   await expect(page.getByTestId("service-health-domains")).toHaveCSS("background-color", "rgb(255, 255, 255)");
-  await expect.poll(async () => page.getByRole("button", { name: "Inspect catalog", exact: true }).evaluate((element) => {
+  await expect.poll(async () => page.getByRole("button", { name: tileName("catalog") }).evaluate((element) => {
     const canvas = document.createElement("canvas");
     canvas.width = 1; canvas.height = 1;
     const context = canvas.getContext("2d")!;
@@ -493,14 +502,14 @@ test("live OSS evidence supports mode, facet, domain drill-down, and service nav
   await page.screenshot({ path: path.join(screenshotDir, "live-grid-light.png"), fullPage: true });
   await expect(page.getByTestId("service-health-preview")).toHaveCount(0);
   await page.getByLabel("Health state").selectOption("pressure");
-  await expect(page.getByRole("button", { name: "Inspect checkout-service-with-a-long-production-name", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: tileName("checkout-service-with-a-long-production-name") })).toBeVisible();
   await expect(page.getByText("Log events")).toBeVisible();
   await page.getByLabel("Show data").selectOption("incidents");
   await expect(page.getByText("Active incidents")).toBeVisible();
   await expect(page.getByText("Log events")).toHaveCount(0);
   await page.getByRole("button", { name: "List view" }).click();
   await page.getByRole("searchbox", { name: "Find a service" }).fill("checkout");
-  await page.getByRole("button", { name: "Inspect checkout-service-with-a-long-production-name", exact: true }).click();
+  await page.getByRole("button", { name: tileName("checkout-service-with-a-long-production-name") }).click();
   dialog = page.getByRole("dialog", { name: "checkout-service-with-a-long-production-name" });
   await expect(dialog).toBeVisible();
   await expect(dialog.getByText("Log events")).toBeVisible();
@@ -552,14 +561,14 @@ test("partial topology scrolls on mobile and supports keyboard activation", asyn
   expect(await strip.evaluate((element) => element.scrollLeft)).toBeGreaterThan(0);
   await expectNoHorizontalOverflow(page);
 
-  const matched = page.getByRole("button", { name: "Inspect catalog, health Normal" });
+  const matched = page.getByRole("button", { name: "catalog, Normal" });
   await matched.focus();
   await page.keyboard.press("Enter");
   await expect(page.getByRole("dialog", { name: "catalog" })).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(matched).toBeFocused();
 
-  const unmatched = page.getByRole("button", { name: "worker-without-a-current-health-snapshot, no health snapshot available" });
+  const unmatched = page.getByRole("button", { name: "worker-without-a-current-health-snapshot, No health snapshot" });
   await unmatched.focus();
   await page.keyboard.press("Enter");
   await expect(page.getByTestId("service-topology-announcement")).toHaveText("worker-without-a-current-health-snapshot is not represented in the current health snapshot.");
@@ -588,7 +597,7 @@ for (const status of [401, 403]) test(`topology refetch fails closed after a ${s
   await expect(page.getByText("Configured")).toHaveCount(0);
   await expect(page.getByTestId("service-topology-omitted")).toHaveText("2 services and 3 relationships omitted.");
   if (status === 403) {
-    await page.getByRole("button", { name: "worker-without-a-current-health-snapshot, no health snapshot available" }).press("Enter");
+    await page.getByRole("button", { name: "worker-without-a-current-health-snapshot, No health snapshot" }).press("Enter");
     await expect(page.getByTestId("service-topology-announcement")).toHaveText("worker-without-a-current-health-snapshot is not represented in the current health snapshot.");
   }
 
@@ -652,7 +661,7 @@ test("Enterprise evidence is removed and announced when entitlement disappears",
   const healthState = page.getByLabel("Health state");
   await healthState.selectOption("regressing");
   await expect(page.getByText("284.5 ms")).toBeVisible();
-  await page.getByRole("button", { name: "Inspect checkout-service-with-a-long-production-name", exact: true }).click();
+  await page.getByRole("button", { name: tileName("checkout-service-with-a-long-production-name") }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByText(/Confidence 91%/)).toBeVisible();
   await expect(dialog.getByText(/Latency P99.*POST \/checkout/)).toBeVisible();
@@ -676,7 +685,7 @@ test("Enterprise evidence is removed and announced when entitlement disappears",
   await dialog.getByRole("button", { name: "Close panel" }).click();
   const lightSwitch = page.getByRole("button", { name: "Switch to light theme" });
   if (await lightSwitch.isVisible()) await lightSwitch.click();
-  await page.getByRole("button", { name: "Inspect checkout-service-with-a-long-production-name", exact: true }).click();
+  await page.getByRole("button", { name: tileName("checkout-service-with-a-long-production-name") }).click();
   await expectPanelWithinViewport(page);
   await expectPanelLayout(page);
   await page.screenshot({ path: path.join(screenshotDir, "enterprise-detail-light.png"), fullPage: true });
@@ -710,7 +719,7 @@ test("stale and missing evidence stays explicitly unavailable in both themes", a
   await installApi(page, staleSnapshot());
   await page.setViewportSize({ width: 1280, height: 900 });
   await openAuthenticated(page, "/agent");
-  await page.getByRole("button", { name: "Inspect checkout-service-with-a-long-production-name", exact: true }).click();
+  await page.getByRole("button", { name: tileName("checkout-service-with-a-long-production-name") }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByText("Stale").first()).toBeVisible();
   await expect(dialog.getByText("82 / 100")).toHaveCount(0);
@@ -723,35 +732,44 @@ test("stale and missing evidence stays explicitly unavailable in both themes", a
   await dialog.getByRole("button", { name: "Close panel" }).click();
   const lightSwitch = page.getByRole("button", { name: "Switch to light theme" });
   if (await lightSwitch.isVisible()) await lightSwitch.click();
-  await page.getByRole("button", { name: "Inspect checkout-service-with-a-long-production-name", exact: true }).click();
+  await page.getByRole("button", { name: tileName("checkout-service-with-a-long-production-name") }).click();
   await expectPanelWithinViewport(page);
   await expectPanelLayout(page);
   await page.screenshot({ path: path.join(screenshotDir, "stale-missing-detail-light.png"), fullPage: true });
 });
 
-test("desktop stacks every section and mobile falls back to tabs", async ({ page }) => {
+test("overview shows one tab panel at a time at desktop and phone widths", async ({ page }) => {
   await installApi(page, liveSnapshot());
   await openAuthenticated(page, "/agent?view=activity");
-  for (const name of ["Service Heatmap", "Agent Activity", "Learning"]) {
-    await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
-    await expect(page.getByRole("heading", { name, exact: true }).locator("svg")).toBeVisible();
-  }
-  await expect(page.getByRole("navigation", { name: "Overview views" })).toHaveCount(0);
+  const tabs = page.getByRole("tablist", { name: "Overview views" });
+  await expect(tabs).toBeVisible();
+  await expect(tabs.getByRole("tab", { name: "Activity", exact: true })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("heading", { name: "Agent Activity", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Agent Activity", exact: true }).locator("svg")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Service Heatmap", exact: true })).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Learning", exact: true })).toHaveCount(0);
   await expect(page.getByText("Checkout requests are timing out")).toBeVisible();
   await expect(page.getByText("Learning and activity history")).toHaveCount(0);
   await expect(page.locator("main .card")).toHaveCount(0);
   await page.screenshot({ path: path.join(screenshotDir, "activity-desktop.png"), fullPage: true });
+
+  await tabs.getByRole("tab", { name: "Activity", exact: true }).focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(page).toHaveURL(/view=learning/);
+  await expect(tabs.getByRole("tab", { name: "Learning", exact: true })).toBeFocused();
+  await expect(page.getByRole("heading", { name: "Learning", exact: true }).locator("svg")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Agent Activity", exact: true })).toHaveCount(0);
   await page.screenshot({ path: path.join(screenshotDir, "learning-desktop.png"), fullPage: true });
+  await tabs.getByRole("tab", { name: "Activity", exact: true }).click();
 
   await page.setViewportSize({ width: 390, height: 844 });
-  const tabs = page.getByRole("navigation", { name: "Overview views" });
   await expect(tabs).toBeVisible();
   await expect(page.getByRole("heading", { name: "Agent Activity", exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Service Heatmap", exact: true })).toHaveCount(0);
   await expectNoHorizontalOverflow(page);
   await page.screenshot({ path: path.join(screenshotDir, "activity-mobile.png"), fullPage: true });
 
-  await tabs.getByRole("button", { name: "Learning" }).click();
+  await tabs.getByRole("tab", { name: "Learning", exact: true }).click();
   await expect(page).toHaveURL(/view=learning/);
   await expect(page.getByRole("heading", { name: "Frequent log patterns" })).toBeVisible();
   await expect(page.getByRole("link", { name: "checkout request timed out after <*> ms", exact: true })).toBeVisible();
@@ -759,7 +777,7 @@ test("desktop stacks every section and mobile falls back to tabs", async ({ page
   await expect(page.locator("td[data-label='Sightings']").first()).toBeInViewport();
   await page.screenshot({ path: path.join(screenshotDir, "learning-mobile.png"), fullPage: true });
 
-  await tabs.getByRole("button", { name: "Services", exact: true }).click();
+  await tabs.getByRole("tab", { name: "Services", exact: true }).click();
   await expect(page.getByRole("heading", { name: "Service Heatmap", exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Agent Activity", exact: true })).toHaveCount(0);
 });
@@ -777,3 +795,28 @@ test("Service Health timing saves through the settings API", async ({ page }) =>
   await expect(page.getByText("Service Health timing saved")).toBeVisible();
   expect(state.patchBodies).toEqual([{ interval_seconds: 90, window_seconds: 600, revision: 0 }]);
 });
+for (const theme of ["light", "dark"] as const) for (const width of [1440, 390]) {
+  test(`Services tab heatmap passes axe with incomplete data and the unmatched-signal bucket ${width} ${theme}`, async ({ page }) => {
+    test.skip(axeScript() === "", AXE_MISSING);
+    const snapshot = liveSnapshot();
+    const services = snapshot.services as Array<Record<string, unknown>>;
+    snapshot.services = [...services, {
+      ...services[1], service: "_unknown", domain: "Unknown", severity: "unknown",
+      logs: { ...(services[1].logs as Record<string, unknown>), service: "_unknown" },
+    }];
+    snapshot.coverage = { total_services: 3, observed_services: 2, partial: true };
+    await page.addInitScript((value) => localStorage.setItem("versus.theme", value), theme);
+    await installApi(page, snapshot);
+    await page.setViewportSize({ width, height: 900 });
+    await openAuthenticated(page, "/agent?view=services");
+    const panel = page.getByRole("tabpanel");
+    await expect(panel.getByRole("heading", { name: "Service Heatmap", exact: true })).toBeVisible();
+    await expect(panel.getByText("Incomplete data", { exact: true })).toBeVisible();
+    await expect(panel.getByRole("button", { name: tileName("Unattributed") })).toBeVisible();
+    await expect(panel.getByText("_unknown", { exact: true })).toHaveCount(0);
+    // Hover deepens the tile tint, the lowest contrast its labels get.
+    await panel.getByRole("button", { name: tileName("checkout-service-with-a-long-production-name") }).hover();
+    expect(await seriousAxeFindings(page, '[role="tabpanel"]')).toEqual([]);
+    await page.screenshot({ path: capturePath("agent-overview", width, theme, "services-axe"), fullPage: true });
+  });
+}

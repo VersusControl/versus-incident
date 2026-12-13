@@ -80,3 +80,16 @@ func TestCertificateTrustsHarnessEndpointWithConfiguredServerName(t *testing.T) 
 		t.Fatalf("harness API status=%d body=%q", response.StatusCode, body)
 	}
 }
+
+func TestForbidTakesLowerCaseResourceNames(t *testing.T) {
+	faults, err := forbiddenResources(" pods,replicasets,,")
+	if err != nil || len(faults) != 2 || faults["pods"].StatusCode != http.StatusForbidden || faults["replicasets"].Remaining != -1 {
+		t.Fatalf("faults=%v err=%v", faults, err)
+	}
+	if _, err := forbiddenResources("Pods"); err == nil {
+		t.Fatal("upper-case resource accepted")
+	}
+	if faults, err := forbiddenResources(""); err != nil || len(faults) != 0 {
+		t.Fatalf("empty list: %v %v", faults, err)
+	}
+}
