@@ -3211,7 +3211,7 @@ export interface KubernetesBreakLogPage {
   rate: Array<{ minute: string; total: number; errors: number }>;
   patterns: Array<{ template: string; level: string; count: number }>;
   sources: Array<{ kind: string; name: string; type?: string; at: string }>;
-  coverage: { state: "complete" | "partial" | "none" | "pending"; gaps: Array<{ from: string; to: string; reason?: string; ready_at?: string }>; reason: string; tip: boolean };
+  coverage: { state: "complete" | "partial" | "none" | "pending"; gaps: Array<{ from: string; to: string; reason?: string; ready_at?: string; linked_cannot_fill?: boolean }>; reason: string; tip: boolean; linked_cannot_fill?: boolean };
   next?: string;
   /** Applied container filter: a name, or `kubernetesAllContainers`. */
   container?: string;
@@ -3366,7 +3366,8 @@ export function createKubernetesApi(cluster?: string) {
   kubernetesUsage: (namespace = "") => request<KubernetesUsage>(`/api/admin/kubernetes/usage?namespace=${encodeURIComponent(namespace)}`),
   kubernetesUsageHistory: (namespace: string, pod: string, signal?: AbortSignal) =>
     request<KubernetesUsageHistory>(`/api/admin/kubernetes/usage-history?${new URLSearchParams({ namespace, pod })}`, { signal }),
-  kubernetesWorkloads: async (options: { namespace?: string; kind?: string; q?: string; limit?: number; cursor?: string } = {}, signal?: AbortSignal) => {
+  /** `owner` (`Kind/name`, with `namespace`) lists only what that workload runs, at any depth. */
+  kubernetesWorkloads: async (options: { namespace?: string; kind?: string; q?: string; owner?: string; limit?: number; cursor?: string } = {}, signal?: AbortSignal) => {
     const query = new URLSearchParams();
     for (const [key, value] of Object.entries(options)) {
       if (value !== undefined && value !== "") query.set(key, String(value));

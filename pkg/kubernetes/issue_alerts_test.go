@@ -1611,3 +1611,253 @@ func TestIssueAlertsSkipACycleWhoseHistoryScopeCannotBeRead(t *testing.T) {
 		t.Fatalf("the unscoped record was written: %q %v", raw, err)
 	}
 }
+
+// alertHistoryService is a service with saved history and issue alerts
+// enabled an hour ago, whose alerts land in the returned slice.
+func alertHistoryService(t *testing.T) (*Service, storage.EvidenceStore, storage.EvidenceScope, *[]IssueAlert) {
+	t.Helper()
+	s, store, scope := reviewHistoryService(t)
+	ctx := t.Context()
+	if err := s.SaveIssueAlertSettings(ctx, true, "warning", "actor"); err != nil {
+		t.Fatal(err)
+	}
+	provider, key := s.logSettingsStore()
+	enabledAt := time.Now().UTC().Add(-time.Hour)
+	if err := breaklogs.UpdateSettingsContext(ctx, provider, key, func(state *breaklogs.SettingsState) error {
+		state.Settings.Alerts.EnabledAt, state.Settings.Alerts.EvaluatedFrom = enabledAt, enabledAt
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.changeStore().ClaimLease("owner", time.Now().UTC(), time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	alerts := &[]IssueAlert{}
+	s.SetIssueAlertSink(func(_ context.Context, a IssueAlert) (Outcome, error) {
+		*alerts = append(*alerts, a)
+		return Outcome{NotificationOutcome: "sent"}, nil
+	})
+	return s, store, scope, alerts
+}
+
+// saveBrokenIssues saves one capture holding a broken issue per rule on each
+// root, all broken at at, after the capture expected (empty for the first).
+func saveBrokenIssues(t *testing.T, store storage.EvidenceStore, scope storage.EvidenceScope, id, expected string, at time.Time, roots []ObjectRef, rules ...string) {
+	t.Helper()
+	batch := storage.EvidenceBatch{ID: id, Expected: expected, At: at, Epoch: "synthetic"}
+	for _, root := range roots {
+		for _, rule := range rules {
+			raw, _ := json.Marshal(Issue{Root: root, Rule: rule, Broken: true, BrokeAt: &at, Severity: "warning"})
+			batch.Issues = append(batch.Issues, storage.EvidenceIssue{AuthorizationKind: "Pod", Key: root.UID + "/" + rule, Namespace: root.Namespace, Kind: root.Kind, UID: root.UID, Rule: rule, LastSeen: at, Broken: true, Payload: raw})
+		}
+	}
+	if err := store.CommitEvidence(t.Context(), scope, batch); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func alertBreak(root ObjectRef, rule string, at time.Time) kubebreaks.Break {
+	return kubebreaks.Break{Root: kref.Ref{Kind: root.Kind, Namespace: root.Namespace, Name: root.Name, UID: root.UID}, Rule: rule, Severity: "warning", BrokeAt: at, Count: 1, Of: 2}
+}
+
+func savedOccurrences(t *testing.T, s *Service, root ObjectRef, since time.Time) []Issue {
+	t.Helper()
+	saved, err := s.historicalIssues(t.Context(), IssueOptions{RootUID: root.UID, Namespace: root.Namespace, Since: since, Until: time.Now()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return saved.Items
+}
+
+// alertLookupCountingStore counts the workloads whose saved occurrences are read.
+type alertLookupCountingStore struct {
+	storage.Provider
+	storage.BlobCAS
+	storage.EvidenceStore
+	roots *atomic.Int32
+}
+
+// alertStoreWithCAS keeps the alert record's compare-and-swap on a wrapped
+// history store.
+type alertStoreWithCAS struct {
+	storage.Provider
+	storage.BlobCAS
+	storage.EvidenceStore
+}
+
+func (store alertLookupCountingStore) QueryEvidence(ctx context.Context, scope storage.EvidenceScope, query storage.EvidenceQuery) (storage.EvidencePage, error) {
+	if query.Type == "occurrence" && query.RootUID != "" {
+		store.roots.Add(1)
+	}
+	return store.EvidenceStore.QueryEvidence(ctx, scope, query)
+}
+
+// A crash-looping Pod and its unavailable Deployment often break in the same
+// second. The break time then matches two saved occurrences, so each alert
+// must carry its own occurrence for the timeline to select it.
+func TestIssueAlertsCarryTheAlertedOccurrenceWhenTwoIssuesBreakInTheSameSecond(t *testing.T) {
+	s, store, scope, alerts := alertHistoryService(t)
+	ctx := t.Context()
+	at := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+	root := ObjectRef{Kind: "Deployment", Namespace: "shop", Name: "checkout", UID: "checkout-root"}
+	rules := []string{"pod.crash_loop", "workload.unavailable"}
+	saveBrokenIssues(t, store, scope, "capture:same-second", "", at, []ObjectRef{root}, rules...)
+	saved := savedOccurrences(t, s, root, at.Add(-time.Minute))
+	if len(saved) != 2 {
+		t.Fatalf("saved occurrences=%d want 2", len(saved))
+	}
+	want := map[string]string{}
+	for _, issue := range saved {
+		want[issue.Rule] = issue.OccurrenceID
+	}
+	items := []kubebreaks.Break{}
+	for _, rule := range rules {
+		items = append(items, alertBreak(root, rule, at))
+	}
+	if err := s.emitIssueAlerts(ctx, items, "owner", time.Now().UTC(), &issueAlertWindow{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(*alerts) != 2 {
+		t.Fatalf("alerts=%d want 2", len(*alerts))
+	}
+	byCenter, err := s.Issues(ctx, IssueOptions{Context: "persisted", RootUID: root.UID, Namespace: root.Namespace, Center: at})
+	if err != nil || byCenter.SelectionStatus != "ambiguous" {
+		t.Fatalf("the break time alone should match both issues: %v %q", err, byCenter.SelectionStatus)
+	}
+	for _, alert := range *alerts {
+		if alert.OccurrenceID == "" || alert.OccurrenceID != want[alert.Rule] {
+			t.Fatalf("alert %s carries occurrence %q, want %q", alert.Rule, alert.OccurrenceID, want[alert.Rule])
+		}
+		page, err := s.Issues(ctx, IssueOptions{Context: "persisted", RootUID: root.UID, Namespace: root.Namespace, Center: at, OccurrenceID: alert.OccurrenceID})
+		if err != nil || page.SelectionStatus != "resolved" || page.SelectedOccurrence == nil || page.SelectedOccurrence.Rule != alert.Rule {
+			t.Fatalf("alert %s link did not select its occurrence: %v %q", alert.Rule, err, page.SelectionStatus)
+		}
+	}
+}
+
+// Saved occurrences that cannot be read never hold an alert back: it is
+// delivered with a link by break time alone.
+func TestIssueAlertsLinkByBreakTimeWhenSavedOccurrencesCannotBeRead(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		store func(storage.Provider, storage.EvidenceStore, *atomic.Int32) storage.Provider
+	}{
+		{name: "store-fails", store: func(p storage.Provider, e storage.EvidenceStore, reads *atomic.Int32) storage.Provider {
+			return alertStoreWithCAS{p, p.(storage.BlobCAS), slowOccurrenceStore{Provider: p, EvidenceStore: e, cause: storage.ErrEvidenceNotReady, reads: reads}}
+		}},
+		{name: "store-too-slow", store: func(p storage.Provider, e storage.EvidenceStore, reads *atomic.Int32) storage.Provider {
+			return alertStoreWithCAS{p, p.(storage.BlobCAS), waitingOccurrenceStore{Provider: p, EvidenceStore: e, reads: reads}}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			previous := openOccurrenceLookupTimeout
+			openOccurrenceLookupTimeout = 50 * time.Millisecond // testlint:allow the lookup's own bound is the behaviour under test; the store waits for it
+			t.Cleanup(func() { openOccurrenceLookupTimeout = previous })
+			s, store, scope, alerts := alertHistoryService(t)
+			at := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+			root := ObjectRef{Kind: "Deployment", Namespace: "shop", Name: "checkout", UID: "checkout-root"}
+			saveBrokenIssues(t, store, scope, "capture:first", "", at, []ObjectRef{root}, "pod.crash_loop")
+			reads := &atomic.Int32{}
+			s.SetChangeStorage(test.store(s.usageProvider(), store, reads))
+			if err := s.emitIssueAlerts(t.Context(), []kubebreaks.Break{alertBreak(root, "pod.crash_loop", at)}, "owner", time.Now().UTC(), &issueAlertWindow{}); err != nil {
+				t.Fatalf("an unreadable history failed the alert run: %v", err)
+			}
+			if reads.Load() == 0 {
+				t.Fatal("the lookup never reached the store")
+			}
+			if len(*alerts) != 1 || (*alerts)[0].OccurrenceID != "" {
+				t.Fatalf("want one alert linked by break time, got %+v", *alerts)
+			}
+		})
+	}
+}
+
+// A resolved occurrence is never the one an alert links to: a workload that
+// breaks again links to its new open occurrence once it is saved.
+func TestIssueAlertsLinkOnlyAnOpenOccurrence(t *testing.T) {
+	s, store, scope, alerts := alertHistoryService(t)
+	ctx := t.Context()
+	first := time.Now().UTC().Add(-30 * time.Minute).Truncate(time.Second)
+	root := ObjectRef{Kind: "Deployment", Namespace: "shop", Name: "checkout", UID: "checkout-root"}
+	saveBrokenIssues(t, store, scope, "capture:first", "", first, []ObjectRef{root}, "pod.crash_loop")
+	checkpoint, _ := store.EvidenceCheckpoint(ctx, scope)
+	healed := first.Add(10 * time.Minute)
+	if err := store.CommitEvidence(ctx, scope, storage.EvidenceBatch{ID: "capture:healed", Expected: checkpoint.ID, Generation: checkpoint.Generation, At: healed, CoveredThrough: healed, Epoch: "synthetic"}); err != nil {
+		t.Fatal(err)
+	}
+	saved := savedOccurrences(t, s, root, first.Add(-time.Minute))
+	if len(saved) != 1 || saved[0].ClosedAt == nil {
+		t.Fatalf("the first occurrence is not resolved: %+v", saved)
+	}
+	old := saved[0].OccurrenceID
+	again := first.Add(20 * time.Minute)
+	window := &issueAlertWindow{}
+	if err := s.emitIssueAlerts(ctx, []kubebreaks.Break{alertBreak(root, "pod.crash_loop", again)}, "owner", time.Now().UTC(), window); err != nil {
+		t.Fatal(err)
+	}
+	if len(*alerts) != 1 || (*alerts)[0].OccurrenceID != "" {
+		t.Fatalf("an alert linked the resolved occurrence %s: %+v", old, *alerts)
+	}
+	checkpoint, _ = store.EvidenceCheckpoint(ctx, scope)
+	saveBrokenIssues(t, store, scope, "capture:again", checkpoint.ID, again, []ObjectRef{root}, "pod.crash_loop")
+	current := ""
+	for _, issue := range savedOccurrences(t, s, root, first.Add(-time.Minute)) {
+		if issue.ClosedAt == nil {
+			current = issue.OccurrenceID
+		}
+	}
+	if current == "" || current == old {
+		t.Fatalf("the second break was not saved as a new occurrence: %q", current)
+	}
+	*alerts = nil
+	if err := s.emitIssueAlerts(ctx, []kubebreaks.Break{alertBreak(root, "pod.crash_loop", again)}, "owner", time.Now().UTC(), window); err != nil {
+		t.Fatal(err)
+	}
+	if len(*alerts) != 1 || (*alerts)[0].OccurrenceID != current {
+		t.Fatalf("the repeated alert links %+v, want the new occurrence %s", *alerts, current)
+	}
+}
+
+// The occurrence lookup reads only the workloads whose breaks can still go
+// out as their own alert, and reads each found occurrence once: a storm of
+// breaks costs at most one read per alert sent.
+func TestIssueAlertOccurrenceLookupScalesWithAlertsSent(t *testing.T) {
+	s, store, scope, alerts := alertHistoryService(t)
+	at := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
+	roots := []ObjectRef{}
+	items := []kubebreaks.Break{}
+	for i := range 14 {
+		root := ObjectRef{Kind: "Deployment", Namespace: "shop", Name: fmt.Sprintf("api-%d", i), UID: fmt.Sprintf("api-%d-root", i)}
+		roots = append(roots, root)
+		items = append(items, alertBreak(root, "pod.crash_loop", at))
+	}
+	saveBrokenIssues(t, store, scope, "capture:storm", "", at, roots, "pod.crash_loop")
+	read := &atomic.Int32{}
+	s.SetChangeStorage(alertLookupCountingStore{Provider: s.usageProvider(), BlobCAS: s.usageProvider().(storage.BlobCAS), EvidenceStore: store, roots: read})
+	window := &issueAlertWindow{}
+	if err := s.emitIssueAlerts(t.Context(), items, "owner", time.Now().UTC(), window); err != nil {
+		t.Fatal(err)
+	}
+	linked := 0
+	for _, alert := range *alerts {
+		if alert.RollupCount == 0 && alert.OccurrenceID != "" {
+			linked++
+		}
+	}
+	if linked != 10 || read.Load() != 10 {
+		t.Fatalf("first cycle linked %d alerts after reading %d workloads; want 10 and 10", linked, read.Load())
+	}
+	read.Store(0)
+	*alerts = nil
+	if err := s.emitIssueAlerts(t.Context(), items, "owner", time.Now().UTC(), window); err != nil {
+		t.Fatal(err)
+	}
+	if read.Load() != 0 {
+		t.Fatalf("a repeated cycle read %d workloads again", read.Load())
+	}
+	for _, alert := range *alerts {
+		if alert.RollupCount == 0 && alert.OccurrenceID == "" {
+			t.Fatalf("a repeated alert lost its occurrence: %+v", alert)
+		}
+	}
+}

@@ -135,14 +135,20 @@ function transposePath(d: string): string {
  * depth stands left. Top to bottom is the left-to-right layout of the same
  * graph with x and y swapped: cards keep their size, lines leave the bottom
  * of one card and enter the top of the next, and the grid of cards with no
- * line moves beside the graph.
+ * line moves beside the graph. `sizes` gives a box of another size (a frame
+ * the page fills with cards itself), as drawn whichever way the map runs.
  */
-export function layLines(ids: string[], bundles: LineBundle[], depth: Map<string, number> | null, looseColumns: number, direction: Direction = "LR"): MapLayout {
+export function layLines(ids: string[], bundles: LineBundle[], depth: Map<string, number> | null, looseColumns: number, direction: Direction = "LR", sizes?: Map<string, { w: number; h: number }>): MapLayout {
   const tb = direction === "TB";
   const ranked = bundles.map((b) => (depth ? orient(b, depth) : { key: b.key, from: b.from, to: b.to }));
   const [w, h] = tb ? [NODE_H, NODE_W] : [NODE_W, NODE_H];
+  const sized = (id: string) => {
+    const s = sizes?.get(id);
+    if (!s) return { id, w, h };
+    return tb ? { id, w: s.h, h: s.w } : { id, w: s.w, h: s.h };
+  };
   const r = layered(
-    ids.map((id) => ({ id, w, h })),
+    ids.map(sized),
     ranked,
     // Top to bottom, a rank gap is between rows: as tall as the gap between columns needs.
     { nodesep: tb ? NODESEP * 2 : NODESEP, ranksep: RANKSEP, looseColumns },

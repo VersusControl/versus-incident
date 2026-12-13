@@ -1737,8 +1737,9 @@ test(phaseAdmittedCompletion
     const projectedRows = admittedPublication!.workload.body.items!;
     expect(projectedRows).toHaveLength(20);
     expect(Object.values(admittedPublication!.workload.body.counts!).reduce<number>((sum, value) => sum + Number(value), 0)).toBe(74);
-    const expectedLabels = projectedRows.map((row: ObservedIdentity) => `Select ${row.kind} ${row.namespace ? `${row.namespace}/` : ""}${row.name}`).sort();
-    const renderedLabels = await rows.getByRole("button", { name: /^Select / }).evaluateAll((items) => items.map((item) => item.getAttribute("aria-label")).sort());
+    // A row is named "name, namespace, kind, status"; the identity is the first three parts.
+    const expectedLabels = projectedRows.map((row: ObservedIdentity) => `${row.name}, ${row.namespace || "cluster scope"}, ${row.kind}`).sort();
+    const renderedLabels = await rows.locator("button.kubernetes-list-row--workload").evaluateAll((items) => items.map((item) => (item.getAttribute("aria-label") ?? "").split(", ").slice(0, 3).join(", ")).sort());
     expect(new Set(expectedLabels).size).toBe(20);
     expect(renderedLabels).toEqual(expectedLabels);
     const recoveredHistoryCounts = [];

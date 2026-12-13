@@ -135,6 +135,9 @@ func SeedScenario(store *Store, name string, seed int64) error {
 	if name == "scale" {
 		return nil
 	}
+	if name == "workload-shapes" {
+		return seedWorkloadShapes(store, time.Now())
+	}
 	if name == "shared-config" {
 		return seedSharedConfiguration(store)
 	}

@@ -121,3 +121,11 @@ export function autoResolveToggle(page: Page): Locator {
 export async function waitForToast(page: Page, title: RegExp): Promise<void> {
   await expect(page.getByText(title).first()).toBeVisible({ timeout: 15_000 });
 }
+
+// workloadRowName matches a Workloads list row button. Its accessible name
+// reads the visible cells in order — name, namespace, kind, status — so the
+// status, which changes as the cluster does, is left open.
+export function workloadRowName(kind: string, namespace: string, name: string): RegExp {
+  const literal = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`^${literal(name)}, ${literal(namespace || "cluster scope")}, ${literal(kind)}, `);
+}

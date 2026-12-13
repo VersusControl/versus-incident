@@ -56,14 +56,14 @@ marks broken workloads with a count. Select a card to open that namespace's map,
 or use **Find a resource** to jump to one resource. **Map** and **List** switch
 the view; the map is not paginated.
 
-![Topology at cluster level: Find a resource search, Map and List toggle, the Filters panel with Refresh and kind counts, and namespace cards with payments marking 2 broken workloads](../../docs/images/kubernetes-harness-namespaces.png)
+![Topology at cluster level: Find a resource search, Map and List toggle, the Filters panel with Refresh and kind counts, namespace cards with payments marking 2 broken workloads, and argocd, flux-system, inventory-only and kube-system greyed out with No shown kinds](../../docs/images/kubernetes-harness-namespaces.png)
 
 The filter sidebar groups resource kinds and shows their counts. Ingress,
 Gateway, HTTPRoute, Service, Deployment, and Pod are visible by default. Use
 the eye icons to show or hide other kinds, or reveal all kinds at once.
 **Refresh** in the filter panel reloads the map, and **Cluster** in the path
-above it returns to the namespace cards. Drag or use the pan arrows, zoom, and
-**Fit all** to navigate the map.
+above it returns to the namespace cards. Scroll or use the pan arrows to move the
+map, pinch or Ctrl + scroll to zoom, and **Fit all** to see every card.
 
 Connections show which resources manage, expose, route to, or configure others.
 Select a resource to open its details. ConfigMaps, Secrets and volumes that no
@@ -74,7 +74,7 @@ and a very large view draws the most relevant cards first. See
 [Kubernetes Topology](/agent/kubernetes/topology) for filters, access limits
 and large namespaces.
 
-![Topology map of the shop namespace: the checkout Ingress connected by a traffic line to the checkout app with its Pod and Service, an Unattached config and volumes card, and the Cluster > shop path above the map](../../docs/images/kubernetes-harness-topology.png)
+![Topology map of the shop namespace: the checkout Ingress connected by a traffic line to the checkout app with its Pod and Service, an Unattached config and volumes card, and the Cluster > Namespace shop path above the map](../../docs/images/kubernetes-harness-topology.png)
 
 ### Workloads
 

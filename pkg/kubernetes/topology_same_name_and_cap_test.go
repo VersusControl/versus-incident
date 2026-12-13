@@ -67,7 +67,7 @@ func TestTopologySameAppNameStaysApartWhenOpenedFocusedAndSearched(t *testing.T)
 }
 
 // Every level draws a view larger than any former cap whole: the namespaces
-// level, an open app, and a focus reaching many hops.
+// level, an open app, and a focus with many direct neighbours.
 func TestTopologyDrawsLargeViewsOnEveryLevel(t *testing.T) {
 	service := topologyService(t)
 	const count = 301
@@ -92,8 +92,8 @@ func TestTopologyDrawsLargeViewsOnEveryLevel(t *testing.T) {
 	if err != nil || app.Truncated != nil || len(app.Cards) != count+1 {
 		t.Fatalf("an open app: cards=%d truncated=%+v err=%v", len(app.Cards), app.Truncated, err)
 	}
-	hops, err := service.Topology(ctx, TopologyQuery{Level: TopologyLevelFocus, Ref: "Service/big/svc-000", Hops: 2})
-	if err != nil || hops.Truncated != nil || len(hops.Cards) != count+1 {
-		t.Fatalf("a two-hop focus: cards=%d truncated=%+v err=%v", len(hops.Cards), hops.Truncated, err)
+	focus, err := service.Topology(ctx, TopologyQuery{Level: TopologyLevelFocus, Ref: "Pod/big/big-0"})
+	if err != nil || focus.Truncated != nil || len(focus.Cards) != count+1 {
+		t.Fatalf("a focus with %d neighbours: cards=%d truncated=%+v err=%v", count, len(focus.Cards), focus.Truncated, err)
 	}
 }

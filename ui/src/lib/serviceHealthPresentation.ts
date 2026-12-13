@@ -19,6 +19,14 @@ export function healthDataLabel(basis: string): string {
   return `${sources.slice(0, -1).join(", ")}, and ${sources.at(-1)}`;
 }
 
+// Signals no service pattern matched are grouped under this backend key.
+const UNATTRIBUTED_SERVICE = "_unknown";
+
+/** Display name for a service key; the unmatched-signal bucket reads as a word, not a key. */
+export function serviceDisplayName(service: string): string {
+  return service === UNATTRIBUTED_SERVICE ? "Unattributed" : service;
+}
+
 export const SERVICE_HEALTH_REASON_COPY: Record<string, string> = {
   alert_state_unknown: "Incident state unknown",
   assessment_withheld: "Assessment withheld",

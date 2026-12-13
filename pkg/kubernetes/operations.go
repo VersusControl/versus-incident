@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -72,8 +73,12 @@ type WorkloadListOptions struct {
 	Namespace string
 	Kind      string
 	Query     string
-	Limit     int
-	Cursor    string
+	// Owner is Kind/name: only the resources whose controlling owners lead,
+	// at any depth, to that workload in Namespace (a Deployment's ReplicaSets
+	// and Pods). It requires Namespace.
+	Owner  string
+	Limit  int
+	Cursor string
 }
 
 // WorkloadContainer is the bounded operational view of one workload container.
@@ -794,6 +799,10 @@ func (service *Service) Workloads(ctx context.Context, options WorkloadListOptio
 	if options.Kind != "" && !isWorkloadKind(options.Kind) {
 		return WorkloadPage{}, ErrInvalidArguments
 	}
+	ownerKind, ownerName, hasOwner := strings.Cut(options.Owner, "/")
+	if options.Owner != "" && (!hasOwner || options.Namespace == "" || !isWorkloadKind(ownerKind) || !safeSegment(ownerName)) {
+		return WorkloadPage{}, ErrInvalidArguments
+	}
 	limit := normalizePageLimit(options.Limit)
 	ctx, cancel := ensureOperationBudget(ctx)
 	defer cancel()
@@ -803,8 +812,16 @@ func (service *Service) Workloads(ctx context.Context, options WorkloadListOptio
 	}
 	var resources []ProjectedResource
 	indexKinds := make([]string, 0, len(workloadResources))
+	listed := make(map[string]bool, len(workloadResources))
 	for _, candidate := range workloadResources {
 		indexKinds = append(indexKinds, candidate.Kind)
+		listed[candidate.Kind] = true
+	}
+	if ownerKind == "Deployment" && !service.resourceExcluded("ReplicaSet") {
+		// A Pod reaches its Deployment through its ReplicaSet. The same
+		// snapshot holds them, so the chain and the rows are one generation;
+		// the ReplicaSets themselves are not listed.
+		indexKinds = append(indexKinds, "ReplicaSet")
 	}
 	view, status, indexErr := service.CachedNamespaceSnapshot(ctx, options.Namespace, indexKinds...)
 	// Cold, unobserved pending pages contain no rows or authorized counts.
@@ -852,6 +869,39 @@ func (service *Service) Workloads(ctx context.Context, options WorkloadListOptio
 			result.Partial = append(result.Partial, PartialFailure{ResourceID: candidate.ResourceID, Class: state.Error})
 		}
 	}
+	if chainKind := ownerChainKinds[ownerKind]; chainKind != "" {
+		// The owner filter reaches a Deployment's Pods through ReplicaSets and
+		// a CronJob's through Jobs. When that middle kind is not collected or
+		// could not be read, the Pods it leads to are unknown, not absent: the
+		// answer says why instead of reading as a workload that owns nothing.
+		// Other owners control their Pods directly, so their count stands.
+		chainID := indexedResourceIDs[chainKind]
+		partial := func(class string) {
+			if !slices.ContainsFunc(result.Partial, func(item PartialFailure) bool { return item.ResourceID == chainID && item.Class == class }) {
+				result.Partial = append(result.Partial, PartialFailure{ResourceID: chainID, Class: class})
+			}
+		}
+		chain, read := status.Kinds[chainKind]
+		switch {
+		case service.resourceExcluded(chainKind):
+			delete(result.Counts, "Pod")
+			partial("not_collected")
+		case !read || chain.State == "pending" || containsString(status.Pending, chainID):
+			delete(result.Counts, "Pod")
+			if !containsString(result.Sync.Pending, chainID) {
+				result.Sync.Pending = append(result.Sync.Pending, chainID)
+			}
+		}
+		if !service.resourceExcluded(chainKind) {
+			if chain.ObservedAt.IsZero() || chain.Error == "forbidden" || chain.Error == "unauthorized" ||
+				chain.Error == "namespace_scope" || chain.Error == "credential_unavailable" {
+				delete(result.Counts, "Pod")
+			}
+			if chain.Error != "" {
+				partial(chain.Error)
+			}
+		}
+	}
 	if len(status.Kinds) == 0 && status.State == "syncing" {
 		result.Sync.PendingKinds = len(indexedResourceIDs)
 	} else {
@@ -862,14 +912,21 @@ func (service *Service) Workloads(ctx context.Context, options WorkloadListOptio
 	// could cross a publication boundary and mix rows, counts and observation
 	// times from different generations.
 	for _, record := range view.Records {
-		if isWorkloadKind(record.Kind) {
+		if listed[record.Kind] {
 			resources = append(resources, projectedWorkloadIndexRecord(record))
 		}
 	}
 	query := strings.ToLower(strings.TrimSpace(options.Query))
+	var owned map[string]bool
+	if options.Owner != "" {
+		owned = ownedWorkloadRecords(view.Records, options.Namespace, ownerKind, ownerName)
+	}
 	filtered := make([]ProjectedResource, 0, len(resources))
 	for _, resource := range resources {
 		if options.Namespace != "" && resource.Namespace != options.Namespace || query != "" && !strings.Contains(strings.ToLower(resource.Name), query) && !strings.Contains(strings.ToLower(resource.Namespace), query) {
+			continue
+		}
+		if owned != nil && !owned[resource.UID] {
 			continue
 		}
 		if _, known := result.Counts[resource.Kind]; known {
@@ -895,7 +952,7 @@ func (service *Service) Workloads(ctx context.Context, options WorkloadListOptio
 	for position, resource := range filtered {
 		rows[position] = projectedResourceIdentity(resource)
 	}
-	cursor, err := bindSnapshotCursor("workloads", service.indexScope(), struct{ Namespace, Kind, Query string }{options.Namespace, options.Kind, query}, rows)
+	cursor, err := bindSnapshotCursor("workloads", service.indexScope(), struct{ Namespace, Kind, Query, Owner string }{options.Namespace, options.Kind, query, options.Owner}, rows)
 	if err != nil {
 		return WorkloadPage{}, err
 	}
@@ -1771,4 +1828,46 @@ func (service *Service) proveNamespaceWorkloadRead(ctx context.Context, namespac
 		return unverifiedInventoryAuthority(unavailable)
 	}
 	return ErrForbidden
+}
+
+// ownerChainKinds names, by owner kind, the kind between an owner and the
+// Pods it controls. Other workload kinds control their Pods directly.
+var ownerChainKinds = map[string]string{"Deployment": "ReplicaSet", "CronJob": "Job"}
+
+// ownedWorkloadRecords returns the UIDs of the records in namespace whose
+// controlling owners lead, at any depth, to the workload kind/name. The
+// workload itself is not one of them.
+func ownedWorkloadRecords(records []kubeindex.Record, namespace, kind, name string) map[string]bool {
+	byUID := map[string]kubeindex.Record{}
+	byName := map[string]kubeindex.Record{}
+	for _, record := range records {
+		if record.Namespace != namespace || record.UID == "" {
+			continue
+		}
+		byUID[record.UID] = record
+		byName[record.Kind+"\x00"+record.Name] = record
+	}
+	owned := map[string]bool{}
+	for _, record := range byUID {
+		current := record
+		for depth := 0; depth < 16; depth++ {
+			ref, ok := topologyControllingOwner(current.Owners)
+			if !ok {
+				break
+			}
+			if ref.Kind == kind && ref.Name == name {
+				owned[record.UID] = true
+				break
+			}
+			next, found := byUID[ref.UID]
+			if !found {
+				next, found = byName[ref.Kind+"\x00"+ref.Name]
+			}
+			if !found || next.UID == record.UID {
+				break
+			}
+			current = next
+		}
+	}
+	return owned
 }
