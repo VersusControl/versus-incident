@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { KubernetesTopologyCard, KubernetesTopologyEdge, KubernetesTopologyView } from "@/lib/kubernetesTopologyApi";
-import { bundleEdges, CROWDED_LINES, gridLayout, hopBands, layoutSignature, layoutView, looseColumns, type LayoutInput } from "./kubernetesLayout";
+import { assignSlots, bundleEdges, CROWDED_LINES, gridLayout, hopBands, layoutSignature, layoutView, looseColumns, placeView, POD_FRAME_FROM, slotId, unplaceLayout, type LayoutInput, type Slots } from "./kubernetesLayout";
 import { NODE_W } from "@/components/topology/viewport";
 import { kubernetesLineStyle, lineFamily, strongestFamily } from "./lineStyles";
 import { cardHealth, cardName, cardResource, cardSubtitle, countsLine, healthDot } from "./cardText";
@@ -104,10 +104,12 @@ describe("Kubernetes line styles", () => {
 });
 
 describe("card words", () => {
-  it("shows the number after the kind, biggest first, and folded resources after the workload's kind", () => {
+  it("shows the number after the kind, biggest first, and a workload's replicas or folded resources after its kind", () => {
     expect(countsLine({ Deployment: 2, Pod: 12, Service: 3, Secret: 1 })).toBe("Pod\u00a012 · Service\u00a03 · Deployment\u00a02");
     const card = (extra: Partial<KubernetesTopologyCard>): KubernetesTopologyCard => ({ id: "x", type: "resource", name: "web", broken: 0, ...extra });
-    expect(cardSubtitle(card({ kind: "Deployment", collapsed: { count: 4, kinds: { ReplicaSet: 1, Pod: 3 }, health: "ok" } }))).toBe("Deployment · Pod\u00a03 · ReplicaSet\u00a01");
+    // A workload with replicas reads them in place of what it folds; a kind without them still lists what it folds.
+    expect(cardSubtitle(card({ kind: "Deployment", collapsed: { count: 4, kinds: { ReplicaSet: 1, Pod: 3 }, health: "ok" } }))).toBe("Deployment · 0/0 ready");
+    expect(cardSubtitle(card({ kind: "CronJob", collapsed: { count: 2, kinds: { Pod: 1, Job: 1 }, health: "ok" } }))).toBe("CronJob · Job\u00a01 · Pod\u00a01");
     expect(cardSubtitle(card({ kind: "Service", namespace: "payments", external: true }))).toBe("Service · payments");
     expect(cardSubtitle(card({ type: "not_read", kind: "Secret", reason: "forbidden" }))).toBe("Not read");
     expect(cardName(card({ type: "group", name: "~unattached", group: "~unattached" }))).toBe("Unattached config and volumes");
@@ -163,5 +165,89 @@ describe("grid layout for a crowded level", () => {
     expect(x("res:Service/ns/web")).toBeLessThan(x(hub));
     expect(x(hub)).toBeLessThan(x("res:Pod/ns/p"));
     expect(map.center).toBe(hub);
+  });
+});
+
+describe("the Focus chain's Pods", () => {
+  const dep = "res:Deployment/shop/web";
+  const pod = (name: string, extra: Partial<KubernetesTopologyCard> = {}): KubernetesTopologyCard => ({ id: `res:Pod/shop/${name}`, type: "resource", kind: "Pod", name, namespace: "shop", broken: 0, parent: dep, ...extra });
+  const chain = (pods: KubernetesTopologyCard[], more = 0): KubernetesTopologyView => {
+    const cards: KubernetesTopologyCard[] = [
+      { id: dep, type: "resource", kind: "Deployment", name: "web", broken: 0 },
+      { id: "res:Service/shop/web", type: "resource", kind: "Service", name: "web", broken: 0 },
+      ...pods,
+      ...(more ? [{ id: "more:Deployment/shop/web/Pod", type: "more" as const, kind: "Pod", name: "", broken: 0, count: more, parent: dep }] : []),
+    ];
+    const edges: KubernetesTopologyEdge[] = [e("res:Service/shop/web", dep, "exposes"), ...cards.filter((c) => c.parent).map((c) => e(dep, c.id, "owns"))];
+    return { level: "focus", ref: "Deployment/shop/web", cards, edges };
+  };
+  /** Lay out a view as the map does: Pods by their places, then back to Pods. */
+  const lay = (v: KubernetesTopologyView, before: Slots) => {
+    const slots = assignSlots(v, dep, before);
+    return { slots, layout: unplaceLayout(layoutView(input(placeView(v, slots))), slots) };
+  };
+
+  it("draws a new Pod where the one it replaced stood, and moves no other card, on a refresh", () => {
+    const first = lay(chain([pod("web-a"), pod("web-b"), pod("web-c")]), new Map());
+    const second = lay(chain([pod("web-a"), pod("web-d"), pod("web-c")]), first.slots);
+    expect(second.layout.boxes.get("res:Pod/shop/web-d")).toEqual({ ...first.layout.boxes.get("res:Pod/shop/web-b"), id: "res:Pod/shop/web-d" });
+    for (const id of [dep, "res:Service/shop/web", "res:Pod/shop/web-a", "res:Pod/shop/web-c"]) expect(second.layout.boxes.get(id), id).toEqual(first.layout.boxes.get(id));
+    expect(second.layout.boxes.has("res:Pod/shop/web-b")).toBe(false);
+    // The same places give the same layout input, so the map is not even laid out again.
+    expect(layoutSignature(placeView(chain([pod("web-a"), pod("web-d"), pod("web-c")]), second.slots))).toBe(layoutSignature(placeView(chain([pod("web-a"), pod("web-b"), pod("web-c")]), first.slots)));
+    // Each line still runs to its own Pod.
+    expect(second.layout.edges.some((l) => l.to === "res:Pod/shop/web-d" || l.from === "res:Pod/shop/web-d")).toBe(true);
+  });
+
+  it("gives new Pods the first free places, broken first, and the more card the last", () => {
+    const slots = assignSlots(chain([pod("web-a"), pod("web-b", { broken: 1 })], 3), dep, new Map());
+    expect(slots.get("res:Pod/shop/web-b")).toBe(slotId(dep, 0));
+    expect(slots.get("res:Pod/shop/web-a")).toBe(slotId(dep, 1));
+    expect([...slots.values()].sort().at(-1)).toBe(slots.get("more:Deployment/shop/web/Pod"));
+    // A Pod that moves under another owner starts again there.
+    const rs = "res:ReplicaSet/shop/web-x";
+    const under: KubernetesTopologyView = {
+      level: "focus",
+      ref: "Deployment/shop/web",
+      cards: [{ id: dep, type: "resource", kind: "Deployment", name: "web", broken: 0 }, { id: rs, type: "resource", kind: "ReplicaSet", name: "web-x", broken: 0 }, pod("web-a", { parent: rs })],
+      edges: [e(dep, rs, "owns"), e(rs, "res:Pod/shop/web-a", "owns")],
+    };
+    expect(assignSlots(under, dep, slots).get("res:Pod/shop/web-a")).toBe(slotId(rs, 0));
+  });
+
+  it("never places the focused Pod in its owner's grid, so it is drawn once, as the hub", () => {
+    const focused = pod("web-a");
+    const v: KubernetesTopologyView = { level: "focus", ref: "Pod/shop/web-a", cards: [{ id: dep, type: "resource", kind: "Deployment", name: "web", broken: 0 }, focused], edges: [e(dep, focused.id, "owns")] };
+    const slots = assignSlots(v, focused.id, new Map());
+    expect(slots.size).toBe(0);
+    const layout = layoutView(input(placeView(v, slots)));
+    expect([...layout.boxes.keys()].filter((id) => id === focused.id)).toHaveLength(1);
+    expect(layout.center).toBe(focused.id);
+  });
+
+  it(`frames ${POD_FRAME_FROM} or more Pods of one owner in a grid with one line to the frame, and draws fewer one line each`, () => {
+    const few = lay(chain([pod("web-a"), pod("web-b"), pod("web-c")]), new Map()).layout;
+    expect(few.frames).toEqual([]);
+    expect(few.edges.filter((l) => l.from === dep || l.to === dep)).toHaveLength(4);
+
+    const pods = Array.from({ length: 30 }, (_, i) => pod(`web-${String(i).padStart(2, "0")}`));
+    const { layout } = lay(chain(pods, 3), new Map());
+    expect(layout.frames).toHaveLength(1);
+    const frame = layout.frames[0];
+    expect(frame.title).toBe("Pods");
+    // One owns line to the frame, none to each Pod.
+    expect(layout.edges.filter((l) => l.kind === "owns").map((l) => [l.from, l.to].sort().join(" "))).toEqual([[dep, frame.id].sort().join(" ")]);
+    // Every Pod and the more card sit inside the frame, four to a row, the more card last.
+    const inside = [...pods.map((p) => p.id), "more:Deployment/shop/web/Pod"].map((id) => layout.boxes.get(id)!);
+    for (const b of inside) {
+      expect(b.x).toBeGreaterThanOrEqual(frame.x);
+      expect(b.y).toBeGreaterThan(frame.y);
+      expect(b.x + b.w).toBeLessThanOrEqual(frame.x + frame.w);
+      expect(b.y + b.h).toBeLessThanOrEqual(frame.y + frame.h);
+    }
+    expect(new Set(inside.map((b) => b.x)).size).toBe(4);
+    const more = layout.boxes.get("more:Deployment/shop/web/Pod")!;
+    expect(inside.every((b) => b.y < more.y || (b.y === more.y && b.x <= more.x))).toBe(true);
+    expect(layout.boxes.has(frame.id)).toBe(false);
   });
 });

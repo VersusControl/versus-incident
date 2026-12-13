@@ -120,6 +120,43 @@ describe("Kubernetes Agent settings", () => {
     expect(save).not.toHaveBeenCalled(); expect(test).not.toHaveBeenCalled();
   });
 
+  it("puts each source's type hint and health status on one row, with the status in words and the dot hidden", async () => {
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "source-loki" }));
+    const picker = screen.getByLabelText("Configured log sources");
+    const expected: Array<[string, string, string, string]> = [
+      ["source-loki", "labels", "healthy", "bg-sev-ok"],
+      ["source-elasticsearch", "fields", "not checked yet", "bg-ink-400"],
+      ["source-cloudwatchlogs", "log group", "failing", "bg-sev-critical"],
+      ["source-graylog", "stream", "slow", "bg-sev-warn"],
+    ];
+    for (const [name, hint, health, tone] of expected) {
+      const button = within(picker).getByRole("button", { name: new RegExp(`^${name}.*${health}$`) });
+      const hintText = within(button).getByText(hint, { exact: true });
+      const status = within(button).getByText(health, { exact: true });
+      expect(hintText.nextElementSibling).toBe(status);
+      expect(status.className).toContain("text-ink-300");
+      const dot = status.querySelector("i")!;
+      expect(dot.getAttribute("aria-hidden")).toBe("true");
+      expect(dot.className).toContain(tone);
+    }
+  });
+
+  it("keeps a long source name on the row's first line across both columns, cut with an ellipsis and whole in its title, never broken mid-word", async () => {
+    const long = "monitoring-elasticsearch-missing";
+    mount({ ...settings, sources: [...settings.sources, { name: long, type: "elasticsearch", scope: "logs-*", health: "not_checked" }] });
+    fireEvent.click(await screen.findByRole("button", { name: "source-loki" }));
+    const picker = screen.getByLabelText("Configured log sources");
+    const name = within(picker).getByText(long, { exact: true });
+    expect(name.getAttribute("title")).toBe(long);
+    expect(name.className.split(" ")).toContain("truncate");
+    expect(name.className).not.toMatch(/break-all/);
+    // The name's row spans the grid's two columns, so the health label below does not narrow it.
+    expect(name.parentElement?.className.split(" ")).toContain("col-span-2");
+    // The selected source keeps its check mark beside the name.
+    expect(within(picker).getByText("source-loki", { exact: true }).parentElement?.querySelector("svg")).toBeTruthy();
+  });
+
   it.each(types)("renders and saves the %s mapping keyed by type", async (type) => {
     const save = vi.spyOn(api, "kubernetesSaveAgentSettings").mockImplementation(async (input) => ({ ...settings, ...input }));
     const test = vi.spyOn(api, "kubernetesTestLink").mockResolvedValue({ lines: 12, namespace: "shop", workload: "api", duration_ms: 4800, preview: JSON.stringify([{ type, scope: "configured", query: "actual bounded query", from: "2026-10-17T12:00:00Z", to: "2026-10-17T12:15:00Z", limit: 500 }]), truncated: true });

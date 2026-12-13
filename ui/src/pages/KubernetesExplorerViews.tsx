@@ -49,6 +49,7 @@ import { timestampNanos } from "@/lib/useKubernetesBreakLogs";
 import { focusedChanges, type FocusedCoverage } from "@/lib/kubernetesFocusedHistory";
 import { historyStoreDownMessage, kubernetesHistoryStoreDown, kubernetesReconnecting, reconnectingMessage } from "@/lib/kubernetesLiveFailure";
 import { KubernetesTopology } from "./kubernetes/topology/KubernetesTopology";
+import type { WorkloadsFilter } from "./kubernetes/topology/KubernetesTopologyPage";
 import { OverviewTopologyMap } from "./kubernetes/topology/OverviewTopologyMap";
 
 const virtualViewportHeight = 440;
@@ -420,7 +421,7 @@ function TopUsageRows({ data, compact = false }: { data: KubernetesTopPage; comp
   );
 }
 
-export function KubernetesExplorerTabContent({ tab, onSelectResource, clusterId, onPageWarnings }: { tab: KubernetesExplorerTab; onSelectResource: ResourceSelection; clusterId?: string; onPageWarnings?: (warnings: string[]) => void }) {
+export function KubernetesExplorerTabContent({ tab, onSelectResource, clusterId, onPageWarnings, onOpenWorkloads }: { tab: KubernetesExplorerTab; onSelectResource: ResourceSelection; clusterId?: string; onPageWarnings?: (warnings: string[]) => void; onOpenWorkloads?: (filter: WorkloadsFilter) => void }) {
   switch (tab) {
     case "overview": return null;
     case "nodes": return null;
@@ -429,7 +430,7 @@ export function KubernetesExplorerTabContent({ tab, onSelectResource, clusterId,
     case "releases": return <ReleasesView />;
     case "gitops": return <GitOpsView />;
     case "timeline": return <TimelineView onSelectResource={onSelectResource} />;
-    case "topology": return <KubernetesTopology onSelectResource={onSelectResource} />;
+    case "topology": return <KubernetesTopology onSelectResource={onSelectResource} onOpenWorkloads={onOpenWorkloads} />;
     case "traffic": return <KubernetesTrafficView />;
     case "agent": return <KubernetesAgentTab clusterName={clusterId} />;
   }

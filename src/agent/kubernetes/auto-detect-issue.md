@@ -106,7 +106,9 @@ Open **Log coverage tip** when the lightbulb appears. It explains why part of th
 
 *Check the coverage tip before treating missing messages as evidence that nothing failed.*
 
-The tip's **Link a source in Agent tab** opens this cluster's existing source settings. Select a configured log source, check its Kubernetes field mapping and workload scope, then use **Test link** and save. A successful preview does not guarantee complete incident history. See [linked-source settings](configuration.md#linked-break-log-source) and the [Kubernetes connector guide](../connectors/kubernetes.md).
+The tip shows **Link a source in Agent tab** only when a linked source can help. When no open gap can be filled by a linked source, the tip instead reads "This gap includes restarts Kubernetes didn't report, so a linked log source can't fill it." and the action is hidden; see [Linked Source And Ingestion Delays](#linked-source-and-ingestion-delays).
+
+**Link a source in Agent tab** opens this cluster's existing source settings. Select a configured log source, check its Kubernetes field mapping and workload scope, then use **Test link** and save. A successful preview does not guarantee complete incident history. See [linked-source settings](configuration.md#linked-break-log-source) and the [Kubernetes connector guide](../connectors/kubernetes.md).
 
 ![Agent tab with a linked Loki source, its read order at break, namespace, Pod and container label mapping, Test link, and the ingestion delay override](../../docs/images/kubernetes-auto-detect-agent-link.png)
 
@@ -116,8 +118,21 @@ The tip's **Link a source in Agent tab** opens this cluster's existing source se
 
 For gaps in stored evidence, Versus queries the linked source for the selected
 break's fixed window. A deleted Pod can contribute lines when previously captured
-identity proves its UID and lifetime. Never-observed Pods, unknown lifetimes, and
-unresolved same-name UID reuse remain gaps; a matching name alone is not proof.
+identity proves its UID and lifetime. Never-observed Pods and unresolved
+same-name UID reuse remain gaps; a matching name alone is not proof.
+
+Linked lines are accepted only inside a container lifetime Kubernetes reported.
+Versus reads these lifetimes from the live Pod status or from stored Pod history.
+They include later restarts after the captured one, so a linked source can fill
+a gap left by repeated restarts.
+
+A linked source can't fill a gap from a restart that no Pod listing saw, or a
+gap where a linked read already returned lines outside every reported lifetime
+and Versus refused them. When every open gap is of this kind, the tip reads
+"This gap includes restarts Kubernetes didn't report, so a linked log source
+can't fill it." and shows no **Link a source** action. If any open gap can still
+be filled, the tip keeps the action. If Kubernetes reports that lifetime later,
+the offer returns.
 
 **Waiting for ingestion** uses the window end plus the source's estimated delay:
 Loki **30s**; Elasticsearch, SigNoz and Graylog **60s**; CloudWatch Logs and Splunk

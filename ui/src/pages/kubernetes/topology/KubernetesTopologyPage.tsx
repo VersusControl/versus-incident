@@ -15,26 +15,22 @@ import { kubernetesWarmingRetryInterval } from "@/lib/kubernetesFailureBackoff";
 import { kubernetesHistoryStoreDown, refreshFailureLabel } from "@/lib/kubernetesLiveFailure";
 import { createKubernetesTopologyApi, refNamespace, resourceCardId, type KubernetesTopologyCard, type KubernetesTopologyLevel, type KubernetesTopologyQuery, type KubernetesTopologyView } from "@/lib/kubernetesTopologyApi";
 import { useKubernetesCluster, useKubernetesQuery } from "@/lib/useKubernetesCluster";
-import { FocusMap, type Hops } from "./FocusMap";
+import { FocusMap } from "./FocusMap";
 import { GroupsMap } from "./GroupsMap";
 import { NamespacesMap } from "./NamespacesMap";
-import { cardHealth, cardKind, cardName, cardResource, cardSubtitle, healthDot } from "./cardText";
+import { cardHealth, cardKind, cardName, cardResource, cardSubtitle, healthDot, replicaText } from "./cardText";
 import { drawnResources, filterView, panelGroups, parseShown, resourceTotal, shownParam, unreadKinds, viewKindCounts, type ShownKinds } from "./kindFilter";
 import { KindFilterPanel } from "./KindFilterPanel";
 import { TopologySearch } from "./TopologySearch";
 
 // Kubernetes / Topology: never the whole cluster. Namespaces first, then the
-// apps inside one namespace (or one app's resources), then one resource and
-// what is up to three hops from it. Every view is in the URL (level,
-// namespace, group, ref as Kind/ns/name, hops, kinds), so it can be shared.
+// apps inside one namespace (or one app's resources), then one resource, what
+// it links to directly and the chain of what it owns. Every view is in the
+// URL (level, namespace, group, ref as Kind/ns/name, kinds), so it can be
+// shared; a `hops` left in an older link is ignored.
 // An answer holds every card of its view, up to the server's bound; the map
 // draws them all, fitted, and the Filters panel hides kinds on the answer
 // already read.
-
-/** One hop unless the address asks for more, as the server answers. */
-function parseHops(v: string | null): Hops {
-  return v === "2" ? 2 : v === "3" ? 3 : 1;
-}
 
 /** The level the URL asks for, stepping back to one it has the parameters for. */
 function parseLevel(v: string | null, namespace: string, ref: string): KubernetesTopologyLevel {
@@ -62,7 +58,7 @@ function useTopologyParams() {
   const shown = useMemo(() => parseShown(kinds), [kinds]);
   const set = useCallback(
     (changes: Record<string, string | null>) => {
-      // A move to another level or place is its own history entry; hops, kinds, the selection and Map/List replace it.
+      // A move to another level or place is its own history entry; kinds, the selection and Map/List replace it.
       const moves = PLACE.some((k) => k in changes && (changes[k] || null) !== params.get(k));
       setParams(
         (current) => {
@@ -83,7 +79,6 @@ function useTopologyParams() {
     namespace,
     group: params.get("group") ?? "",
     ref,
-    hops: parseHops(params.get("hops")),
     shown,
     // An explicit choice wins; with none, a phone opens the List view.
     list: show === "list" || (show === null && isPhoneWidth()),
@@ -150,6 +145,7 @@ function FocusDetails({ card, onFocus, onOpen }: { card: KubernetesTopologyCard;
   const health = cardHealth(card);
   const dot = healthDot(health);
   const folded = Object.entries(card.collapsed?.kinds ?? {}).filter(([, n]) => n > 0);
+  const replicas = replicaText(card);
   return (
     <div className="card bg-surface-raised p-4 pr-10" data-focus-details={card.id}>
       <p className="break-words text-sm font-semibold text-ink-50 [overflow-wrap:anywhere]">{cardName(card)}</p>
@@ -172,10 +168,22 @@ function FocusDetails({ card, onFocus, onOpen }: { card: KubernetesTopologyCard;
             </dd>
           </>
         )}
-        {card.hop !== undefined && card.hop > 0 && (
+        {replicas && (
           <>
-            <dt className="text-ink-200">Hops</dt>
-            <dd className="tabular-nums text-ink-100">{card.hop}</dd>
+            <dt className="text-ink-200">Replicas</dt>
+            <dd className={clsx("tabular-nums", replicas.alert ? "text-sev-critical-text" : "text-ink-100")}>{replicas.text}</dd>
+          </>
+        )}
+        {card.kind === "Pod" && card.type === "resource" && (
+          <>
+            {card.status && (
+              <>
+                <dt className="text-ink-200">Status</dt>
+                <dd className="text-ink-100">{card.status}</dd>
+              </>
+            )}
+            <dt className="text-ink-200">Restarts</dt>
+            <dd className="tabular-nums text-ink-100">{(card.restarts ?? 0).toLocaleString()}</dd>
           </>
         )}
         {folded.map(([kind, n]) => (
@@ -185,6 +193,15 @@ function FocusDetails({ card, onFocus, onOpen }: { card: KubernetesTopologyCard;
           </Fragment>
         ))}
       </dl>
+      {card.members && card.members.length > 0 && (
+        <ul className="mt-3 space-y-1 text-xs text-ink-100" aria-label="Members" data-members>
+          {card.members.map((m) => (
+            <li key={m.ref} className="break-words [overflow-wrap:anywhere]">
+              <span className="text-ink-200">{m.kind}</span> {m.name}
+            </li>
+          ))}
+        </ul>
+      )}
       {(onFocus || onOpen) && (
         <div className="mt-4 flex flex-wrap gap-2">
           {onFocus && (
@@ -203,7 +220,14 @@ function FocusDetails({ card, onFocus, onOpen }: { card: KubernetesTopologyCard;
   );
 }
 
-export function KubernetesTopologyPage({ onSelectResource }: { onSelectResource?: (resource: KubernetesResource) => void }) {
+/** The Workloads list the "+N more Pods" card opens: one kind in one namespace, run by one workload (`owner`, as `Kind/name`). */
+export interface WorkloadsFilter {
+  namespace?: string;
+  kind: string;
+  owner: string;
+}
+
+export function KubernetesTopologyPage({ onSelectResource, onOpenWorkloads }: { onSelectResource?: (resource: KubernetesResource) => void; onOpenWorkloads?: (filter: WorkloadsFilter) => void }) {
   const p = useTopologyParams();
   const { set } = p;
   const { cluster } = useKubernetesCluster();
@@ -214,9 +238,8 @@ export function KubernetesTopologyPage({ onSelectResource }: { onSelectResource?
       namespace: p.level === "namespaces" ? undefined : p.namespace || undefined,
       group: p.level === "groups" ? p.group || undefined : undefined,
       ref: p.level === "focus" ? p.ref : undefined,
-      hops: p.level === "focus" ? p.hops : undefined,
     }),
-    [p.level, p.namespace, p.group, p.ref, p.hops],
+    [p.level, p.namespace, p.group, p.ref],
   );
   const topology = useKubernetesQuery<KubernetesTopologyView>(
     {
@@ -245,7 +268,6 @@ export function KubernetesTopologyPage({ onSelectResource }: { onSelectResource?
     [set, p.namespace],
   );
   const select = useCallback((id: string) => set({ sel: id }), [set]);
-  const setHops = useCallback((h: Hops) => set({ hops: h === 1 ? null : String(h) }), [set]);
   const setShown = useCallback(
     (shown: ShownKinds) => {
       set({ kinds: shownParam(shown) });
@@ -262,6 +284,20 @@ export function KubernetesTopologyPage({ onSelectResource }: { onSelectResource?
   const unread = useMemo(() => (view ? unreadKinds(view) : []), [view]);
   const filtered = useMemo(() => (view ? filterView(view, p.shown, focusId || undefined) : null), [view, p.shown, focusId]);
   const shownView = filtered?.view;
+  // A refresh of the same place and kinds keeps the reader's view of the map; read from the answer drawn, so a held answer keeps its own.
+  const fitKey = view ? [view.level, view.namespace ?? "", view.group ?? "", view.ref ?? "", shownParam(p.shown)].join("|") : "";
+  // An answer read mid-sync is incomplete; the complete one that replaces it fits the map once more.
+  const settled = !view?.sync || (!view.sync.partial && view.sync.state !== "syncing");
+  // The "+N more" card opens the Workloads list of what the workload it hangs under runs: its kind, in its namespace.
+  const openMore = useMemo(() => {
+    if (!onOpenWorkloads || !view) return undefined;
+    return (c: KubernetesTopologyCard) => {
+      const parent = c.parent ? view.cards.find((x) => x.id === c.parent) : undefined;
+      // `res:Kind/ns/name` (the parent card) or `more:Kind/ns/name/Pod` (the card itself) names the workload when the answer does not draw it.
+      const [kind, , name] = (parent?.ref ?? (c.parent ?? c.id).replace(/^(res|more):/, "")).split("/");
+      onOpenWorkloads({ namespace: c.namespace || parent?.namespace || undefined, kind: c.kind || "Pod", owner: `${parent?.kind ?? kind}/${parent?.name ?? name}` });
+    };
+  }, [onOpenWorkloads, view]);
   const focusCard = p.level === "focus" && view?.level === "focus" ? view.cards.find((c) => c.id === focusId) : undefined;
   const groupCard = view?.level === "groups" && p.group && view.group === p.group ? view.cards.find((c) => c.type === "group" && c.group === p.group) : undefined;
   const groupName = p.level !== "namespaces" && p.group ? (groupCard ? cardName(groupCard) : cardName({ id: "", type: "group", name: p.group, group: p.group, broken: 0 })) : "";
@@ -358,11 +394,12 @@ export function KubernetesTopologyPage({ onSelectResource }: { onSelectResource?
           key: c.id,
           dashed: c.type !== "namespace",
           onClick: c.type === "namespace" ? () => openNamespace(c.namespace || c.name) : undefined,
+          disabled: filtered.disabled.has(c.id),
           cells: [cardName(c), cardSubtitle(c, view.edges), c.broken ? c.broken.toLocaleString() : ""],
         }))}
       />
     ) : (
-      <NamespacesMap view={view} onOpen={openNamespace} dimmed={filtered.dimmed} summary={summary} />
+      <NamespacesMap view={view} onOpen={openNamespace} disabled={filtered.disabled} summary={summary} fitKey={fitKey} settled={settled} />
     );
   } else if (shownView.level === "groups") {
     const view = shownView;
@@ -375,35 +412,37 @@ export function KubernetesTopologyPage({ onSelectResource }: { onSelectResource?
             key: c.id,
             dashed: c.type === "not_read" || c.external,
             onClick: c.type === "group" ? () => openGroup(c.group || c.name) : c.type === "resource" && c.ref ? () => focusOn(c.ref as string) : undefined,
+            // The map's rule: a row whose next level draws nothing under these kinds is greyed and opens nothing.
+            disabled: filtered.disabled.has(c.id),
             cells: [cardName(c), c.type === "group" ? cardKind(c) : cardSubtitle(c, view.edges), cardHealth(c) ?? ""],
           }),
         )}
       />
     ) : (
-      <GroupsMap view={view} onOpenGroup={openGroup} onFocus={focusOn} dimmed={filtered.dimmed} summary={summary} />
+      <GroupsMap view={view} onOpenGroup={openGroup} onFocus={focusOn} disabled={filtered.disabled} summary={summary} fitKey={fitKey} settled={settled} />
     );
   } else {
     const view = shownView;
-    const selectedCard = p.selected ? view.cards.find((c) => c.id === p.selected && c.type === "resource") : undefined;
+    const selectedCard = p.selected ? view.cards.find((c) => c.id === p.selected && (c.type === "resource" || c.type === "shared_config")) : undefined;
     mapped = !p.list;
     body = p.list ? (
       <ListTable
-        head={["Resource", "Kind", "Hops"]}
+        head={["Resource", "Kind", "Health"]}
         rows={view.cards.map((c) => ({
           key: c.id,
           dashed: c.type === "not_read" || c.external,
-          onClick: c.type === "resource" ? () => select(c.id) : undefined,
-          cells: [cardName(c), cardSubtitle(c, view.edges), c.hop !== undefined ? String(c.hop) : ""],
+          onClick: c.type === "resource" || c.type === "shared_config" ? () => select(c.id) : c.type === "more" && openMore ? () => openMore(c) : undefined,
+          cells: [cardName(c), cardSubtitle(c, view.edges), cardHealth(c) ?? ""],
         }))}
       />
     ) : (
-      <FocusMap view={view} refId={p.ref} selected={selectedCard?.id ?? null} onSelect={select} hops={p.hops} onHops={setHops} drawerOpen={Boolean(selectedCard)} summary={summary} />
+      <FocusMap view={view} refId={p.ref} selected={selectedCard?.id ?? null} onSelect={select} onMore={openMore} drawerOpen={Boolean(selectedCard)} summary={summary} fitKey={fitKey} settled={settled} />
     );
     if (selectedCard) {
       const resource = cardResource(selectedCard);
       const ref = selectedCard.ref;
       drawer = {
-        title: `${cardName(selectedCard)}, ${cardKind(selectedCard)}`,
+        title: selectedCard.type === "shared_config" ? cardName(selectedCard) : `${cardName(selectedCard)}, ${cardKind(selectedCard)}`,
         content: (
           <FocusDetails
             card={selectedCard}

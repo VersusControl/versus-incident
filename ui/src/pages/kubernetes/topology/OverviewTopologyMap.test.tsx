@@ -75,6 +75,22 @@ describe("Overview topology mini-map", () => {
     expect(document.querySelector(".react-flow")).toBeNull();
   });
 
+  it("leaves the wheel to the Overview page over the mini-map, which no wheel or drag moves", async () => {
+    serve(200, namespaces()).release();
+    draw();
+    await waitFor(() => expect(document.querySelectorAll("[data-mini-card]")).toHaveLength(3));
+    const picture = document.querySelector("[data-mini-map-drawing]") as SVGElement;
+    const before = picture.getAttribute("viewBox");
+    for (const target of [picture, screen.getByRole("button", { name: "Open the map" })]) {
+      const ev = new WheelEvent("wheel", { deltaY: 120, bubbles: true, cancelable: true });
+      target.dispatchEvent(ev);
+      expect(ev.defaultPrevented).toBe(false);
+    }
+    expect(picture.getAttribute("viewBox")).toBe(before);
+    expect(document.querySelector(".react-flow__pane")).toBeNull();
+    expect(screen.queryByText(/Scroll to move/)).toBeNull();
+  });
+
   it("opens the Topology tab when pressed", async () => {
     serve(200, namespaces()).release();
     const onOpen = draw();

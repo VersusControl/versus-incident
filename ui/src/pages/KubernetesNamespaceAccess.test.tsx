@@ -178,7 +178,7 @@ describe("namespace-only access", () => {
 
 	it("lists the readable namespaces in topology without reading Namespaces", async () => {
 		namespaceOnly();
-		const topology = topologyAnswers(() => ({ level: "namespaces", cards: [{ id: "ns:payments", type: "namespace", name: "payments", namespace: "payments", health: "ok", broken: 0 }, { id: "ns:shop", type: "namespace", name: "shop", namespace: "shop", health: "ok", broken: 0 }], edges: [], not_read: [], cluster_wide: false, readable_namespaces: ["payments", "shop"], sync: { state: "ready", age_s: 0, partial: false } }));
+		const topology = topologyAnswers(() => ({ level: "namespaces", cards: [{ id: "ns:payments", type: "namespace", name: "payments", namespace: "payments", health: "ok", broken: 0, counts: { Deployment: 1, Pod: 1 } }, { id: "ns:shop", type: "namespace", name: "shop", namespace: "shop", health: "ok", broken: 0, counts: { Deployment: 1, Pod: 1 } }], edges: [], not_read: [], cluster_wide: false, readable_namespaces: ["payments", "shop"], sync: { state: "ready", age_s: 0, partial: false } }));
 		renderPage("topology");
 		expect(await screen.findByRole("button", { name: /^shop.*, open namespace/ })).toBeTruthy();
 		expect(screen.getByRole("button", { name: /^payments\b.*, open namespace$/ })).toBeTruthy();
@@ -538,11 +538,42 @@ describe("Gateway API kinds in Topology", () => {
 		const sync = { state: "ready", age_s: 0, partial: false };
 		topologyAnswers((url) => url.searchParams.get("level") === "groups"
 			? { level: "groups", namespace: "shop", cards: [card("Gateway", "qa-gateway"), card("HTTPRoute", "qa-route"), card("Service", "web")], edges: [edge("res:Gateway/shop/qa-gateway", "res:HTTPRoute/shop/qa-route"), edge("res:HTTPRoute/shop/qa-route", "res:Service/shop/web")], not_read: [], cluster_wide: true, sync }
-			: { level: "namespaces", cards: [{ id: "ns:shop", type: "namespace", name: "shop", namespace: "shop", health: "ok", broken: 0 }], edges: [], not_read: [], cluster_wide: true, sync });
+			: { level: "namespaces", cards: [{ id: "ns:shop", type: "namespace", name: "shop", namespace: "shop", health: "ok", broken: 0, counts: { Gateway: 1, HTTPRoute: 1, Service: 1 } }], edges: [], not_read: [], cluster_wide: true, sync });
 		renderPage("topology");
 		fireEvent.click(await screen.findByRole("button", { name: /^shop.*, open namespace/ }));
 		expect(await screen.findByRole("button", { name: "qa-gateway Gateway, focus" })).toBeTruthy();
 		expect(screen.getByRole("button", { name: "qa-route HTTPRoute, focus" })).toBeTruthy();
+	});
+});
+
+describe("Workloads of one workload, from the Topology", () => {
+	it("opens the Workloads list of the workload's own Pods from +N more Pods, shows why as a chip, and widens again when it is removed", async () => {
+		const sync = { state: "ready", age_s: 0, partial: false };
+		const dep = "res:Deployment/web/web";
+		topologyAnswers(() => ({
+			level: "focus", namespace: "web", ref: "Deployment/web/web", not_read: [], sync,
+			cards: [
+				{ id: dep, type: "resource", kind: "Deployment", namespace: "web", name: "web", ref: "Deployment/web/web", health: "ok", broken: 0, replicas: { ready: 33, desired: 33 } },
+				{ id: "more:Deployment/web/web/Pod", type: "more", kind: "Pod", namespace: "web", name: "web", health: "ok", broken: 0, count: 3, parent: dep },
+			],
+			edges: [{ id: `${dep}>more:Deployment/web/web/Pod:owns`, from: dep, to: "more:Deployment/web/web/Pod", type: "owns", count: 1 }],
+		}));
+		const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+		client.setQueryData(["kubernetes-clusters"], { multiple: false, clusters: [] });
+		window.history.replaceState(null, "", "/agent/kubernetes?view=topology&level=focus&namespace=web&ref=Deployment%2Fweb%2Fweb");
+		render(<QueryClientProvider client={client}><ToastProvider><BrowserRouter><KubernetesPage /></BrowserRouter></ToastProvider></QueryClientProvider>);
+		fireEvent.click(await screen.findByRole("button", { name: "+3 more Pods, open in Workloads" }));
+		await waitFor(() => expect(vi.mocked(api.kubernetesWorkloads)).toHaveBeenCalledWith(expect.objectContaining({ namespace: "web", kind: "Pod", owner: "Deployment/web" }), expect.anything()));
+		// The owner narrows the list, not a name search that would also match the namespace's name.
+		const last = () => vi.mocked(api.kubernetesWorkloads).mock.calls.at(-1)?.[0];
+		expect(last()?.q).toBeUndefined();
+		expect(new URLSearchParams(window.location.search).get("view")).toBe("resources");
+		const chips = await screen.findByRole("group", { name: "Applied filters" });
+		expect(within(chips).getByText("Owner: Deployment/web")).toBeTruthy();
+		fireEvent.click(within(chips).getByRole("button", { name: "Remove filter Owner: Deployment/web" }));
+		await waitFor(() => expect(last()?.owner).toBeUndefined());
+		expect(last()).toEqual(expect.objectContaining({ namespace: "web", kind: "Pod" }));
+		expect(screen.queryByRole("group", { name: "Applied filters" })).toBeNull();
 	});
 });
 

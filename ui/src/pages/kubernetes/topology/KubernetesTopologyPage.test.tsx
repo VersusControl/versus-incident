@@ -11,6 +11,7 @@ import type { KubernetesTopologyCard, KubernetesTopologyEdge, KubernetesTopology
 import * as kindFilter from "./kindFilter";
 import { KubernetesTopologyPage } from "./KubernetesTopologyPage";
 import { KubernetesTopology } from "./KubernetesTopology";
+import { DRAWER_WIDTH } from "@/components/topology/viewport";
 
 vi.mock("./kindFilter", async (load) => {
   const actual = await load<typeof import("./kindFilter")>();
@@ -95,7 +96,7 @@ function groupsView(group?: string): KubernetesTopologyView {
       level: "groups",
       namespace: "shop",
       group,
-      cards: [res("ConfigMap", "web-config", { group }), res("Deployment", "web", { group, collapsed: { count: 3, kinds: { Pod: 3 }, health: "ok" } }), res("Service", "web", { group })],
+      cards: [res("ConfigMap", "web-config", { group }), res("Deployment", "web", { group, collapsed: { count: 3, kinds: { Pod: 3 }, health: "ok" }, replicas: { ready: 3, desired: 3 } }), res("Service", "web", { group })],
       edges: [line("res:Service/shop/web", "res:Deployment/shop/web", "exposes"), line("res:ConfigMap/shop/web-config", "res:Deployment/shop/web", "configures")],
     });
   return answerOf({
@@ -113,13 +114,12 @@ function focusView(ref = REF): KubernetesTopologyView {
     level: "focus",
     namespace: "shop",
     ref,
-    hops: 1,
     cards: [
-      res("Deployment", "web", { health: "warning", hop: 0, collapsed: { count: 4, kinds: { ReplicaSet: 1, Pod: 3 }, health: "ok" } }),
-      res("HorizontalPodAutoscaler", "web", { hop: 1 }),
-      res("Ingress", "public", { hop: 2 }),
-      res("Service", "billing", { namespace: "payments", external: true, health: "", hop: 1 }),
-      res("Service", "web", { hop: 1 }),
+      res("Deployment", "web", { health: "warning", collapsed: { count: 4, kinds: { ReplicaSet: 1, Pod: 3 }, health: "ok" } }),
+      res("HorizontalPodAutoscaler", "web"),
+      res("Ingress", "public"),
+      res("Service", "billing", { namespace: "payments", external: true, health: "" }),
+      res("Service", "web"),
       notRead("shop", "Secret", "forbidden"),
     ],
     edges: [
@@ -198,8 +198,11 @@ describe("levels", () => {
     draw("&level=groups&namespace=shop");
     await screen.findByRole("button", { name: /^web .*, open app$/ });
     expect(crumbs()).toEqual(["Cluster", "Namespace shop"]);
-    // The namespace's unused config is one card, named for what it holds.
-    expect(screen.getByRole("button", { name: /^Unattached config and volumes .*, open app$/ })).toBeTruthy();
+    // The namespace's unused config is one card, named for what it holds; with config kinds hidden it has nothing to open, so it is no button.
+    expect(card("app:shop/~unattached").textContent).toContain("Unattached config and volumes");
+    expect(card("app:shop/~unattached").tagName).toBe("DIV");
+    expect(card("app:shop/~unattached").getAttribute("aria-disabled")).toBe("true");
+    expect(screen.queryByRole("button", { name: /^Unattached config and volumes/ })).toBeNull();
     expect([...document.querySelectorAll("[data-legend] [data-key]")].map((k) => k.getAttribute("data-key")).sort()).toEqual(["config", "traffic"]);
     expect(document.querySelector('[data-link="app:shop/web>app:shop/worker"]')?.getAttribute("data-dash")).toBe("6 4");
     fireEvent.click(screen.getByRole("button", { name: /^web .*, open app$/ }));
@@ -207,7 +210,7 @@ describe("levels", () => {
     await screen.findByRole("button", { name: /^web Deployment.*, focus$/ });
     expect(lastCall().searchParams.toString()).toBe("level=groups&namespace=shop&group=web");
     expect(crumbs()).toEqual(["Cluster", "Namespace shop", "App web"]);
-    expect(card("res:Deployment/shop/web").textContent).toContain("Deployment · Pod\u00a03");
+    expect(card("res:Deployment/shop/web").textContent).toContain("Deployment · 3/3 ready");
     expect(document.querySelector('[data-link="res:Service/shop/web>res:Deployment/shop/web"]')?.getAttribute("data-kind")).toBe("traffic");
     fireEvent.click(screen.getByRole("button", { name: /^web Deployment.*, focus$/ }));
     await waitFor(() => expect(params().get("level")).toBe("focus"));
@@ -217,7 +220,7 @@ describe("levels", () => {
 
   it("opens the unattached group by its key", async () => {
     answer = byLevel;
-    draw("&level=groups&namespace=shop");
+    draw("&level=groups&namespace=shop&kinds=all");
     fireEvent.click(await screen.findByRole("button", { name: /^Unattached config and volumes .*, open app$/ }));
     await waitFor(() => expect(params().get("group")).toBe("~unattached"));
     await waitFor(() => expect(lastCall().searchParams.get("group")).toBe("~unattached"));
@@ -244,7 +247,7 @@ describe("levels", () => {
     const { onSelectResource } = draw(`${at(REF)}&kinds=all`);
     const hub = await screen.findByRole("button", { name: /^web Deployment.*, details, warning$/ });
     expect(crumbs()).toEqual(["Cluster", "Namespace shop", "Deployment web"]);
-    expect(lastCall().searchParams.toString()).toBe(`level=focus&namespace=shop&ref=${encodeURIComponent(REF)}&hops=1`);
+    expect(lastCall().searchParams.toString()).toBe(`level=focus&namespace=shop&ref=${encodeURIComponent(REF)}`);
     // A kind not read is only a greyed row in the panel: no card and no line, even with every kind shown.
     expect(card("notread:shop/Secret")).toBeNull();
     expect(document.querySelector(`[data-link="${HUB}>notread:shop/Secret"]`)).toBeNull();
@@ -264,7 +267,7 @@ describe("levels", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "public Ingress, details" }));
     const other = await screen.findByRole("dialog", { name: "public, Ingress" });
-    expect(within(other).getByText("Hops").nextElementSibling?.textContent).toBe("2");
+    expect(within(other).queryByText("Hops")).toBeNull();
     fireEvent.click(within(other).getByRole("button", { name: "Focus here" }));
     await waitFor(() => expect(params().get("ref")).toBe("Ingress/shop/public"));
   });
@@ -285,16 +288,13 @@ describe("levels", () => {
     expect(params().get("group")).toBeNull();
   });
 
-  it("asks for the hops chosen, and keeps one out of the address", async () => {
+  it("offers no hops switch, and asks for the direct view even from an older link that names hops", async () => {
     answer = byLevel;
-    draw(at(REF));
-    const hops = await screen.findByRole("group", { name: "Hops" });
-    expect(within(hops).getByRole("button", { name: "1" }).getAttribute("aria-pressed")).toBe("true");
-    fireEvent.click(within(hops).getByRole("button", { name: "3" }));
-    await waitFor(() => expect(lastCall().searchParams.get("hops")).toBe("3"));
-    expect(params().get("hops")).toBe("3");
-    fireEvent.click(within(screen.getByRole("group", { name: "Hops" })).getByRole("button", { name: "1" }));
-    await waitFor(() => expect(params().get("hops")).toBeNull());
+    draw(`${at(REF)}&hops=3`);
+    await screen.findByRole("button", { name: /^web Deployment.*, details, warning$/ });
+    expect(screen.queryByRole("group", { name: "Hops" })).toBeNull();
+    expect(screen.queryByText("Hops")).toBeNull();
+    expect(topologyCalls().every((u) => !u.searchParams.has("hops"))).toBe(true);
   });
   // jsdom has no layout, so the stretch is read from the classes: the map column is a flex column,
   // the canvas grows to fill it, and its pane grows past the map's own height (a floor, not a fixed size),
@@ -533,9 +533,9 @@ describe("search", () => {
 describe("address", () => {
   it("reads every parameter from the address and walks back up by the breadcrumbs", async () => {
     answer = byLevel;
-    draw(`&level=focus&namespace=shop&group=web&ref=${encodeURIComponent(REF)}&hops=2`);
+    draw(`&level=focus&namespace=shop&group=web&ref=${encodeURIComponent(REF)}`);
     await screen.findByRole("button", { name: /^web Deployment.*, details, warning$/ });
-    expect(lastCall().searchParams.get("hops")).toBe("2");
+    expect(lastCall().searchParams.toString()).toBe(`level=focus&namespace=shop&ref=${encodeURIComponent(REF)}`);
     // Steps that share a name read apart by their level, on screen and to a screen reader.
     expect(crumbs()).toEqual(["Cluster", "Namespace shop", "App web", "Deployment web"]);
     const path = screen.getByRole("navigation", { name: "Topology path" });
@@ -698,7 +698,7 @@ describe("phones", () => {
     expect(document.querySelector("[data-canvas]")).toBeNull();
     expect(within(screen.getByRole("group", { name: "View" })).getByRole("button", { name: "List" }).getAttribute("aria-pressed")).toBe("true");
     const row = within(table).getAllByRole("button", { name: "web" })[0];
-    expect(row.closest("tr")?.lastElementChild?.textContent).toBe("0");
+    expect(row.closest("tr")?.lastElementChild?.textContent).toBe("warning");
     // The name column takes only the width left over, so a long name truncates instead of pushing the last column off the card.
     expect(row.closest("td")?.className).toMatch(/(^| )w-full( |$)/);
     expect(row.closest("td")?.className).toMatch(/(^| )max-w-0( |$)/);
@@ -737,6 +737,341 @@ describe("stable layout", () => {
       await waitFor(() => expect(round).toBe(before + 1));
       expect(positions()).toEqual(first);
     }
+  });
+});
+
+describe("the Focus chain", () => {
+  const DEP = "res:Deployment/shop/web";
+  const RS_NEW = "res:ReplicaSet/shop/web-6f8c9d4b7";
+  const RS_OLD = "res:ReplicaSet/shop/web-7d9f6c8b5";
+  const OLDER = "older:Deployment/shop/web";
+  const MORE = "more:Deployment/shop/web/Pod";
+  const SHARED = "shared:shop";
+  const pod = (rs: string, suffix: string, extra: Partial<KubernetesTopologyCard> = {}) => res("Pod", `${rs.split("/")[2]}-${suffix}`, { parent: rs, status: "Running", restarts: 0, ...extra });
+  /** A Deployment mid-rollout: two live ReplicaSets with their Pods, older revisions, more Pods past the bound, and the config the cluster injects. */
+  function chainView(pods: KubernetesTopologyCard[] = [pod(RS_NEW, "h5z9c", { status: "CrashLoopBackOff", restarts: 14, broken: 1, health: "critical" }), pod(RS_OLD, "x2k4p"), pod(RS_OLD, "m7r5t", { restarts: 1 })]): KubernetesTopologyView {
+    return answerOf({
+      level: "focus",
+      namespace: "shop",
+      ref: REF,
+      cards: [
+        res("Deployment", "web", { replicas: { ready: 2, desired: 3 } }),
+        res("Service", "web"),
+        res("ReplicaSet", "web-6f8c9d4b7", { parent: DEP, replicas: { ready: 0, desired: 1 } }),
+        res("ReplicaSet", "web-7d9f6c8b5", { parent: DEP, replicas: { ready: 2, desired: 2 } }),
+        ...pods,
+        { id: OLDER, type: "older_revisions", kind: "ReplicaSet", namespace: "shop", name: "web", broken: 0, health: "ok", count: 8, parent: DEP },
+        { id: MORE, type: "more", kind: "Pod", namespace: "shop", name: "web", broken: 0, health: "ok", count: 3, parent: DEP },
+        { id: SHARED, type: "shared_config", kind: "", namespace: "shop", name: "Shared config", broken: 0, health: "ok", count: 3, counts: { ConfigMap: 2, Secret: 1 }, members: [{ kind: "ConfigMap", name: "istio-ca-root-cert", ref: "ConfigMap/shop/istio-ca-root-cert" }, { kind: "ConfigMap", name: "kube-root-ca.crt", ref: "ConfigMap/shop/kube-root-ca.crt" }, { kind: "Secret", name: "registry-pull", ref: "Secret/shop/registry-pull" }] },
+      ],
+      edges: [
+        line("res:Service/shop/web", DEP, "exposes"),
+        line(SHARED, DEP, "configures", { count: 42 }),
+        line(DEP, RS_NEW, "owns"),
+        line(DEP, RS_OLD, "owns"),
+        line(DEP, OLDER, "owns"),
+        line(DEP, MORE, "owns"),
+        ...pods.flatMap((p) => [line(p.parent as string, p.id, "owns"), { ...line(DEP, p.id, "owns"), id: `${DEP}>${p.id}:owns:via`, via: p.parent }]),
+      ],
+    });
+  }
+  const panel = () => screen.getByRole("complementary", { name: "Topology filters" });
+  const link = (from: string, to: string) => document.querySelector(`[data-link="${from}>${to}"]`);
+  const podIds = () => [...document.querySelectorAll('[data-card^="res:Pod/"]')].map((c) => c.getAttribute("data-card")).sort();
+
+  it("draws the Deployment straight to its Pods with ReplicaSet off, and through the ReplicaSets once it is on, with no new read", async () => {
+    answer = () => ({ body: chainView() });
+    draw(at(REF));
+    await screen.findByRole("button", { name: /^web Deployment · 2\/3 ready.*, details/ });
+    expect(podIds()).toEqual(["res:Pod/shop/web-6f8c9d4b7-h5z9c", "res:Pod/shop/web-7d9f6c8b5-m7r5t", "res:Pod/shop/web-7d9f6c8b5-x2k4p"]);
+    expect(card(RS_OLD)).toBeNull();
+    expect(card(OLDER)).toBeNull();
+    expect(link(DEP, "res:Pod/shop/web-7d9f6c8b5-x2k4p")?.getAttribute("data-kind")).toBe("owns");
+    const reads = topologyCalls().length;
+
+    fireEvent.click(within(panel()).getByRole("button", { name: "ReplicaSet" }));
+    expect(card(RS_OLD)).toBeTruthy();
+    expect(card(OLDER)).toBeTruthy();
+    expect(link(RS_OLD, "res:Pod/shop/web-7d9f6c8b5-x2k4p")).toBeTruthy();
+    expect(link(DEP, RS_OLD)).toBeTruthy();
+    expect(link(DEP, "res:Pod/shop/web-7d9f6c8b5-x2k4p")).toBeNull();
+    // The panel counts the older revisions with the live ReplicaSets.
+    expect(document.querySelector("[data-shown-count]")?.textContent).toBe("18 of 21 resources shown");
+
+    fireEvent.click(within(panel()).getByRole("button", { name: "Pod" }));
+    expect(podIds()).toEqual([]);
+    expect(card(MORE)).toBeNull();
+    expect(card(RS_OLD)).toBeTruthy();
+    fireEvent.click(within(panel()).getByRole("button", { name: "ReplicaSet" }));
+    expect(card(RS_OLD)).toBeNull();
+    expect(document.querySelectorAll('[data-link*=">res:Pod/"]')).toHaveLength(0);
+    expect(topologyCalls().length).toBe(reads);
+  });
+
+  it("reads each card in few words: replicas red when short, a Pod's state and restarts under the part of its name after the workload's", async () => {
+    answer = () => ({ body: chainView() });
+    draw(`${at(REF)}&kinds=${["Deployment", "ReplicaSet", "Pod", "Service", "ConfigMap"].join(",")}`);
+    await screen.findByRole("button", { name: /^web Deployment · 2\/3 ready.*, details/ });
+    expect(card(DEP).querySelector("[data-replicas-short]")?.textContent).toBe("2/3 ready");
+    expect(card(DEP).querySelector("[data-replicas-short]")?.className).toContain("text-sev-critical-text");
+    expect(card(RS_OLD).textContent).toContain("7d9f6c8b5");
+    expect(card(RS_OLD).textContent).toContain("ReplicaSet · 2/2 ready");
+    expect(card(RS_OLD).querySelector("[data-replicas-short]")).toBeNull();
+    const x2k4p = card("res:Pod/shop/web-7d9f6c8b5-x2k4p");
+    expect(x2k4p.textContent).toContain("7d9f6c8b5-x2k4p");
+    expect(x2k4p.textContent).not.toContain("web-7d9f6c8b5-x2k4p");
+    expect(x2k4p.getAttribute("title")).toBe("web-7d9f6c8b5-x2k4p");
+    expect(x2k4p.textContent).toContain("Pod · Running · 0 restarts");
+    expect(card("res:Pod/shop/web-7d9f6c8b5-m7r5t").textContent).toContain("Pod · Running · 1 restart");
+    const broken = card("res:Pod/shop/web-6f8c9d4b7-h5z9c");
+    expect(broken.textContent).toContain("Pod · CrashLoopBackOff · 14 restarts");
+    expect(broken.querySelector("[data-problem]")).toBeTruthy();
+    // The folded chain cards and the shared config are muted; older revisions open nothing.
+    expect(card(OLDER).textContent).toContain("8 older revisions");
+    expect(card(OLDER).textContent).toContain("ReplicaSet · 0 replicas");
+    expect(card(OLDER).tagName).toBe("DIV");
+    expect(card(MORE).textContent).toBe("+3 more Pods");
+    expect(card(SHARED).textContent).toContain("Shared config (2)");
+    // Its line counts the members the card shows, not the 42 links the server bundled.
+    expect(document.querySelector(`[data-link="${SHARED}>${DEP}"]`)?.getAttribute("data-count")).toBe("2");
+    expect(document.querySelector(`[data-link="${SHARED}>${DEP}"] [data-count-badge]`)?.textContent).toBe("2");
+    for (const id of [OLDER, MORE, SHARED]) expect(card(id).className.split(" "), id).toContain("bg-surface");
+    expect(card(DEP).className.split(" ")).not.toContain("bg-surface");
+    // Owns lines add no key: the legend stays Traffic and Config.
+    expect([...document.querySelectorAll("[data-legend] [data-key]")].map((k) => k.getAttribute("data-key")).sort()).toEqual(["config", "traffic"]);
+    expect(document.querySelector("[data-map-hint]")?.textContent).toBe("Scroll to move, pinch or Ctrl + scroll to zoom");
+
+    // The drawer holds the whole name, and the shared config's members of the shown kinds only (Secret is hidden).
+    fireEvent.click(x2k4p);
+    const dialog = await screen.findByRole("dialog", { name: "web-7d9f6c8b5-x2k4p, Pod" });
+    expect(within(dialog).getByText("Restarts").nextElementSibling?.textContent).toBe("0");
+    fireEvent.click(card(SHARED));
+    const shared = await screen.findByRole("dialog", { name: "Shared config (2)" });
+    expect([...shared.querySelectorAll("[data-members] li")].map((li) => li.textContent)).toEqual(["ConfigMap istio-ca-root-cert", "ConfigMap kube-root-ca.crt"]);
+  });
+
+  it("opens the Workloads list of the workload's own Pods from the +N more card, on the map and in the list", async () => {
+    answer = () => ({ body: chainView() });
+    const onOpenWorkloads = vi.fn();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ToastCtx.Provider value={{ push: vi.fn() }}>
+          <MemoryRouter initialEntries={[`/agent/kubernetes?view=topology${at(REF)}`]}>
+            <Probe />
+            <KubernetesTopologyPage onOpenWorkloads={onOpenWorkloads} />
+          </MemoryRouter>
+        </ToastCtx.Provider>
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "+3 more Pods, open in Workloads" }));
+    expect(onOpenWorkloads).toHaveBeenCalledWith({ namespace: "shop", kind: "Pod", owner: "Deployment/web" });
+    fireEvent.click(within(screen.getByRole("group", { name: "View" })).getByRole("button", { name: "List" }));
+    fireEvent.click(await within(await screen.findByRole("table")).findByRole("button", { name: "+3 more Pods" }));
+    expect(onOpenWorkloads).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps every other card where it was, and the reader's view, when a refresh replaces one of three Pods", async () => {
+    let pods = [pod(RS_OLD, "aaaaa"), pod(RS_OLD, "bbbbb"), pod(RS_OLD, "ccccc")];
+    answer = () => ({ body: chainView(pods) });
+    const { client } = draw(at(REF));
+    await screen.findByRole("button", { name: /^web Deployment.*, details/ });
+    await waitFor(() => expect(Object.keys(positions())).toContain("res:Pod/shop/web-7d9f6c8b5-bbbbb"));
+    // The reader pans away from the opening view.
+    fireEvent.click(screen.getByRole("button", { name: "Pan topology right" }));
+    const viewport = () => (document.querySelector(".react-flow__viewport") as HTMLElement).style.transform;
+    const panned = viewport();
+    const first = positions();
+    pods = [pods[0], pod(RS_OLD, "ddddd"), pods[2]];
+    await act(async () => {
+      await client.refetchQueries();
+    });
+    await waitFor(() => expect(card("res:Pod/shop/web-7d9f6c8b5-ddddd")).toBeTruthy());
+    const second = positions();
+    expect(second["res:Pod/shop/web-7d9f6c8b5-ddddd"]).toBe(first["res:Pod/shop/web-7d9f6c8b5-bbbbb"]);
+    for (const [id, at] of Object.entries(first)) if (id !== "res:Pod/shop/web-7d9f6c8b5-bbbbb") expect(second[id], id).toBe(at);
+    expect(viewport()).toBe(panned);
+  });
+
+  it("keeps the card the drawer shows clear of it when a complete answer replaces a mid-sync one", async () => {
+    // Mid-sync, three Pods are known and the reader opens the last; the complete answer brings three more.
+    const target = "res:Pod/shop/web-7d9f6c8b5-p2";
+    const first = [0, 1, 2].map((i) => pod(RS_OLD, `p${i}`));
+    const all = [...first, ...[3, 4, 5].map((i) => pod(RS_OLD, `p${i}`))];
+    let complete = false;
+    answer = () => ({ body: complete ? chainView(all) : { ...chainView(first), sync: { state: "syncing", age_s: 0, partial: true } } });
+    const { client } = draw(at(REF));
+    fireEvent.click(await screen.findByRole("button", { name: /^7d9f6c8b5-p2 Pod.*, details/ }));
+    await screen.findByRole("dialog", { name: "web-7d9f6c8b5-p2, Pod" });
+    complete = true;
+    await act(async () => {
+      await client.refetchQueries();
+    });
+    await waitFor(() => expect(card("res:Pod/shop/web-7d9f6c8b5-p5")).toBeTruthy());
+    // jsdom lays nothing out: the pane is the map's fallback width, and the drawer covers its right side.
+    const nums = (t: string) => (t.match(/-?\d+(\.\d+)?/g) ?? []).map(Number);
+    const [vx, vy, zoom] = nums((document.querySelector(".react-flow__viewport") as HTMLElement).style.transform);
+    const [x, y] = nums((document.querySelector(`.react-flow__node[data-id="${target}"]`) as HTMLElement).style.transform);
+    const left = vx + x * zoom;
+    expect(left).toBeGreaterThanOrEqual(0);
+    expect(left + 288 * zoom).toBeLessThanOrEqual(960 - DRAWER_WIDTH);
+    expect(vy + y * zoom).toBeGreaterThanOrEqual(0);
+    expect(screen.getByRole("dialog", { name: "web-7d9f6c8b5-p2, Pod" })).toBeTruthy();
+  });
+
+  it("stands many Pods in a framed grid with one line to the frame", async () => {
+    const many = Array.from({ length: 12 }, (_, i) => pod(RS_OLD, `p${String(i).padStart(3, "0")}`));
+    answer = () => ({ body: chainView(many) });
+    draw(at(REF));
+    await screen.findByRole("button", { name: /^web Deployment.*, details/ });
+    const frame = document.querySelector('[data-frame^="frame:"]') as HTMLElement;
+    expect(frame.textContent).toBe("Pods");
+    expect(document.querySelectorAll('[data-link*=">res:Pod/"]')).toHaveLength(0);
+    expect(document.querySelectorAll('[data-card^="res:Pod/"]')).toHaveLength(12);
+  });
+});
+
+describe("cards with nothing to open", () => {
+  const daemonApp = () => app("shop", "log-shipper", { counts: { DaemonSet: 1, Pod: 6 } });
+
+  it("opens an app or namespace holding a bare Pod beside a hidden DaemonSet, and not one with the DaemonSet alone, by the server's next-level counts", async () => {
+    const mixed = app("shop", "agent", { counts: { DaemonSet: 1, Pod: 34 }, unit_counts: { DaemonSet: 1, Pod: 1 } });
+    const alone = app("shop", "log-shipper", { counts: { DaemonSet: 1, Pod: 6 }, unit_counts: { DaemonSet: 1 } });
+    answer = (url) =>
+      url.searchParams.get("level") === "groups"
+        ? { body: answerOf({ level: "groups", namespace: "shop", cards: [mixed, alone], edges: [] }) }
+        : { body: answerOf({ level: "namespaces", cluster_wide: true, cards: [ns("shop", { counts: { DaemonSet: 2, Pod: 40 }, unit_counts: { DaemonSet: 2, Pod: 1 } }), ns("logging", { counts: { DaemonSet: 1, Pod: 6 }, unit_counts: { DaemonSet: 1 } })], edges: [] }) };
+    draw();
+    await screen.findByRole("button", { name: /^shop .*, open namespace$/ });
+    expect(card("ns:logging").getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: /^shop .*, open namespace$/ }));
+    const open = await screen.findByRole("button", { name: /^agent .*, open app$/ });
+    expect(card("app:shop/log-shipper").getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(open);
+    await waitFor(() => expect(params().get("group")).toBe("agent"));
+  });
+
+  it("fits the map once more when a mid-sync answer gives way to a complete one, unless the reader moved it", async () => {
+    const few = () => answerOf({ level: "namespaces", cluster_wide: true, cards: [ns("shop")], edges: [], sync: { state: "syncing", age_s: 0, partial: true } });
+    const all = () => answerOf({ level: "namespaces", cluster_wide: true, cards: ["a", "b", "c", "d", "e", "f", "g", "h", "shop"].map((n) => ns(n)), edges: [] });
+    const viewport = () => (document.querySelector(".react-flow__viewport") as HTMLElement).style.transform;
+    for (const pan of [false, true]) {
+      let complete = false;
+      answer = () => ({ body: complete ? all() : few() });
+      const { client, unmount } = draw();
+      await screen.findByRole("button", { name: /^shop .*, open namespace$/ });
+      if (pan) fireEvent.click(screen.getByRole("button", { name: "Pan topology right" }));
+      const before = viewport();
+      complete = true;
+      await act(async () => {
+        await client.refetchQueries();
+      });
+      await waitFor(() => expect(card("ns:h")).toBeTruthy());
+      if (pan) expect(viewport(), "moved by the reader").toBe(before);
+      else await waitFor(() => expect(viewport(), "refit").not.toBe(before));
+      // A later complete answer for the same place keeps the view.
+      const settledView = viewport();
+      await act(async () => {
+        await client.refetchQueries();
+      });
+      expect(viewport()).toBe(settledView);
+      unmount();
+    }
+  });
+
+  it("draws an app whose only workload kind is hidden greyed, not a button, with no click or Enter, and opens it once that kind is shown", async () => {
+    answer = (url) => (url.searchParams.get("level") === "groups" && !url.searchParams.get("group") ? { body: answerOf({ level: "groups", namespace: "shop", cards: [app("shop", "web"), daemonApp()], edges: [] }) } : byLevel(url));
+    draw("&level=groups&namespace=shop");
+    await screen.findByRole("button", { name: /^web .*, open app$/ });
+    const shipper = card("app:shop/log-shipper");
+    expect(shipper.tagName).toBe("DIV");
+    expect(shipper.getAttribute("aria-disabled")).toBe("true");
+    expect(shipper.hasAttribute("tabindex")).toBe(false);
+    expect(shipper.getAttribute("aria-label")).toBeNull();
+    expect(shipper.className).toContain("opacity-60");
+    // The shown Pods are still counted on it, with no extra words.
+    expect(shipper.textContent).toBe("log-shipper Pod\u00a06");
+    fireEvent.click(shipper);
+    fireEvent.keyDown(shipper, { key: "Enter" });
+    expect(params().get("group")).toBeNull();
+    expect(screen.queryByRole("button", { name: /^log-shipper/ })).toBeNull();
+
+    fireEvent.click(within(screen.getByRole("complementary", { name: "Topology filters" })).getByRole("button", { name: "DaemonSet" }));
+    const open = await screen.findByRole("button", { name: /^log-shipper .*, open app$/ });
+    expect(open.hasAttribute("aria-disabled")).toBe(false);
+    fireEvent.click(open);
+    await waitFor(() => expect(params().get("group")).toBe("log-shipper"));
+  });
+
+  it("disables a namespace whose apps would all be disabled, on the map and in the list", async () => {
+    answer = () => ({ body: answerOf({ level: "namespaces", cluster_wide: true, cards: [ns("shop"), ns("amazon-guardduty", { counts: { DaemonSet: 1, Pod: 33 } })], edges: [] }) });
+    draw();
+    await screen.findByRole("button", { name: /^shop .*, open namespace$/ });
+    expect(card("ns:amazon-guardduty").getAttribute("aria-disabled")).toBe("true");
+    expect(screen.queryByRole("button", { name: /^amazon-guardduty/ })).toBeNull();
+    fireEvent.click(within(screen.getByRole("group", { name: "View" })).getByRole("button", { name: "List" }));
+    const table = await screen.findByRole("table");
+    expect(within(table).getByRole("button", { name: "shop" })).toBeTruthy();
+    expect(within(table).queryByRole("button", { name: "amazon-guardduty" })).toBeNull();
+    // The list greys the row as the map greys the card, with no extra words, and the row opens nothing.
+    const row = within(table).getByText("amazon-guardduty").closest("tr") as HTMLElement;
+    expect(row.getAttribute("aria-disabled")).toBe("true");
+    expect(row.className.split(" ")).toContain("opacity-60");
+    expect(row.className).not.toContain("cursor-pointer");
+    expect(row.querySelector("button, [tabindex]")).toBeNull();
+    fireEvent.click(row);
+    expect(params().get("level")).toBeNull();
+    const open = within(table).getByRole("button", { name: "shop" }).closest("tr") as HTMLElement;
+    expect(open.hasAttribute("aria-disabled")).toBe(false);
+    expect(open.className.split(" ")).not.toContain("opacity-60");
+  });
+
+  it("greys an app with nothing to open in a phone's List view, and opens it once its kind is shown", async () => {
+    phone(true);
+    answer = (url) => (url.searchParams.get("level") === "groups" && !url.searchParams.get("group") ? { body: answerOf({ level: "groups", namespace: "shop", cards: [app("shop", "web"), daemonApp()], edges: [] }) } : byLevel(url));
+    draw("&level=groups&namespace=shop");
+    const table = await screen.findByRole("table");
+    await within(table).findByRole("button", { name: "web" });
+    const shipper = within(table).getByText("log-shipper").closest("tr") as HTMLElement;
+    expect(shipper.getAttribute("aria-disabled")).toBe("true");
+    expect(shipper.className.split(" ")).toContain("opacity-60");
+    expect(within(shipper).queryByRole("button")).toBeNull();
+    fireEvent.click(shipper);
+    expect(params().get("group")).toBeNull();
+    fireEvent.click(within(screen.getByRole("complementary", { name: "Topology filters" })).getByRole("button", { name: "Expand filters" }));
+    fireEvent.click(within(screen.getByRole("complementary", { name: "Topology filters" })).getByRole("button", { name: "DaemonSet" }));
+    fireEvent.click(await within(screen.getByRole("table")).findByRole("button", { name: "log-shipper" }));
+    await waitFor(() => expect(params().get("group")).toBe("log-shipper"));
+  });
+});
+
+describe("moving the map", () => {
+  const pane = () => document.querySelector(".react-flow__pane") as HTMLElement;
+  const viewport = () => (document.querySelector(".react-flow__viewport") as HTMLElement).style.transform;
+
+  it("moves the Topology map on the wheel, keeps the wheel from the page, and does not drag it with a mouse or trackpad", async () => {
+    answer = byLevel;
+    draw();
+    await screen.findByRole("button", { name: /^shop .*, open namespace/ });
+    expect(pane().classList.contains("draggable")).toBe(false);
+    const before = viewport();
+    const ev = new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: 120 });
+    act(() => {
+      pane().dispatchEvent(ev);
+    });
+    expect(ev.defaultPrevented).toBe(true);
+    await waitFor(() => expect(viewport()).not.toBe(before));
+  });
+
+  it("still drags the Topology map on a touch screen", async () => {
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      value: (q: string) => ({ matches: q.includes("pointer: coarse"), media: q, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} }),
+    });
+    answer = byLevel;
+    draw();
+    await screen.findByRole("button", { name: /^shop .*, open namespace/ });
+    expect(pane().classList.contains("draggable")).toBe(true);
   });
 });
 
@@ -846,7 +1181,11 @@ describe("filters", () => {
     expect(shownKinds()).toEqual([]);
     expect(card("res:Ingress/shop/public")).toBeNull();
     expect(card("app:shop/web").hasAttribute("data-dimmed")).toBe(true);
-    expect(screen.getByRole("button", { name: /^web No shown kinds, open app$/ })).toBeTruthy();
+    // Nothing to open under no kinds: the card is greyed and is no button.
+    expect(card("app:shop/web").tagName).toBe("DIV");
+    expect(card("app:shop/web").getAttribute("aria-disabled")).toBe("true");
+    expect(card("app:shop/web").textContent).toContain("No shown kinds");
+    expect(screen.queryByRole("button", { name: /^web .*, open app$/ })).toBeNull();
     expect(document.querySelector("[data-shown-count]")?.textContent).toBe("3 apps, 0 of 12 resources shown");
   });
 
@@ -1008,7 +1347,8 @@ describe("filters", () => {
       expect(tile.hasAttribute("data-dimmed")).toBe(true);
       expect(tile.className).toContain("opacity-60");
     }
-    expect(tiles[0].getAttribute("aria-label")).toMatch(/^report-\d{3} No shown kinds, open app$/);
+    expect(tiles[0].tagName).toBe("DIV");
+    expect(tiles[0].getAttribute("aria-disabled")).toBe("true");
   });
 
   it("draws a 2,000-card view", async () => {
@@ -1041,15 +1381,15 @@ describe("filters", () => {
 });
 
 describe("history", () => {
-  it("steps Back and Forward through levels, while hops and the selection replace their entry", async () => {
+  it("steps Back and Forward through levels, while a kind toggle and the selection replace their entry", async () => {
     answer = byLevel;
     draw();
     fireEvent.click(await screen.findByRole("button", { name: /^shop.*, open namespace/ }));
     fireEvent.click(await screen.findByRole("button", { name: /^web .*, open app$/ }));
     fireEvent.click(await screen.findByRole("button", { name: /^web Deployment.*, focus$/ }));
-    await screen.findByRole("group", { name: "Hops" });
-    fireEvent.click(within(screen.getByRole("group", { name: "Hops" })).getByRole("button", { name: "3" }));
-    await waitFor(() => expect(params().get("hops")).toBe("3"));
+    await screen.findByRole("button", { name: /^web Deployment.*, details/ });
+    fireEvent.click(within(screen.getByRole("complementary", { name: "Topology filters" })).getByRole("button", { name: "ConfigMap" }));
+    await waitFor(() => expect(params().get("kinds")).toContain("ConfigMap"));
     fireEvent.click(await screen.findByRole("button", { name: /^web Deployment.*, details/ }));
     await waitFor(() => expect(params().get("sel")).toBeTruthy());
 

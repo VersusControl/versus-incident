@@ -13,15 +13,27 @@ package kubernetes
 //	       namespace=<ns>      required for groups; optional for focus (must match ref)
 //	       group=<app key>     groups only: open one app inside the namespace
 //	       ref=Kind/ns/name    focus only: the resource in the middle
-//	       hops=1..3           focus only (default 1)
 //	       kinds=A,B,...       optional: only cards of these kinds (counts only these kinds)
+//	       hops=<anything>     accepted and ignored (links saved before the focus drew
+//	                           only direct relationships)
+//
+//	The focus level draws the resource, what it uses and what uses it (one line
+//	each way), and its chain along controlling owners: upward to its workload,
+//	and downward for a workload: a Deployment's live ReplicaSets (replicas > 0
+//	or holding Pods, else the newest) and one older_revisions card for the rest;
+//	a CronJob's Jobs; then the Pods. At most 30 Pods (and 30 Jobs) per workload,
+//	broken first, then one "more" card. A chain kind the credential cannot read
+//	is one not_read card. ConfigMaps and Secrets the cluster injects
+//	(kube-root-ca.crt, istio-ca-root-cert, openshift-service-ca.crt), or that 5
+//	or more workloads of the namespace use, are one shared_config card with a
+//	line to the focus only.
 //
 //	200 {
-//	  "level": "groups", "namespace": "shop", "group": "", "ref": "", "hops": 0,
+//	  "level": "groups", "namespace": "shop", "group": "", "ref": "",
 //	  "cards": [Card...],          // sorted by id; every card of the view, at most 5000
 //	  "edges": [Edge...],          // sorted by id; only lines between cards in the answer
 //	  "truncated": {"shown": 5000, "total": 6214},  // only when the view has more than 5000 cards:
-//	              // the answer keeps the focus card, then the nearest hops (focus level),
+//	              // the answer keeps the focus card, then its neighbours and chain (focus level),
 //	              // then the most broken cards, then the lowest ids
 //	  "kind_counts": {"Deployment": 40, "Pod": 380, ...},  // the resources the whole view holds, by
 //	              // kind, before the kinds filter and the bound (only kinds above 0)
@@ -38,8 +50,11 @@ package kubernetes
 //	Card {
 //	  "id":    "ns:<ns>" | "app:<ns>/<key>" | "res:<Kind>/<ns>/<name>" | "notread:<ns>/<Kind>" |
 //	           "notread:<ns>/~other-namespaces" (links in from namespaces this reader cannot read;
-//	           kind is empty, reason "namespace_not_readable", no names from there),
-//	  "type":  "namespace" | "group" | "resource" | "not_read",
+//	           kind is empty, reason "namespace_not_readable", no names from there) |
+//	           "shared:<ns>" | "older:<Kind>/<ns>/<name>" | "more:<Kind>/<ns>/<name>/<chain kind>"
+//	           (the last two name the workload they hang under),
+//	  "type":  "namespace" | "group" | "resource" | "not_read" |
+//	           "shared_config" | "older_revisions" | "more" (focus level only),
 //	  "kind":  resource or not-read kind ("" for namespace and group cards),
 //	  "namespace", "name",
 //	  "ref":   "Kind/ns/name" for resource cards (opens focus),
@@ -49,19 +64,38 @@ package kubernetes
 //	  "health": "ok" | "warning" | "critical"   ("" for not_read and external cards),
 //	  "broken": number of broken workloads inside the card,
 //	  "counts": {"Deployment": 2, "Pod": 6, ...} for namespace and group cards,
+//	  "unit_counts": {"Deployment": 2, "Pod": 1} for namespace and group cards: by kind, the
+//	              cards the next level draws (counts without the ReplicaSets, Pods and Jobs folded
+//	              into their workload; a Pod with no owner, or an owner the inventory lacks, counts),
 //	  "collapsed": {"count": 4, "kinds": {"ReplicaSet": 1, "Pod": 3}, "health": "critical"}
-//	               on a workload card that folded ReplicaSets, Pods and Jobs,
+//	               on a workload card that folded ReplicaSets, Pods and Jobs; at focus, never on the
+//	               focus (its chain draws them), and an owner above the focus leaves out what the
+//	               chain draws,
 //	  "external": true for a resource in another namespace that a route or an ExternalName Service
 //	              links to or from (groups and focus draw links in both directions),
 //	  "reason": why a not_read card's kind was not read ("forbidden", "not_collected", ...),
-//	  "hop": distance from the focus resource (focus level only; 0 for the focus card)
+//	  "hop": focus level only: 0 for the focus card, 1 for every other card,
+//	  "replicas": {"ready": 2, "desired": 3} on Deployment, StatefulSet, ReplicaSet (readyReplicas/
+//	              replicas), DaemonSet (numberReady/desiredNumberScheduled) and Job (succeeded/
+//	              completions, plus "failed": its failed Pods) resource cards; a value the
+//	              object does not report is 0,
+//	  "status": a Pod's first container waiting reason, else its reason, else its phase,
+//	  "restarts": a Pod's restarts (always present on a Pod card),
+//	  "parent": on a chain card, the id of the card it hangs under (a Pod's ReplicaSet or Job,
+//	            else the focus workload),
+//	  "count": the resources an older_revisions, more or shared_config card stands for,
+//	  "members": [{"kind", "name", "ref"}] on a shared_config card, sorted by ref
 //	}
 //
 //	Edge {
 //	  "id": "<from>><to>:<type>", "from", "to",
-//	  "type": "routes-to" | "exposes" | "manages" | "scales" | "configures" | "uses",
+//	  "type": "routes-to" | "exposes" | "manages" | "scales" | "configures" | "uses" |
+//	          "owns" (focus chain: owner to owned),
 //	  "count": number of resource links bundled into this line,
-//	  "not_read": true when one end is a kind that was not read
+//	  "not_read": true when one end is a kind that was not read,
+//	  "via": on an owns line from a workload straight to a Pod (id "<from>><to>:owns:via"),
+//	         the ReplicaSet or Job card it skips; a map that draws that card draws the two
+//	         lines through it instead
 //	}
 //
 //	Errors use the shared Kubernetes error body {error, code, action, retryable}:
@@ -80,7 +114,9 @@ package kubernetes
 import (
 	"context"
 	"errors"
+	"maps"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -104,8 +140,26 @@ const (
 	TopologyMaxCards = 5000
 	// TopologyMaxSearch is the most resources a search returns.
 	TopologyMaxSearch = 20
-	// TopologyMaxHops is the farthest a focus view reaches.
-	TopologyMaxHops = 3
+	// TopologyMaxChainItems is the most Pods (or Jobs) the focus chain draws
+	// under one workload; the rest is one "more" card.
+	TopologyMaxChainItems = 30
+
+	// TopologyCardSharedConfig is the one focus card that stands for the
+	// configuration many workloads share; TopologyCardOlderRevisions holds a
+	// Deployment's ReplicaSets scaled to zero; TopologyCardMore holds the Pods
+	// or Jobs past TopologyMaxChainItems.
+	TopologyCardSharedConfig   = "shared_config"
+	TopologyCardOlderRevisions = "older_revisions"
+	TopologyCardMore           = "more"
+
+	// TopologyOwns links a workload to the ReplicaSets, Jobs and Pods of its
+	// focus chain.
+	TopologyOwns kubegraph.EdgeType = "owns"
+
+	// topologySharedConfigUsers is how many workloads of a namespace must use
+	// a ConfigMap or Secret before the focus map folds it into the shared
+	// configuration card.
+	topologySharedConfigUsers = 5
 
 	topologyHealthOK       = "ok"
 	topologyHealthWarning  = "warning"
@@ -121,7 +175,6 @@ type TopologyQuery struct {
 	Namespace string
 	Group     string
 	Ref       string
-	Hops      int
 	Kinds     []string
 }
 
@@ -130,7 +183,6 @@ type Topology struct {
 	Namespace          string             `json:"namespace,omitempty"`
 	Group              string             `json:"group,omitempty"`
 	Ref                string             `json:"ref,omitempty"`
-	Hops               int                `json:"hops,omitempty"`
 	Cards              []TopologyCard     `json:"cards"`
 	Edges              []TopologyEdge     `json:"edges"`
 	Truncated          *TopologyTruncated `json:"truncated,omitempty"`
@@ -144,21 +196,47 @@ type Topology struct {
 }
 
 type TopologyCard struct {
-	ID        string             `json:"id"`
-	Type      string             `json:"type"`
-	Kind      string             `json:"kind,omitempty"`
-	Namespace string             `json:"namespace,omitempty"`
-	Name      string             `json:"name"`
-	Ref       string             `json:"ref,omitempty"`
-	Group     string             `json:"group,omitempty"`
-	KeySource string             `json:"key_source,omitempty"`
-	Health    string             `json:"health,omitempty"`
-	Broken    int                `json:"broken"`
-	Counts    map[string]int     `json:"counts,omitempty"`
-	Collapsed *TopologyCollapsed `json:"collapsed,omitempty"`
-	External  bool               `json:"external,omitempty"`
-	Reason    string             `json:"reason,omitempty"`
-	Hop       *int               `json:"hop,omitempty"`
+	ID        string         `json:"id"`
+	Type      string         `json:"type"`
+	Kind      string         `json:"kind,omitempty"`
+	Namespace string         `json:"namespace,omitempty"`
+	Name      string         `json:"name"`
+	Ref       string         `json:"ref,omitempty"`
+	Group     string         `json:"group,omitempty"`
+	KeySource string         `json:"key_source,omitempty"`
+	Health    string         `json:"health,omitempty"`
+	Broken    int            `json:"broken"`
+	Counts    map[string]int `json:"counts,omitempty"`
+	// UnitCounts counts, by kind, the cards the next level draws from this
+	// one: what Counts holds without the ReplicaSets, Pods and Jobs that fold
+	// into their workload.
+	UnitCounts map[string]int     `json:"unit_counts,omitempty"`
+	Collapsed  *TopologyCollapsed `json:"collapsed,omitempty"`
+	External   bool               `json:"external,omitempty"`
+	Reason     string             `json:"reason,omitempty"`
+	Hop        *int               `json:"hop,omitempty"`
+	Replicas   *TopologyReplicas  `json:"replicas,omitempty"`
+	Status     string             `json:"status,omitempty"`
+	Restarts   *int               `json:"restarts,omitempty"`
+	Parent     string             `json:"parent,omitempty"`
+	Count      int                `json:"count,omitempty"`
+	Members    []TopologyMember   `json:"members,omitempty"`
+}
+
+// TopologyReplicas is a workload's ready and desired count. A value the
+// inventory does not hold reads 0.
+type TopologyReplicas struct {
+	Ready   int `json:"ready"`
+	Desired int `json:"desired"`
+	// Failed is a Job's failed Pods (status.failed); only Job cards carry it.
+	Failed *int `json:"failed,omitempty"`
+}
+
+// TopologyMember is one resource held by a shared configuration card.
+type TopologyMember struct {
+	Kind string `json:"kind"`
+	Name string `json:"name"`
+	Ref  string `json:"ref"`
 }
 
 type TopologyCollapsed struct {
@@ -174,6 +252,7 @@ type TopologyEdge struct {
 	Type    kubegraph.EdgeType `json:"type"`
 	Count   int                `json:"count"`
 	NotRead bool               `json:"not_read,omitempty"`
+	Via     string             `json:"via,omitempty"`
 }
 
 // TopologyTruncated says how many cards a view had and how many the answer
@@ -231,6 +310,17 @@ var topologyFoldedKinds = map[string]bool{"ReplicaSet": true, "Pod": true, "Job"
 // no app label.
 var topologyOwnedKinds = map[string]bool{"Deployment": true, "StatefulSet": true, "DaemonSet": true, "ReplicaSet": true, "Job": true, "CronJob": true, "Pod": true}
 
+// topologyChainKinds are, for each workload kind, the kinds its focus chain
+// draws under it. A chain kind the credential cannot read is one not-read card.
+var topologyChainKinds = map[string][]string{
+	"Deployment": {"ReplicaSet", "Pod"}, "StatefulSet": {"Pod"}, "DaemonSet": {"Pod"},
+	"ReplicaSet": {"Pod"}, "Job": {"Pod"}, "CronJob": {"Job", "Pod"},
+}
+
+// topologyInjectedConfig are the ConfigMaps the cluster puts in every
+// namespace for every Pod. The focus map always folds them.
+var topologyInjectedConfig = map[string]bool{"kube-root-ca.crt": true, "istio-ca-root-cert": true, "openshift-service-ca.crt": true}
+
 // topologyReferenceKinds maps a record's reference list to the kind it names,
 // the line type, and whether the line runs from the named object to the record.
 var topologyReferenceKinds = []struct {
@@ -255,7 +345,7 @@ func (service *Service) Topology(ctx context.Context, query TopologyQuery) (Topo
 	if err != nil {
 		return Topology{}, err
 	}
-	result := Topology{Level: query.Level, Namespace: query.Namespace, Group: query.Group, Ref: query.Ref, Hops: query.Hops, Cards: []TopologyCard{}, Edges: []TopologyEdge{}}
+	result := Topology{Level: query.Level, Namespace: query.Namespace, Group: query.Group, Ref: query.Ref, Cards: []TopologyCard{}, Edges: []TopologyEdge{}}
 	result.Sync = SyncStatus{State: status.State, AgeSeconds: status.AgeSeconds, Partial: status.Partial, Progress: status.Progress, Pending: status.Pending, PendingKinds: status.PendingKinds}
 	notRead, absent, unreadable := service.topologyCoverage(status)
 	result.NotRead, result.Absent = notRead, absent
@@ -404,22 +494,19 @@ func normalizeTopologyQuery(query TopologyQuery) (TopologyQuery, map[string]bool
 	}
 	switch query.Level {
 	case TopologyLevelNamespaces:
-		if query.Namespace != "" || query.Group != "" || query.Ref != "" || query.Hops != 0 {
+		if query.Namespace != "" || query.Group != "" || query.Ref != "" {
 			return query, nil, ErrInvalidArguments
 		}
 	case TopologyLevelGroups:
-		if query.Namespace == "" || query.Ref != "" || query.Hops != 0 || query.Group != "" && !safeSegment(query.Group) {
+		if query.Namespace == "" || query.Ref != "" || query.Group != "" && !safeSegment(query.Group) {
 			return query, nil, ErrInvalidArguments
 		}
 	case TopologyLevelFocus:
 		kind, namespace, name, ok := parseTopologyRef(query.Ref)
-		if !ok || query.Group != "" || query.Namespace != "" && query.Namespace != namespace || query.Hops < 0 || query.Hops > TopologyMaxHops {
+		if !ok || query.Group != "" || query.Namespace != "" && query.Namespace != namespace {
 			return query, nil, ErrInvalidArguments
 		}
 		query.Namespace, query.Ref = namespace, topologyRef(kind, namespace, name)
-		if query.Hops == 0 {
-			query.Hops = 1
-		}
 	default:
 		return query, nil, ErrInvalidArguments
 	}
@@ -532,10 +619,10 @@ func (service *Service) topologyCoverage(status kubeindex.Status) ([]TopologyNot
 	return notRead, absent, unreadable
 }
 
-// boundTopology keeps at most limit cards: the focus card, then the nearest
-// hops of a focus view, then the most broken cards, then the lowest ids, so
-// the same view always keeps the same cards. Lines keep only when both ends
-// are kept.
+// boundTopology keeps at most limit cards: the focus card, then the cards
+// nearest it (a focus card's hop), then the most broken cards, then the lowest
+// ids, so the same view always keeps the same cards. Lines keep only when both
+// ends are kept.
 func boundTopology(cards []TopologyCard, edges []TopologyEdge, limit int) ([]TopologyCard, []TopologyEdge, *TopologyTruncated) {
 	if len(cards) <= limit {
 		return cards, edges, nil
@@ -573,7 +660,8 @@ func boundTopology(cards []TopologyCard, edges []TopologyEdge, limit int) ([]Top
 
 // topologyKindCounts counts, by kind, the resources the cards would draw: a
 // resource card's own kind and the kinds folded into it, and the kinds a
-// namespace or app card holds. Not-read and external cards draw no resource of
+// namespace, app or shared configuration card holds, and the count of an older
+// revisions or "more" card. Not-read and external cards draw no resource of
 // their own.
 func topologyKindCounts(cards []TopologyCard) map[string]int {
 	counts := map[string]int{}
@@ -589,10 +677,12 @@ func topologyKindCounts(cards []TopologyCard) map[string]int {
 					counts[kind] += count
 				}
 			}
-		case TopologyCardGroup, TopologyCardNamespace:
+		case TopologyCardGroup, TopologyCardNamespace, TopologyCardSharedConfig:
 			for kind, count := range card.Counts {
 				counts[kind] += count
 			}
+		case TopologyCardOlderRevisions, TopologyCardMore:
+			counts[card.Kind] += card.Count
 		}
 	}
 	for kind, count := range counts {
@@ -642,16 +732,18 @@ type topologyUnits struct {
 	health    map[string]string
 	folded    map[string]string
 	broken    map[string]map[string]bool
-	lines     []topologyLine
-	keys      map[string]string
-	sources   map[string]string
+	// severity is the health of each break, by its root's UID.
+	severity map[string]string
+	lines    []topologyLine
+	keys     map[string]string
+	sources  map[string]string
 }
 
 func buildTopologyUnits(records []kubeindex.Record, namespace string, keep map[string]bool, unreadable map[string]string, now time.Time) *topologyUnits {
 	units := &topologyUnits{
 		namespace: namespace, byUID: map[string]kubeindex.Record{}, byName: map[string]string{}, unitOf: map[string]string{},
 		members: map[string][]kubeindex.Record{}, health: map[string]string{}, folded: map[string]string{},
-		broken: map[string]map[string]bool{}, keys: map[string]string{}, sources: map[string]string{},
+		broken: map[string]map[string]bool{}, keys: map[string]string{}, sources: map[string]string{}, severity: map[string]string{},
 	}
 	kept := make([]kubeindex.Record, 0, len(records))
 	for _, record := range records {
@@ -714,6 +806,7 @@ func buildTopologyUnits(records []kubeindex.Record, namespace string, keep map[s
 		if item.Severity == "critical" {
 			severity = topologyHealthCritical
 		}
+		units.severity[item.Root.UID] = worseTopologyHealth(units.severity[item.Root.UID], severity)
 		unit := units.unitOf[item.Root.UID]
 		if unit == "" {
 			unit = rootUnits[item.Root.UID]
@@ -807,6 +900,26 @@ func (units *topologyUnits) fold(record kubeindex.Record, keep map[string]bool) 
 		current = next
 	}
 	return current.UID
+}
+
+// topologyIsUnit reports whether a record draws its own card on the groups
+// level: the first step of fold, which stops at a kind that does not fold,
+// a record with no controlling owner, or an owner the inventory lacks.
+// byName is keyed by namespace, kind and name.
+func topologyIsUnit(record kubeindex.Record, byUID map[string]kubeindex.Record, byName map[string]string) bool {
+	if record.UID == "" || !topologyFoldedKinds[record.Kind] {
+		return true
+	}
+	owner, ok := topologyControllingOwner(record.Owners)
+	if !ok {
+		return true
+	}
+	uid := owner.UID
+	if uid == "" {
+		uid = byName[record.Namespace+"\x00"+owner.Kind+"\x00"+owner.Name]
+	}
+	next, exists := byUID[uid]
+	return !exists || next.UID == record.UID || next.Namespace != record.Namespace
 }
 
 func topologyControllingOwner(owners []kubeindex.OwnerRef) (kubeindex.OwnerRef, bool) {
@@ -936,7 +1049,68 @@ func (units *topologyUnits) resourceCard(unit string) TopologyCard {
 			card.Collapsed.Kinds[member.Kind]++
 		}
 	}
+	topologyRecordDetails(&card, record)
 	return card
+}
+
+// recordCard draws one record folded into a unit (a ReplicaSet, Job or Pod of
+// a focus chain) as a resource card of its own, with its own health.
+func (units *topologyUnits) recordCard(record kubeindex.Record, now time.Time) TopologyCard {
+	card := TopologyCard{ID: topologyResourceID(record.Kind, record.Namespace, record.Name), Type: TopologyCardResource, Kind: record.Kind, Namespace: record.Namespace, Name: record.Name, Ref: topologyRef(record.Kind, record.Namespace, record.Name), Group: units.keys[units.unitOf[record.UID]], KeySource: units.sources[units.unitOf[record.UID]], Health: topologyHealthOK}
+	if kubebreaks.Rule(record, now) != "" {
+		card.Broken = 1
+		card.Health = units.severity[kubebreaks.Root(record, units.byUID).UID]
+		if card.Health == "" {
+			card.Health = topologyHealthWarning
+		}
+	}
+	topologyRecordDetails(&card, record)
+	return card
+}
+
+// topologyRecordDetails adds what a card says about how its resource runs: a
+// workload's ready and desired replicas, and a Pod's status and restarts.
+func topologyRecordDetails(card *TopologyCard, record kubeindex.Record) {
+	switch record.Kind {
+	case "Deployment", "StatefulSet", "ReplicaSet", "DaemonSet":
+		// The index holds a DaemonSet's numberReady and desiredNumberScheduled
+		// in the same two fields.
+		card.Replicas = &TopologyReplicas{Ready: int(record.Ready), Desired: int(record.Replicas)}
+	case "Job":
+		failed := topologySummaryInt(record, "failed")
+		card.Replicas = &TopologyReplicas{Ready: topologySummaryInt(record, "succeeded"), Desired: topologySummaryInt(record, "completions"), Failed: &failed}
+	case "Pod":
+		card.Status = topologyPodStatus(record)
+		restarts := 0
+		if value, err := strconv.Atoi(record.Summary["restart_count"]); err == nil {
+			restarts = value
+		} else {
+			for _, container := range record.Containers {
+				restarts += int(container.RestartCount)
+			}
+		}
+		card.Restarts = &restarts
+	}
+}
+
+func topologySummaryInt(record kubeindex.Record, key string) int {
+	value, _ := strconv.Atoi(record.Summary[key])
+	return value
+}
+
+// topologyPodStatus names what a Pod is doing: the first container's waiting
+// reason (CrashLoopBackOff, ImagePullBackOff), else the Pod's reason
+// (Evicted), else its phase.
+func topologyPodStatus(record kubeindex.Record) string {
+	for _, container := range record.Containers {
+		if container.WaitingReason != "" {
+			return container.WaitingReason
+		}
+	}
+	if reason := record.Summary["pod_reason"]; reason != "" {
+		return reason
+	}
+	return record.Phase
 }
 
 func externalTopologyCard(ref string) TopologyCard {
@@ -981,7 +1155,7 @@ func topologyNamespaces(view kubeindex.Snapshot, proved map[string]bool, kinds m
 		}
 		card := cards[namespace]
 		if card == nil {
-			card = &TopologyCard{ID: "ns:" + namespace, Type: TopologyCardNamespace, Namespace: namespace, Name: namespace, Health: topologyHealthOK, Counts: map[string]int{}}
+			card = &TopologyCard{ID: "ns:" + namespace, Type: TopologyCardNamespace, Namespace: namespace, Name: namespace, Health: topologyHealthOK, Counts: map[string]int{}, UnitCounts: map[string]int{}}
 			cards[namespace] = card
 		}
 		return card
@@ -1008,6 +1182,16 @@ func topologyNamespaces(view kubeindex.Snapshot, proved map[string]bool, kinds m
 		if kinds == nil || kinds[record.Kind] {
 			card.Counts[record.Kind]++
 		}
+	}
+	byName := make(map[string]string, len(records))
+	for _, record := range records {
+		byName[record.Namespace+"\x00"+record.Kind+"\x00"+record.Name] = record.UID
+	}
+	for _, record := range records {
+		if kinds != nil && !kinds[record.Kind] || !topologyIsUnit(record, byUID, byName) {
+			continue
+		}
+		cards[record.Namespace].UnitCounts[record.Kind]++
 	}
 	for _, item := range kubebreaks.Classify(records, now) {
 		card := cards[item.Root.Namespace]
@@ -1111,7 +1295,7 @@ func topologyGroups(view kubeindex.Snapshot, query TopologyQuery, kinds map[stri
 			if key == TopologyUnattachedGroup {
 				name = "Unattached configuration"
 			}
-			group = &TopologyCard{ID: groupCard(key), Type: TopologyCardGroup, Namespace: query.Namespace, Name: name, Group: key, KeySource: units.sources[unit], Health: topologyHealthOK, Counts: map[string]int{}}
+			group = &TopologyCard{ID: groupCard(key), Type: TopologyCardGroup, Namespace: query.Namespace, Name: name, Group: key, KeySource: units.sources[unit], Health: topologyHealthOK, Counts: map[string]int{}, UnitCounts: map[string]int{}}
 			groups[key] = group
 		}
 		if topologySourceRank(units.sources[unit]) < topologySourceRank(group.KeySource) {
@@ -1120,6 +1304,7 @@ func topologyGroups(view kubeindex.Snapshot, query TopologyQuery, kinds map[stri
 		group.Health = worseTopologyHealth(group.Health, units.health[unit])
 		group.Broken += len(units.broken[unit])
 		group.Counts[record.Kind]++
+		group.UnitCounts[record.Kind]++
 		for _, folded := range units.members[unit] {
 			group.Counts[folded.Kind]++
 		}
@@ -1195,6 +1380,9 @@ func topologySourceRank(source string) int {
 	return 99
 }
 
+// topologyFocus draws one resource, what it uses and what uses it (one line
+// each way), and the chain of resources it owns or is owned by. Configuration
+// the cluster injects, or that many workloads share, is one card.
 func topologyFocus(view kubeindex.Snapshot, query TopologyQuery, kinds map[string]bool, unreadable map[string]string, inbound []topologyInboundLink, now time.Time) ([]TopologyCard, []TopologyEdge, error) {
 	kind, namespace, name, _ := parseTopologyRef(query.Ref)
 	root := ""
@@ -1210,66 +1398,382 @@ func topologyFocus(view kubeindex.Snapshot, query TopologyQuery, kinds map[strin
 	units := buildTopologyUnits(view.Records, namespace, map[string]bool{root: true}, unreadable, now)
 	units.addInbound(inbound)
 	display := &topologyDisplay{units: units, unreadable: unreadable, cards: map[string]TopologyCard{}}
+	shared := units.sharedConfig(root)
+	sharedID := "shared:" + namespace
 	cardOf := func(end string) string {
 		if strings.HasPrefix(end, "u:") {
-			record := units.byUID[strings.TrimPrefix(end, "u:")]
+			unit := strings.TrimPrefix(end, "u:")
+			if shared[unit] {
+				return sharedID
+			}
+			record := units.byUID[unit]
 			return topologyResourceID(record.Kind, record.Namespace, record.Name)
 		}
 		return display.notReadOrExternal(end)
 	}
 	for _, unit := range units.units {
-		card := units.resourceCard(unit)
-		display.cards[card.ID] = card
+		if !shared[unit] {
+			card := units.resourceCard(unit)
+			display.cards[card.ID] = card
+		}
+	}
+	if card, ok := units.sharedConfigCard(sharedID, shared, kinds); ok {
+		display.cards[sharedID] = card
 	}
 	all := bundleTopologyLines(units.lines, cardOf)
-	adjacent := map[string][]string{}
-	for _, edge := range all {
-		adjacent[edge.From] = append(adjacent[edge.From], edge.To)
-		adjacent[edge.To] = append(adjacent[edge.To], edge.From)
-	}
-	for _, next := range adjacent {
-		sort.Strings(next)
-	}
 	start := topologyResourceID(kind, namespace, name)
-	distance := map[string]int{start: 0}
-	queue := []string{start}
-	for cursor := 0; cursor < len(queue); cursor++ {
-		current := queue[cursor]
-		if distance[current] >= query.Hops {
+	shown := map[string]bool{start: true}
+	for _, edge := range all {
+		other := ""
+		switch start {
+		case edge.From:
+			other = edge.To
+		case edge.To:
+			other = edge.From
+		default:
 			continue
 		}
-		for _, next := range adjacent[current] {
-			if _, seen := distance[next]; seen {
-				continue
-			}
-			if kinds != nil && display.cards[next].Kind != "" && !kinds[display.cards[next].Kind] {
-				continue
-			}
-			distance[next] = distance[current] + 1
-			if display.cards[next].Type == TopologyCardNotRead {
-				// A not-read card stands for every unread resource of a kind
-				// (or every unreadable namespace): it ends a path, or it
-				// would join resources that share nothing.
-				continue
-			}
-			queue = append(queue, next)
+		card, ok := display.cards[other]
+		if !ok || kinds != nil && card.Kind != "" && !kinds[card.Kind] {
+			continue
 		}
+		shown[other] = true
 	}
-	cards := make([]TopologyCard, 0, len(distance))
-	for id, hop := range distance {
+	chain := units.focusChain(root, unreadable, now)
+	for _, card := range chain.cards {
+		// Cards are keyed by id, so an owner the chain shares with the direct
+		// links is drawn once.
+		if kinds != nil && card.Kind != "" && !kinds[card.Kind] {
+			continue
+		}
+		display.cards[card.ID] = card
+		shown[card.ID] = true
+	}
+	if focus, ok := display.cards[start]; ok && chain.down {
+		// The chain draws every record folded into the focus.
+		focus.Collapsed = nil
+		display.cards[start] = focus
+	}
+	for id, folded := range chain.drawnFrom {
+		owner, ok := display.cards[id]
+		if !ok || owner.Collapsed == nil {
+			continue
+		}
+		collapsed := *owner.Collapsed
+		collapsed.Kinds = maps.Clone(collapsed.Kinds)
+		for kind, count := range folded {
+			collapsed.Count -= count
+			if collapsed.Kinds[kind] -= count; collapsed.Kinds[kind] <= 0 {
+				delete(collapsed.Kinds, kind)
+			}
+		}
+		owner.Collapsed = &collapsed
+		if collapsed.Count <= 0 {
+			owner.Collapsed = nil
+		}
+		display.cards[id] = owner
+	}
+	cards := make([]TopologyCard, 0, len(shown))
+	for id := range shown {
 		card := display.cards[id]
+		hop := 1
+		if id == start {
+			hop = 0
+		}
 		card.Hop = &hop
 		cards = append(cards, card)
 	}
-	edges := make([]TopologyEdge, 0, len(all))
+	edges := make([]TopologyEdge, 0, len(all)+len(chain.edges))
 	for _, edge := range all {
-		_, from := distance[edge.From]
-		_, to := distance[edge.To]
-		if from && to {
+		if !shown[edge.From] || !shown[edge.To] {
+			continue
+		}
+		if edge.Type == kubegraph.Manages && chain.ids[edge.From] && chain.ids[edge.To] {
+			// The chain's owns lines draw this ownership.
+			continue
+		}
+		if (edge.From == sharedID || edge.To == sharedID) && edge.From != start && edge.To != start {
+			// Shared configuration draws no line out to other apps.
+			continue
+		}
+		edges = append(edges, edge)
+	}
+	for _, edge := range chain.edges {
+		if shown[edge.From] && shown[edge.To] {
 			edges = append(edges, edge)
 		}
 	}
 	return cards, edges, nil
+}
+
+// sharedConfig names the ConfigMaps and Secrets one line from the focus that
+// the focus map folds into one card: those the cluster injects, and those 5 or
+// more workloads of the namespace use. The focus itself never folds.
+func (units *topologyUnits) sharedConfig(root string) map[string]bool {
+	users := map[string]map[string]bool{}
+	adjacent := map[string]bool{}
+	for _, line := range units.lines {
+		if line.notRead || !strings.HasPrefix(line.from, "u:") || !strings.HasPrefix(line.to, "u:") {
+			continue
+		}
+		from, to := strings.TrimPrefix(line.from, "u:"), strings.TrimPrefix(line.to, "u:")
+		for _, pair := range [][2]string{{from, to}, {to, from}} {
+			config, user := pair[0], pair[1]
+			kind := units.byUID[config].Kind
+			if config == user || kind != "ConfigMap" && kind != "Secret" || topologyConfigKinds[units.byUID[user].Kind] {
+				continue
+			}
+			if users[config] == nil {
+				users[config] = map[string]bool{}
+			}
+			users[config][user] = true
+			if user == root {
+				adjacent[config] = true
+			}
+		}
+	}
+	shared := map[string]bool{}
+	for config := range adjacent {
+		if config != root && (topologyInjectedConfig[units.byUID[config].Name] || len(users[config]) >= topologySharedConfigUsers) {
+			shared[config] = true
+		}
+	}
+	return shared
+}
+
+// sharedConfigCard draws the folded configuration as one card that lists its
+// members, keeping only the kinds the filter draws.
+func (units *topologyUnits) sharedConfigCard(id string, shared map[string]bool, kinds map[string]bool) (TopologyCard, bool) {
+	card := TopologyCard{ID: id, Type: TopologyCardSharedConfig, Namespace: units.namespace, Name: "Shared config", Health: topologyHealthOK, Counts: map[string]int{}}
+	for unit := range shared {
+		record := units.byUID[unit]
+		if kinds != nil && !kinds[record.Kind] {
+			continue
+		}
+		card.Members = append(card.Members, TopologyMember{Kind: record.Kind, Name: record.Name, Ref: topologyRef(record.Kind, record.Namespace, record.Name)})
+		card.Counts[record.Kind]++
+	}
+	sort.Slice(card.Members, func(left, right int) bool { return card.Members[left].Ref < card.Members[right].Ref })
+	card.Count = len(card.Members)
+	return card, card.Count > 0
+}
+
+// topologyChain is the focus chain: the cards above and below the focus along
+// controlling owners, and the owns lines between them.
+type topologyChain struct {
+	cards []TopologyCard
+	edges []TopologyEdge
+	// ids are every card on the chain, the focus and its top owner included.
+	ids map[string]bool
+	// down is set when the chain draws the records folded into the focus.
+	down bool
+	// drawnFrom counts, by unit card and kind, the folded records the chain
+	// draws on their own cards, so that unit's collapsed count leaves them out.
+	drawnFrom map[string]map[string]int
+}
+
+func (chain *topologyChain) owns(from, to, via string) {
+	edge := TopologyEdge{ID: from + ">" + to + ":" + string(TopologyOwns), From: from, To: to, Type: TopologyOwns, Count: 1, Via: via}
+	if via != "" {
+		edge.ID += ":via"
+	}
+	chain.edges = append(chain.edges, edge)
+}
+
+// focusChain builds the chain of the focus record. Upward, each controlling
+// owner the inventory holds, to the workload. Downward, for a workload: its
+// live ReplicaSets or its Jobs, then the Pods, at most TopologyMaxChainItems
+// of each with the broken first and one "more" card for the rest; a
+// Deployment's ReplicaSets scaled to zero are one older revisions card; a
+// chain kind the credential cannot read is one not-read card. Each Pod under
+// a ReplicaSet or Job has a line from it, and a second line straight from the
+// workload whose via names that ReplicaSet or Job, for a map that hides it.
+func (units *topologyUnits) focusChain(root string, unreadable map[string]string, now time.Time) topologyChain {
+	chain := topologyChain{ids: map[string]bool{}, drawnFrom: map[string]map[string]int{}}
+	focus := units.byUID[root]
+	focusID := topologyResourceID(focus.Kind, focus.Namespace, focus.Name)
+	chain.ids[focusID] = true
+	add := func(card TopologyCard) {
+		chain.cards = append(chain.cards, card)
+		chain.ids[card.ID] = true
+	}
+	ownerOf := func(record kubeindex.Record) (kubeindex.Record, bool) {
+		owner, ok := topologyControllingOwner(record.Owners)
+		if !ok {
+			return kubeindex.Record{}, false
+		}
+		uid := owner.UID
+		if uid == "" {
+			uid = units.byName[owner.Kind+"\x00"+owner.Name]
+		}
+		next, exists := units.byUID[uid]
+		return next, exists
+	}
+
+	// Upward: path[0] is the focus, each next one its owner.
+	path := []kubeindex.Record{focus}
+	for current := focus; len(path) < 16 && topologyFoldedKinds[current.Kind]; {
+		owner, ok := ownerOf(current)
+		if !ok || owner.UID == root {
+			break
+		}
+		path = append(path, owner)
+		current = owner
+	}
+	ids := make([]string, len(path))
+	for position, record := range path {
+		ids[position] = topologyResourceID(record.Kind, record.Namespace, record.Name)
+		if position == 0 {
+			continue
+		}
+		if unit := units.unitOf[record.UID]; unit == record.UID {
+			add(units.resourceCard(unit))
+		} else {
+			add(units.recordCard(record, now))
+			owner := units.byUID[unit]
+			ownerID := topologyResourceID(owner.Kind, owner.Namespace, owner.Name)
+			if chain.drawnFrom[ownerID] == nil {
+				chain.drawnFrom[ownerID] = map[string]int{}
+			}
+			chain.drawnFrom[ownerID][record.Kind]++
+		}
+		chain.owns(ids[position], ids[position-1], "")
+		if position >= 2 {
+			chain.owns(ids[position], ids[position-2], ids[position-1])
+		}
+	}
+
+	// Downward: the records folded into the focus, by their owner.
+	members := units.members[root]
+	children := map[string][]kubeindex.Record{}
+	for _, member := range members {
+		if owner, ok := ownerOf(member); ok {
+			children[owner.UID] = append(children[owner.UID], member)
+		}
+	}
+	chain.down = len(members) > 0
+	middle, pods := []kubeindex.Record{}, []kubeindex.Record{}
+	for _, child := range children[root] {
+		if child.Kind == "Pod" {
+			pods = append(pods, child)
+		} else {
+			middle = append(middle, child)
+		}
+	}
+	parents := map[string]string{}
+	hiddenPods := []kubeindex.Record{}
+	if len(middle) > 0 {
+		var drawn, rest []kubeindex.Record
+		if focus.Kind == "Deployment" {
+			// The live ReplicaSets: those that run or still hold Pods, or the
+			// newest when none does. The rest are older revisions.
+			for _, replicaSet := range middle {
+				if replicaSet.Replicas > 0 || len(children[replicaSet.UID]) > 0 {
+					drawn = append(drawn, replicaSet)
+				} else {
+					rest = append(rest, replicaSet)
+				}
+			}
+			if len(drawn) == 0 {
+				sortTopologyChain(rest, now, true, nil)
+				drawn, rest = rest[:1], rest[1:]
+			}
+			sortTopologyChain(drawn, now, false, nil)
+			if len(rest) > 0 {
+				add(TopologyCard{ID: "older:" + focus.Kind + "/" + focus.Namespace + "/" + focus.Name, Type: TopologyCardOlderRevisions, Kind: "ReplicaSet", Namespace: focus.Namespace, Name: "older revisions", Parent: focusID, Health: topologyHealthOK, Count: len(rest)})
+				chain.owns(focusID, chain.cards[len(chain.cards)-1].ID, "")
+			}
+		} else {
+			sortTopologyChain(middle, now, true, units)
+			drawn, rest = middle, nil
+			if len(middle) > TopologyMaxChainItems {
+				drawn, rest = middle[:TopologyMaxChainItems], middle[TopologyMaxChainItems:]
+				add(units.moreCard(focus, focusID, rest, now))
+				chain.owns(focusID, chain.cards[len(chain.cards)-1].ID, "")
+			}
+		}
+		for _, record := range drawn {
+			card := units.recordCard(record, now)
+			card.Parent = focusID
+			add(card)
+			chain.owns(focusID, card.ID, "")
+			for _, pod := range children[record.UID] {
+				pods = append(pods, pod)
+				parents[pod.UID] = card.ID
+			}
+		}
+		for _, record := range rest {
+			hiddenPods = append(hiddenPods, children[record.UID]...)
+		}
+	}
+	sortTopologyChain(pods, now, false, units)
+	if len(pods) > TopologyMaxChainItems {
+		hiddenPods = append(hiddenPods, pods[TopologyMaxChainItems:]...)
+		pods = pods[:TopologyMaxChainItems]
+	}
+	for _, pod := range pods {
+		card := units.recordCard(pod, now)
+		card.Parent = focusID
+		if parent := parents[pod.UID]; parent != "" {
+			card.Parent = parent
+			chain.owns(parent, card.ID, "")
+			chain.owns(focusID, card.ID, parent)
+		} else {
+			chain.owns(focusID, card.ID, "")
+		}
+		add(card)
+	}
+	if len(hiddenPods) > 0 {
+		add(units.moreCard(focus, focusID, hiddenPods, now))
+		chain.owns(focusID, chain.cards[len(chain.cards)-1].ID, "")
+	}
+	for _, kind := range topologyChainKinds[focus.Kind] {
+		if reason := unreadable[kind]; reason != "" {
+			card := notReadTopologyCard(focus.Namespace, kind, reason)
+			card.Parent = focusID
+			add(card)
+			chain.owns(focusID, card.ID, "")
+		}
+	}
+	return chain
+}
+
+// moreCard stands for the chain records of one kind past the bound, with the
+// worst health among them.
+func (units *topologyUnits) moreCard(focus kubeindex.Record, focusID string, records []kubeindex.Record, now time.Time) TopologyCard {
+	kind := records[0].Kind
+	card := TopologyCard{ID: "more:" + focus.Kind + "/" + focus.Namespace + "/" + focus.Name + "/" + kind, Type: TopologyCardMore, Kind: kind, Namespace: focus.Namespace, Name: "more", Parent: focusID, Health: topologyHealthOK, Count: len(records)}
+	for _, record := range records {
+		if hidden := units.recordCard(record, now); hidden.Broken > 0 {
+			card.Broken++
+			card.Health = worseTopologyHealth(card.Health, hidden.Health)
+		}
+	}
+	return card
+}
+
+// sortTopologyChain orders chain records: broken first when units is set,
+// then the newest first when newest is set, then by name.
+func sortTopologyChain(records []kubeindex.Record, now time.Time, newest bool, units *topologyUnits) {
+	broken := map[string]bool{}
+	if units != nil {
+		for _, record := range records {
+			broken[record.UID] = kubebreaks.Rule(record, now) != ""
+		}
+	}
+	sort.SliceStable(records, func(left, right int) bool {
+		a, b := records[left], records[right]
+		if broken[a.UID] != broken[b.UID] {
+			return broken[a.UID]
+		}
+		if newest && !a.CreatedAt.Equal(b.CreatedAt) {
+			return a.CreatedAt.After(b.CreatedAt)
+		}
+		if a.Name != b.Name {
+			return a.Name < b.Name
+		}
+		return a.UID < b.UID
+	})
 }
 
 // TopologyOtherNamespaces names the not-read card that stands for resources

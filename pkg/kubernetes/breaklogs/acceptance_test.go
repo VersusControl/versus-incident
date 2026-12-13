@@ -326,6 +326,106 @@ func TestLinkedLifetimeRefusesGuessedNamesAndUnknownRestart(t *testing.T) {
 			if _, _, ok := ResolveLinkedLine([]ManifestPod{pod}, test.line); ok {
 				t.Fatal("guessed identity/lifetime accepted", test.line)
 			}
+			// A later reported lifetime accepts only its own interval; it never
+			// opens the unobserved restart or the gap around it.
+			reported := pod
+			reported.Containers = []ManifestContainer{pod.Containers[0]}
+			reported.Containers[0].Lifetimes = []Lifetime{{Restarts: 4, StartedAt: now.Add(-115 * time.Second), EndedAt: now.Add(-95 * time.Second)}}
+			if _, _, ok := ResolveLinkedLine([]ManifestPod{reported}, test.line); ok {
+				t.Fatal("reported lifetime accepted a line outside it", test.line)
+			}
+		})
+	}
+}
+
+// The probe shapes of a container that restarted twice between LISTs: the
+// newer status reports the last terminated container with a start, with no
+// start, or with a start that leaves the lines in the unreported restart.
+func TestLinkedLineInsideReportedLifetime(t *testing.T) {
+	firstEnd := time.Now().UTC().Truncate(time.Second).Add(-2 * time.Minute)
+	secondEnd := firstEnd.Add(70 * time.Second)
+	pinned := ManifestContainer{Name: "app", Restarts: 1, PreviousStartedAt: firstEnd.Add(-210 * time.Second), TerminationAt: firstEnd}
+	line := LinkedLine{At: firstEnd.Add(3*time.Second + 250*time.Millisecond), Pod: "api-0", Container: "app"}
+	for _, test := range []struct {
+		name    string
+		started time.Time
+		accept  bool
+	}{
+		{"reported start before the lines", firstEnd.Add(2 * time.Second), true},
+		{"no reported start", time.Time{}, false},
+		{"lines in the unreported restart", secondEnd.Add(-30 * time.Second), false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			status := ManifestContainer{Name: "app", Restarts: 3, PreviousStartedAt: test.started, TerminationAt: secondEnd, TerminationReason: "OOMKilled", TerminationExitCode: 137}
+			container := pinned
+			container.Lifetimes = ReportedLifetimes(pinned, []ManifestContainer{status})
+			pod := ManifestPod{Name: "api-0", UID: "pod", CreatedAt: firstEnd.Add(-time.Hour), Containers: []ManifestContainer{container}}
+			_, incarnation, ok := ResolveLinkedLine([]ManifestPod{pod}, line)
+			if ok != test.accept {
+				t.Fatalf("accepted=%v, want %v; lifetimes %+v", ok, test.accept, container.Lifetimes)
+			}
+			if ok && (!incarnation.TerminationAt.Equal(secondEnd) || !incarnation.PreviousStartedAt.Equal(test.started) || incarnation.Restarts != 3 || incarnation.TerminationReason != "OOMKilled") {
+				t.Fatalf("line not attributed to the reported incarnation: %+v", incarnation)
+			}
+			if _, pinnedLine, ok := ResolveLinkedLine([]ManifestPod{pod}, LinkedLine{At: firstEnd.Add(-time.Minute), Pod: "api-0", Container: "app"}); !ok || !pinnedLine.TerminationAt.Equal(firstEnd) {
+				t.Fatal("pinned incarnation lost its own lines", pinnedLine)
+			}
+		})
+	}
+}
+
+// Status times are whole seconds and log lines nanoseconds: the start bound
+// is its second with no leeway before it, the end bound includes its second.
+func TestReportedLifetimeSecondBoundaries(t *testing.T) {
+	start := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
+	end := start.Add(20 * time.Second)
+	for _, test := range []struct {
+		name   string
+		start  time.Time
+		at     time.Time
+		accept bool
+	}{
+		{"just before the start", start, start.Add(-time.Nanosecond), false},
+		{"at the start", start, start, true},
+		{"last nanosecond of the end second", start, end.Add(time.Second - time.Nanosecond), true},
+		{"after the end second", start, end.Add(time.Second), false},
+		{"sub-second start truncates to its second", start.Add(300 * time.Millisecond), start, true},
+		{"sub-second start allows no earlier second", start.Add(300 * time.Millisecond), start.Add(-time.Nanosecond), false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pod := ManifestPod{Name: "api-0", UID: "pod", CreatedAt: start.Add(-time.Hour), Containers: []ManifestContainer{{Name: "app", Restarts: 1, PreviousStartedAt: start.Add(-time.Hour), TerminationAt: start.Add(-time.Minute), Lifetimes: []Lifetime{{Restarts: 3, StartedAt: test.start, EndedAt: end}}}}}
+			if _, _, ok := ResolveLinkedLine([]ManifestPod{pod}, LinkedLine{At: test.at, Pod: "api-0", Container: "app"}); ok != test.accept {
+				t.Fatalf("line at %s accepted=%v, want %v", test.at.Format(time.RFC3339Nano), ok, test.accept)
+			}
+		})
+	}
+}
+
+func TestReportedLifetimesKeepOnlyProvenLaterIncarnations(t *testing.T) {
+	end := time.Now().UTC().Truncate(time.Second).Add(-10 * time.Minute)
+	pinned := ManifestContainer{Name: "app", Restarts: 1, PreviousStartedAt: end.Add(-time.Minute), TerminationAt: end}
+	later := ManifestContainer{Name: "app", Restarts: 3, PreviousStartedAt: end.Add(10 * time.Second), TerminationAt: end.Add(time.Minute)}
+	next := ManifestContainer{Name: "app", Restarts: 4, PreviousStartedAt: end.Add(time.Minute), TerminationAt: end.Add(2 * time.Minute)}
+	for _, test := range []struct {
+		name    string
+		reports []ManifestContainer
+		want    int
+	}{
+		{"later lifetime", []ManifestContainer{later}, 1},
+		{"same report from status and history", []ManifestContainer{later, later}, 1},
+		{"adjacent restarts sharing a second", []ManifestContainer{later, next}, 2},
+		{"pinned incarnation itself", []ManifestContainer{{Name: "app", Restarts: 1, PreviousStartedAt: pinned.PreviousStartedAt, TerminationAt: end}}, 0},
+		{"starts before the pinned termination", []ManifestContainer{{Name: "app", Restarts: 3, PreviousStartedAt: end.Add(-time.Second), TerminationAt: end.Add(time.Minute)}}, 0},
+		{"no reported start", []ManifestContainer{{Name: "app", Restarts: 3, TerminationAt: end.Add(time.Minute)}}, 0},
+		{"ends before it starts", []ManifestContainer{{Name: "app", Restarts: 3, PreviousStartedAt: end.Add(time.Minute), TerminationAt: end.Add(time.Second)}}, 0},
+		{"other container", []ManifestContainer{{Name: "sidecar", Restarts: 3, PreviousStartedAt: later.PreviousStartedAt, TerminationAt: later.TerminationAt}}, 0},
+		{"other init flag", []ManifestContainer{{Name: "app", Init: true, Restarts: 3, PreviousStartedAt: later.PreviousStartedAt, TerminationAt: later.TerminationAt}}, 0},
+		{"disagreeing reports", []ManifestContainer{later, {Name: "app", Restarts: 3, PreviousStartedAt: end.Add(20 * time.Second), TerminationAt: end.Add(90 * time.Second)}}, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := ReportedLifetimes(pinned, test.reports); len(got) != test.want {
+				t.Fatalf("got %d lifetimes, want %d: %+v", len(got), test.want, got)
+			}
 		})
 	}
 }

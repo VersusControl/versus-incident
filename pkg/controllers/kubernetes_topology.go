@@ -2,7 +2,6 @@ package controllers
 
 import (
 	"errors"
-	"strconv"
 	"strings"
 
 	"github.com/VersusControl/versus-incident/pkg/kubernetes"
@@ -17,6 +16,9 @@ func (controller *KubernetesAdminController) registerTopologyRoutes(group fiber.
 	group.Get("/topology/search", controller.topologySearch)
 }
 
+// topologyQueryNames are the parameters the topology route reads. "hops" is
+// accepted and ignored, so a link saved before the focus level drew only
+// direct relationships still opens.
 var topologyQueryNames = map[string]bool{"cluster": true, "level": true, "namespace": true, "group": true, "ref": true, "hops": true, "kinds": true}
 
 func (controller *KubernetesAdminController) topology(ctx *fiber.Ctx) error {
@@ -26,13 +28,6 @@ func (controller *KubernetesAdminController) topology(ctx *fiber.Ctx) error {
 	query := kubernetes.TopologyQuery{
 		Level: strings.Clone(ctx.Query("level")), Namespace: strings.Clone(ctx.Query("namespace")),
 		Group: strings.Clone(ctx.Query("group")), Ref: strings.Clone(ctx.Query("ref")),
-	}
-	if raw := ctx.Query("hops"); raw != "" {
-		hops, err := strconv.Atoi(raw)
-		if err != nil || hops < 1 || hops > kubernetes.TopologyMaxHops {
-			return writeKubernetes(ctx, nil, kubernetes.ErrInvalidArguments)
-		}
-		query.Hops = hops
 	}
 	if raw := ctx.Query("kinds"); raw != "" {
 		for _, kind := range strings.Split(raw, ",") {

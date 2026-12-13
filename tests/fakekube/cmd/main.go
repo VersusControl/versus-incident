@@ -33,22 +33,50 @@ func main() {
 	seed := flag.Int64("seed", 1, "deterministic fixture seed")
 	reuseTLS := flag.Bool("reuse-tls", false, "reuse existing local TLS material for a bounded backend-resume check")
 	forbidLists := flag.Bool("forbid-lists", false, "answer every Kubernetes LIST with 403 while discovery stays available")
+	shapes := flag.Bool("shapes", false, "add the workload-shape namespaces next to the scenario")
+	forbid := flag.String("forbid", "", "comma list of resources (pods, replicasets, ...) whose reads answer 403, as for a reader role without them")
 	flag.Parse()
 	if *stateDir == "" {
 		flag.Usage()
 		os.Exit(2)
 	}
-	if err := run(*listen, *stateDir, *scenario, *pods, *namespaces, *seed, *reuseTLS, *forbidLists); err != nil {
+	faults, err := forbiddenResources(*forbid)
+	if err != nil {
+		_, _ = os.Stderr.WriteString("fakekube: " + err.Error() + "\n")
+		os.Exit(2)
+	}
+	config := fakekube.Config{Scenario: *scenario, Pods: *pods, Namespaces: *namespaces, Seed: *seed, ForbidLists: *forbidLists, Shapes: *shapes, Faults: faults}
+	if err := run(*listen, *stateDir, config, *reuseTLS); err != nil {
 		_, _ = os.Stderr.WriteString("fakekube: startup failed\n")
 		os.Exit(1)
 	}
 }
 
-func run(address, stateDir, scenario string, pods, namespaces int, seed int64, reuseTLS, forbidLists bool) error {
+// forbiddenResources turns "pods,replicasets" into faults that answer every
+// read of those resources with 403 Forbidden.
+func forbiddenResources(list string) (map[string]fakekube.Fault, error) {
+	faults := map[string]fakekube.Fault{}
+	for _, resource := range strings.Split(list, ",") {
+		resource = strings.TrimSpace(resource)
+		if resource == "" {
+			continue
+		}
+		for _, r := range resource {
+			if r < 'a' || r > 'z' {
+				return nil, errors.New("-forbid takes lower-case resource names")
+			}
+		}
+		faults[resource] = fakekube.Fault{StatusCode: http.StatusForbidden, Remaining: -1}
+	}
+	return faults, nil
+}
+
+func run(address, stateDir string, config fakekube.Config, reuseTLS bool) error {
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return errors.New("state directory unavailable")
 	}
-	server, err := fakekube.NewServer(fakekube.Config{Scenario: scenario, Pods: pods, Namespaces: namespaces, Seed: seed, ForbidLists: forbidLists})
+	scenario := config.Scenario
+	server, err := fakekube.NewServer(config)
 	if err != nil {
 		return err
 	}

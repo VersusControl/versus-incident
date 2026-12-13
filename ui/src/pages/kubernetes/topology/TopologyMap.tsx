@@ -1,13 +1,13 @@
-import { useCallback, useMemo, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, type ReactNode } from "react";
 import clsx from "clsx";
 import { useStore } from "@xyflow/react";
 import { Canvas, Legend } from "@/components/topology/Canvas";
 import { NodeShell, Tag } from "@/components/topology/MapNode";
 import { READABLE_ZOOM } from "@/components/topology/viewport";
 import { isOtherNamespaces, type KubernetesTopologyCard, type KubernetesTopologyView } from "@/lib/kubernetesTopologyApi";
-import { cardHealth, cardName, cardSubtitle, healthDot } from "./cardText";
+import { cardHealth, cardName, cardSubtitle, chainOwners, healthDot, isMutedCard, replicaText, shortName } from "./cardText";
 import { cardIcon } from "./kindIcons";
-import { GRID_FROM, gridLayout, layoutSignature, layoutView, type LayoutInput } from "./kubernetesLayout";
+import { assignSlots, GRID_FROM, gridLayout, layoutSignature, layoutView, placeView, unplaceLayout, type LayoutInput, type Slots } from "./kubernetesLayout";
 import { KUBERNETES_LEGEND, kubernetesLineStyle } from "./lineStyles";
 
 // The map every Topology level draws: the kit's canvas with Kubernetes
@@ -33,7 +33,7 @@ export const TILE_ZOOM = 0.4;
  * else. A broken one is outlined red and keeps its name above it; any other
  * shows its name on hover or keyboard focus. The tag is scaled by one over
  * the zoom, so it reads at the same size however far out the map is.
- * A faint tile holds none of the kinds shown and draws as faint as its card.
+ * A faint tile has nothing to open and draws as faint as its card.
  */
 function Tile({ name, label, run, broken, warn, faint, attrs }: { name: string; label?: string; run?: () => void; broken: boolean; warn: boolean; faint: boolean; attrs: Record<string, string> }) {
   const cls = clsx(
@@ -53,7 +53,7 @@ function Tile({ name, label, run, broken, warn, faint, attrs }: { name: string; 
       {name}
     </span>
   );
-  const more = { ...attrs, ...(broken ? { "data-tile-broken": "" } : {}), ...(faint ? { "data-dimmed": "true" } : {}) };
+  const more = { ...attrs, ...(broken ? { "data-tile-broken": "" } : {}), ...(faint ? { "data-dimmed": "true", "aria-disabled": true } : {}) };
   return run ? (
     <button type="button" className={cls} onClick={run} aria-label={label} title={name} data-tile {...more}>
       {tag}
@@ -62,6 +62,19 @@ function Tile({ name, label, run, broken, warn, faint, attrs }: { name: string; 
     <div className={cls} title={name} data-tile {...more}>
       {tag}
     </div>
+  );
+}
+
+/** A workload's line under its name, with its replica count (`alert`) in red while it needs attention. */
+function Subtitle({ text, alert }: { text: string; alert: string | null }) {
+  if (!alert || !text.endsWith(alert)) return <>{text}</>;
+  return (
+    <>
+      {text.slice(0, text.length - alert.length)}
+      <span className="text-sev-critical-text" data-replicas-short>
+        {alert}
+      </span>
+    </>
   );
 }
 
@@ -82,64 +95,82 @@ export interface TopologyMapProps {
   hub?: string | null;
   drawerOpen?: boolean;
   toolbarStart?: ReactNode;
-  /** Namespace and app cards that hold none of the kinds shown: drawn faint. */
-  dimmed?: Set<string>;
+  /** Cards with nothing to open under the kinds shown: drawn faint, and not buttons. */
+  disabled?: Set<string>;
+  /** The map opens fitted again only when this changes, so a refresh of the same place keeps the reader's view. */
+  fitKey?: string;
+  /** The answer is complete (not mid-sync): an incomplete one replaced by a complete one fits once more. */
+  settled?: boolean;
 }
 
-const NO_DIMMED = new Set<string>();
+const NO_DISABLED = new Set<string>();
+const NO_SLOTS: Slots = new Map();
 
-export function TopologyMap({ view, label, fileName, action, active = null, hub = null, drawerOpen = false, toolbarStart, dimmed = NO_DIMMED }: TopologyMapProps) {
+export function TopologyMap({ view, label, fileName, action, active = null, hub = null, drawerOpen = false, toolbarStart, disabled = NO_DISABLED, fitKey, settled }: TopologyMapProps) {
+  // Each Pod of the Focus chain keeps its place across answers, so a refresh that replaces one draws the new one where the old one stood.
+  const slotsBefore = useRef<Slots>(NO_SLOTS);
+  const slots = useMemo(() => (view.level === "focus" ? assignSlots(view, hub ?? "", slotsBefore.current) : NO_SLOTS), [view, hub]);
+  useEffect(() => {
+    slotsBefore.current = slots;
+  }, [slots]);
   // The signature walks every card and line, so it is worked out once per answer, not on every render.
-  const signature = useMemo(() => layoutSignature(view), [view]);
+  const signature = useMemo(() => layoutSignature(placeView(view, slots)), [view, slots]);
   // A crowded view is a grid fitted to the pane; a smaller one is laid out by its lines.
   const grid = view.cards.length >= GRID_FROM;
-  // Laid out from the signature alone, so only a change to the cards or links moves anything.
-  const layout = useMemo(() => (grid ? gridLayout : layoutView)(JSON.parse(signature) as LayoutInput), [signature, grid]);
-  const alternative = useMemo(() => (grid ? undefined : layoutView(JSON.parse(signature) as LayoutInput, "TB")), [signature, grid]);
+  // Laid out from the signature alone, so only a change to the cards, places or links moves anything.
+  const placed = useMemo(() => (grid ? gridLayout : layoutView)(JSON.parse(signature) as LayoutInput), [signature, grid]);
+  const placedOther = useMemo(() => (grid ? undefined : layoutView(JSON.parse(signature) as LayoutInput, "TB")), [signature, grid]);
+  const layout = useMemo(() => unplaceLayout(placed, slots), [placed, slots]);
+  const alternative = useMemo(() => placedOther && unplaceLayout(placedOther, slots), [placedOther, slots]);
   const byId = useMemo(() => new Map(view.cards.map((c) => [c.id, c])), [view.cards]);
+  const owners = useMemo(() => (view.level === "focus" ? chainOwners(view) : new Map<string, string[]>()), [view]);
 
   const renderNode = useCallback(
     (id: string) => {
       const c = byId.get(id);
       if (!c) return null;
-      const act = action(c);
+      // A card with nothing to open is no button at all: no click, no Enter, and greyed.
+      const faint = disabled.has(id);
+      const act = faint ? null : action(c);
       const dot = healthDot(cardHealth(c));
-      const faint = dimmed.has(id);
-      const subtitle = faint ? "No shown kinds" : cardSubtitle(c, view.edges);
+      const subtitle = cardSubtitle(c, view.edges) || (faint ? "No shown kinds" : "");
+      const replicas = replicaText(c);
+      // The whole name is in the hover title and the drawer; a Pod or ReplicaSet in the chain shows the part after its workload's name.
       const name = cardName(c);
-      const label = act ? cardLabel(name, c.external ? "Outside" : "", subtitle, c.broken, act.verb, dot) : undefined;
+      const title = shortName(c, owners, byId);
+      const label = act ? cardLabel(title, c.external ? "Outside" : "", subtitle, c.broken, act.verb, dot) : undefined;
       const attrs = { "data-card": id, "data-type": c.type };
       const card = (
         <NodeShell
           as={act ? "button" : "div"}
           onClick={act?.run}
           icon={cardIcon(c)}
-          title={name}
+          title={title}
           titleText={c.type === "not_read" && c.reason ? `${name}: ${c.reason}` : name}
           tag={c.external ? <Tag>Outside</Tag> : undefined}
-          subtitle={subtitle || undefined}
+          subtitle={subtitle ? <Subtitle text={subtitle} alert={replicas?.alert ? replicas.text : null} /> : undefined}
           subtitleText={subtitle}
           dot={dot}
           dotLabel={dot === "critical" ? "Critical" : dot === "warn" ? "Warning" : undefined}
           aside={c.broken ? <span className="rounded-full bg-sev-critical/15 px-1.5 text-2xs font-semibold tabular-nums text-sev-critical-text" title={`${c.broken} broken`} aria-hidden="true">{c.broken.toLocaleString()}</span> : undefined}
-          variant={c.type === "not_read" ? "not_connected" : c.external ? "outside" : id === hub ? "hub" : "default"}
+          variant={c.type === "not_read" ? "not_connected" : c.external ? "outside" : id === hub ? "hub" : isMutedCard(c) ? "muted" : "default"}
           className={isOtherNamespaces(c) ? "opacity-70" : faint ? "opacity-60" : undefined}
           selected={id === active}
-          attrs={{ "aria-label": label, ...attrs, ...(faint ? { "data-dimmed": true } : {}) }}
+          attrs={{ "aria-label": label, ...attrs, ...(faint ? { "data-dimmed": true, "aria-disabled": "true" } : {}) }}
         />
       );
-      const tile = <Tile name={name} label={label} run={act?.run} broken={c.broken > 0 || dot === "critical"} warn={dot === "warn"} faint={faint} attrs={attrs} />;
+      const tile = <Tile name={title} label={label} run={act?.run} broken={c.broken > 0 || dot === "critical"} warn={dot === "warn"} faint={faint} attrs={attrs} />;
       return <MapCard tile={tile} card={card} />;
     },
-    [byId, action, active, hub, view.edges, dimmed],
+    [byId, owners, action, active, hub, view.edges, disabled],
   );
 
   const describe = useCallback(
     (id: string) => {
       const c = byId.get(id);
-      return c ? { title: cardName(c), subtitle: cardSubtitle(c, view.edges), dashed: c.type === "not_read" || c.external, accent: id === hub || id === active } : undefined;
+      return c ? { title: shortName(c, owners, byId), subtitle: cardSubtitle(c, view.edges), dashed: c.type === "not_read" || c.external, accent: id === hub || id === active } : undefined;
     },
-    [byId, hub, active, view.edges],
+    [byId, owners, hub, active, view.edges],
   );
 
   const keys = useMemo(() => {
@@ -165,8 +196,11 @@ export function TopologyMap({ view, label, fileName, action, active = null, hub 
         toolbarStart={toolbarStart}
         lineStyle={kubernetesLineStyle}
         tall
+        wheel="pan"
+        fitKey={fitKey}
+        settled={settled}
       />
-      <Legend keys={keys} legend={KUBERNETES_LEGEND} />
+      <Legend keys={keys} legend={KUBERNETES_LEGEND} wheel="pan" />
     </>
   );
 }

@@ -525,3 +525,49 @@ func TestHealthyBreakLogCyclesWithAFollowerLogNothingAtTheDefaultLevel(t *testin
 		t.Fatalf("healthy cycles with a follower logged at the default level:\n%s", output.String())
 	}
 }
+
+// Pod history keeps the start of the last terminated container, whether status
+// reported it or it was carried from the running start seen one restart
+// earlier. A linked log source decides which lines it may accept from these
+// times, so every backend must read them back unchanged after a restart.
+func TestPodHistoryKeepsPreviousContainerStartAcrossBackends(t *testing.T) {
+	gateBackends(t, func(t *testing.T, provider storage.Provider, postgres bool) {
+		scope := gateScope("history-start")
+		store := NewStore(provider, scope)
+		now := time.Now().UTC().Truncate(time.Second)
+		if err := store.ClaimLease("owner", now, time.Minute); err != nil {
+			t.Fatal(err)
+		}
+		created := now.Add(-time.Hour)
+		reportedStart, reportedEnd := now.Add(-10*time.Minute), now.Add(-8*time.Minute)
+		carriedStart, carriedEnd := now.Add(-6*time.Minute), now.Add(-3*time.Minute)
+		pod := func(containers ...breaklogs.ManifestContainer) []breaklogs.ManifestPod {
+			return []breaklogs.ManifestPod{{Namespace: "shop", RootUID: "root", Name: "api-0", UID: "uid-api", CreatedAt: created, Containers: containers}}
+		}
+		if err := store.ObserveBreakPods(pod(breaklogs.ManifestContainer{Name: "app", Restarts: 3, PreviousStartedAt: reportedStart, TerminationAt: reportedEnd, TerminationReason: "OOMKilled", TerminationExitCode: 137}, breaklogs.ManifestContainer{Name: "sidecar", Restarts: 1, StartedAt: carriedStart}), "owner", now.Add(-2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		// The next LIST: the sidecar restarted once, so its previous container
+		// is the one seen running, and status did not report its start.
+		if err := store.ObserveBreakPods(pod(breaklogs.ManifestContainer{Name: "app", Restarts: 3, PreviousStartedAt: reportedStart, TerminationAt: reportedEnd, TerminationReason: "OOMKilled", TerminationExitCode: 137}, breaklogs.ManifestContainer{Name: "sidecar", Restarts: 2, TerminationAt: carriedEnd}), "owner", now.Add(-time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		state, err := NewStore(provider, scope).BreakLogs(now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(state.PodHistory) != 1 || len(state.PodHistory[0].Containers) != 2 {
+			t.Fatalf("pod history not read back: %+v", state.PodHistory)
+		}
+		got := map[string]breaklogs.ManifestContainer{}
+		for _, container := range state.PodHistory[0].Containers {
+			got[container.Name] = container
+		}
+		if app := got["app"]; !app.PreviousStartedAt.Equal(reportedStart) || !app.TerminationAt.Equal(reportedEnd) || app.Restarts != 3 {
+			t.Fatalf("reported previous start lost (postgres=%v): %+v", postgres, app)
+		}
+		if sidecar := got["sidecar"]; !sidecar.PreviousStartedAt.Equal(carriedStart) || !sidecar.TerminationAt.Equal(carriedEnd) || sidecar.Restarts != 2 {
+			t.Fatalf("carried previous start lost (postgres=%v): %+v", postgres, sidecar)
+		}
+	})
+}

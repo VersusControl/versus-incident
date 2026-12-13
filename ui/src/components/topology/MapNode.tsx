@@ -5,13 +5,15 @@ import clsx from "clsx";
 // One card shape for every Topology map: an icon in a small tile, a name,
 // one muted line under it, a status dot on the tile and room for a badge
 // and actions on the right. Variants say what the card is: the hub, an end
-// we cannot read (dashed), an end outside what the map covers (dashed).
+// we cannot read (dashed), an end outside what the map covers (dashed), a
+// card standing for several resources folded together (muted: flat, with a
+// quieter name).
 // Text never overflows: the name and the line under it each wrap to two lines; anything cut ends with an ellipsis and is whole in the hover title.
 
 /** A line icon, as the page passes it in. */
 export type Icon = ComponentType<LucideProps>;
 
-export type NodeVariant = "default" | "hub" | "outside" | "not_connected";
+export type NodeVariant = "default" | "hub" | "outside" | "not_connected" | "muted";
 
 export interface NodeShellProps {
   /** A button when the whole card is one action; a div when it holds its own buttons. */
@@ -64,7 +66,7 @@ export function NodeShell({
   const cls = clsx(
     "group/node relative flex h-full w-full min-w-0 items-center gap-3 rounded-card border px-3 text-left transition-colors",
     "focus:outline-none focus-visible:ring-2 focus-visible:ring-link focus-visible:ring-offset-1 focus-visible:ring-offset-surface",
-    dashed ? "border-dashed border-ink-400 bg-surface" : "border-ink-500/70 bg-surface-raised shadow-card",
+    dashed ? "border-dashed border-ink-400 bg-surface" : variant === "muted" ? "border-ink-500/90 bg-surface" : "border-ink-500/70 bg-surface-raised shadow-card",
     selected && "border-solid border-accent-bright ring-1 ring-accent-bright",
     !selected && as === "button" && "hover:border-ink-400",
     marked && "border-l-4 border-l-sev-warn",
@@ -92,7 +94,7 @@ export function NodeShell({
       <span className="flex min-w-0 flex-1 flex-col">
         <span className="flex min-w-0 items-start gap-1.5">
           {/* A name wraps to a second line before it is cut; the whole name is in the hover title. */}
-          <span className="line-clamp-2 min-w-0 flex-1 text-sm font-semibold leading-snug text-ink-50 [overflow-wrap:anywhere]" title={titleText}>
+          <span className={clsx("line-clamp-2 min-w-0 flex-1 text-sm font-semibold leading-snug [overflow-wrap:anywhere]", variant === "muted" ? "text-ink-200" : "text-ink-50")} title={titleText}>
             {title}
           </span>
           {/* A space between each piece of text, so the card's text reads as words (name, tag, line) to assistive tech; flex layout draws none. */}

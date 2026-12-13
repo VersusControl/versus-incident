@@ -100,7 +100,7 @@ func TestLinkedPinnedIncarnationFillsOnlyMatchingStatusBounds(t *testing.T) {
 			current.PreviousStartedAt = start.Add(time.Minute)
 			current.TerminatedAt = end.Add(time.Minute)
 		}
-		pods := supplementLinkedPods(pinned, nil, []kubeindex.Record{{UID: "pod", Containers: []kubeindex.ContainerState{current}}}, end.Add(time.Minute))
+		pods := supplementLinkedPods(pinned, nil, []kubeindex.Record{{UID: "pod", Containers: []kubeindex.ContainerState{current}}}, nil, end.Add(time.Minute))
 		_, _, ok := breaklogs.ResolveLinkedLine(pods, breaklogs.LinkedLine{At: start.Add(time.Millisecond), Pod: "api-0", Container: "app"})
 		if ok == later {
 			t.Fatalf("pinned incarnation enriched from wrong restart or matching bound omitted: later=%v pods=%+v", later, pods)

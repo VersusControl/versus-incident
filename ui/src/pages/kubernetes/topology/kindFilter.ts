@@ -42,6 +42,7 @@ export function isShown(shown: ShownKinds, kind: string): boolean {
 
 /** Every kind a namespace, app or resource card holds, by count. */
 function cardKinds(c: KubernetesTopologyCard): Record<string, number> | null {
+  if ((c.type === "older_revisions" || c.type === "more") && c.kind) return { [c.kind]: c.count ?? 0 };
   if (c.type === "resource") {
     const kinds: Record<string, number> = { ...(c.collapsed?.kinds ?? {}) };
     if (c.kind) kinds[c.kind] = (kinds[c.kind] ?? 0) + 1;
@@ -99,44 +100,113 @@ export function drawnResources(view: Pick<KubernetesTopologyView, "cards">): num
   return n;
 }
 
+/** Kinds the server folds into the workload that owns them, so the next level draws them inside its card, not as cards. */
+const FOLDED = new Set(["ReplicaSet", "Job", "Pod"]);
+/** Folded kinds that still own Pods: a ReplicaSet or Job with no workload above it is a card of its own. */
+const FOLDED_OWNERS = new Set(["ReplicaSet", "Job"]);
+
 /**
- * The view with only the shown kinds. A resource of a hidden kind is left
- * out with its lines, except `keep` (Focus's own resource). A namespace or
- * app card stays, counting only the shown kinds; one that holds none of them
- * is listed in `dimmed`. An app that stands for one resource of a hidden
- * kind (configuration several apps share) is left out like the resource. A
- * card for a kind that could not be read is never drawn, with its lines,
- * whatever is shown: that kind is a greyed row in the panel. The card for
- * links in from unreadable namespaces names no kind and stays.
+ * The kinds of a namespace's or app's resources that the next level draws as
+ * cards: every kind the server does not fold; or, for one made only of
+ * folded kinds, its ReplicaSets and Jobs; or, with none of those, its Pods.
  */
-export function filterView(view: KubernetesTopologyView, shown: ShownKinds, keep?: string): { view: KubernetesTopologyView; dimmed: Set<string> } {
-  const dimmed = new Set<string>();
-  const unreadCard = (c: KubernetesTopologyCard) => c.type === "not_read" && Boolean(c.kind);
-  if (shown === null) {
-    if (!view.cards.some(unreadCard)) return { view, dimmed };
-    const cards = view.cards.filter((c) => !unreadCard(c));
-    const present = new Set(cards.map((c) => c.id));
-    return { view: { ...view, cards, edges: view.edges.filter((e) => present.has(e.from) && present.has(e.to)) }, dimmed };
-  }
-  const on = new Set(shown);
-  const pick = (kinds: Record<string, number>) => Object.fromEntries(Object.entries(kinds).filter(([k]) => on.has(k)));
+function cardKindsInside(counts: Record<string, number>): string[] {
+  const present = Object.keys(counts).filter((k) => counts[k] > 0);
+  const own = present.filter((k) => !FOLDED.has(k));
+  if (own.length > 0) return own;
+  const owners = present.filter((k) => FOLDED_OWNERS.has(k));
+  return owners.length > 0 ? owners : present;
+}
+
+/**
+ * Whether pressing a card leads to at least one card under these kinds: the
+ * one rule for every level. A namespace or app opens only when a shown kind
+ * has a card at its next level: the server's `unit_counts` say how many of
+ * each kind it draws (a bare Pod counts, a Pod folded into its DaemonSet
+ * does not). So an app whose only workload is a hidden DaemonSet, and a
+ * namespace made only of such apps, cannot be opened, while one that also
+ * holds a bare Pod can. An answer without `unit_counts` falls back to the
+ * kinds `counts` implies. A resource card always opens (Focus keeps its own
+ * resource whatever its kind); the page decides which other cards act.
+ */
+export function opensSomething(c: KubernetesTopologyCard, shown: ShownKinds): boolean {
+  if (c.type !== "namespace" && c.type !== "group") return true;
+  if (c.unit_counts) return Object.entries(c.unit_counts).some(([k, n]) => n > 0 && isShown(shown, k));
+  const kinds = cardKindsInside(c.counts ?? {});
+  return kinds.some((k) => isShown(shown, k));
+}
+
+/**
+ * The view with only the shown kinds, the one view the map, the list, the
+ * counts and the clickable rule all read. A resource of a hidden kind is
+ * left out with its lines, except `keep` (Focus's own resource); so are a
+ * Focus chain's folded cards (older revisions, more Pods) of a hidden kind,
+ * and shared configuration holding none of the shown kinds. A namespace or
+ * app card stays, counting only the shown kinds, and is listed in
+ * `disabled` when opening it would draw nothing (see `opensSomething`). An
+ * app that stands for one resource of a hidden kind (configuration several
+ * apps share) is left out like the resource. A card for a kind that could
+ * not be read is drawn only in a Focus chain (the Pods this identity cannot
+ * list), and only while its kind is shown; elsewhere that kind is a greyed
+ * row in the panel. The card for links in from unreadable namespaces names
+ * no kind and stays. A card listed twice is drawn once. An owns line that skips a card (`via`) is drawn only
+ * while that card is not, so the chain runs Deployment, ReplicaSet, Pods
+ * with ReplicaSet shown, and Deployment, Pods without it. A shared config
+ * card's line counts the members the card shows.
+ */
+export function filterView(view: KubernetesTopologyView, shown: ShownKinds, keep?: string): { view: KubernetesTopologyView; disabled: Set<string> } {
+  const disabled = new Set<string>();
+  const on = shown === null ? null : new Set(shown);
+  const showsKind = (kind: string) => on === null || on.has(kind);
+  const pick = (kinds: Record<string, number>) => (on === null ? kinds : Object.fromEntries(Object.entries(kinds).filter(([k]) => on.has(k))));
+  const holds = (kinds: Record<string, number>) => Object.values(kinds).some((n) => n > 0);
+  const chain = new Set(view.edges.filter((e) => e.type === "owns").map((e) => e.to));
   const cards: KubernetesTopologyCard[] = [];
+  const seen = new Set<string>();
   for (const c of view.cards) {
+    // One card per resource: a focused Pod its owner's chain also names is drawn once.
+    if (seen.has(c.id)) continue;
+    seen.add(c.id);
     if (c.type === "resource") {
-      if (c.id !== keep && c.kind && !on.has(c.kind)) continue;
-      cards.push(c.collapsed ? { ...c, collapsed: { ...c.collapsed, kinds: pick(c.collapsed.kinds) } } : c);
-    } else if ((c.type === "namespace" || c.type === "group") && c.counts) {
-      const counts = pick(c.counts);
-      const holds = Object.values(counts).some((n) => n > 0);
-      if (!holds && c.type === "group" && c.key_source === "self") continue;
-      if (!holds && Object.values(c.counts).some((n) => n > 0)) dimmed.add(c.id);
-      cards.push({ ...c, counts });
-    } else if (unreadCard(c)) {
-      continue;
+      if (c.id !== keep && c.kind && !showsKind(c.kind)) continue;
+      cards.push(c.collapsed && on !== null ? { ...c, collapsed: { ...c.collapsed, kinds: pick(c.collapsed.kinds) } } : c);
+    } else if (c.type === "namespace" || c.type === "group") {
+      const counts = pick(c.counts ?? {});
+      if (!holds(counts) && c.type === "group" && c.key_source === "self") continue;
+      if (!opensSomething(c, shown)) disabled.add(c.id);
+      cards.push(on === null || !c.counts ? c : { ...c, counts });
+    } else if (c.type === "shared_config") {
+      // Its number and its members are the shown kinds' only, as its line under the name is.
+      const counts = pick(c.counts ?? {});
+      if (!holds(counts)) continue;
+      if (on === null) {
+        cards.push(c);
+        continue;
+      }
+      const members = c.members?.filter((m) => on.has(m.kind));
+      const count = members ? members.length : Object.values(counts).reduce((n, k) => n + k, 0);
+      cards.push({ ...c, counts, count, ...(members ? { members } : {}) });
+    } else if (c.type === "older_revisions" || c.type === "more") {
+      if (c.kind && !showsKind(c.kind)) continue;
+      cards.push(c);
+    } else if (c.type === "not_read" && c.kind) {
+      if ((chain.has(c.id) || c.parent) && showsKind(c.kind)) cards.push(c);
     } else {
       cards.push(c);
     }
   }
   const present = new Set(cards.map((c) => c.id));
-  return { view: { ...view, cards, edges: view.edges.filter((e) => present.has(e.from) && present.has(e.to)) }, dimmed };
+  // The shared config card's line counts what the card holds (its shown members), not every link of every folded ReplicaSet and Pod.
+  const shared = new Map(cards.filter((c) => c.type === "shared_config" && c.count !== undefined).map((c) => [c.id, c.count as number]));
+  let recounted = false;
+  const edges = view.edges
+    .filter((e) => present.has(e.from) && present.has(e.to) && !(e.via && present.has(e.via)))
+    .map((e) => {
+      const n = shared.get(e.from) ?? shared.get(e.to);
+      if (n === undefined || e.count === n) return e;
+      recounted = true;
+      return { ...e, count: n };
+    });
+  if (on === null && !recounted && cards.length === view.cards.length && edges.length === view.edges.length) return { view, disabled };
+  return { view: { ...view, cards, edges }, disabled };
 }

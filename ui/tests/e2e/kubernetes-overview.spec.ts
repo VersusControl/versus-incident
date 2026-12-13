@@ -5,7 +5,7 @@ import * as https from "node:https";
 import { createHash } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { openApp, signInWithGatewaySecret } from "./helpers";
+import { openApp, signInWithGatewaySecret, workloadRowName } from "./helpers";
 import { HARNESS_DIR_MISSING, captureDir, capturePath, harnessDir, harnessPath, harnessRuntimeStateDir } from "./support/capture";
 import type { KubernetesAgentSettings, KubernetesBreakLogPage, KubernetesClusters, KubernetesCrashEvent, KubernetesCrashPage, KubernetesGraph, KubernetesIssue, KubernetesOverview, KubernetesResourcePage, KubernetesSyncHealthReport, KubernetesTopPage, KubernetesTraffic, KubernetesUsage, RbacMe, SSOSession } from "../../src/lib/api";
 
@@ -1241,7 +1241,7 @@ test.describe("Live Kubernetes explorer captures", () => {
         if (view.id === "resources") {
           const workloads = panel.getByRole("region", { name: "Workloads", exact: true });
           await expect(workloads).toBeVisible();
-          await expect(workloads.getByRole("button", { name: /^Select / }).first()).toBeVisible();
+          await expect(workloads.locator("button.kubernetes-list-row--workload").first()).toBeVisible();
         }
         if (view.id === "nodes") {
           const nodes = panel.getByRole("region", { name: "Nodes", exact: true });
@@ -1445,7 +1445,7 @@ test.describe("Live Kubernetes explorer captures", () => {
       await page.getByLabel("Workload namespace").fill("payments");
       await page.getByLabel("Resource name").fill("checkout-api-0");
       const streamResponse = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith("/logs/stream"));
-      await page.getByRole("button", { name: "Select Pod payments/checkout-api-0", exact: true }).click();
+      await page.getByRole("button", { name: workloadRowName("Pod", "payments", "checkout-api-0") }).click();
       const detail = page.getByRole("dialog", { name: "Details panel" });
       await expect(detail).toBeVisible();
       await expect(detail.getByRole("heading", { name: "Pod payments/checkout-api-0", exact: true })).toBeVisible();
@@ -2039,7 +2039,7 @@ test.describe("Kubernetes repaired snapshot delta", () => {
       await route.fulfill({ response, json: { ...await response.json(), events: [{ resource_id: "core~v1~events", kind: "Event", namespace: "payments", name: "checkout-backoff", uid: "synthetic-event", summary: { reason: "BackOff", message: "Synthetic checkout container restart delayed", count: 9, lastTimestamp: "2026-10-06T12:00:00Z" } }] } });
     });
     await openApp(page, "/agent/kubernetes?view=resources");
-    await page.getByRole("button", { name: "Select Pod payments/checkout-api-0", exact: true }).click();
+    await page.getByRole("button", { name: workloadRowName("Pod", "payments", "checkout-api-0") }).click();
     const detail = page.getByRole("dialog", { name: "Details panel", exact: true });
     await detail.getByRole("tab", { name: "Events", exact: true }).click();
     const events = detail.getByRole("region", { name: "Object-scoped events", exact: true });
@@ -4433,7 +4433,7 @@ test.describe("Pod log streaming fixtures", () => {
       await disclosure.focus();
       await page.keyboard.press("Enter");
       await expect(list.getByRole("listitem").nth(1)).toContainText("not proof of SIGKILL");
-      await expect(list.getByRole("listitem").nth(1)).toContainText("Pod UID: removed-pod-uid-1");
+      await expect(list.getByRole("listitem").nth(1).getByRole("term").filter({ hasText: /^Pod UID$/ }).locator("xpath=following-sibling::dd[1]")).toHaveText("removed-pod-uid-1");
       await expect(list.getByRole("listitem").nth(1)).not.toContainText(", signal 9");
       await journal.scrollIntoViewIfNeeded();
       await disclosure.scrollIntoViewIfNeeded();
@@ -4456,7 +4456,7 @@ test.describe("Pod log streaming fixtures", () => {
         expect(row.y + row.height, "the last row ends above the fixed bar").toBeLessThanOrEqual(bar.y + 1);
       }
       await list.getByRole("listitem").last().locator("summary").click();
-      await expect(list.getByRole("listitem").last()).toContainText("Root UID: checkout-uid");
+      await expect(list.getByRole("listitem").last().getByRole("term").filter({ hasText: /^Root UID$/ }).locator("xpath=following-sibling::dd[1]")).toHaveText("checkout-uid");
       await list.getByRole("listitem").last().scrollIntoViewIfNeeded();
       await captureBreakState(page, `crash-journal-fixture-last-page-${viewport.name}-dark.png`, "dark");
       expect(errors).toEqual([]);
@@ -5152,7 +5152,7 @@ test.describe("Pod log streaming fixtures", () => {
       responseStatus = 200;
       await page.getByRole("tab", { name: "Workloads", exact: true }).click();
       await expect(page.getByRole("region", { name: "Workloads", exact: true })).toBeVisible();
-      await expect(page.getByRole("button", { name: "Select Pod payments/checkout-api-0", exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: workloadRowName("Pod", "payments", "checkout-api-0") })).toBeVisible();
       await expect(page).toHaveURL(/view=resources/);
       await page.getByRole("tab", { name: "Nodes", exact: true }).click();
       await expect(page.getByRole("region", { name: "Nodes", exact: true })).toBeVisible();
@@ -5847,8 +5847,8 @@ test.describe("Kubernetes overview", () => {
     await expect(page.getByText("Nodes ready 0/1")).toBeVisible();
     await expect(page.getByText(/^Metrics (available|partial|unavailable)$/, { exact: true })).toBeVisible();
     await expect(page.getByRole("heading", { name: "Workloads" })).toBeVisible();
-    await expect(page.getByRole("button", { name: "Select Pod payments/checkout-api-0", exact: true })).toBeVisible();
-    await page.getByRole("button", { name: "Select Deployment payments/checkout-api", exact: true }).click();
+    await expect(page.getByRole("button", { name: workloadRowName("Pod", "payments", "checkout-api-0") })).toBeVisible();
+    await page.getByRole("button", { name: workloadRowName("Deployment", "payments", "checkout-api") }).click();
     const deploymentDetail = page.getByRole("dialog", { name: "Details panel", exact: true });
     await expect(deploymentDetail.getByRole("heading", { name: "Deployment payments/checkout-api", exact: true })).toBeVisible();
     await expect(deploymentDetail).toContainText("ProgressDeadlineExceeded");
@@ -5863,7 +5863,7 @@ test.describe("Kubernetes overview", () => {
     await page.getByLabel("Workload namespace").fill("payments");
     await page.getByLabel("Resource name").fill("api");
     const workloads = page.getByRole("region", { name: "Workloads" });
-    const podResult = workloads.getByRole("button", { name: "Select Pod payments/checkout-api-0", exact: true });
+    const podResult = workloads.getByRole("button", { name: workloadRowName("Pod", "payments", "checkout-api-0") });
     await expect(podResult).toBeVisible();
     await podResult.click();
     const resourceDetail = page.getByRole("dialog", { name: "Details panel" });
@@ -6119,83 +6119,121 @@ test.describe("Live crash evidence acceptance", () => {
 
 test.describe("Live Break timeline logs and Agent tab acceptance", () => {
   test.skip(process.env.E2E_KUBERNETES_BREAK_LOGS_LIVE !== "1", "requires the live break-logs harness stack");
-  const namespace = "break-visual";
-  const rootUID = "break-visual-checkout";
-  const rsUID = "break-visual-checkout-rs";
-  const podUID = "break-visual-checkout-pod";
-  const podName = "vis-checkout-6c8d4-x2k4q";
-  const logPath = `/api/v1/namespaces/${namespace}/pods/${podName}/log`;
+  // A new namespace, workload and Pod each run, so a stack that already ran this test holds no captures or Loki lines of them.
+  const run = Date.now().toString(36).slice(-6);
+  const namespace = `break-visual-${run}`;
+  const rootUID = `break-visual-checkout-${run}`;
+  const podName = `vis-checkout-6c8d4-${run.slice(-5)}`;
   let brokeAt = "";
   let windowFrom = "";
   let windowTo = "";
 
-  test.beforeAll(async () => {
-    const state = harnessRuntimeStateDir();
-    const fakePort = Number(process.env.HARNESS_FAKEKUBE_PORT || 19443);
-    const lokiPort = Number(process.env.HARNESS_LOKI_PORT || 13100);
-    const baseURL = process.env.E2E_BASE_URL || "http://127.0.0.1:18080";
-    const secret = process.env.E2E_GATEWAY_SECRET || "";
-    const ca = fs.readFileSync(path.join(state, "fakekube/ca.crt"));
-    const upstream = (endpoint: string, body?: unknown) => new Promise<unknown>((resolve, reject) => {
-      const encoded = body === undefined ? undefined : JSON.stringify(body);
-      const call = https.request(`https://localhost:${fakePort}${endpoint}`, { ca, method: encoded ? "POST" : "GET", headers: encoded ? { "Content-Type": "application/json" } : {} }, (response) => {
-        let text = "";
-        response.on("data", (chunk) => { text += chunk; });
-        response.on("end", () => response.statusCode === 200 ? resolve(JSON.parse(text)) : reject(new Error(`fakekube ${endpoint} HTTP ${response.statusCode} ${text}`)));
-      });
-      call.on("error", reject);
-      call.end(encoded);
+  const baseURL = process.env.E2E_BASE_URL || "http://127.0.0.1:18080";
+  const secret = process.env.E2E_GATEWAY_SECRET || "";
+  const second = (ms: number) => Math.floor(ms / 1000) * 1000;
+  const iso = (ms: number) => new Date(ms).toISOString().replace(".000Z", "Z");
+  const upstream = (endpoint: string, body?: unknown) => new Promise<unknown>((resolve, reject) => {
+    const encoded = body === undefined ? undefined : JSON.stringify(body);
+    const ca = fs.readFileSync(path.join(harnessRuntimeStateDir(), "fakekube/ca.crt"));
+    const call = https.request(`https://localhost:${Number(process.env.HARNESS_FAKEKUBE_PORT || 19443)}${endpoint}`, { ca, method: encoded ? "POST" : "GET", headers: encoded ? { "Content-Type": "application/json" } : {} }, (response) => {
+      let text = "";
+      response.on("data", (chunk) => { text += chunk; });
+      response.on("end", () => response.statusCode === 200 ? resolve(JSON.parse(text)) : reject(new Error(`fakekube ${endpoint} HTTP ${response.statusCode} ${text}`)));
     });
-    const backend = async (endpoint: string, method = "GET", body?: unknown) => {
-      const response = await fetch(`${baseURL}${endpoint}`, {
-        method,
-        headers: { "X-Gateway-Secret": secret, Origin: baseURL, ...(body ? { "Content-Type": "application/json" } : {}) },
-        body: body ? JSON.stringify(body) : undefined,
-      });
-      return { status: response.status, json: await response.json() };
-    };
-    const second = (ms: number) => Math.floor(ms / 1000) * 1000;
-    const iso = (ms: number) => new Date(ms).toISOString().replace(".000Z", "Z");
+    call.on("error", reject);
+    call.end(encoded);
+  });
+  const backend = async (endpoint: string, method = "GET", body?: unknown) => {
+    const response = await fetch(`${baseURL}${endpoint}`, {
+      method,
+      headers: { "X-Gateway-Secret": secret, Origin: baseURL, ...(body ? { "Content-Type": "application/json" } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    return { status: response.status, json: await response.json() };
+  };
+  const unlinked = { learning: { logs: true, metrics: false, traces: true, scope: { include: [namespace], exclude: [] } }, break_logs: { linked_source: "", fields: {} } };
+
+  // Seeds a crash-looping Deployment whose one Pod restarts 0 -> 1 -> 3 (one restart is never observed) and waits until
+  // both crashes are captured and the coverage holds the restarted_since gap. With reportedStart, Kubernetes reports when
+  // each terminated container started, so the incarnation that ended at the second crash has a reported lifetime that
+  // began 2 s after the first crash. Without it no reported lifetime covers the gap, and a linked source cannot fill it.
+  type SeededGap = { rootUID: string; podName: string; brokeAt: string; windowFrom: string; windowTo: string; firstTermMs: number };
+  const seedRestartGap = async (root: string, app: string, pod: string, reportedStart: boolean): Promise<SeededGap> => {
+    const rsUID = `${root}-rs`, podUID = `${root}-pod`, rsName = `${app}-6c8d4`;
+    const logPath = `/api/v1/namespaces/${namespace}/pods/${pod}/log`;
     const start = second(Date.now());
     const brokeMs = start - 240_000;
     const firstTermMs = start - 40_000;
-    brokeAt = iso(brokeMs);
-    windowFrom = iso(firstTermMs - 200_000);
+    const seeded: SeededGap = { rootUID: root, podName: pod, brokeAt: iso(brokeMs), windowFrom: iso(firstTermMs - 200_000), windowTo: "", firstTermMs };
     const firstLines = Array.from({ length: 12 }, (_, index) => ({
       at: iso(firstTermMs - 200_000 + index * 10_000),
       text: index === 2 ? "ERROR payment client timeout password=visual-capture-canary-value" : index % 3 === 0 ? `ERROR payment client timeout attempt ${index}` : `INFO starting worker pool ${index}`,
     }));
-    await upstream("/_fake/mutate", { operation: "upsert", resource: "namespaces", namespace: "", name: namespace, object: { kind: "Namespace", metadata: {} } });
     await upstream("/_fake/mutate", {
-      operation: "upsert", resource: "deployments", namespace, name: "vis-checkout",
-      object: { apiVersion: "apps/v1", kind: "Deployment", metadata: { name: "vis-checkout", namespace, uid: rootUID, generation: 1, creationTimestamp: iso(start - 1_800_000), labels: { app: "vis-checkout" } }, spec: { replicas: 1, selector: { matchLabels: { app: "vis-checkout" } }, template: { spec: { containers: [{ name: "api", image: "example.invalid/visual:v1" }] } } }, status: { observedGeneration: 1, replicas: 1, readyReplicas: 1, availableReplicas: 1, updatedReplicas: 1 } },
+      operation: "upsert", resource: "deployments", namespace, name: app,
+      object: { apiVersion: "apps/v1", kind: "Deployment", metadata: { name: app, namespace, uid: root, generation: 1, creationTimestamp: iso(start - 1_800_000), labels: { app } }, spec: { replicas: 1, selector: { matchLabels: { app } }, template: { spec: { containers: [{ name: "api", image: "example.invalid/visual:v1" }] } } }, status: { observedGeneration: 1, replicas: 1, readyReplicas: 1, availableReplicas: 1, updatedReplicas: 1 } },
     });
     await upstream("/_fake/mutate", {
-      operation: "upsert", resource: "replicasets", namespace, name: "vis-checkout-6c8d4",
-      object: { apiVersion: "apps/v1", kind: "ReplicaSet", metadata: { name: "vis-checkout-6c8d4", namespace, uid: rsUID, creationTimestamp: iso(start - 1_800_000), labels: { app: "vis-checkout" }, annotations: { "deployment.kubernetes.io/revision": "1" }, ownerReferences: [{ apiVersion: "apps/v1", kind: "Deployment", name: "vis-checkout", uid: rootUID, controller: true }] }, spec: { replicas: 1, template: { spec: { containers: [{ name: "api", image: "example.invalid/visual:v1" }] } } }, status: { replicas: 1, readyReplicas: 1 } },
+      operation: "upsert", resource: "replicasets", namespace, name: rsName,
+      object: { apiVersion: "apps/v1", kind: "ReplicaSet", metadata: { name: rsName, namespace, uid: rsUID, creationTimestamp: iso(start - 1_800_000), labels: { app }, annotations: { "deployment.kubernetes.io/revision": "1" }, ownerReferences: [{ apiVersion: "apps/v1", kind: "Deployment", name: app, uid: root, controller: true }] }, spec: { replicas: 1, template: { spec: { containers: [{ name: "api", image: "example.invalid/visual:v1" }] } } }, status: { replicas: 1, readyReplicas: 1 } },
     });
-    const podObject = (restarts: number, terminatedAt: number | null) => ({
-      apiVersion: "v1", kind: "Pod", metadata: { name: podName, namespace, uid: podUID, creationTimestamp: iso(start - 1_800_000), labels: { app: "vis-checkout" }, ownerReferences: [{ apiVersion: "apps/v1", kind: "ReplicaSet", name: "vis-checkout-6c8d4", uid: rsUID, controller: true }] },
+    const podObject = (restarts: number, terminated: { at: number; startedAt: number } | null) => ({
+      apiVersion: "v1", kind: "Pod", metadata: { name: pod, namespace, uid: podUID, creationTimestamp: iso(start - 1_800_000), labels: { app }, ownerReferences: [{ apiVersion: "apps/v1", kind: "ReplicaSet", name: rsName, uid: rsUID, controller: true }] },
       spec: { nodeName: "break-node", containers: [{ name: "api", image: "example.invalid/visual:v1" }] },
-      status: { phase: "Running", conditions: [{ type: "Ready", status: "False", lastTransitionTime: brokeAt }], containerStatuses: [{ name: "api", ready: false, restartCount: restarts, state: { waiting: { reason: "CrashLoopBackOff" } }, ...(terminatedAt ? { lastState: { terminated: { reason: "OOMKilled", exitCode: 137, finishedAt: iso(terminatedAt) } } } : {}) }] },
+      status: { phase: "Running", conditions: [{ type: "Ready", status: "False", lastTransitionTime: seeded.brokeAt }], containerStatuses: [{ name: "api", ready: false, restartCount: restarts, state: { waiting: { reason: "CrashLoopBackOff" } }, ...(terminated ? { lastState: { terminated: { reason: "OOMKilled", exitCode: 137, finishedAt: iso(terminated.at), ...(reportedStart ? { startedAt: iso(terminated.startedAt) } : {}) } } } : {}) }] },
     });
-    await upstream("/_fake/mutate", { operation: "upsert", resource: "pods", namespace, name: podName, object: podObject(0, null) });
+    const captured = async (until: string) => {
+      const res = await backend(`/api/admin/kubernetes/break-logs?namespace=${namespace}&root_uid=${root}&since=${encodeURIComponent(seeded.windowFrom)}&until=${encodeURIComponent(until)}&limit=500`);
+      return { status: res.status, captured: (res.json.lines ?? []).filter((line: { source: string }) => line.source === "captured").length, coverage: res.json.coverage as { state?: string; reason?: string; tip?: boolean } | undefined };
+    };
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "pods", namespace, name: pod, object: podObject(0, null) });
     await upstream("/_fake/log-fixtures", { path: logPath, container: "api", previous: true, lines: firstLines });
-    await upstream("/_fake/mutate", { operation: "upsert", resource: "pods", namespace, name: podName, object: podObject(1, firstTermMs) });
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "pods", namespace, name: pod, object: podObject(1, { at: firstTermMs, startedAt: firstTermMs - 210_000 }) });
     await expect.poll(async () => {
-      const res = await backend(`/api/admin/kubernetes/break-logs?namespace=${namespace}&root_uid=${rootUID}&since=${encodeURIComponent(windowFrom)}&until=${encodeURIComponent(iso(firstTermMs))}&limit=500`);
-      return res.status === 200 && (res.json.lines ?? []).filter((line: { source: string }) => line.source === "captured").length === firstLines.length;
-    }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(true);
+      const res = await captured(iso(firstTermMs));
+      return res.status === 200 && res.captured === firstLines.length;
+    }, { timeout: 180_000, intervals: [1000, 2000] }).toBe(true);
 
     const secondTermMs = second(Date.now()) - 5000;
-    windowTo = iso(secondTermMs);
+    seeded.windowTo = iso(secondTermMs);
     const secondLines = Array.from({ length: 6 }, (_, index) => ({ at: iso(secondTermMs - 25_000 + index * 4000), text: `INFO second restart line ${index}` }));
     await upstream("/_fake/log-fixtures", { path: logPath, container: "api", previous: true, lines: secondLines });
-    await upstream("/_fake/mutate", { operation: "upsert", resource: "pods", namespace, name: podName, object: podObject(3, secondTermMs) });
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "pods", namespace, name: pod, object: podObject(3, { at: secondTermMs, startedAt: firstTermMs + 2000 }) });
+    // Both captures saved and the never-observed restart left as a gap, so the page renders one settled state.
     await expect.poll(async () => {
-      const res = await backend(`/api/admin/kubernetes/break-logs?namespace=${namespace}&root_uid=${rootUID}&since=${encodeURIComponent(windowFrom)}&until=${encodeURIComponent(windowTo)}&limit=500`);
-      return res.status === 200 && res.json.coverage?.state === "partial" && res.json.coverage?.reason === "restarted_since" && res.json.coverage?.tip === true;
-    }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(true);
+      const res = await captured(seeded.windowTo);
+      return res.status === 200 && res.captured === firstLines.length + secondLines.length && res.coverage?.state === "partial" && res.coverage?.reason === "restarted_since" && res.coverage?.tip === true;
+    }, { timeout: 180_000, intervals: [1000, 2000] }).toBe(true);
+    return seeded;
+  };
+
+  test.beforeAll(async () => {
+    // Seeding waits for the stack's first authorized collection and two captures; on a stack that has just
+    // started, that takes longer than the default test budget, which a beforeAll hook also gets.
+    test.setTimeout(480_000);
+    const lokiPort = Number(process.env.HARNESS_LOKI_PORT || 13100);
+    // Saved history is keyed to the cluster's identity, the kube-system namespace's uid. A fake cluster seeded
+    // without namespaces has none, so add it (never replace one that exists) and wait until history is established.
+    await upstream("/api/v1/namespaces/kube-system").catch(() =>
+      upstream("/_fake/mutate", { operation: "upsert", resource: "namespaces", namespace: "", name: "kube-system", object: { kind: "Namespace", metadata: { uid: "break-logs-fake-cluster" } } }));
+    // Workloads an earlier run left broken would be the Agent tab test link's first break; remove them first.
+    const leftover = async (list: string, resource: string) => {
+      const items = ((await upstream(list)) as { items?: Array<{ metadata: { name: string; namespace: string } }> }).items ?? [];
+      for (const item of items.filter((entry) => entry.metadata.namespace.startsWith("break-visual") && entry.metadata.namespace !== namespace)) {
+        await upstream("/_fake/mutate", { operation: "delete", resource, namespace: item.metadata.namespace, name: item.metadata.name });
+      }
+    };
+    await leftover("/api/v1/pods", "pods");
+    await leftover("/apis/apps/v1/replicasets", "replicasets");
+    await leftover("/apis/apps/v1/deployments", "deployments");
+    const scope = await backend("/api/admin/kubernetes/agent-settings", "PUT", unlinked);
+    expect(scope.status).toBe(200);
+    const probeFrom = new Date(Date.now() - 600_000).toISOString(), probeTo = new Date().toISOString();
+    await expect.poll(async () => (await backend(`/api/admin/kubernetes/break-logs?namespace=${namespace}&root_uid=${rootUID}&since=${encodeURIComponent(probeFrom)}&until=${encodeURIComponent(probeTo)}&limit=1`)).status, { timeout: 120_000, intervals: [2000] }).toBe(200);
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "namespaces", namespace: "", name: namespace, object: { kind: "Namespace", metadata: {} } });
+    const main = await seedRestartGap(rootUID, "vis-checkout", podName, true);
+    ({ brokeAt, windowFrom, windowTo } = main);
+    const firstTermMs = main.firstTermMs;
 
     const lokiEntries = [
       ...Array.from({ length: 6 }, (_, index) => ({ at: iso(firstTermMs + 3000 + index * 3000), text: `WARN loki between restarts ${index}` })),
@@ -6217,21 +6255,14 @@ test.describe("Live Break timeline logs and Agent tab acceptance", () => {
   });
 
   for (const viewport of [{ name: "desktop", width: 1440, height: 900 }, { name: "mobile", width: 390, height: 844 }]) {
-    test(`drives live break logs, coverage tip, Agent test-link and Loki gap fill ${viewport.name}`, async ({ page }) => {
+    test(`drives live break logs, coverage tip, Agent test-link and a linked Loki read ${viewport.name}`, async ({ page }) => {
       test.setTimeout(120_000);
       const errors: string[] = [];
       page.on("pageerror", (error) => errors.push(error.message));
       await page.setViewportSize(viewport);
       await page.emulateMedia({ colorScheme: "dark" });
       await page.addInitScript(() => localStorage.setItem("versus.theme", "dark"));
-      const baseURL = process.env.E2E_BASE_URL || "http://127.0.0.1:18080";
-      const secret = process.env.E2E_GATEWAY_SECRET || "";
-      const resetRes = await fetch(`${baseURL}/api/admin/kubernetes/agent-settings`, {
-        method: "PUT",
-        headers: { "X-Gateway-Secret": secret, Origin: baseURL, "Content-Type": "application/json" },
-        body: JSON.stringify({ learning: { logs: true, metrics: false, traces: true, scope: { include: [namespace], exclude: [] } }, break_logs: { linked_source: "", fields: {} } }),
-      });
-      expect(resetRes.status).toBe(200);
+      expect((await backend("/api/admin/kubernetes/agent-settings", "PUT", unlinked)).status).toBe(200);
 
       const timelineURL = `/agent/kubernetes?view=timeline&root_uid=${rootUID}&namespace=${namespace}&center=${encodeURIComponent(brokeAt)}&logs_from=${encodeURIComponent(windowFrom)}&logs_to=${encodeURIComponent(windowTo)}`;
       await openApp(page, timelineURL);
@@ -6264,7 +6295,7 @@ test.describe("Live Break timeline logs and Agent tab acceptance", () => {
       const lokiForm = agent.getByRole("region", { name: /Loki mapping$/ });
       await lokiForm.getByRole("button", { name: "Test link" }).click();
       await expect(lokiForm).toContainText(/Found \d+ lines/);
-      await expect(lokiForm.locator("pre")).toContainText("vis-checkout-6c8d4-x2k4q");
+      await expect(lokiForm.locator("pre")).toContainText(podName);
       await lokiForm.scrollIntoViewIfNeeded();
       await captureBreakState(page, `live-break-agent-${viewport.name}.png`, "dark", "L/F: live OSS + Postgres + Loki + Elasticsearch stack with fakekube cluster");
       const saved = page.waitForResponse((response) => response.request().method() === "PUT" && new URL(response.url()).pathname.endsWith("/agent-settings"));
@@ -6272,15 +6303,115 @@ test.describe("Live Break timeline logs and Agent tab acceptance", () => {
       expect((await saved).status()).toBe(200);
       await expect(lokiForm.getByText("Linked", { exact: true })).toBeVisible();
 
+      // The Loki lines fall inside the lifetime Kubernetes reported for the container that ended at the second
+      // crash (restart count 1 -> 3, startedAt 2 s after the first crash), so the linked read accepts them and
+      // the restarted_since gap closes. Judge the page only once the linked read has run past Loki's ingestion delay.
+      const linkedPage = async () => {
+        const response = await fetch(`${baseURL}/api/admin/kubernetes/break-logs?namespace=${namespace}&root_uid=${rootUID}&since=${encodeURIComponent(windowFrom)}&until=${encodeURIComponent(windowTo)}&limit=500`, { headers: { "X-Gateway-Secret": secret, Origin: baseURL } });
+        return response.status === 200 ? await response.json() as { lines?: Array<{ source: string; text: string }>; sources?: Array<{ kind: string; name: string }>; coverage?: { state: string; reason?: string; tip: boolean; linked_cannot_fill?: boolean } } : null;
+      };
+      await expect.poll(async () => {
+        const settled = await linkedPage();
+        return Boolean(settled?.sources?.some((source) => source.kind === "linked" && source.name === "qa-break-loki") && settled.coverage?.reason !== "linked_pending");
+      }, { timeout: 75_000, intervals: [2000] }).toBe(true);
+      const settled = await linkedPage();
+      expect(settled?.coverage).toMatchObject({ state: "complete", tip: false });
+      expect(settled?.coverage?.linked_cannot_fill ?? false).toBe(false);
+      expect((settled?.lines ?? []).filter((line) => line.source === "linked" && line.text.includes("loki between restarts"))).toHaveLength(6);
+      const health = await fetch(`${baseURL}/api/admin/kubernetes/agent-settings`, { headers: { "X-Gateway-Secret": secret, Origin: baseURL } }).then((response) => response.json()) as { sources: Array<{ name: string; health: string }> };
+      expect(health.sources.find((source) => source.name === "qa-break-loki")?.health).toBe("healthy");
+
       await page.goto(timelineURL);
-      await expect(viewer).toContainText("loki between restarts 0");
+      await expect(viewer).toContainText("second restart line 5");
       await expect(logs.getByText("qa-break-loki").first()).toBeVisible();
+      await expect(viewer).toContainText("loki between restarts 0");
+      await expect(viewer).toContainText("loki between restarts 5");
       await expect(logs.getByText("Coverage: complete")).toBeVisible();
       await expect(logs.getByRole("button", { name: "Log coverage tip" })).toHaveCount(0);
       expect(errors).toEqual([]);
     });
   }
+
+  // The coverage tip in both of its states, dark and light at 1440 x 900, with no linked source. A restart gap inside a
+  // lifetime Kubernetes reported offers linking; a gap whose restarts Kubernetes never timed says a linked source can't
+  // fill it and drops the Agent tab link. Declared last, so its broken workloads never become the earlier test link's first break.
+  test("shows the coverage tip for a fillable and an unfillable restart gap in dark and light", async ({ page }) => {
+    test.setTimeout(480_000);
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    expect((await backend("/api/admin/kubernetes/agent-settings", "PUT", unlinked)).status).toBe(200);
+    const [fillable, unfillable] = await Promise.all([
+      seedRestartGap(`break-visual-fill-${run}`, "vis-fill", `vis-fill-6c8d4-${run.slice(-5)}`, true),
+      seedRestartGap(`break-visual-nofill-${run}`, "vis-nofill", `vis-nofill-6c8d4-${run.slice(-5)}`, false),
+    ]);
+    const coverage = async (seeded: SeededGap) => (await backend(`/api/admin/kubernetes/break-logs?namespace=${namespace}&root_uid=${seeded.rootUID}&since=${encodeURIComponent(seeded.windowFrom)}&until=${encodeURIComponent(seeded.windowTo)}&limit=500`)).json.coverage as { state: string; reason?: string; tip: boolean; linked_cannot_fill?: boolean };
+    const fillableCoverage = await coverage(fillable);
+    expect(fillableCoverage).toMatchObject({ state: "partial", reason: "restarted_since", tip: true });
+    expect(fillableCoverage.linked_cannot_fill ?? false).toBe(false);
+    expect(await coverage(unfillable)).toMatchObject({ state: "partial", reason: "restarted_since", tip: true, linked_cannot_fill: true });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    for (const theme of ["dark", "light"] as const) {
+      await page.emulateMedia({ colorScheme: theme });
+      await page.addInitScript((value) => localStorage.setItem("versus.theme", value), theme);
+      for (const [state, seeded] of [["fillable", fillable], ["cannot-fill", unfillable]] as const) {
+        await openApp(page, `/agent/kubernetes?view=timeline&root_uid=${seeded.rootUID}&namespace=${namespace}&center=${encodeURIComponent(seeded.brokeAt)}&logs_from=${encodeURIComponent(seeded.windowFrom)}&logs_to=${encodeURIComponent(seeded.windowTo)}`);
+        const logs = page.getByRole("region", { name: "Logs at break", exact: true });
+        await expect(logs.getByRole("log")).toContainText("second restart line 5");
+        await expect(logs.getByText("Coverage: partial")).toBeVisible();
+        await logs.scrollIntoViewIfNeeded();
+        const tipButton = logs.getByRole("button", { name: "Log coverage tip" });
+        await tipButton.click();
+        await expect(tipButton).toHaveAttribute("aria-expanded", "true");
+        const tip = logs.getByRole("region", { name: "Log coverage tip" });
+        await expect(tip.getByRole("heading", { name: "Some logs are not available from Kubernetes" })).toBeVisible();
+        if (state === "fillable") {
+          await expect(tip).toContainText("The container restarted more than once since the break");
+          await expect(tip).not.toContainText("can't fill");
+          await expect(tip.getByRole("link", { name: "Link a source in Agent tab" })).toBeVisible();
+        } else {
+          await expect(tip).toContainText("a linked log source can't fill it");
+          await expect(tip).not.toContainText("The container restarted more than once since the break");
+          await expect(tip.getByRole("link")).toHaveCount(0);
+          await expect(page.getByRole("link", { name: "Link a source in Agent tab" })).toHaveCount(0);
+        }
+        // The open tip sits inside the viewport and inside its own box: no clipped or overflowing copy.
+        const fit = await tip.evaluate((element) => {
+          const box = element.getBoundingClientRect();
+          return { inside: box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight, overflow: element.scrollWidth > element.clientWidth || element.scrollHeight > element.clientHeight };
+        });
+        expect(fit).toEqual({ inside: true, overflow: false });
+        await captureBreakState(page, `live-break-tip-desktop-${theme}-${state}.png`, theme, "L: live OSS + Postgres + Loki + Elasticsearch stack with fakekube cluster");
+        // Escape closes the tip from the keyboard.
+        await page.keyboard.press("Escape");
+        await expect(tip).toHaveCount(0);
+      }
+    }
+    expect(errors).toEqual([]);
+  });
 });
+
+// Readers over tests/kubernetes/kubernetes-ha.sh --control output. `rows` (capture-state) is
+// { leases, states, scopes }: the per-cluster capture lease records and the saved-history scopes with their
+// coverage ({ <kind>: { From, To } }), joined by cluster_key. `break-logs` holds the saved break-log snapshots.
+type HACaptureState = {
+  leases: Array<{ key: string; cluster_key: string; owner: string | null }>;
+  scopes: Array<{ cluster_key: string; coverage?: Record<string, { From?: string; To?: string; from?: string; to?: string }> }>;
+};
+const coverageTo = (scope: HACaptureState["scopes"][number] | undefined, kind: string) => {
+  const interval = scope?.coverage?.[kind];
+  const to = interval?.To ?? interval?.to ?? "";
+  return to === "" || to.startsWith("0001-") ? 0 : Date.parse(to);
+};
+const coveredSince = (state: HACaptureState, kinds: string[], after = 0) =>
+  state.scopes.some((scope) => kinds.every((kind) => coverageTo(scope, kind) > after));
+// The lease with an owner (or the named one) and the Pod coverage of its cluster.
+const leaseView = (state: HACaptureState, key?: string) => {
+  const lease = key ? state.leases.find((entry) => entry.key === key) : state.leases.find((entry) => entry.owner);
+  return lease ? { key: lease.key, owner: lease.owner ?? "", podTo: coverageTo(state.scopes.find((scope) => scope.cluster_key === lease.cluster_key), "Pod") } : undefined;
+};
+const breakLogPodUIDs = (raw: string) =>
+  ((JSON.parse(raw) as { snapshots?: Array<{ data?: { pod_uid?: string } }> }).snapshots ?? []).map((snapshot) => snapshot.data?.pod_uid ?? "");
 
 test.describe("Live break timeline and issue alerts worst-case user acceptance", () => {
   test.skip(process.env.E2E_LIVE_BREAK_ALERTS !== "1", "requires the live break-alerts user-acceptance stack and local receiver");
@@ -6479,7 +6610,8 @@ test.describe("Live break timeline and issue alerts worst-case user acceptance",
       spec: { replicas: 4, selector: { matchLabels: { app: "checkout" } }, template: { metadata: { labels: { app: "checkout" } }, spec: { containers: [{ name: "api", image: "example.invalid/checkout:v42" }] } } },
       status: { observedGeneration: 2, replicas: 4, readyReplicas: availableReplicas, availableReplicas, updatedReplicas: 4 },
     });
-    const makeCheckoutPod = (name: string, uid: string, restarts: number, termMs: number | null, brokeAtStr: string, reason = "OOMKilled", exitCode = 137) => ({
+    // startedMs is when Kubernetes reports the terminated container started; without it the lifetime is unknown.
+    const makeCheckoutPod = (name: string, uid: string, restarts: number, termMs: number | null, brokeAtStr: string, reason = "OOMKilled", exitCode = 137, startedMs: number | null = null) => ({
       apiVersion: "v1", kind: "Pod",
       metadata: { name, namespace: ns, uid, creationTimestamp: iso(seedMs - 240_000), labels: { app: "checkout" }, ownerReferences: [{ apiVersion: "apps/v1", kind: "ReplicaSet", name: "checkout-6c8d4", uid: rsV42UID, controller: true }] },
       spec: { nodeName: "break-node", containers: [{ name: "api", image: "example.invalid/checkout:v42" }] },
@@ -6489,7 +6621,7 @@ test.describe("Live break timeline and issue alerts worst-case user acceptance",
         containerStatuses: [{
           name: "api", ready: restarts === 0, restartCount: restarts,
           state: restarts > 0 ? { waiting: { reason: "CrashLoopBackOff", message: "raw-termination-canary-msg" } } : { running: { startedAt: brokeAtStr } },
-          ...(termMs ? { lastState: { terminated: { reason, exitCode, finishedAt: iso(termMs), message: "raw-termination-canary-msg" } } } : {}),
+          ...(termMs ? { lastState: { terminated: { reason, exitCode, ...(startedMs ? { startedAt: iso(startedMs) } : {}), finishedAt: iso(termMs), message: "raw-termination-canary-msg" } } } : {}),
         }],
       },
     });
@@ -6537,8 +6669,7 @@ test.describe("Live break timeline and issue alerts worst-case user acceptance",
     // Wait until the healthy owner chain is indexed in the continuous capture store.
     const indexedAfter = new Date().toISOString();
     await expect.poll(() => {
-      const rows = JSON.parse(haControl("rows")) as Array<{ snapshot: { coverage?: { Pod?: { to?: string }; Deployment?: { to?: string }; ReplicaSet?: { to?: string } } } }>;
-      return rows.some((r) => (r.snapshot.coverage?.Pod?.to ?? "") > indexedAfter && (r.snapshot.coverage?.Deployment?.to ?? "") > indexedAfter && (r.snapshot.coverage?.ReplicaSet?.to ?? "") > indexedAfter);
+      return coveredSince(JSON.parse(haControl("rows")) as HACaptureState, ["Pod", "Deployment", "ReplicaSet"], Date.parse(indexedAfter));
     }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(true);
 
     // Wait a moment so any new break timestamp is strictly after enabled_at and <= server now.
@@ -6569,6 +6700,14 @@ test.describe("Live break timeline and issue alerts worst-case user acceptance",
     await upstream("/_fake/log-fixtures", { path: delLogPath, container: "api", previous: true, lines: delLines });
     await upstream("/_fake/mutate", { operation: "upsert", resource: "pods", namespace: ns, name: crashPodName, object: makeCheckoutPod(crashPodName, crashPodUID, 1, firstTermMs, brokeAtISO, "OOMKilled", 137) });
     await upstream("/_fake/mutate", { operation: "upsert", resource: "pods", namespace: ns, name: delPodName, object: makeCheckoutPod(delPodName, delPodUID, 1, firstTermMs, brokeAtISO, "Error", 1) });
+    // The first issue seen on a workload names its alert episode. Pods and Deployments are listed on their own
+    // schedules, so drop the Deployment's availability only once the crash loop is listed; otherwise the
+    // episode may open as "is unavailable" before the crashing Pods are seen.
+    await expect.poll(async () => {
+      const response = await page.request.get(`/api/admin/kubernetes/issues?namespace=${ns}`);
+      const body = response.ok() ? await response.json() as { items?: Array<{ rule: string; root: { uid: string } }> } : {};
+      return (body.items ?? []).some((item) => item.rule === "pod.crash_loop" && item.root.uid === rootUID);
+    }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(true);
     await upstream("/_fake/mutate", { operation: "upsert", resource: "deployments", namespace: ns, name: "checkout", object: checkoutDeployment(3) });
 
     // Wait for continuous capture to emit the Warning alert to Email (SMTP), Lark, and MS Teams AND capture break logs.
@@ -6600,35 +6739,27 @@ test.describe("Live break timeline and issue alerts worst-case user acceptance",
 
     // 5. Forced two-replica capture-owner handoff: verify zero duplicate notifications across handoff.
     haControl("recreate", "oss-peer");
-    const rowsBeforeHandoff = JSON.parse(haControl("rows")) as Array<{ key: string; snapshot: { lease?: { owner?: string }; coverage?: { Pod?: { to?: string } } } }>;
-    const leaseBefore = rowsBeforeHandoff.find((r) => r.snapshot.lease?.owner);
-    expect(leaseBefore?.snapshot.lease?.owner).toBeTruthy();
-    const ownerBefore = leaseBefore!.snapshot.lease!.owner!;
+    const leaseBefore = leaseView(JSON.parse(haControl("rows")) as HACaptureState);
+    expect(leaseBefore?.owner).toBeTruthy();
+    const ownerBefore = leaseBefore!.owner;
 
     // Stop oss-peer first; if oss-peer was owner, oss takes over. If oss was owner, stop oss so oss-peer takes over, then start oss back.
     haControl("stop", "oss-peer");
     await page.waitForTimeout(2000);
-    const currentRows = JSON.parse(haControl("rows")) as typeof rowsBeforeHandoff;
-    const currentOwner = currentRows.find((r) => r.key === leaseBefore!.key)?.snapshot.lease?.owner;
+    const currentOwner = leaseView(JSON.parse(haControl("rows")) as HACaptureState, leaseBefore!.key)?.owner;
     if (currentOwner === ownerBefore) {
       // oss owned the lease; start oss-peer, stop oss so oss-peer takes over and advances coverage, then start oss.
       haControl("start", "oss-peer");
       haControl("stop", "oss");
       await expect.poll(() => {
-        const rows = JSON.parse(haControl("rows")) as typeof rowsBeforeHandoff;
-        const row = rows.find((r) => r.key === leaseBefore!.key);
-        const owner = row?.snapshot.lease?.owner;
-        const podTo = row?.snapshot.coverage?.Pod?.to ?? "";
-        return Boolean(owner && owner !== ownerBefore && podTo > (leaseBefore!.snapshot.coverage?.Pod?.to ?? ""));
+        const lease = leaseView(JSON.parse(haControl("rows")) as HACaptureState, leaseBefore!.key);
+        return Boolean(lease?.owner && lease.owner !== ownerBefore && lease.podTo > leaseBefore!.podTo);
       }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(true);
       haControl("start", "oss");
     } else {
       await expect.poll(() => {
-        const rows = JSON.parse(haControl("rows")) as typeof rowsBeforeHandoff;
-        const row = rows.find((r) => r.key === leaseBefore!.key);
-        const owner = row?.snapshot.lease?.owner;
-        const podTo = row?.snapshot.coverage?.Pod?.to ?? "";
-        return Boolean(owner && owner !== ownerBefore && podTo > (leaseBefore!.snapshot.coverage?.Pod?.to ?? ""));
+        const lease = leaseView(JSON.parse(haControl("rows")) as HACaptureState, leaseBefore!.key);
+        return Boolean(lease?.owner && lease.owner !== ownerBefore && lease.podTo > leaseBefore!.podTo);
       }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(true);
       haControl("start", "oss-peer");
     }
@@ -6647,9 +6778,8 @@ test.describe("Live break timeline and issue alerts worst-case user acceptance",
     // 6. Delete checkout-del-pod, trigger second restart on checkout-crash-pod, and escalate checkout to Critical (0 of 3 ready).
     // Wait until initial break-log snapshots for both Pods are persisted before deleting/restarting.
     await expect.poll(() => {
-      const rows = JSON.parse(haControl("rows")) as Array<{ snapshot: { break_logs?: { snapshots?: Array<{ pod_uid: string }> } } }>;
-      const snaps = rows.flatMap((r) => r.snapshot.break_logs?.snapshots ?? []);
-      return snaps.some((s) => s.pod_uid === crashPodUID) && snaps.some((s) => s.pod_uid === delPodUID);
+      const podUIDs = breakLogPodUIDs(haControl("break-logs"));
+      return podUIDs.includes(crashPodUID) && podUIDs.includes(delPodUID);
     }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(true);
 
     await upstream("/_fake/mutate", { operation: "delete", resource: "pods", namespace: ns, name: delPodName });
@@ -6660,7 +6790,9 @@ test.describe("Live break timeline and issue alerts worst-case user acceptance",
       text: `INFO second restart line ${index}`,
     }));
     await upstream("/_fake/log-fixtures", { path: crashLogPath, container: "api", previous: true, lines: secondLines });
-    await upstream("/_fake/mutate", { operation: "upsert", resource: "pods", namespace: ns, name: crashPodName, object: makeCheckoutPod(crashPodName, crashPodUID, 3, secondTermMs, brokeAtISO, "OOMKilled", 137) });
+    // Kubernetes reports that the container which ended at the second crash started 2 s after the first crash, so
+    // the Loki lines seeded later between the restarts fall inside a reported lifetime and a linked source can fill the gap.
+    await upstream("/_fake/mutate", { operation: "upsert", resource: "pods", namespace: ns, name: crashPodName, object: makeCheckoutPod(crashPodName, crashPodUID, 3, secondTermMs, brokeAtISO, "OOMKilled", 137, firstTermMs + 2000) });
     await upstream("/_fake/mutate", { operation: "upsert", resource: "deployments", namespace: ns, name: "checkout", object: checkoutDeployment(0) });
 
     // Wait for Critical escalation notification on the same episode AND second termination break-log snapshot.
@@ -6755,9 +6887,7 @@ test.describe("Live break timeline and issue alerts worst-case user acceptance",
 
     // 8. Navigate via the delivered TimelineURL deep link and drive the break Timeline + Logs at break + Agent tab in the UI.
     await expect.poll(() => {
-      const rows = JSON.parse(haControl("rows")) as Array<{ snapshot: { break_logs?: { snapshots?: Array<{ pod_uid: string }> } } }>;
-      const snaps = rows.flatMap((r) => r.snapshot.break_logs?.snapshots ?? []);
-      return snaps.filter((s) => s.pod_uid === crashPodUID).length;
+      return breakLogPodUIDs(haControl("break-logs")).filter((uid) => uid === crashPodUID).length;
     }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(2);
 
     const timelineTarget = new URL(timelineURL);
@@ -6927,7 +7057,7 @@ test.describe("Live break timeline and issue alerts worst-case user acceptance",
   });
 
   test("verifies concurrent partial and stale-ready owner chain, partial channel delivery UI, Kubernetes vs log-pattern incident detail, and mobile timeline caption and handles", async ({ page }, testInfo) => {
-    test.setTimeout(360_000);
+    test.setTimeout(480_000);
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
 
@@ -7021,15 +7151,13 @@ test.describe("Live break timeline and issue alerts worst-case user acceptance",
 
     // Ensure at least one complete continuous capture cycle has established the owned baseline and Pod/ReplicaSet/Deployment coverage.
     await expect.poll(() => {
-      const rows = JSON.parse(haControl("rows")) as Array<{ snapshot: { coverage?: { Pod?: { to?: string }; Deployment?: { to?: string }; ReplicaSet?: { to?: string } } } }>;
-      return rows.some((r) => Boolean(r.snapshot.coverage?.Pod?.to && r.snapshot.coverage?.Deployment?.to && r.snapshot.coverage?.ReplicaSet?.to));
+      return coveredSince(JSON.parse(haControl("rows")) as HACaptureState, ["Pod", "Deployment", "ReplicaSet"]);
     }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(true);
 
-    // Wait past the 15s index refresh interval so Pod can refresh immediately while ReplicaSet remains in its older ready+complete state.
-    await page.waitForTimeout(16_000);
-
     // 2. Concurrent partial owner chain + ready-but-stale owner snapshot:
-    // Hold ReplicaSet list reads in fakekube while creating Deployment checkout, ReplicaSets, and crashing Pods (ownerReferences -> ReplicaSet checkout-6c8d4).
+    // Hold ReplicaSet and Deployment list reads in fakekube while creating Deployment checkout, ReplicaSets, and crashing Pods
+    // (ownerReferences -> ReplicaSet checkout-6c8d4). Resource pages are served from the inventory, so the test waits for the
+    // capture's own list cycles (seen as held lists in fakekube) instead of forcing a refresh by reading a page.
     const rootUID = "break-alerts-checkout";
     const rsV41UID = "break-alerts-checkout-rs-v41";
     const rsV42UID = "break-alerts-checkout-rs-v42";
@@ -7081,8 +7209,16 @@ test.describe("Live break timeline and issue alerts worst-case user acceptance",
       text: index % 2 === 0 ? `WARN deleted replica retry ${index}` : `INFO deleted pod request ${index}`,
     }));
 
-    await upstream("/_fake/list-holds", { resource: "replicasets", hold: true, remaining: 2 });
-    await upstream("/_fake/list-holds", { resource: "deployments", hold: true, remaining: 2 });
+    // The most fakekube allows: every ReplicaSet and Deployment list of the next cycles stays held (and is cancelled at the
+    // client's deadline), so no cycle lists either kind in full until the holds are released below.
+    await upstream("/_fake/list-holds", { resource: "replicasets", hold: true, remaining: 10 });
+    await upstream("/_fake/list-holds", { resource: "deployments", hold: true, remaining: 10 });
+    // The product's own report of the partial owner chain: the issues page lists the ReplicaSet LIST as a partial failure.
+    const ownerListFailing = async () => {
+      const response = await page.request.get(`/api/admin/kubernetes/issues?namespace=${ns}`);
+      const body = response.ok() ? await response.json() as { partial_failures?: Array<{ resource_id: string }> } : {};
+      return (body.partial_failures ?? []).some((failure) => failure.resource_id === "apps~v1~replicasets");
+    };
     await upstream("/_fake/mutate", { operation: "upsert", resource: "deployments", namespace: ns, name: "checkout", object: checkoutDeployment(3) });
     await upstream("/_fake/mutate", {
       operation: "upsert", resource: "replicasets", namespace: ns, name: "checkout-v41",
@@ -7120,21 +7256,31 @@ test.describe("Live break timeline and issue alerts worst-case user acceptance",
       },
     });
 
-    // Trigger a Pod-only refresh while ReplicaSet and Deployment remain in their older ready+complete snapshot (and held if any concurrent list starts).
-    const podOnlyRes = await page.request.get("/api/admin/kubernetes/resources?resource_id=core~v1~pods&limit=200");
-    expect(podOnlyRes.status()).toBe(200);
-    const podOnlyData = await podOnlyRes.json() as { items?: Array<{ name: string }> };
-    expect((podOnlyData.items ?? []).some((item) => item.name === crashPodName)).toBe(true);
-    await page.waitForTimeout(4000);
+    // The Pod list (not held) reaches the inventory with the crashing Pod while the product reports the ReplicaSet list as
+    // failing: a capture cycle has seen the new Pods with a partial owner chain.
+    await expect.poll(async () => {
+      const podOnlyRes = await page.request.get("/api/admin/kubernetes/resources?resource_id=core~v1~pods&limit=200");
+      const podOnlyData = podOnlyRes.ok() ? await podOnlyRes.json() as { items?: Array<{ name: string }> } : {};
+      return (podOnlyData.items ?? []).some((item) => item.name === crashPodName) && await ownerListFailing();
+    }, { timeout: 120_000, intervals: [1000, 2000] }).toBe(true);
 
-    // Assert zero transient ReplicaSet 2-of-0 alert (and zero premature missing-owner alert) was emitted during the ready-but-stale-owner snapshot.
+    // During the partial owner chain no alert is wrong: never a ReplicaSet-level checkout alert, never "2 of 0 pods", and no
+    // missing-owner alert for the orphan Pod while its owner's kind has not been listed in full. A crash-loop alert for
+    // Deployment checkout is allowed here only with the right workload and count.
     const staleOwnerReceipts = await receiver();
-    expect(staleOwnerReceipts.emails).toHaveLength(0);
-    expect(staleOwnerReceipts.lark).toHaveLength(0);
-    expect(staleOwnerReceipts.msteams).toHaveLength(0);
+    for (const msg of [...staleOwnerReceipts.emails.map((e) => e.body), ...staleOwnerReceipts.lark.map((l) => l.text), ...staleOwnerReceipts.msteams.map((m) => m.text)]) {
+      expect(msg).not.toContain("ReplicaSet checkout-6c8d4");
+      expect(msg).not.toContain("2 of 0 pods");
+      expect(msg).not.toContain("missing-rs");
+    }
+    for (const email of staleOwnerReceipts.emails) {
+      expect(email.body).toContain("Deployment checkout is crash looping");
+      expect(email.body).toContain("<b>Affected:</b> 2 of 4 pods");
+    }
+    // The receipts were read inside the partial window: the ReplicaSet list is still failing.
+    expect(await ownerListFailing(), "the ReplicaSet list recovered before the receipts were read").toBe(true);
 
-    // Wait past the 15s refresh interval so Pod, ReplicaSet, and Deployment all re-list in the same refresh cycle (testing stable initial OwnerObservedAt boundary).
-    await page.waitForTimeout(16_000);
+    // Release the holds: the next cycle lists Pod, ReplicaSet and Deployment in full (stable initial OwnerObservedAt boundary).
     await upstream("/_fake/list-holds", { resource: "replicasets", hold: false, remaining: 0 });
     await upstream("/_fake/list-holds", { resource: "deployments", hold: false, remaining: 0 });
     await page.getByRole("button", { name: "Refresh Kubernetes data", exact: true }).click();
@@ -7163,9 +7309,8 @@ test.describe("Live break timeline and issue alerts worst-case user acceptance",
 
     // Wait until initial break-log snapshots for both Pods are persisted before deleting/restarting for the Timeline view.
     await expect.poll(() => {
-      const rows = JSON.parse(haControl("rows")) as Array<{ snapshot: { break_logs?: { snapshots?: Array<{ pod_uid: string }> } } }>;
-      const snaps = rows.flatMap((r) => r.snapshot.break_logs?.snapshots ?? []);
-      return snaps.some((s) => s.pod_uid === crashPodUID) && snaps.some((s) => s.pod_uid === delPodUID);
+      const podUIDs = breakLogPodUIDs(haControl("break-logs"));
+      return podUIDs.includes(crashPodUID) && podUIDs.includes(delPodUID);
     }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(true);
 
     // 3. Inspect Kubernetes issue incident detail in real UI (facts, evidence, changes, deep links, and no broken /agent/logs/ link).
@@ -7317,9 +7462,7 @@ test.describe("Live break timeline and issue alerts worst-case user acceptance",
     await page.goto("/agent/kubernetes?view=issues");
     await page.getByRole("button", { name: "Refresh Kubernetes data", exact: true }).click();
     await expect.poll(() => {
-      const rows = JSON.parse(haControl("rows")) as Array<{ snapshot: { break_logs?: { snapshots?: Array<{ pod_uid: string }> } } }>;
-      const snaps = rows.flatMap((r) => r.snapshot.break_logs?.snapshots ?? []);
-      return snaps.filter((s) => s.pod_uid === crashPodUID).length;
+      return breakLogPodUIDs(haControl("break-logs")).filter((uid) => uid === crashPodUID).length;
     }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(2);
 
     const timelineTarget = new URL(timelineURL);
@@ -7338,7 +7481,10 @@ test.describe("Live break timeline and issue alerts worst-case user acceptance",
 
     await logs.scrollIntoViewIfNeeded();
     await logs.getByRole("button", { name: "Log coverage tip" }).click();
-    await expect(logs.getByText(/The container restarted more than once since the break/)).toBeVisible();
+    // This Pod's terminations carry no startedAt, so Kubernetes never reported when the restarts in the gap ran:
+    // the tip says a linked source can't fill it and offers no link.
+    await expect(logs.getByRole("region", { name: "Log coverage tip" })).toContainText("a linked log source can't fill it");
+    await expect(logs.getByRole("link", { name: "Link a source in Agent tab" })).toHaveCount(0);
     await captureBreakState(page, "live-break-timeline-desktop.png", "dark", "L: live OSS + fakekube + Postgres + Loki + Elasticsearch stack");
 
     await page.setViewportSize({ width: 390, height: 844 });
@@ -7397,7 +7543,14 @@ test.describe("Live break timeline and issue alerts worst-case user acceptance",
     rightEdgeURL.searchParams.set("logs_to", new Date(chartUntil - 30_000).toISOString());
     await page.goto(rightEdgeURL.pathname + rightEdgeURL.search);
     await expect(caption).toBeVisible();
-    await chart.evaluate((element) => { element.scrollLeft = element.scrollWidth - element.clientWidth; });
+    // Scroll the chart to its right edge the way a user does (wheel over the chart), not by setting scrollLeft: a
+    // scroll set from script right after load races the chart's own centring on the break.
+    const chartBox = (await chart.boundingBox())!;
+    await page.mouse.move(chartBox.x + chartBox.width - 40, chartBox.y + 120);
+    await expect.poll(async () => {
+      await page.mouse.wheel(400, 0);
+      return chart.evaluate((element) => element.scrollLeft >= element.scrollWidth - element.clientWidth - 1);
+    }, { timeout: 15_000 }).toBe(true);
     await expect.poll(async () => {
       const b = await verifyMobileCaptionBounds();
       return b.captionOverflow === false;
@@ -8630,11 +8783,12 @@ test.describe("Resource detail drawer and workload log streaming acceptance", ()
     await expect(detail.getByLabel("Workload log output")).toContainText("replaying wal segment 41");
     await assertCleanAndSave("resource-detail-statefulset-logs-840-dark-previous.png", { x: 600, y: 0, width: 840, height: 900 });
 
-    // 4. CrashJournal on Timeline tab (verifying R1 neutral summary when baseline limitations present)
+    // 4. CrashJournal on Timeline tab: the baseline polling limits leave a plain count, no caveat sentence
     await page.goto("/agent/kubernetes?view=timeline");
     const crashJournal = page.getByRole("region", { name: "Captured crash evidence", exact: true });
     await expect(crashJournal).toBeVisible();
-    await expect(crashJournal).toContainText("2 observations · Polling may miss crashes between checks.");
+    await expect(crashJournal.locator("header")).toContainText("2 crashes");
+    await expect(crashJournal).not.toContainText("Polling may miss");
     await expect(crashJournal).not.toContainText("Partial history; crashes may be missing.");
     await crashJournal.scrollIntoViewIfNeeded();
     await assertCleanAndSave("resource-detail-crash-journal-1440-dark-timeline.png");

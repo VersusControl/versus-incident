@@ -575,7 +575,7 @@ test.describe("Docs quickstart captures", () => {
       await expect(canvas).toBeVisible({ timeout: 30_000 });
       await expect(page.getByTestId("service-health-preview")).toHaveCount(0);
       // A service with an active incident reads Degraded; the rest stay Normal.
-      const checkout = canvas.getByRole("button", { name: "Inspect checkout-api" });
+      const checkout = canvas.getByRole("button", { name: /^\w+ checkout-api( |$)/ });
       await expect(checkout).toBeVisible({ timeout: 30_000 });
       await expect(checkout.getByText("Degraded")).toBeVisible({ timeout: 30_000 });
       await expect(canvas.getByText("Normal").first()).toBeVisible();
