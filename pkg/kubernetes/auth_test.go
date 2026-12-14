@@ -1594,6 +1594,108 @@ func TestProjectedLateVerificationCannotResurrectRejectedCache(t *testing.T) {
 	}
 }
 
+// deadlineContext ends with a deadline when expire is called, so a test can
+// time out a check at an event instead of a clock.
+type deadlineContext struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+}
+
+func newDeadlineContext(parent context.Context) *deadlineContext {
+	return &deadlineContext{Context: parent, done: make(chan struct{})}
+}
+
+func (ctx *deadlineContext) expire()               { ctx.once.Do(func() { close(ctx.done) }) }
+func (ctx *deadlineContext) Done() <-chan struct{} { return ctx.done }
+func (ctx *deadlineContext) Err() error {
+	select {
+	case <-ctx.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+// A projected-token check that times out, or that finishes, while a rebuild
+// moves the credential generation is no refusal: the cluster never answered
+// 401 or 403. The credential stays retryable and is never named rejected.
+func TestProjectedCheckDuringARebuildIsNeverARejectedCredential(t *testing.T) {
+	for _, ending := range []string{"timeout", "completes"} {
+		t.Run(ending, func(t *testing.T) {
+			var blocked atomic.Bool
+			started, release := make(chan struct{}), make(chan struct{})
+			var startedOnce sync.Once
+			config, sign := projectedAuthFixture(t, func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+					if blocked.Load() && request.URL.Path == "/openid/v1/jwks" {
+						startedOnce.Do(func() { close(started) })
+						select {
+						case <-release:
+						case <-request.Context().Done():
+							return
+						}
+					}
+					next.ServeHTTP(writer, request)
+				})
+			})
+			config.TokenFile = filepath.Join(t.TempDir(), "token")
+			if err := os.WriteFile(config.TokenFile, []byte(sign("unchanged", nil)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			client, err := NewClient(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			service := NewService(client, Scope{OrgID: "org", ClusterID: "cluster"}, 0)
+			if err := service.validateCredential(t.Context()); err != nil {
+				t.Fatalf("the first check failed: %v", err)
+			}
+			verifier := client.credentials.(*tokenFileSource).verifier
+			verifier.mu.Lock()
+			verifier.until = time.Now().Add(-time.Second)
+			verifier.mu.Unlock()
+			blocked.Store(true)
+			ctx := newDeadlineContext(t.Context())
+			done := make(chan error, 1)
+			go func() { done <- service.validateCredential(ctx) }()
+			eventually(t, "the check to reach the key set", func() bool {
+				select {
+				case <-started:
+					return true
+				default:
+					return false
+				}
+			})
+			// A rebuild fences delayed answers by moving the generation.
+			client.authMu.Lock()
+			client.authGeneration.Add(1)
+			client.authMu.Unlock()
+			if ending == "timeout" {
+				ctx.expire()
+			} else {
+				close(release)
+			}
+			err = <-done
+			if ending == "timeout" {
+				close(release)
+			}
+			if errors.Is(err, ErrUnauthorized) {
+				t.Fatalf("the check answered %v, a refusal the cluster never made", err)
+			}
+			service.identity.mu.Lock()
+			refused, retired := service.identity.refused, service.identity.retired
+			service.identity.mu.Unlock()
+			if refused || retired || service.credentialRejected() {
+				t.Fatalf("the credential was marked refused=%v retired=%v rejected=%v after %v", refused, retired, service.credentialRejected(), err)
+			}
+			if detail := service.summaryFailure(err); detail != nil && detail.Code == "connector_credential_unresolved" {
+				t.Fatalf("the cluster list names %+v, a rejected credential", detail)
+			}
+		})
+	}
+}
+
 func TestProjectedUnchangedTokenRefreshRejectsChangedTrust(t *testing.T) {
 	for _, change := range []string{"removed_key", "replaced_key", "issuer"} {
 		t.Run(change, func(t *testing.T) {

@@ -106,6 +106,15 @@ type Result struct {
 	Truncated bool
 	Complete  []Gap
 	Rejected  bool
+	// Refused lists, without their text, the lines that named a known Pod but
+	// fell outside every container lifetime Kubernetes reported.
+	Refused []RefusedLine
+}
+
+type RefusedLine struct {
+	At        time.Time
+	Pod       string
+	Container string
 }
 
 type LinkedReader interface {

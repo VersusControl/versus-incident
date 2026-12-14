@@ -1293,7 +1293,7 @@ for (const width of [1440, 390]) {
             strips: document.querySelectorAll("[data-sync-strip]").length,
             topbar: document.querySelectorAll("[data-sync-state]").length,
             overflow: document.documentElement.scrollWidth > innerWidth,
-            false_empty: /No broken workloads|No issues match these filters|No changes or crashes in this range/.test(panel?.textContent ?? "") };
+            false_empty: /No broken workloads|No issues match these filters|No changes or crashes in this range|No changes recorded in (the covered part of )?this window/.test(panel?.textContent ?? "") };
         };
         const check = () => {
           if (!state.active) return;
@@ -1737,8 +1737,9 @@ test(phaseAdmittedCompletion
     const projectedRows = admittedPublication!.workload.body.items!;
     expect(projectedRows).toHaveLength(20);
     expect(Object.values(admittedPublication!.workload.body.counts!).reduce<number>((sum, value) => sum + Number(value), 0)).toBe(74);
-    const expectedLabels = projectedRows.map((row: ObservedIdentity) => `Select ${row.kind} ${row.namespace ? `${row.namespace}/` : ""}${row.name}`).sort();
-    const renderedLabels = await rows.getByRole("button", { name: /^Select / }).evaluateAll((items) => items.map((item) => item.getAttribute("aria-label")).sort());
+    // A row is named "name, namespace, kind, status"; the identity is the first three parts.
+    const expectedLabels = projectedRows.map((row: ObservedIdentity) => `${row.name}, ${row.namespace || "cluster scope"}, ${row.kind}`).sort();
+    const renderedLabels = await rows.locator("button.kubernetes-list-row--workload").evaluateAll((items) => items.map((item) => (item.getAttribute("aria-label") ?? "").split(", ").slice(0, 3).join(", ")).sort());
     expect(new Set(expectedLabels).size).toBe(20);
     expect(renderedLabels).toEqual(expectedLabels);
     const recoveredHistoryCounts = [];
@@ -2333,7 +2334,7 @@ for (const width of [1440, 390] as const) {
     await next.click();
     await expect(pager.getByText("Page 2", { exact: true })).toBeVisible({ timeout: 20_000 });
     soft("pager", width, theme, "second page renders", (await rows.count()) > 0, await rows.count());
-    await pager.getByRole("button", { name: "Previous page", exact: true }).click();
+    await pager.getByRole("button", { name: "Prev page", exact: true }).click();
     await expect(pager.getByText("Page 1", { exact: true })).toBeVisible({ timeout: 20_000 });
 
     const search = page.getByRole("textbox", { name: "Resource name", exact: true });

@@ -12,7 +12,10 @@ package agent
 
 import (
 	"database/sql"
+	"encoding/json"
+	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -28,7 +31,8 @@ import (
 var allCatalogQueries = []string{
 	sqlCatalogLoadLogs, sqlCatalogUpsertRoot,
 	sqlCatalogUpsertLog, sqlCatalogInsertServiceIfAbsent, sqlCatalogSnapshotLogs,
-	sqlCatalogPageLogs, sqlCatalogCountLogs, sqlCatalogSnapshotServices,
+	sqlCatalogPageLogs, sqlCatalogPageLogsCountAsc, sqlCatalogPageLogsLastSeenDesc,
+	sqlCatalogPageLogsLastSeenAsc, sqlCatalogCountLogs, sqlCatalogSnapshotServices,
 	sqlCatalogPageServices, sqlCatalogCountServices, sqlCatalogLookupPattern,
 	sqlCatalogLookupService,
 	sqlCurateVerdict, sqlCurateTags, sqlCurateMarkKnown, sqlCurateRepointService,
@@ -1188,5 +1192,432 @@ func TestPGCatalog_SnapshotLoadBaselineParity(t *testing.T) {
 	}
 	if det.BaselineAvg != want.BaselineAvg {
 		t.Fatalf("baseline_avg load = %v, want %v", det.BaselineAvg, want.BaselineAvg)
+	}
+}
+
+// fleetRoot and fleetLog are raw vs_patterns / vs_logs rows for the
+// list-page fleet test. The test writes them straight into the tables so it
+// controls org precedence, tombstones, reset cutoffs and persisted_at exactly.
+// kind is the root's signal kind ("" means a log root). nullText writes SQL
+// NULL instead of the empty service and verdict (root) or source and
+// rule_name (learned row); the read view reports those as empty strings.
+type fleetRoot struct {
+	org, id, service, verdict string
+	kind                      string
+	tags                      []string
+	deleted                   bool
+	nullText                  bool
+	resetAt                   *time.Time
+}
+
+type fleetLog struct {
+	org, patternID      string
+	instance            int
+	template, source    string
+	ruleName            string
+	nullText            bool
+	count               int64
+	baseline            float64
+	variance, avg       float64
+	mode                string
+	firstSeen, lastSeen time.Time
+	persistedAt         time.Time
+}
+
+// rootKind is the kind the seed writes for a root.
+func (r fleetRoot) rootKind() string {
+	if r.kind == "" {
+		return "log"
+	}
+	return r.kind
+}
+
+// sqlNullWhen binds SQL NULL when null is set, otherwise the string.
+func sqlNullWhen(s string, null bool) any {
+	if null {
+		return nil
+	}
+	return s
+}
+
+// expectedFleetPatterns applies the list page's read rules in plain Go: the
+// highest-precedence log root per id (metric and trace roots never take
+// part; a tombstone hides the id), the highest-precedence learned row per
+// instance, the reset cutoff on rows from another org (a row persisted at or
+// before the reset is dropped), fleet sums and min/max, and the lowest
+// instance's own columns. NULL text reads as the empty string, which is what
+// the rows already hold here.
+func expectedFleetPatterns(scope []string, roots []fleetRoot, logs []fleetLog) []*Pattern {
+	rank := func(org string) int {
+		for i, o := range scope {
+			if o == org {
+				return i
+			}
+		}
+		return -1
+	}
+	chosenRoot := map[string]fleetRoot{}
+	for _, r := range roots {
+		if rank(r.org) < 0 || r.rootKind() != "log" {
+			continue
+		}
+		if cur, ok := chosenRoot[r.id]; !ok || rank(r.org) < rank(cur.org) {
+			chosenRoot[r.id] = r
+		}
+	}
+	type instanceKey struct {
+		id       string
+		instance int
+	}
+	chosenLog := map[instanceKey]fleetLog{}
+	for _, l := range logs {
+		if rank(l.org) < 0 {
+			continue
+		}
+		k := instanceKey{l.patternID, l.instance}
+		if cur, ok := chosenLog[k]; !ok || rank(l.org) < rank(cur.org) {
+			chosenLog[k] = l
+		}
+	}
+	byID := map[string][]fleetLog{}
+	for _, l := range chosenLog {
+		root, ok := chosenRoot[l.patternID]
+		if !ok || root.deleted {
+			continue
+		}
+		if l.org != root.org && root.resetAt != nil && !l.persistedAt.After(*root.resetAt) {
+			continue
+		}
+		byID[l.patternID] = append(byID[l.patternID], l)
+	}
+	var out []*Pattern
+	for id, rows := range byID {
+		root := chosenRoot[id]
+		sort.Slice(rows, func(i, j int) bool { return rows[i].instance < rows[j].instance })
+		first := rows[0]
+		p := &Pattern{
+			ID: id, OrgID: root.org, Service: root.service, Verdict: root.verdict,
+			Tags: root.tags, Template: first.template, Source: first.source,
+			RuleName: first.ruleName, BaselineVariance: first.variance, BaselineAvg: first.avg,
+			SpikeBaselineMode: first.mode,
+			Samples:           []string{fmt.Sprintf("%s/%d", first.org, first.instance)},
+			FirstSeen:         first.firstSeen, LastSeen: first.lastSeen,
+		}
+		for _, l := range rows {
+			p.Count += int(l.count)
+			p.BaselineFrequency += l.baseline
+			if l.firstSeen.Before(p.FirstSeen) {
+				p.FirstSeen = l.firstSeen
+			}
+			if l.lastSeen.After(p.LastSeen) {
+				p.LastSeen = l.lastSeen
+			}
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// filterAndSortFleet applies the page's search, service filter and order to
+// the expected rows.
+func filterAndSortFleet(all []*Pattern, opts CatalogPageOptions) []*Pattern {
+	search := strings.ToLower(opts.Search)
+	var out []*Pattern
+	for _, p := range all {
+		if search != "" && !strings.Contains(strings.ToLower(p.Template), search) &&
+			!strings.Contains(strings.ToLower(p.ID), search) &&
+			!strings.Contains(strings.ToLower(p.Service), search) {
+			continue
+		}
+		if opts.Service != "" && p.Service != opts.Service {
+			continue
+		}
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if opts.Sort.Key == PatternSortLastSeen && !a.LastSeen.Equal(b.LastSeen) {
+			return a.LastSeen.Before(b.LastSeen) == opts.Sort.Ascending
+		}
+		if opts.Sort.Key != PatternSortLastSeen && a.Count != b.Count {
+			return (a.Count < b.Count) == opts.Sort.Ascending
+		}
+		return a.ID < b.ID
+	})
+	return out
+}
+
+func fleetPatternString(p *Pattern) string {
+	tags := p.Tags
+	if len(tags) == 0 {
+		tags = nil
+	}
+	return fmt.Sprintf("%s org=%s svc=%q verdict=%q tags=%v tpl=%q src=%q rule=%q count=%d base=%g var=%g avg=%g mode=%q samples=%v first=%s last=%s",
+		p.ID, p.OrgID, p.Service, p.Verdict, tags, p.Template, p.Source, p.RuleName,
+		p.Count, p.BaselineFrequency, p.BaselineVariance, p.BaselineAvg, p.SpikeBaselineMode,
+		p.Samples, p.FirstSeen.UTC().Format(time.RFC3339), p.LastSeen.UTC().Format(time.RFC3339))
+}
+
+// seedFleetCatalog writes a two-org catalog that exercises every rule of the
+// fleet read view: root and learned-row precedence, tombstones on either org,
+// reset cutoffs, several HA instances, an org outside the scope, literal LIKE
+// metacharacters and count/last-seen ties. It returns the read scope and the
+// raw rows so a test can build the expected view in Go.
+func seedFleetCatalog(t *testing.T, db *sql.DB) ([]string, []fleetRoot, []fleetLog) {
+	t.Helper()
+	scope := []string{"licensed", storage.DefaultOrgID}
+	def := storage.DefaultOrgID
+	base := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+	at := func(h int) time.Time { return base.Add(time.Duration(h) * time.Hour) }
+	resetCutoff := at(100)
+	// A reset cutoff with a sub-second part. Postgres stores timestamptz at
+	// microsecond precision, so the cutoff and the rows around it are whole
+	// microseconds: a nanosecond part would be rounded on write and the
+	// "exactly at the cutoff" row would no longer sit on the boundary.
+	resetEdge := at(200).Add(123456 * time.Microsecond)
+
+	roots := []fleetRoot{
+		// Licensed root wins over the legacy one; its learned rows mix orgs.
+		{org: "licensed", id: "p-shared", service: "checkout", verdict: "known", tags: []string{"team-a"}},
+		{org: def, id: "p-shared", service: "legacy-svc"},
+		// Reset on the licensed root: lower-org rows count only after the cutoff.
+		{org: "licensed", id: "p-reset", service: "billing", resetAt: &resetCutoff},
+		{org: def, id: "p-reset", service: "billing"},
+		// A licensed tombstone hides the id even though the legacy root is live.
+		{org: "licensed", id: "p-gone", service: "checkout", deleted: true},
+		{org: def, id: "p-gone", service: "checkout"},
+		// A legacy tombstone under a live licensed root does not hide it.
+		{org: "licensed", id: "p-revived", service: "search"},
+		{org: def, id: "p-revived", service: "search", deleted: true},
+		// Legacy-only ids: the underscore must match literally in search.
+		{org: def, id: "p-legacy_only", service: "legacy-svc"},
+		{org: def, id: "p-legacyXonly", service: "legacy-svc"},
+		// No learned rows at all, and only learned rows the reset excludes.
+		{org: "licensed", id: "p-nologs", service: "checkout"},
+		{org: "licensed", id: "p-allreset", service: "checkout", resetAt: &resetCutoff},
+		{org: def, id: "p-allreset", service: "checkout"},
+		// Count and last-seen ties broken by id; a literal % in a template.
+		{org: "licensed", id: "p-tie-a", service: "checkout"},
+		{org: "licensed", id: "p-tie-b", service: "checkout"},
+		{org: "licensed", id: "p-disk", service: "storage"},
+		// An org outside the scope is never read.
+		{org: "other-org", id: "p-shared", service: "intruder"},
+		{org: "other-org", id: "p-outside", service: "intruder"},
+		// Reset boundary: a lower-org row persisted exactly at the cutoff is
+		// dropped, one persisted a microsecond after it counts.
+		{org: "licensed", id: "p-reset-edge", service: "billing", resetAt: &resetEdge},
+		{org: def, id: "p-reset-edge", service: "billing"},
+		// NULL service and verdict on the root, NULL source and rule_name on
+		// the learned row: all read back as "".
+		{org: "licensed", id: "p-nulls", nullText: true},
+		// Metric and trace roots share an id with a log root. The id's
+		// primary key is (org_id, id), so they sit in the higher-precedence
+		// org: a live metric root would replace the log root's attributes and
+		// a tombstoned trace root would hide the log pattern, unless the read
+		// view keeps to log roots.
+		{org: "licensed", id: "p-kind-metric", kind: "metric", service: "metric-svc", verdict: "known"},
+		{org: def, id: "p-kind-metric", service: "kind-logs"},
+		{org: "licensed", id: "p-kind-trace", kind: "trace", service: "trace-svc", deleted: true},
+		{org: def, id: "p-kind-trace", service: "kind-logs"},
+	}
+	logs := []fleetLog{
+		{org: def, patternID: "p-shared", instance: 0, template: "legacy shared zero", source: "loki", count: 10, baseline: 0.5, variance: 1, avg: 2, mode: "ewma", firstSeen: at(1), lastSeen: at(50), persistedAt: at(50)},
+		{org: "licensed", patternID: "p-shared", instance: 1, template: "licensed shared one", source: "es", ruleName: "r1", count: 5, baseline: 0.25, firstSeen: at(3), lastSeen: at(60), persistedAt: at(60)},
+		{org: def, patternID: "p-shared", instance: 1, template: "legacy shared one", count: 99, baseline: 9, firstSeen: at(0), lastSeen: at(500), persistedAt: at(500)},
+		{org: "other-org", patternID: "p-shared", instance: 2, template: "intruder", count: 1000, firstSeen: at(0), lastSeen: at(900), persistedAt: at(900)},
+
+		{org: def, patternID: "p-reset", instance: 0, template: "reset stale zero", count: 500, baseline: 5, firstSeen: at(0), lastSeen: at(90), persistedAt: at(90)},
+		{org: def, patternID: "p-reset", instance: 1, template: "reset fresh one", source: "loki", count: 7, baseline: 0.75, variance: 3, avg: 4, mode: "seasonal", firstSeen: at(101), lastSeen: at(130), persistedAt: at(130)},
+		{org: "licensed", patternID: "p-reset", instance: 2, template: "reset licensed two", count: 8, baseline: 1, firstSeen: at(20), lastSeen: at(40), persistedAt: at(40)},
+
+		{org: "licensed", patternID: "p-gone", instance: 0, template: "gone", count: 1, firstSeen: at(1), lastSeen: at(2), persistedAt: at(2)},
+		{org: def, patternID: "p-gone", instance: 1, template: "gone legacy", count: 1, firstSeen: at(1), lastSeen: at(2), persistedAt: at(2)},
+
+		{org: "licensed", patternID: "p-revived", instance: 0, template: "revived", count: 3, firstSeen: at(5), lastSeen: at(70), persistedAt: at(70)},
+
+		{org: def, patternID: "p-legacy_only", instance: 0, template: "legacy only", count: 4, firstSeen: at(2), lastSeen: at(30), persistedAt: at(30)},
+		{org: def, patternID: "p-legacyXonly", instance: 0, template: "legacy x only", count: 6, firstSeen: at(2), lastSeen: at(31), persistedAt: at(31)},
+
+		{org: def, patternID: "p-allreset", instance: 0, template: "all reset", count: 50, firstSeen: at(1), lastSeen: at(99), persistedAt: at(99)},
+
+		{org: "licensed", patternID: "p-tie-a", instance: 0, template: "tie a", count: 3, firstSeen: at(1), lastSeen: at(70), persistedAt: at(70)},
+		{org: "licensed", patternID: "p-tie-b", instance: 0, template: "tie b", count: 3, firstSeen: at(1), lastSeen: at(70), persistedAt: at(70)},
+		{org: "licensed", patternID: "p-disk", instance: 3, template: "disk 100% full", count: 2, firstSeen: at(1), lastSeen: at(10), persistedAt: at(10)},
+
+		{org: "other-org", patternID: "p-outside", instance: 0, template: "outside", count: 1, firstSeen: at(1), lastSeen: at(2), persistedAt: at(2)},
+
+		{org: def, patternID: "p-reset-edge", instance: 0, template: "edge at cutoff", source: "loki", count: 40, baseline: 4, firstSeen: at(150), lastSeen: at(199), persistedAt: resetEdge},
+		{org: def, patternID: "p-reset-edge", instance: 1, template: "edge after cutoff", source: "es", count: 9, baseline: 0.5, firstSeen: at(201), lastSeen: at(210), persistedAt: resetEdge.Add(time.Microsecond)},
+
+		{org: "licensed", patternID: "p-nulls", instance: 0, template: "null attributes", nullText: true, count: 12, firstSeen: at(3), lastSeen: at(80), persistedAt: at(80)},
+
+		{org: def, patternID: "p-kind-metric", instance: 0, template: "kind metric shares id", source: "loki", count: 21, firstSeen: at(4), lastSeen: at(81), persistedAt: at(81)},
+		{org: def, patternID: "p-kind-trace", instance: 0, template: "kind trace shares id", source: "loki", count: 22, firstSeen: at(4), lastSeen: at(82), persistedAt: at(82)},
+	}
+
+	for _, r := range roots {
+		tags, _ := json.Marshal(r.tags)
+		if r.tags == nil {
+			tags = []byte("[]")
+		}
+		if _, err := db.Exec(`INSERT INTO vs_patterns (org_id, id, kind, service, verdict, tags, deleted, reset_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+			r.org, r.id, r.rootKind(), sqlNullWhen(r.service, r.nullText), sqlNullWhen(r.verdict, r.nullText),
+			tags, r.deleted, r.resetAt); err != nil {
+			t.Fatalf("seed root %s/%s: %v", r.org, r.id, err)
+		}
+	}
+	for _, l := range logs {
+		samples, _ := json.Marshal([]string{fmt.Sprintf("%s/%d", l.org, l.instance)})
+		if _, err := db.Exec(`INSERT INTO vs_logs (org_id, pattern_id, instance_index, template, source, rule_name,
+			count, baseline_frequency, baseline_variance, baseline_avg, spike_baseline_mode, samples,
+			first_seen, last_seen, persisted_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+			l.org, l.patternID, l.instance, l.template, sqlNullWhen(l.source, l.nullText),
+			sqlNullWhen(l.ruleName, l.nullText), l.count, l.baseline,
+			l.variance, l.avg, l.mode, samples, l.firstSeen, l.lastSeen, l.persistedAt); err != nil {
+			t.Fatalf("seed log %s/%s/%d: %v", l.org, l.patternID, l.instance, err)
+		}
+	}
+
+	return scope, roots, logs
+}
+
+// newFleetCatalogStore seeds the fleet catalog and returns the store reading
+// it over [licensed, default] with the expected visible patterns.
+func newFleetCatalogStore(t *testing.T) (*pgCatalogStore, []fleetRoot, []*Pattern) {
+	t.Helper()
+	_, db := newPGCatalog(t)
+	scope, roots, logs := seedFleetCatalog(t, db)
+	expected := expectedFleetPatterns(scope, roots, logs)
+	if len(expected) != 12 {
+		t.Fatalf("seed yields %d visible patterns, want 12; the fixture no longer covers the rules", len(expected))
+	}
+	// Pin the boundary, NULL and kind cases in the model itself, so a change
+	// to the model cannot quietly stop them from reaching the store.
+	edge := patternByID(expected, "p-reset-edge")
+	if edge == nil || edge.Count != 9 || edge.Template != "edge after cutoff" {
+		t.Fatalf("model p-reset-edge = %v, want only the row persisted after the cutoff", edge)
+	}
+	if p := patternByID(expected, "p-nulls"); p == nil || p.Service != "" || p.Source != "" {
+		t.Fatalf("model p-nulls = %v, want a visible pattern with empty text", p)
+	}
+	for _, id := range []string{"p-kind-metric", "p-kind-trace"} {
+		if p := patternByID(expected, id); p == nil || p.OrgID != storage.DefaultOrgID || p.Service != "kind-logs" {
+			t.Fatalf("model %s = %v, want the default-org log root", id, p)
+		}
+	}
+	store := NewPostgresCatalogStoreForScope(db, tenancy.NewOrgScope(scope[0], scope[1]), 0).(*pgCatalogStore)
+	return store, roots, expected
+}
+
+// TestPGCatalog_ListPatternsPageMatchesFleetRules checks every page and the
+// total of the Logs list page, for each sort order and for search (including
+// literal LIKE metacharacters) and service filters, against the fleet rules
+// applied in Go.
+func TestPGCatalog_ListPatternsPageMatchesFleetRules(t *testing.T) {
+	store, _, expected := newFleetCatalogStore(t)
+	sorts := []PatternSort{
+		{Key: PatternSortCount}, {Key: PatternSortCount, Ascending: true},
+		{Key: PatternSortLastSeen}, {Key: PatternSortLastSeen, Ascending: true},
+	}
+	filters := []CatalogPageOptions{
+		{}, {Search: "legacy_"}, {Search: "100%"}, {Search: "CHECKOUT"},
+		{Service: "checkout"}, {Search: "shared", Service: "checkout"}, {Search: "reset"},
+		{Service: "kind-logs"}, {Search: "edge"},
+	}
+	for _, sortOpt := range sorts {
+		for _, filter := range filters {
+			opts := filter
+			opts.Sort = sortOpt
+			want := filterAndSortFleet(expected, opts)
+			var got []*Pattern
+			const pageSize = 3
+			for offset := 0; offset <= len(want); offset += pageSize {
+				opts.Offset, opts.Limit = offset, pageSize
+				page, total, err := store.ListPatternsPage(opts)
+				if err != nil {
+					t.Fatalf("ListPatternsPage(%+v): %v", opts, err)
+				}
+				if total != len(want) {
+					t.Fatalf("ListPatternsPage(%+v) total = %d, want %d", opts, total, len(want))
+				}
+				got = append(got, page...)
+			}
+			if len(got) != len(want) {
+				t.Fatalf("sort %+v filter %+v: got %v, want %v", sortOpt, filter, ids(got), ids(want))
+			}
+			for i := range want {
+				if g, w := fleetPatternString(got[i]), fleetPatternString(want[i]); g != w {
+					t.Errorf("sort %+v filter %+v row %d:\n got  %s\n want %s", sortOpt, filter, i, g, w)
+				}
+			}
+		}
+	}
+}
+
+// TestPGCatalog_SnapshotMatchesFleetRules checks the whole-catalog Snapshot
+// against the fleet rules applied in Go: the same visible patterns, each with
+// the same root, totals and lowest-instance columns.
+func TestPGCatalog_SnapshotMatchesFleetRules(t *testing.T) {
+	store, _, expected := newFleetCatalogStore(t)
+	got, _, err := store.Snapshot()
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	byID := func(ps []*Pattern) []*Pattern {
+		out := append([]*Pattern(nil), ps...)
+		sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+		return out
+	}
+	got, want := byID(got), byID(expected)
+	if len(got) != len(want) {
+		t.Fatalf("Snapshot = %v, want %v", ids(got), ids(want))
+	}
+	for i := range want {
+		if g, w := fleetPatternString(got[i]), fleetPatternString(want[i]); g != w {
+			t.Errorf("Snapshot row %d:\n got  %s\n want %s", i, g, w)
+		}
+	}
+}
+
+// TestPGCatalog_LookupPatternMatchesFleetRules looks up every seeded id, plus
+// an id only an out-of-scope org has and a missing id, and checks each answer
+// against the fleet rules applied in Go: hidden ids return nil.
+func TestPGCatalog_LookupPatternMatchesFleetRules(t *testing.T) {
+	store, roots, expected := newFleetCatalogStore(t)
+	want := map[string]*Pattern{}
+	for _, p := range expected {
+		want[p.ID] = p
+	}
+	seen := map[string]bool{"p-missing": true}
+	idsToCheck := []string{"p-missing"}
+	for _, r := range roots {
+		if !seen[r.id] {
+			seen[r.id] = true
+			idsToCheck = append(idsToCheck, r.id)
+		}
+	}
+	found := 0
+	for _, id := range idsToCheck {
+		got, err := store.LookupPattern(id)
+		if err != nil {
+			t.Fatalf("LookupPattern(%q): %v", id, err)
+		}
+		w := want[id]
+		switch {
+		case w == nil && got != nil:
+			t.Errorf("LookupPattern(%q) = %s, want nil", id, fleetPatternString(got))
+		case w != nil && got == nil:
+			t.Errorf("LookupPattern(%q) = nil, want %s", id, fleetPatternString(w))
+		case w != nil:
+			found++
+			if g, ws := fleetPatternString(got), fleetPatternString(w); g != ws {
+				t.Errorf("LookupPattern(%q):\n got  %s\n want %s", id, g, ws)
+			}
+		}
+	}
+	if found != len(expected) {
+		t.Fatalf("LookupPattern found %d ids, want %d", found, len(expected))
 	}
 }

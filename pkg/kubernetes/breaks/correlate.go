@@ -9,6 +9,14 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/kubernetes/index"
 )
 
+// outOfScopeReferenceKinds are referenced kinds with no history coverage
+// requirement: a reference to one that is not listed does not make the
+// history partial, so a Pod's default ServiceAccount is not a gap. Their
+// created and deleted changes are still recorded and linked, so when the read
+// of one is refused those changes are unseen and the kind is named untracked,
+// like any refused kind.
+var outOfScopeReferenceKinds = map[string]bool{"PersistentVolumeClaim": true, "ServiceAccount": true}
+
 type LinkedChange struct {
 	Change   changes.Change `json:"change"`
 	Relation string         `json:"relation"`
@@ -80,25 +88,23 @@ func CorrelateLoading(item Break, records []index.Record, edges graph.Graph, his
 		}
 		for reference, kind := range map[string]string{"config_maps": "ConfigMap", "secrets": "Secret", "persistent_volume_claims": "PersistentVolumeClaim", "service_accounts": "ServiceAccount"} {
 			for _, name := range record.References[reference] {
-				tracked := kind != "PersistentVolumeClaim" && kind != "ServiceAccount"
+				tracked := !outOfScopeReferenceKinds[kind]
 				if tracked {
 					needed[kind] = true
-				} else {
-					untracked[kind] = true
 				}
 				found := false
 				if candidate, exists := byName[kind+"\x00"+record.Namespace+"\x00"+name]; exists {
 					relations[candidate.UID] = "used_by"
 					found = true
 				}
-				if !found && tracked {
+				if !found {
 					if loading[kind] {
 						continue
 					}
 					if denied[kind] {
 						untracked[kind] = true
 						delete(needed, kind)
-					} else {
+					} else if tracked {
 						partial = true
 					}
 				}

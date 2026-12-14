@@ -8,6 +8,9 @@ import { api, ApiError, type ServiceHealthSnapshot, type ServiceHealthState, typ
 import { ServiceHealthSection } from "./ServiceHealthSection";
 import { SERVICE_HEALTH_STATE_COPY } from "@/lib/serviceHealthPresentation";
 
+// A heatmap tile is named by what it shows: the impact, then the service.
+const tileName = (service: string) => new RegExp(`^(Degraded|Critical|Warning|Worsening|Unknown|Normal) ${service}( |$)`);
+
 vi.mock("@/lib/api", async (importActual) => {
   const actual = await importActual<typeof import("@/lib/api")>();
   return { ...actual, api: { ...actual.api, getServiceHealth: vi.fn(), getServiceTopology: vi.fn() } };
@@ -137,6 +140,19 @@ describe("ServiceHealthSection", () => {
     },
   );
 
+  it("counts down to the next collection instead of reading it as past", async () => {
+    vi.mocked(api.getServiceHealth).mockResolvedValue(snapshot({
+      next_collection_at: new Date(Date.now() + 5 * 60_000).toISOString(),
+      capabilities: [
+        { family: "logs", measures: { activity: availability("collecting") } },
+        { family: "internal", measures: { incidents: availability("ready") } },
+      ],
+    }));
+    renderSection();
+    expect(await screen.findByText("Next update in 5 minutes")).toBeTruthy();
+    expect(screen.queryByText(/Next update just now|Next update .* ago/)).toBeNull();
+  });
+
   it("renders internal-only evidence and never contaminates it with preview data or premium KPI placeholders", async () => {
     vi.mocked(api.getServiceHealth).mockResolvedValue(snapshot({
       services: [service({
@@ -162,7 +178,7 @@ describe("ServiceHealthSection", () => {
       coverage: { total_services: 1, observed_services: 1, partial: true },
     }));
     renderSection();
-    expect(await screen.findByRole("button", { name: "Inspect checkout" })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: tileName("checkout") })).toBeTruthy();
     expect(screen.queryByTestId("service-health-preview")).toBeNull();
     expect(screen.getByText("Log connection needs attention")).toBeTruthy();
   });
@@ -179,7 +195,7 @@ describe("ServiceHealthSection", () => {
     fireEvent.change(screen.getByLabelText("Show data"), { target: { value: "incidents" } });
     expect(screen.queryByText("Log events")).toBeNull();
     expect(screen.getByText("Active incidents").parentElement?.textContent).toContain("1");
-    fireEvent.click(screen.getByRole("button", { name: "Inspect checkout" }));
+    fireEvent.click(screen.getByRole("button", { name: tileName("checkout") }));
     expect(within(screen.getByRole("dialog")).getByText("checkout")).toBeTruthy();
     fireEvent.click(screen.getByRole("link", { name: "Open service" }));
     expect(screen.getByTestId("location").textContent).toBe("/agent/services/checkout");
@@ -200,13 +216,13 @@ describe("ServiceHealthSection", () => {
     }));
     renderSection();
 
-    const node = await screen.findByRole("button", { name: "Inspect checkout, health Warning" });
+    const node = await screen.findByRole("button", { name: "checkout, Warning" });
     node.focus();
     expect(document.activeElement).toBe(node);
     await user.keyboard("{Enter}");
 
     expect(within(screen.getByRole("dialog")).getByText("checkout")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "database, no health snapshot available" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "database, No health snapshot" })).toBeTruthy();
   });
 
   it("keeps a healthy heatmap when the independent topology request fails", async () => {
@@ -218,7 +234,7 @@ describe("ServiceHealthSection", () => {
     vi.mocked(api.getServiceTopology).mockRejectedValue(new ApiError(503, "upstream topology internals"));
     const { container } = renderSection();
 
-    expect(await screen.findByRole("button", { name: "Inspect checkout" })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: tileName("checkout") })).toBeTruthy();
     expect(await screen.findByText("Service topology couldn't be loaded.")).toBeTruthy();
     expect(screen.queryByTestId("service-topology-strip")).toBeNull();
     expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
@@ -236,7 +252,7 @@ describe("ServiceHealthSection", () => {
     const { container } = renderSection();
 
     expect(await screen.findByText("Service topology is unavailable for this session.")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Inspect checkout" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: tileName("checkout") })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
     expect(container.querySelector(".lucide-lock-keyhole")).toBeTruthy();
     expect(document.body.textContent).not.toContain("private tenant policy");
@@ -339,25 +355,45 @@ describe("ServiceHealthSection", () => {
       expect(await screen.findByText("Couldn't load Service Health")).toBeTruthy();
     }
     expect(await screen.findByRole("listitem", { name: "checkout depends on database" })).toBeTruthy();
-    expect(screen.getAllByRole("button", { name: "checkout, no health snapshot available" }).length).toBeGreaterThan(0);
+    expect(screen.getAllByRole("button", { name: "checkout, No health snapshot" }).length).toBeGreaterThan(0);
     expect(screen.queryByTestId("service-health-preview")).toBeNull();
     if (status === 401 || status === 403) {
       expect(document.body.textContent).not.toContain("private health failure");
     }
   });
 
+  it("keeps focus on Refresh while it refreshes and ignores a second press", async () => {
+    vi.mocked(api.getServiceHealth).mockResolvedValue(snapshot({ services: [service()] }));
+    renderSection();
+    expect(await screen.findByRole("button", { name: tileName("checkout") })).toBeTruthy();
+    const refresh = screen.getByRole("button", { name: "Refresh service health" });
+    let answer!: (value: ServiceHealthSnapshot) => void;
+    vi.mocked(api.getServiceHealth).mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+    const asked = vi.mocked(api.getServiceHealth).mock.calls.length;
+    refresh.focus();
+    fireEvent.click(refresh);
+    await waitFor(() => expect(refresh.getAttribute("aria-disabled")).toBe("true"));
+    expect(refresh.hasAttribute("disabled")).toBe(false);
+    expect(document.activeElement).toBe(refresh);
+    fireEvent.click(refresh);
+    expect(vi.mocked(api.getServiceHealth).mock.calls.length).toBe(asked + 1);
+    answer(snapshot({ services: [service()] }));
+    await waitFor(() => expect(refresh.hasAttribute("aria-disabled")).toBe(false));
+    expect(document.activeElement).toBe(refresh);
+  });
+
   it("keeps real evidence on refresh failure but hides it when access is revoked", async () => {
     vi.mocked(api.getServiceHealth).mockResolvedValue(snapshot({ services: [service()] }));
     renderSection();
-    expect(await screen.findByRole("button", { name: "Inspect checkout" })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: tileName("checkout") })).toBeTruthy();
     vi.mocked(api.getServiceHealth).mockRejectedValue(new ApiError(503, "unavailable"));
     fireEvent.click(screen.getByRole("button", { name: "Refresh service health" }));
     expect(await screen.findByText("Refresh failed. Showing the last assessment.")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Inspect checkout" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: tileName("checkout") })).toBeTruthy();
     expect(screen.queryByTestId("service-health-preview")).toBeNull();
     vi.mocked(api.getServiceHealth).mockRejectedValue(new ApiError(403, "forbidden"));
     fireEvent.click(screen.getByRole("button", { name: "Refresh service health" }));
-    await waitFor(() => expect(screen.queryByRole("button", { name: "Inspect checkout" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("button", { name: tileName("checkout") })).toBeNull());
     expect(screen.queryByTestId("service-health-preview")).toBeNull();
   });
 });

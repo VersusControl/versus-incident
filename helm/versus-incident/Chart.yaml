@@ -2,6 +2,6 @@ apiVersion: v2
 name: versus-incident
 description: A Helm chart for Versus Incident Management System
 type: application
-version: 1.4.36
-appVersion: "1.4.36"
+version: 1.4.37
+appVersion: "1.4.37"
 

@@ -36,8 +36,34 @@ type ChangePage struct {
 	Total        int  `json:"total,omitempty"`
 	Limit        int  `json:"limit,omitempty"`
 	CountUnknown bool `json:"count_unknown,omitempty"`
+	// Buckets counts the window's changes in changeBuckets equal intervals,
+	// oldest first, on a first page read from saved history: entry i covers
+	// [BucketsSince + i*BucketSeconds, BucketsSince + (i+1)*BucketSeconds).
+	// They come from the same capped count as Total. A null entry was not
+	// counted in full (it lies beyond the count's cap) and is never a zero;
+	// BucketsCapped is set when any entry is null.
+	Buckets       []*int     `json:"buckets,omitempty"`
+	BucketsSince  *time.Time `json:"buckets_since,omitempty"`
+	BucketSeconds int        `json:"bucket_seconds,omitempty"`
+	BucketsCapped bool       `json:"buckets_capped,omitempty"`
+	// Revision and EvidenceSequence are the history generation the page was
+	// read at: the pair the commit stream's committed event carries. Zero
+	// when unknown.
+	Revision         uint64 `json:"revision,omitempty"`
+	EvidenceSequence uint64 `json:"evidence_sequence,omitempty"`
 	// resume holds, per item, the cursor that continues the list after it.
 	resume []string
+}
+
+// clone copies the page's lists, so a kept page is never changed through
+// the copy a caller holds.
+func (page ChangePage) clone() ChangePage {
+	page.Items = append([]Change{}, page.Items...)
+	page.Buckets = append([]*int(nil), page.Buckets...)
+	page.Gaps = append([]kubechanges.Gap{}, page.Gaps...)
+	page.Partial = append([]PartialFailure(nil), page.Partial...)
+	page.resume = append([]string(nil), page.resume...)
+	return page
 }
 
 // ResumeAfter returns the cursor that continues this list after the first
@@ -80,6 +106,12 @@ type changeStoreState struct {
 	logActive     map[kubeindex.Scope]bool
 	logDone       map[kubeindex.Scope]chan struct{}
 	logCancel     map[kubeindex.Scope]context.CancelFunc
+	// answers keeps recent history answers, each served again only while
+	// the history it was read from is unchanged.
+	answers *historyAnswers
+	// issueSets holds, per scope, the broken-issue set of the newest
+	// inventory generation: one set per scope, replaced, never appended.
+	issueSets map[kubeindex.Scope]*issueSet
 }
 
 type indexRefreshKey struct {
@@ -112,6 +144,8 @@ func newChangeStoreState() *changeStoreState {
 		logActive:         map[kubeindex.Scope]bool{},
 		logDone:           map[kubeindex.Scope]chan struct{}{},
 		logCancel:         map[kubeindex.Scope]context.CancelFunc{},
+		answers:           &historyAnswers{},
+		issueSets:         map[kubeindex.Scope]*issueSet{},
 	}
 }
 
@@ -132,6 +166,8 @@ func (service *Service) SetChangeStorage(provider storage.Provider) {
 	service.changes.stores = make(map[kubeindex.Scope]*kubechanges.Store)
 	service.changes.captureLocks = make(map[kubeindex.Scope]*sync.Mutex)
 	service.changes.journalFailed = make(map[kubeindex.Scope]bool)
+	// Answers read from the previous store are never served from the new one.
+	service.changes.answers = &historyAnswers{}
 	service.changes.mu.Unlock()
 }
 
@@ -144,6 +180,82 @@ func (state *changeStoreState) captureLock(scope kubeindex.Scope) *sync.Mutex {
 		state.captureLocks[scope] = lock
 	}
 	return lock
+}
+
+// authorizeStoredRead holds a read of stored cluster data (saved history, or
+// the stored summary a replica serves) to the authority live reads establish,
+// without reading the cluster itself: stored reads stay answerable from the
+// store alone. On a replica that collects the cluster nothing is served
+// while its collection holds no checked generation, and nothing once the
+// latest whole-cluster workload authority
+// decision, the one every issue read makes at most a proof interval apart,
+// refused the identity: a revoked identity is refused at its next read,
+// whatever stored, kept or counted answer exists.
+func (service *Service) authorizeStoredRead(ctx context.Context) error {
+	if service == nil || service.client == nil {
+		return nil
+	}
+	service.changes.mu.Lock()
+	cache := service.changes.inventories[service.indexScope()]
+	collecting := cache != nil && cache.started && !service.changes.stopped[service.indexScope()]
+	service.changes.mu.Unlock()
+	if collecting {
+		// Only the collection's own state is consulted: the stored inventory
+		// is never loaded for a history read, so reads polled while the
+		// collection restores or recovers add no load to the store it
+		// restores from.
+		cache.mu.RLock()
+		failure, held := cache.authorityFailure, len(cache.generation.View.Kinds) > 0
+		cache.mu.RUnlock()
+		if failure != nil {
+			return failure
+		}
+		if !held {
+			// The collection holds no generation yet. When a stored one
+			// waits for its restore check, nothing stored is served; the
+			// stored head alone says so, never the stored objects.
+			if pending, err := service.storedInventoryUnchecked(ctx); err != nil || pending {
+				if err != nil {
+					return err
+				}
+				return restoreCheckPending{restoreProofUnanswered{ErrInventoryNotReady}}
+			}
+		}
+	}
+	return service.storedReadRefusal()
+}
+
+// storedInventoryUnchecked reports whether the store holds a published
+// inventory generation whose restore check under the serving credential has
+// not passed. It reads stored heads only, of every org the service reads, in
+// the order a restore reads them (the licensed org, then the default one):
+// the first org that holds a head decides, as it decides which generation a
+// restore proves.
+func (service *Service) storedInventoryUnchecked(ctx context.Context) (bool, error) {
+	service.changes.mu.Lock()
+	provider := service.changes.provider
+	service.changes.mu.Unlock()
+	store := inventoryStoreOf(provider)
+	if store == nil {
+		return false, nil
+	}
+	orgs := service.readOrgs
+	if len(orgs) == 0 {
+		orgs = []string{service.scope.OrgID}
+	}
+	for _, org := range orgs {
+		scope := service.scope
+		scope.OrgID = org
+		head, found, err := store.KubernetesInventoryHead(storage.EvidenceReadContext(ctx), storedInventoryScope(scope))
+		if err != nil {
+			return false, inventoryReadAnswer(inventoryStoreReadError{err})
+		}
+		if !found || head.Revision == "" {
+			continue
+		}
+		return service.inventoryRestore == nil || !service.inventoryRestore.covers(head.Revision), nil
+	}
+	return false, nil
 }
 
 func (service *Service) changeStore() *kubechanges.Store {
@@ -177,6 +289,9 @@ func (service *Service) changeStore() *kubechanges.Store {
 
 // Changes returns the bounded timeline for the service's org/cluster scope.
 func (service *Service) Changes(ctx context.Context, query ChangeQuery) (ChangePage, error) {
+	if err := service.authorizeStoredRead(ctx); err != nil {
+		return ChangePage{}, err
+	}
 	if service.evidenceStore() != nil {
 		page, err := service.evidenceChanges(ctx, query)
 		if err != nil && service.historyOffForNamespaceAccess(ctx, err) {
@@ -236,6 +351,7 @@ func (service *Service) Changes(ctx context.Context, query ChangeQuery) (ChangeP
 	} else {
 		_, refreshed, refreshErr = service.CachedIndexSnapshot(ctx, "Pod", "Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob")
 	}
+	query.Since, query.Until = minuteWindow(query.Since, query.Until)
 	page, err := store.QueryContext(ctx, query, time.Now().UTC())
 	if err != nil {
 		return ChangePage{}, err

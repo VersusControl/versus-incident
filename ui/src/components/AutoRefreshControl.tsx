@@ -15,13 +15,13 @@ export function AutoRefreshControl({ state }: { state: AutoRefreshState }) {
       <label className="flex cursor-pointer select-none items-center gap-1.5 text-xs text-ink-200">
         <input
           type="checkbox"
-          className="h-3.5 w-3.5 accent-accent"
+          className="h-3.5 w-3.5 accent-accent-bright"
           checked={state.enabled}
           onChange={(e) => state.setEnabled(e.target.checked)}
         />
         <RefreshCw
           size={12}
-          className={clsx(state.enabled ? "text-accent" : "text-ink-400")}
+          className={clsx(state.enabled ? "text-link" : "text-ink-400")}
           aria-hidden
         />
         Auto-refresh

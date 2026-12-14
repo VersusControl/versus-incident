@@ -635,7 +635,7 @@ export function IncidentsPage() {
               {...containerProps}
               role="region"
               aria-label="Incidents table — j/k to move, Enter to open"
-              className="max-h-[calc(100vh-240px)] overflow-auto focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+              className="max-h-[calc(100vh-240px)] overflow-auto focus:outline-none focus-visible:ring-2 focus-visible:ring-link"
             >
               <table className="ddt">
                 <thead>
@@ -1015,7 +1015,7 @@ function IncidentRow({
           {i.service && i.service !== "_unknown" ? (
             <span className="text-ink-200">{i.service}</span>
           ) : (
-            <EmptyValue />
+            <EmptyValue label="Unknown" />
           )}
         </td>
         <td>
@@ -1055,7 +1055,7 @@ function IncidentRow({
             {(i.channels_notified ?? []).map((c) => (
               <Pill key={c}>{c}</Pill>
             ))}
-            {!i.channels_notified?.length && <EmptyValue />}
+            {!i.channels_notified?.length && <EmptyValue label="None" />}
           </div>
         </td>
         <td>

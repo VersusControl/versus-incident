@@ -14,6 +14,9 @@ import { BreakRow, ResourceTimelineChart, TimelineCard } from "./KubernetesBreak
 import { ToastProvider } from "@/components/Toast";
 import { KubernetesExplorerTabContent } from "./KubernetesExplorerViews";
 import { KubernetesBreakLogs, KubernetesBreakLogsProvider } from "./KubernetesBreakLogs";
+// A row's subject button is named with the text it shows: the namespace (when
+// there is one) and the name.
+const openResource = (name: string) => new RegExp(`^Open resource (?:[^/ ]+/)?${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`);
 
 const sync = { state: "ready", age_s: 0, partial: false };
 const issue: KubernetesIssue = { root: { kind: "Deployment", namespace: "shop", name: "checkout", uid: "checkout-uid" }, rule: "pod.crash_loop", severity: "warning", count: 2, of: 25, broken: true, broke_at: "2026-10-14T12:04:00Z", history: "complete" };
@@ -443,7 +446,7 @@ describe("History save delay on saved-history views", () => {
     // The page sentence lives in the top bar's warning list, not in the card.
     await waitFor(() => expect(onPageWarnings).toHaveBeenLastCalledWith([sentence]));
     expect(within(section).queryByText(sentence)).toBeNull();
-    expect(section.querySelector(':scope > button[aria-label="Resource coverage"]')).toBeNull();
+    expect(section.querySelector(':scope > button[data-coverage-marker]')).toBeNull();
     expect(section.textContent).not.toMatch(/Change history|change capture/i);
     // No state pill on an incomplete page: neither "ready" nor "partial".
     expect(section.querySelector("header .pill")).toBeNull();
@@ -586,7 +589,6 @@ describe("Persisted root identity independent of historical windows", () => {
     expect(within(panel).getByRole("button", { name: /^Errors/ }).getAttribute("aria-pressed")).toBe("true");
     expect(changes.mock.calls.map(([options]) => options?.cursor)).toEqual([undefined, "empty", "last"]);
     expect(crashes.mock.calls.map(([options]) => options?.cursor)).toEqual([undefined, "empty", "last"]);
-    expect(screen.queryByRole("navigation", { name: "Crash journal pages" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Next page" })).toBeNull();
     expect(logs.mock.calls.every(([options]) => options.since === "2026-10-14T11:59:00.000Z")).toBe(true);
   });
@@ -774,7 +776,7 @@ describe("Persisted root identity independent of historical windows", () => {
       const retry = await screen.findByRole("button", { name: "Retry root context" });
       fireEvent.click(retry);
       await waitFor(() => expect(changes).toHaveBeenCalledTimes(3 + attempt));
-      await waitFor(() => expect((screen.getByRole("button", { name: "Retry root context" }) as HTMLButtonElement).disabled).toBe(false));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Retry root context" }).hasAttribute("aria-disabled")).toBe(false));
       expect(screen.queryByText("Deployment shop/checkout")).toBeNull();
       expect(screen.queryByRole("region", { name: "Timeline lane checkout" })).toBeNull();
       expect(client.getQueryData(kubernetesKey("east", "kubernetes-issues", "timeline-root-context", "checkout-uid", "shop", undefined, issue.broke_at))).toBeUndefined();
@@ -831,7 +833,7 @@ describe("Issues row", () => {
     const size = (element: HTMLElement) => element.className.split(/\s+/).filter((name) => /^(sm:)?(h|w|px|py|size)-/.test(name)).sort();
     expect(size(timeline)).toEqual(size(investigate));
     expect(investigate.className).toContain("btn-primary");
-    for (const element of [screen.getByRole("button", { name: "Expand checkout" }), screen.getByRole("button", { name: "Open resource checkout" }), screen.getByText("2 of 25 pods affected"), timeline, investigate]) expect(row.contains(element)).toBe(true);
+    for (const element of [screen.getByRole("button", { name: "Expand checkout" }), screen.getByRole("button", { name: openResource("checkout") }), screen.getByText("2 of 25 pods affected"), timeline, investigate]) expect(row.contains(element)).toBe(true);
   });
 });
 
@@ -941,7 +943,7 @@ describe("Issue evidence still loading", () => {
     const lookup = vi.spyOn(api, "kubernetesIssues").mockImplementation(rootIssueResponses({ items: [detail], totals: {}, truncated: false, sync }));
     mount(<BreakRow issue={{ ...issue, history_truncated: true }} resource={{ resource_id: "apps~v1~deployments", ...issue.root }} onSelectResource={vi.fn()} collapsed sourceSync={sync} />);
     expect(lookup).not.toHaveBeenCalled();
-    const marker = screen.getByRole("button", { name: "Resource coverage" });
+    const marker = screen.getByRole("button", { name: "Incomplete data" });
     fireEvent.click(marker);
     expect(within(screen.getByRole("region", { name: "Resource coverage details" })).getByText("Some changes before this break were not loaded")).toBeTruthy();
     fireEvent.keyDown(marker, { key: "Escape" });
@@ -951,15 +953,48 @@ describe("Issue evidence still loading", () => {
     expect(screen.queryByText("No change on it, its config or its nodes")).toBeNull();
   });
 
+  it("keeps an Overview row whose changes were only partly read, with the changes it has and a note", async () => {
+    const partial = { ...issue, changes: [{ change, relation: "same_object", lead_seconds: 240 }], changes_partial: true };
+    vi.spyOn(api, "kubernetesIssues").mockImplementation(rootIssueResponses({ items: [partial], totals: {}, broken: { total: 1, by_severity: { warning: 1 } }, truncated: false, sync }));
+    mount(<TimelineCard windowEnd={Date.parse("2026-10-14T12:06:00Z")} clusterId="east" onSelectView={vi.fn()} onSelectResource={vi.fn()} resourceFor={() => null} warningsOwned />);
+    const row = await screen.findByRole("article", { name: "Deployment checkout" });
+    expect(within(row).getByText("v41 → v42")).toBeTruthy();
+    expect(row.querySelector("[data-changes-partial]")?.textContent).toBe("Some changes before this break were not loaded");
+    expect(within(row).queryByText("No change on it, its config or its nodes")).toBeNull();
+  });
+
+  it("keeps an Overview row whose change read returned nothing in time, and says so instead of claiming no change", async () => {
+    const partial = { ...issue, changes: [], changes_partial: true };
+    vi.spyOn(api, "kubernetesIssues").mockImplementation(rootIssueResponses({ items: [partial], totals: {}, broken: { total: 1, by_severity: { warning: 1 } }, truncated: false, sync }));
+    mount(<TimelineCard windowEnd={Date.parse("2026-10-14T12:06:00Z")} clusterId="east" onSelectView={vi.fn()} onSelectResource={vi.fn()} resourceFor={() => null} warningsOwned />);
+    const row = await screen.findByRole("article", { name: "Deployment checkout" });
+    expect(within(row).getByText("Some changes before this break were not loaded")).toBeTruthy();
+    expect(within(row).queryByText("No change on it, its config or its nodes")).toBeNull();
+  });
+
+  it("marks an Issues row whose changes were only partly read, and says so when opened", async () => {
+    const partial = { ...issue, changes: [], changes_partial: true };
+    vi.spyOn(api, "kubernetesIssues").mockImplementation(rootIssueResponses({ items: [partial], totals: {}, truncated: false, sync }));
+    mount(<BreakRow issue={partial} resource={{ resource_id: "apps~v1~deployments", ...issue.root }} onSelectResource={vi.fn()} collapsed sourceSync={sync} />);
+    const marker = screen.getByRole("button", { name: "Incomplete data" });
+    fireEvent.click(marker);
+    expect(within(screen.getByRole("region", { name: "Resource coverage details" })).getByText("Some changes before this break were not loaded")).toBeTruthy();
+    fireEvent.keyDown(marker, { key: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: "Expand checkout" }));
+    expect(await screen.findByText("Some changes before this break were not loaded", { selector: "[data-changes-partial]" })).toBeTruthy();
+    expect(screen.queryByText("No change on it, its config or its nodes")).toBeNull();
+  });
+
   it("does not claim a healthy broken summary while evidence kinds load", async () => {
     vi.spyOn(api, "kubernetesIssues").mockImplementation(rootIssueResponses({ items: [], totals: {}, truncated: false, broken: { total: 0, by_severity: {} }, sync: loadingSync }));
     mount(<TimelineCard windowEnd={Date.parse("2026-10-14T12:06:00Z")} clusterId="east" onSelectView={vi.fn()} onSelectResource={vi.fn()} resourceFor={() => null} />);
-    await screen.findAllByText("Unknown");
+    // The change tile has no change read here, so it says Unknown at once; the
+    // broken tile stays loading until the issue answer lands.
     const broken = screen.getByRole("button", { name: /^Broken/ });
-    expect(within(broken).getAllByText("Unknown")).toHaveLength(2);
+    await waitFor(() => expect(within(broken).getAllByText("Unknown")).toHaveLength(2));
     expect(within(broken).queryByText("0")).toBeNull();
     expect(screen.queryByText(/No broken workloads/)).toBeNull();
-    expect(screen.queryByRole("button", { name: "Resource coverage" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Incomplete data" })).toBeNull();
   });
 
   it("shows Evidence loading in break detail while its evidence kinds load", async () => {
@@ -1066,7 +1101,7 @@ describe("Expired page links on the Issues and Timeline pagers", () => {
     await within(section).findByRole("article", { name: "Deployment checkout" });
     fireEvent.click(within(section).getByRole("button", { name: "Next page" }));
     await waitFor(() => expect(reads.mock.calls.some(([options]) => options?.cursor === "issues-p2")).toBe(true));
-    await waitFor(() => expect((within(section).getByRole("button", { name: "Previous page" }) as HTMLButtonElement).disabled).toBe(true));
+    await waitFor(() => expect((within(section).getByRole("button", { name: "Prev page" }) as HTMLButtonElement).disabled).toBe(true));
     expect(within(section).queryByText("This list changed since this page loaded.")).toBeNull();
     expect(within(section).queryByText("Grouped issues are unavailable.")).toBeNull();
     expect(within(section).getByRole("article", { name: "Deployment checkout" })).toBeTruthy();
@@ -1103,10 +1138,10 @@ describe("Expired page links on the Issues and Timeline pagers", () => {
     });
     mount(<KubernetesExplorerTabContent tab="timeline" onSelectResource={vi.fn()} />);
     const pager = await screen.findByRole("navigation", { name: "Timeline pages" });
-    await waitFor(() => expect((within(pager).getByRole("button", { name: "Next page" }) as HTMLButtonElement).disabled).toBe(false));
+    await waitFor(() => { const next = within(pager).getByRole("button", { name: "Next page" }) as HTMLButtonElement; expect(next.disabled || next.hasAttribute("aria-disabled")).toBe(false); });
     fireEvent.click(within(pager).getByRole("button", { name: "Next page" }));
     await waitFor(() => expect(reads.mock.calls.some(([options]) => options.cursor === "timeline-p2")).toBe(true));
-    await waitFor(() => expect((within(screen.getByRole("navigation", { name: "Timeline pages" })).getByRole("button", { name: "Previous page" }) as HTMLButtonElement).disabled).toBe(true));
+    await waitFor(() => expect((within(screen.getByRole("navigation", { name: "Timeline pages" })).getByRole("button", { name: "Prev page" }) as HTMLButtonElement).disabled).toBe(true));
     expect(screen.queryByText("This list changed since this page loaded.")).toBeNull();
     expect(screen.queryByRole("button", { name: /Restart Timeline|Retry Timeline/ })).toBeNull();
   });
@@ -1124,7 +1159,7 @@ describe("Expired page links on the Issues and Timeline pagers", () => {
     });
     const { client } = mount(<KubernetesExplorerTabContent tab="timeline" onSelectResource={vi.fn()} />);
     const pager = await screen.findByRole("navigation", { name: "Timeline pages" });
-    await waitFor(() => expect((within(pager).getByRole("button", { name: "Next page" }) as HTMLButtonElement).disabled).toBe(false));
+    await waitFor(() => { const next = within(pager).getByRole("button", { name: "Next page" }) as HTMLButtonElement; expect(next.disabled || next.hasAttribute("aria-disabled")).toBe(false); });
     fireEvent.click(within(pager).getByRole("button", { name: "Next page" }));
     await waitFor(() => expect(secondPageReads).toBe(1));
     await screen.findByText(/ledger/);

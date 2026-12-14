@@ -7,6 +7,7 @@ import {
   EyeOff,
   Info,
   Loader2,
+  MessageSquare,
   Send,
 } from "lucide-react";
 import {
@@ -28,7 +29,8 @@ import {
 import { ChannelIcon } from "@/components/ChannelIcon";
 import { AdminAccessNotice } from "@/components/AdminAccessNotice";
 import { EnterpriseLockedBody } from "@/components/EnterpriseLocked";
-import { SettingsCard } from "@/components/settings/SettingsCard";
+import { CardPad, SettingsCard, SettingsFooter } from "@/components/settings/SettingsCard";
+import { FormRow, SETTINGS_INPUT, Switch } from "@/components/settings/FormControls";
 import { useEffectiveRole } from "@/lib/useEffectiveRole";
 import { adminGateState } from "@/lib/role";
 import { useToast } from "@/components/toastContext";
@@ -94,39 +96,43 @@ export function AgentChannelsSettingsControl() {
   if (gate === "loading") {
     return (
       <ChannelsShell>
-        <div className="flex items-center gap-2 text-xs text-ink-400">
-          <Loader2 size={14} className="animate-spin" />
-          Checking access…
-        </div>
+        <CardPad>
+          <div role="status" className="flex items-center gap-2 text-xs text-ink-400">
+            <Loader2 size={14} className="animate-spin" aria-hidden />
+            Checking access…
+          </div>
+        </CardPad>
       </ChannelsShell>
     );
   }
   if (gate === "locked") {
-    return <ChannelsShell><LockedBody /></ChannelsShell>;
+    return <ChannelsShell muted><CardPad><LockedBody /></CardPad></ChannelsShell>;
   }
   if (gate === "sign-in") {
-    return <ChannelsShell><AdminAccessNotice reason="sign-in" /></ChannelsShell>;
+    return <ChannelsShell><CardPad><AdminAccessNotice reason="sign-in" /></CardPad></ChannelsShell>;
   }
   if (gate === "read-only") {
-    return <ChannelsShell><AdminAccessNotice reason="role" /></ChannelsShell>;
+    return <ChannelsShell><CardPad><AdminAccessNotice reason="role" /></CardPad></ChannelsShell>;
   }
   if (status === 403 || status === 404) {
-    return <ChannelsShell><LockedBody /></ChannelsShell>;
+    return <ChannelsShell muted><CardPad><LockedBody /></CardPad></ChannelsShell>;
   }
   if (settings.isPending) {
     return (
       <ChannelsShell>
-        <div className="flex items-center gap-2 text-xs text-ink-400">
-          <Loader2 size={14} className="animate-spin" />
-          Reading channel settings…
-        </div>
+        <CardPad>
+          <div role="status" className="flex items-center gap-2 text-xs text-ink-400">
+            <Loader2 size={14} className="animate-spin" aria-hidden />
+            Reading channel settings…
+          </div>
+        </CardPad>
       </ChannelsShell>
     );
   }
   if (settings.isError || !settings.data) {
     return (
       <ChannelsShell>
-        <div className="flex items-center justify-between gap-3 text-xs">
+        <CardPad className="flex items-center justify-between gap-3 text-xs">
           <span className="flex items-center gap-1.5 text-sev-critical">
             <AlertCircle size={13} />
             {settings.error instanceof Error
@@ -136,7 +142,7 @@ export function AgentChannelsSettingsControl() {
           <button className="btn" onClick={() => settings.refetch()}>
             Retry
           </button>
-        </div>
+        </CardPad>
       </ChannelsShell>
     );
   }
@@ -150,11 +156,11 @@ export function AgentChannelsSettingsControl() {
   };
 
   return (
-    <ChannelsShell>
+    <>
       <div
         role="tablist"
         aria-label="Notification channel"
-        className="mb-3 flex flex-wrap gap-1 border-b border-ink-600"
+        className="flex flex-wrap gap-1 border-b border-ink-500/40"
       >
         {CHANNELS.map((channel) => {
           const active = channel === activeChannel;
@@ -167,17 +173,16 @@ export function AgentChannelsSettingsControl() {
               aria-selected={active}
               onClick={() => setActiveChannel(channel)}
               className={clsx(
-                "inline-flex items-center gap-1.5 rounded-t-control border-b-2 px-3 py-2 text-xs font-medium",
+                "-mb-px inline-flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium",
                 active
-                  ? "border-link text-ink-50"
+                  ? "border-accent-bright text-ink-50"
                   : "border-transparent text-ink-300 hover:text-ink-100",
               )}
             >
-              <ChannelIcon id={channel} size={13} />
               {channelLabel(channel)}
               {isOverride && (
                 <span
-                  className="h-1.5 w-1.5 rounded-full bg-link"
+                  className="size-1.5 rounded-full bg-link"
                   aria-label="has a runtime override"
                 />
               )}
@@ -193,10 +198,7 @@ export function AgentChannelsSettingsControl() {
         invalidate={invalidate}
         toast={toast}
       />
-      <p className="mt-3 text-2xs text-ink-400">
-        Changes take effect on the next alert.
-      </p>
-    </ChannelsShell>
+    </>
   );
 }
 
@@ -299,200 +301,156 @@ function ChannelCard({
   const proxyOn = values[PROXY_FIELD] === "true";
 
   return (
-    <div className="rounded-control border border-ink-600/60 bg-ink-700/30 p-3">
-      <div
-        className="mb-3 flex flex-wrap items-start gap-3 rounded-control border border-ink-600/60 bg-ink-700/50 p-2.5"
-        data-testid={`channel-enable-control-${channel}`}
-      >
-        <button
-          type="button"
-          role="switch"
-          aria-checked={enabled}
-          aria-label={`Enable ${channelLabel(channel)} channel`}
-          disabled={busy}
-          data-testid={`channel-enable-toggle-${channel}`}
-          onClick={() => setEnabled((v) => !v)}
-          className={clsx(
-            "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition",
-            enabled ? "bg-link" : "bg-ink-600",
-            busy && "opacity-70",
-          )}
-        >
+    <SettingsCard
+      testId={`channel-card-${channel}`}
+      icon={<ChannelIcon id={channel} size={15} />}
+      title={channelLabel(channel)}
+      meta={
+        <>
           <span
-            className={clsx(
-              "inline-block h-4 w-4 transform rounded-full bg-white transition",
-              enabled ? "translate-x-4" : "translate-x-0.5",
-            )}
-          />
-        </button>
-        <div className="min-w-0">
-          <div className="flex items-center gap-2 text-xs font-semibold text-ink-100">
-            Enable this channel
-            <span
-              data-testid={`channel-enable-state-${channel}`}
-              className={clsx(
-                "rounded-full px-1.5 py-0.5 text-2xs font-medium",
-                enabled ? "bg-link/20 text-link" : "bg-ink-600 text-ink-300",
-              )}
-            >
-              {enabled ? "Enabled" : "Disabled"}
-            </span>
-          </div>
-          <div className="text-2xs text-ink-400">
-            Off = configured but not used; the channel won't receive alerts or
-            reports.
-          </div>
-        </div>
-      </div>
-
-      <div className="mb-2 flex flex-wrap items-center gap-2">
-        <div className="flex items-center gap-2">
-          <ChannelIcon id={channel} size={14} />
-          <span className="text-sm font-medium text-ink-100">
-            {channelLabel(channel)}
+            data-testid={`channel-enable-state-${channel}`}
+            className={`pill ${enabled ? "pill-good" : ""}`}
+          >
+            {enabled ? "Enabled" : "Disabled"}
           </span>
           <ProvenanceChip source={view?.source ?? "yaml"} />
-        </div>
-      </div>
-
-      <div className="grid gap-2 sm:grid-cols-2">
-        {gridFields.map((f) => {
-          const mf = view?.fields?.[f.name];
-          if (f.bool) {
-            return (
-              <label
-                key={f.name}
-                className="flex items-center gap-2 text-xs text-ink-200"
+        </>
+      }
+      footer={
+        <SettingsFooter hint="Changes take effect on the next alert">
+          {onOverride && (
+            <>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => clear.mutate()}
+                className="btn max-lg:h-10"
+                title="Clear the runtime override and follow the deployed default"
               >
-                <input
-                  type="checkbox"
-                  checked={values[f.name] === "true"}
-                  disabled={busy}
-                  onChange={(e) =>
-                    setValues((v) => ({
-                      ...v,
-                      [f.name]: e.target.checked ? "true" : "false",
-                    }))
-                  }
-                  className="h-4 w-4 accent-link"
-                />
-                {f.label}
-              </label>
-            );
-          }
-          return (
-            <div key={f.name} className="min-w-0">
-              <label className="field-label" htmlFor={`${channel}-${f.name}`}>
-                {f.label}
-                {f.secret && (
-                  <span className="ml-1 font-normal text-ink-400">
-                    ({fieldSetLabel(mf?.set ?? false, mf?.hint ?? "")} — blank keeps it)
-                  </span>
-                )}
-              </label>
-              <div className="relative">
-                <input
-                  id={`${channel}-${f.name}`}
-                  type={f.secret && !showSecret[f.name] ? "password" : "text"}
-                  autoComplete="off"
-                  placeholder={f.secret && mf?.set ? "•••• stored" : ""}
-                  value={values[f.name] ?? ""}
-                  disabled={busy}
-                  onChange={(e) =>
-                    setValues((v) => ({ ...v, [f.name]: e.target.value }))
-                  }
-                  className={clsx("input h-9 text-sm", f.secret && "pr-9")}
-                />
-                {f.secret && (
-                  <button
-                    type="button"
-                    aria-label={showSecret[f.name] ? "Hide value" : "Show value"}
-                    aria-pressed={!!showSecret[f.name]}
-                    className="absolute right-1 top-1/2 -translate-y-1/2 rounded-control p-1.5 text-ink-300 hover:bg-ink-600 hover:text-ink-100"
-                    onClick={() =>
-                      setShowSecret((s) => ({ ...s, [f.name]: !s[f.name] }))
-                    }
-                  >
-                    {showSecret[f.name] ? (
-                      <EyeOff size={13} aria-hidden />
-                    ) : (
-                      <Eye size={13} aria-hidden />
-                    )}
-                  </button>
-                )}
-              </div>
-            </div>
-          );
-        })}
-      </div>
+                Clear override
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => test.mutate()}
+                className="btn max-lg:h-10"
+                title="Send a synthetic test alert to this channel"
+              >
+                <Send size={13} aria-hidden />
+                Test
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => save.mutate()}
+            className="btn btn-primary max-lg:h-10"
+          >
+            {save.isPending ? "Saving…" : "Save"}
+          </button>
+        </SettingsFooter>
+      }
+    >
+      <FormRow
+        label="Enable this channel"
+        htmlFor={`channel-enable-${channel}`}
+        align="center"
+        help="Off keeps it configured but unused"
+        testId={`channel-enable-control-${channel}`}
+      >
+        <Switch
+          button
+          id={`channel-enable-${channel}`}
+          checked={enabled}
+          disabled={busy}
+          testId={`channel-enable-toggle-${channel}`}
+          onChange={setEnabled}
+        />
+      </FormRow>
 
-      {/* Use proxy — on its OWN line, not inline in the grid. When checked it
-          reveals the proxy reference (below). */}
+      {gridFields.map((f) => {
+        const mf = view?.fields?.[f.name];
+        if (f.bool) {
+          return (
+            <FormRow key={f.name} label={f.label} htmlFor={`${channel}-${f.name}`} align="center">
+              <Switch
+                id={`${channel}-${f.name}`}
+                checked={values[f.name] === "true"}
+                disabled={busy}
+                onChange={(on) => setValues((v) => ({ ...v, [f.name]: on ? "true" : "false" }))}
+              />
+            </FormRow>
+          );
+        }
+        return (
+          <FormRow
+            key={f.name}
+            label={f.label}
+            htmlFor={`${channel}-${f.name}`}
+            help={f.secret ? `${fieldSetLabel(mf?.set ?? false, mf?.hint ?? "")}, blank keeps it` : undefined}
+          >
+            <div className="relative max-w-md">
+              <input
+                id={`${channel}-${f.name}`}
+                type={f.secret && !showSecret[f.name] ? "password" : "text"}
+                autoComplete="off"
+                placeholder={f.secret && mf?.set ? "•••• stored" : ""}
+                value={values[f.name] ?? ""}
+                disabled={busy}
+                onChange={(e) =>
+                  setValues((v) => ({ ...v, [f.name]: e.target.value }))
+                }
+                className={clsx(SETTINGS_INPUT, f.secret && "pr-9")}
+              />
+              {f.secret && (
+                <button
+                  type="button"
+                  aria-label={showSecret[f.name] ? "Hide value" : "Show value"}
+                  aria-pressed={!!showSecret[f.name]}
+                  className="absolute right-1 top-1/2 -translate-y-1/2 rounded-control p-1.5 text-ink-300 hover:bg-ink-600 hover:text-ink-100"
+                  onClick={() =>
+                    setShowSecret((s) => ({ ...s, [f.name]: !s[f.name] }))
+                  }
+                >
+                  {showSecret[f.name] ? (
+                    <EyeOff size={13} aria-hidden />
+                  ) : (
+                    <Eye size={13} aria-hidden />
+                  )}
+                </button>
+              )}
+            </div>
+          </FormRow>
+        );
+      })}
+
+      {/* Use proxy — its own row after the fields. When on it reveals the
+          proxy reference. */}
       {proxyField && (
-        <div className="mt-3 border-t border-ink-600/60 pt-3">
-          <label className="flex w-fit cursor-pointer items-center gap-2 text-xs text-ink-200">
-            <input
-              type="checkbox"
-              checked={proxyOn}
-              disabled={busy}
-              onChange={(e) =>
-                setValues((v) => ({
-                  ...v,
-                  [PROXY_FIELD]: e.target.checked ? "true" : "false",
-                }))
-              }
-              className="h-4 w-4 accent-link"
-            />
-            {proxyField.label}
-          </label>
-          {proxyOn && <ProxyReference />}
-        </div>
+        <FormRow label={proxyField.label} htmlFor={`${channel}-${PROXY_FIELD}`} align="center">
+          <Switch
+            id={`${channel}-${PROXY_FIELD}`}
+            checked={proxyOn}
+            disabled={busy}
+            onChange={(on) => setValues((v) => ({ ...v, [PROXY_FIELD]: on ? "true" : "false" }))}
+          />
+        </FormRow>
       )}
+      {proxyOn && <ProxyReference />}
 
       {noKeyMsg && (
-        <div
-          role="alert"
-          className="mt-2 flex items-start gap-2 rounded-control border border-sev-warn/40 bg-sev-warn/10 p-2.5 text-xs"
-        >
-          <AlertCircle size={13} className="mt-0.5 shrink-0 text-sev-warn" aria-hidden />
-          <p className="text-ink-200">{noKeyMsg}</p>
-        </div>
+        <CardPad>
+          <div
+            role="alert"
+            className="flex items-start gap-2 rounded-control border border-sev-warn/40 bg-sev-warn/10 p-2.5 text-xs"
+          >
+            <AlertCircle size={13} className="mt-0.5 shrink-0 text-sev-warning-text" aria-hidden />
+            <p className="text-ink-200">{noKeyMsg}</p>
+          </div>
+        </CardPad>
       )}
-
-      <div className="mt-3 flex flex-wrap gap-2">
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => save.mutate()}
-          className="btn btn-primary"
-        >
-          {save.isPending ? "Saving…" : "Save"}
-        </button>
-        {onOverride && (
-          <>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => test.mutate()}
-              className="btn inline-flex items-center gap-1.5"
-              title="Send a synthetic test alert to this channel"
-            >
-              <Send size={13} aria-hidden />
-              Test
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => clear.mutate()}
-              className="btn"
-              title="Clear the runtime override and follow the deployed default"
-            >
-              Clear override
-            </button>
-          </>
-        )}
-      </div>
-    </div>
+    </SettingsCard>
   );
 }
 
@@ -506,7 +464,8 @@ function ChannelCard({
 // to the enterprise runtimechannels field schema.)
 function ProxyReference() {
   return (
-    <div className="mt-2 flex items-start gap-2 rounded-control border border-ink-600/60 bg-ink-800/40 p-2.5 text-2xs text-ink-300">
+    <CardPad>
+    <div className="flex items-start gap-2 rounded-control border border-ink-600/60 bg-ink-800/40 p-2.5 text-2xs text-ink-300">
       <Info size={13} className="mt-0.5 shrink-0 text-ink-400" aria-hidden />
       <div className="space-y-1">
         <p className="text-ink-200">
@@ -522,6 +481,7 @@ function ProxyReference() {
         </p>
       </div>
     </div>
+    </CardPad>
   );
 }
 
@@ -530,12 +490,7 @@ function ProvenanceChip({ source }: { source: "override" | "yaml" }) {
   const override = source === "override";
   return (
     <span
-      className={clsx(
-        "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-2xs font-medium",
-        override
-          ? "border-link/40 bg-link/15 text-link"
-          : "border-ink-500/40 bg-ink-600/40 text-ink-300",
-      )}
+      className={clsx("pill", override && "pill-accent")}
     >
       {override ? "runtime override" : "default"}
     </span>
@@ -544,14 +499,18 @@ function ProvenanceChip({ source }: { source: "override" | "yaml" }) {
 
 // ChannelsShell — the surface every state renders inside; the section heading
 // comes from the Admin settings layout.
-function ChannelsShell({ children }: { children: React.ReactNode }) {
-  return <SettingsCard>{children}</SettingsCard>;
+function ChannelsShell({ children, muted }: { children: React.ReactNode; muted?: boolean }) {
+  return (
+    <SettingsCard icon={<MessageSquare size={15} />} title="Channels" muted={muted}>
+      {children}
+    </SettingsCard>
+  );
 }
 
 // LockedBody — the shared Enterprise-only locked upsell, channels copy.
 function LockedBody() {
   return (
-    <EnterpriseLockedBody title="Runtime channel config is an Enterprise capability">
+    <EnterpriseLockedBody as="h4" title="Runtime channel config is an Enterprise capability">
       Configure notification channels — rotate a Slack/Telegram/Teams/Lark/Viber
       credential or SMTP login and toggle a channel — at runtime, without editing
       config files or restarting, and revert instantly. Available on Versus

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"regexp"
 	"strings"
 	"time"
@@ -26,11 +27,15 @@ type IssueAlert struct {
 	OrgID                                                           string
 	Cluster, Namespace, WorkloadKind, Workload, RootUID, ResourceID string
 	Rule, RuleLabel, Severity                                       string
-	Count, Of                                                       int
-	BrokeAt                                                         time.Time
-	Evidence, Changes                                               []string
-	HistoryIncomplete                                               bool
-	RollupCount                                                     int
+	// OccurrenceID names the saved occurrence the alert is about, when the
+	// history store holds one. Two issues of one workload can break in the
+	// same second, so the break time alone does not pick one of them.
+	OccurrenceID      string
+	Count, Of         int
+	BrokeAt           time.Time
+	Evidence, Changes []string
+	HistoryIncomplete bool
+	RollupCount       int
 }
 
 type Outcome struct {
@@ -67,6 +72,10 @@ type issueAlertWindow struct {
 	// with the kind of each. They stay quiet while they stay broken, whatever
 	// issue type they show next.
 	baselineRoots map[string]string
+	// occurrences remembers, in memory only, the saved occurrence found for
+	// each alerted break (issueAlertOccurrenceKey), so a break that keeps
+	// alerting is looked up once and not on every cycle.
+	occurrences map[string]string
 	// key is the durable checkpoint this window was last loaded from.
 	key string
 }
@@ -672,6 +681,15 @@ func (service *Service) emitIssueAlertCycle(ctx context.Context, items []kubebre
 			delete(window.suppressed, key)
 		}
 	}
+	linked := map[string]bool{}
+	for _, b := range items {
+		linked[issueAlertOccurrenceKey(b)] = true
+	}
+	for key := range window.occurrences {
+		if !linked[key] {
+			delete(window.occurrences, key)
+		}
+	}
 	// A workload the baseline found broken alerts again only after a cycle
 	// that listed it in full saw it healthy: Pods and the workload's own kind
 	// listed completely, with no break on it. A workload that no longer exists
@@ -721,7 +739,25 @@ func (service *Service) emitIssueAlertCycle(ctx context.Context, items []kubebre
 		enrichItems = append(enrichItems, b)
 		enrichKeys[keys[i]] = true
 	}
+	// Only breaks that can reach the sink as their own alert this cycle are
+	// looked up: those already admitted, and as many new ones as the storm
+	// budget still allows. The rest become a rollup with no timeline link,
+	// so the read grows with alerts sent, not with breaks pending.
+	lookupItems := []kubebreaks.Break{}
+	slots := max(0, 10-window.sent)
+	for i, b := range pending {
+		if !window.seen[keys[i]] {
+			if slots == 0 {
+				continue
+			}
+			slots--
+		}
+		if _, known := window.occurrences[issueAlertOccurrenceKey(b)]; !known {
+			lookupItems = append(lookupItems, b)
+		}
+	}
 	var enrichment *issueAlertEnrichment
+	looked := false
 	for i, b := range pending {
 		a := service.issueAlert(b)
 		if window.suppressed[keys[i]] {
@@ -766,6 +802,20 @@ func (service *Service) emitIssueAlertCycle(ctx context.Context, items []kubebre
 				enrichment = &prepared
 			}
 			enrichment.enrich(&a, b)
+		}
+		if a.RollupCount == 0 {
+			if !looked {
+				looked = true
+				found, err := service.issueAlertOccurrences(ctx, lookupItems, now)
+				if err != nil {
+					return err
+				}
+				if window.occurrences == nil {
+					window.occurrences = map[string]string{}
+				}
+				maps.Copy(window.occurrences, found)
+			}
+			a.OccurrenceID = window.occurrences[issueAlertOccurrenceKey(b)]
 		}
 		// Reserve admission durably before egress. A crash cannot reset the storm
 		// budget; retrying an admitted occurrence still uses the shared episode claim.
@@ -851,6 +901,73 @@ func alertReason(reason string) string {
 		return "Unknown"
 	}
 	return reason
+}
+
+func issueAlertOccurrenceKey(b kubebreaks.Break) string {
+	return b.Root.UID + "\x00" + b.Rule + "\x00" + b.BrokeAt.UTC().Format(time.RFC3339Nano)
+}
+
+// issueAlertOccurrences finds the saved occurrence of each break, keyed by
+// issueAlertOccurrenceKey, in one history read. The capture cycle saves its
+// occurrences before alerts run, so an open occurrence of the break's rule on
+// its workload is the one the alert is about; one that broke at the same time
+// is preferred. History that cannot be read leaves the breaks without an
+// occurrence and their alerts link by break time alone, so only the caller's
+// own cancellation is returned.
+func (service *Service) issueAlertOccurrences(ctx context.Context, items []kubebreaks.Break, now time.Time) (map[string]string, error) {
+	found := map[string]string{}
+	if service.evidenceStore() == nil {
+		return found, nil
+	}
+	positions := map[string]int{}
+	subjects := []storage.EvidenceSubject{}
+	for _, b := range items {
+		if b.Root.UID == "" {
+			continue
+		}
+		subject := storage.EvidenceSubject{RootUID: b.Root.UID, Namespace: b.Root.Namespace}
+		key := subject.Namespace + "\x00" + subject.RootUID
+		if _, seen := positions[key]; !seen {
+			positions[key] = len(subjects)
+			subjects = append(subjects, subject)
+		}
+	}
+	if len(subjects) == 0 {
+		return found, nil
+	}
+	lookup, stop := context.WithTimeout(ctx, openOccurrenceLookupTimeout)
+	defer stop()
+	pages, failures, err := service.historicalOpenIssues(lookup, subjects, now.Add(-breaklogs.Retention), now, 100)
+	if callerErr := ctx.Err(); callerErr != nil {
+		return nil, callerErr
+	}
+	if err != nil {
+		logging.Debugf("kubernetes: cluster %q issue alerts link by break time; saved occurrences unreadable (storage unavailable)", service.scope.ClusterID)
+		return found, nil
+	}
+	for _, b := range items {
+		position, ok := positions[b.Root.Namespace+"\x00"+b.Root.UID]
+		if !ok || failures[position] != nil {
+			continue
+		}
+		id := ""
+		for _, issue := range pages[position].Items {
+			if issue.Rule != b.Rule || !issue.Broken || issue.ClosedAt != nil || issue.BrokeAt == nil || issue.OccurrenceID == "" {
+				continue
+			}
+			if issue.BrokeAt.Equal(b.BrokeAt) {
+				id = issue.OccurrenceID
+				break
+			}
+			if id == "" {
+				id = issue.OccurrenceID
+			}
+		}
+		if id != "" {
+			found[issueAlertOccurrenceKey(b)] = id
+		}
+	}
+	return found, nil
 }
 
 type issueAlertEnrichment struct {

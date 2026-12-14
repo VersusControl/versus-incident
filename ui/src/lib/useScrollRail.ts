@@ -10,13 +10,20 @@ export type ScrollRailEdges = { start: boolean; end: boolean };
 const EDGE_FADE = 32;
 
 /**
- * Keeps a horizontally scrolling tab rail readable on a narrow screen: the
- * active tab is scrolled into view whenever `active` changes, and the rail
- * reports which ends still hide tabs so it can fade those edges as a hint.
- * Only the rail scrolls; the page itself never moves.
+ * Tracks which ends of a horizontal scroller still hide content, so the
+ * scroller can fade those edges as a cue that it scrolls sideways. It
+ * re-measures on scroll, on resize, and when the scroller or its content
+ * changes size (rows loading into a table).
  */
-export function useScrollRail<T extends HTMLElement>(active: string) {
+export function useScrollEdges<T extends HTMLElement>() {
   const ref = useRef<T | null>(null);
+  // setRef is for a scroller that mounts later than its component (after a
+  // loading or error state); the effect re-runs when the node changes.
+  const [node, setNode] = useState<T | null>(null);
+  const setRef = useCallback((next: T | null) => {
+    ref.current = next;
+    setNode(next);
+  }, []);
   const [edges, setEdges] = useState<ScrollRailEdges>({ start: false, end: false });
 
   const measure = useCallback(() => {
@@ -26,6 +33,34 @@ export function useScrollRail<T extends HTMLElement>(active: string) {
     const next = { start: max > 1 && rail.scrollLeft > 1, end: max > 1 && rail.scrollLeft < max - 1 };
     setEdges((previous) => previous.start === next.start && previous.end === next.end ? previous : next);
   }, []);
+
+  useLayoutEffect(() => {
+    const rail = node ?? ref.current;
+    if (!rail) return;
+    measure();
+    rail.addEventListener("scroll", measure, { passive: true });
+    window.addEventListener("resize", measure);
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(measure) : undefined;
+    observer?.observe(rail);
+    if (rail.firstElementChild) observer?.observe(rail.firstElementChild);
+    return () => {
+      rail.removeEventListener("scroll", measure);
+      window.removeEventListener("resize", measure);
+      observer?.disconnect();
+    };
+  }, [measure, node]);
+
+  return { ref, setRef, edges, measure };
+}
+
+/**
+ * Keeps a horizontally scrolling tab rail readable on a narrow screen: the
+ * active tab is scrolled into view whenever `active` changes, and the rail
+ * reports which ends still hide tabs so it can fade those edges as a hint.
+ * Only the rail scrolls; the page itself never moves.
+ */
+export function useScrollRail<T extends HTMLElement>(active: string) {
+  const { ref, edges, measure } = useScrollEdges<T>();
 
   useLayoutEffect(() => {
     const rail = ref.current;
@@ -43,21 +78,7 @@ export function useScrollRail<T extends HTMLElement>(active: string) {
       else rail.scrollLeft = left;
     }
     measure();
-  }, [active, measure]);
-
-  useLayoutEffect(() => {
-    const rail = ref.current;
-    if (!rail) return;
-    rail.addEventListener("scroll", measure, { passive: true });
-    window.addEventListener("resize", measure);
-    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(measure) : undefined;
-    observer?.observe(rail);
-    return () => {
-      rail.removeEventListener("scroll", measure);
-      window.removeEventListener("resize", measure);
-      observer?.disconnect();
-    };
-  }, [measure]);
+  }, [active, measure, ref]);
 
   return { ref, edges };
 }

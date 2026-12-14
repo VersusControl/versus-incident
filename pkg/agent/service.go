@@ -57,6 +57,24 @@ var reservedContextRe = regexp.MustCompile(`^(?i:Nest|main)$`)
 // "svc7") and is kept.
 var hasLetterRe = regexp.MustCompile(`[A-Za-z]`)
 
+// measurementRe matches a capture that is a whole number-with-unit token: a
+// duration ("0.008s", "250ms", "1m30s", "1h2m3.5s", "3d") or a size in any
+// ASCII case ("512B", "10kb", "1.5GiB"). Request and
+// timing logs print these right where a bracket or positional pattern looks
+// for a service ("[0.011s]"), and because a unit letter makes the token pass
+// the number guard, Extract skips this shape too and falls through to the
+// next pattern. It is anchored to the whole token, so a real name that mixes
+// digits and letters ("s3", "k8s", "2fa", "web-1", "5g-core", "log4j") is
+// kept. Durations use Go's lower-case units, including both micro signs.
+var measurementRe = regexp.MustCompile(`^[-+]?(?:` +
+	// Durations, Go compound form allowed: 0.008s, 250ms, 1m30s, 1h2m3.5s.
+	`(?:(?:\d+(?:\.\d+)?|\.\d+)(?:ns|us|µs|μs|ms|s|m|h|d))+` + `|` +
+	// Sizes, any ASCII case: B, KB, MB, GB, TB and the KiB/MiB/GiB/TiB forms.
+	// Spelled as ASCII classes rather than (?i) so it matches exactly what the
+	// browser port matches (RE2's (?i) would also fold the Kelvin sign into k).
+	`(?:\d+(?:\.\d+)?|\.\d+)(?:[kmgtKMGT][iI]?)?[bB]` +
+	`)$`)
+
 // threadNameRe matches a capture that is unmistakably a JVM / servlet-container
 // / reactor THREAD name rather than a service. Console loggers (Spring Boot /
 // Logback in particular) print the worker thread in a bracket — e.g.
@@ -147,6 +165,11 @@ func NewServiceMatcher(patterns []string) (*ServiceMatcher, []error) {
 // Extract returns the first capture group of the first matching pattern, or
 // "" when nothing matches.
 //
+// The Settings page runs a browser port of this function
+// (ui/src/lib/serviceMatcher.ts); a new guard here must be added there too,
+// with a case in both parity tables (TestServiceMatcherBrowserParity and
+// PARITY_CASES in ui/src/lib/serviceMatcher.test.ts).
+//
 // Several generic correctness guards run here so they benefit every configured
 // pattern at once:
 //   - ANSI escape sequences are stripped from the message before matching, so
@@ -166,6 +189,12 @@ func NewServiceMatcher(patterns []string) (*ServiceMatcher, []error) {
 //     "[1210]" would otherwise surface as the service; the number guard skips
 //     it and continues to the next pattern. A name that merely CONTAINS digits
 //     (has a letter) — "s3", "api-v2" — is kept.
+//   - A number with a unit — a duration ("0.008s", "250ms", "1m30s") or a
+//     size ("512B", "1.5GiB") — is never returned as a service. The unit letter gets such a token past the number guard, so a
+//     timing field like "[0.011s]" would otherwise surface as the service; the
+//     measurement guard matches the whole token, skips it and continues to the
+//     next pattern. Names that mix digits and letters ("k8s", "2fa", "web-1",
+//     "5g-core") are kept.
 //   - A JVM / servlet-container / reactor THREAD name (e.g. "nio-8080-exec-8",
 //     "io-8080-exec-10", "pool-2-thread-1", "reactor-http-nio-4") is never
 //     returned as a service. Those names contain letters, so the number guard
@@ -193,6 +222,9 @@ func (m *ServiceMatcher) Extract(message string) string {
 				continue
 			}
 			if !hasLetterRe.MatchString(sub[1]) {
+				continue
+			}
+			if measurementRe.MatchString(sub[1]) {
 				continue
 			}
 			if threadNameRe.MatchString(sub[1]) {

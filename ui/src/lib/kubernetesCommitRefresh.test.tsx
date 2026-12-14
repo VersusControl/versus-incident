@@ -35,7 +35,7 @@ interface Connection {
   close: () => void;
 }
 
-function mountPage(options: { frozen?: () => boolean } = {}) {
+function mountPage(options: { frozen?: () => boolean; stamp?: () => Record<string, number>; answerAfterMs?: number } = {}) {
   const frozen = options.frozen ?? (() => false);
   const connections: Connection[] = [];
   vi.spyOn(api, "kubernetesCommitStream").mockImplementation(async (emit) => {
@@ -46,7 +46,9 @@ function mountPage(options: { frozen?: () => boolean } = {}) {
   const read = (family: Family) => async () => {
     counts[family]++;
     if (frozen()) throw new ApiError(503, "Store unavailable", { code: "history_store_unavailable", retryable: true });
-    return { family, sync: { state: "ready", age_s: 1, partial: false } };
+    const stamp = options.stamp?.();
+    if (options.answerAfterMs) await new Promise((resolve) => setTimeout(resolve, options.answerAfterMs));
+    return { family, sync: { state: "ready", age_s: 1, partial: false }, ...stamp };
   };
   const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const wrapper = ({ children }: { children: ReactNode }) => createElement(QueryClientProvider, { client: cache }, children);
@@ -227,5 +229,50 @@ describe("Kubernetes commit feed refresh budget", () => {
     expect(reads).toBeLessThanOrEqual(3);
     view.unmount();
     cache.clear();
+  });
+
+  it("asks a fresh page nothing again when the first event names the generation its answers carry", async () => {
+    vi.useFakeTimers();
+    let generation = { revision: 7, evidence_sequence: 7 };
+    const page = mountPage({ stamp: () => generation });
+    await advance(10);
+    for (const family of pageFamilies) expect(page.counts[family], family).toBe(1);
+    page.reset();
+    // Every connection opens with the current generation. The answers already
+    // show it, so nothing is asked again.
+    page.send(committed(7));
+    await advance(commitRefreshIntervalMs * 2);
+    for (const family of pageFamilies) expect(page.counts[family], family).toBe(0);
+    // A newer commit is a change: every read is asked once.
+    generation = { revision: 8, evidence_sequence: 8 };
+    page.send(committed(8));
+    await advance(commitRefreshIntervalMs * 2);
+    for (const family of pageFamilies) expect(page.counts[family], family).toBe(1);
+    page.unmount();
+    page.cache.clear();
+  });
+
+  it("does not ask a read again when it was in flight at the first event and answers at that generation", async () => {
+    vi.useFakeTimers();
+    const page = mountPage({ stamp: () => ({ revision: 7, evidence_sequence: 7 }), answerAfterMs: 1_000 });
+    await advance(10);
+    // The first event lands while every first read is still on its way.
+    page.send(committed(7));
+    await advance(commitRefreshIntervalMs * 2);
+    for (const family of pageFamilies) expect(page.counts[family], family).toBe(1);
+    page.unmount();
+    page.cache.clear();
+  });
+
+  it("asks a read again at the first event when its answer carries an older generation", async () => {
+    vi.useFakeTimers();
+    const page = mountPage({ stamp: () => ({ revision: 6, evidence_sequence: 6 }) });
+    await advance(10);
+    page.reset();
+    page.send(committed(7));
+    await advance(commitRefreshIntervalMs * 2);
+    for (const family of pageFamilies) expect(page.counts[family], family).toBe(1);
+    page.unmount();
+    page.cache.clear();
   });
 });

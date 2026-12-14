@@ -352,6 +352,12 @@ func (service *Service) readInventory(ctx context.Context) (inventoryGeneration,
 				if restoreCheckUnfinished(err) {
 					return inventoryGeneration{}, restoreCheckPending{err}
 				}
+				if restoreCheckOutOfTime(err) {
+					// The check spent its time or budget before the cluster
+					// answered it: a cluster fault, answered as the cluster not
+					// responding, never as this read's own budget.
+					return inventoryGeneration{}, restoreCheckTimedOut{err}
+				}
 				if err != nil {
 					return inventoryGeneration{}, err
 				}

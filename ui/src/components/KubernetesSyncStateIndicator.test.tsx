@@ -336,6 +336,17 @@ it("words a stale status as possibly out of date, never as a snapshot that is to
   expect(announcedText(container)).toBe("Status may be out of date");
 });
 
+it("fits the healthy sync age on a phone with a shorter label", () => {
+  const { container } = render(<KubernetesSyncStateIndicator state="ready" streamState="live" ageSeconds={71} firstReadyAt={published} />);
+  const short = container.querySelector<HTMLElement>("[data-sync-label-short]")!;
+  expect(short.textContent).toBe("Updated 71s ago");
+  expect(short.className.split(/\s+/)).toContain("sm:hidden");
+  const long = short.previousElementSibling as HTMLElement;
+  expect(long.textContent).toBe("Last synced 71s ago");
+  expect(long.className.split(/\s+/)).toEqual(expect.arrayContaining(["hidden", "sm:inline"]));
+  expect(container.querySelector("[data-sync-label]")!.getAttribute("title")).toBe("Last synced 71s ago");
+});
+
 it("shows a short stale label on a phone with the full line one tap away", () => {
   vi.useFakeTimers();
   const { container } = render(<KubernetesSyncStateIndicator state="ready" streamState="live" ageSeconds={130} firstReadyAt={published} statusStaleSeconds={130} />);

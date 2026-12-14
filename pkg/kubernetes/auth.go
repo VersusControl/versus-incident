@@ -201,6 +201,26 @@ type credentialEpoch struct {
 	known                  bool
 	retired                bool
 	renewal                bool
+	// rejection is the cluster's definite answer to a token this epoch was
+	// asked to prove, kept once it retires the epoch so every later caller
+	// of the retired epoch reports the rejection, not an unavailable
+	// credential, whichever caller saw the answer first.
+	rejection error
+	// refused records that the token source or the API server answered this
+	// epoch's token with 401 or 403. It changes no read's answer; it only lets
+	// the cluster list tell a rejected credential from a host that did not
+	// respond.
+	refused bool
+	// refusals holds, per org and cluster, the latest whole-cluster workload
+	// authority decision that refused this credential. Every service of the
+	// credential shares it, so each stored read follows the decision any
+	// read made; a new credential starts with none. Guarded by refusalMu.
+	refusalMu sync.Mutex
+	refusals  map[string]workloadRefusal
+	// decisionOrder numbers whole-cluster decisions as they start, and
+	// decided holds, per org and cluster, the latest-started one recorded.
+	decisionOrder atomic.Uint64
+	decided       map[string]uint64
 	// source is where a proved source's principal came from; it never
 	// changes within an epoch.
 	source principalSource
@@ -329,7 +349,7 @@ func (service *Service) validateCredential(ctx context.Context) error {
 			return err
 		}
 		if errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrForbidden) {
-			epoch.retired = true
+			epoch.retired, epoch.refused = true, true
 			epoch.cancel()
 		}
 		if errors.Is(err, ErrTokenEndpointUnavailable) {
@@ -350,9 +370,13 @@ func (service *Service) validateCredential(ctx context.Context) error {
 }
 
 // retiredEpochErrorLocked is the answer of a retired epoch, which keeps the
-// token endpoint cause when the token host gave no answer.
+// rejection that retired it, or the token endpoint cause when the token host
+// gave no answer.
 func retiredEpochErrorLocked(epoch *credentialEpoch) error {
 	epoch.retired = true
+	if epoch.rejection != nil {
+		return credentialFault(epoch.rejection)
+	}
 	return retiredEpochCauseLocked(epoch)
 }
 
@@ -535,7 +559,7 @@ func (service *Service) acceptCredentialLocked(ctx context.Context, header strin
 		principal, _, err = source.verifiedCredentialPrincipal(ctx, header)
 		if err != nil {
 			if errors.Is(err, ErrUnauthorized) {
-				epoch.retired = true
+				epoch.retired, epoch.refused = true, true
 				epoch.cancel()
 				return credentialFault(err)
 			}
@@ -563,7 +587,7 @@ func (service *Service) acceptCredentialLocked(ctx context.Context, header strin
 			}
 			if errors.Is(reviewErr, ErrUnauthorized) {
 				forgetRejectedBearer(service.client.credentials, header)
-				epoch.retired = true
+				epoch.retired, epoch.refused = true, true
 				epoch.cancel()
 				return credentialFault(reviewErr)
 			}
@@ -882,8 +906,10 @@ func (source *expiringBearerSource) recordLocked(ctx context.Context, token stri
 
 // pendingError is nil while the current token may be sent. Otherwise it is
 // what a caller would be told now: the token class while a refresh waits on
-// the token host, is about to start, or the host gave no answer; the
-// recorded definite answer during its backoff.
+// the token host or the host gave no answer; otherwise the plain unavailable
+// credential. A refresh that has not started yet, because the cluster just
+// rejected the token, says nothing about the token host, so it is never
+// reported as one that does not answer.
 func (source *expiringBearerSource) pendingError() error {
 	source.mu.Lock()
 	defer source.mu.Unlock()
@@ -891,7 +917,7 @@ func (source *expiringBearerSource) pendingError() error {
 	if source.servableLocked(now) {
 		return nil
 	}
-	if source.inflight == nil && now.Before(source.retryAt) && !source.unreachable {
+	if source.inflight == nil && !source.unreachable {
 		return source.recordedErrorLocked()
 	}
 	return credentialFault(fmt.Errorf("%w: %w", ErrCredentialUnavailable, ErrTokenEndpointUnavailable))

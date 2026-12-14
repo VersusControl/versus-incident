@@ -81,7 +81,7 @@ describe("ReportSettingsControl — scheduled delivery", () => {
     renderControl();
 
     const utc = (await screen.findByLabelText("UTC")) as HTMLInputElement;
-    const local = screen.getByLabelText(/Local time/) as HTMLInputElement;
+    const local = screen.getByLabelText(/^Local$/) as HTMLInputElement;
     expect(utc.checked).toBe(true);
     expect(local.checked).toBe(false);
     // The Local option surfaces the detected browser zone.
@@ -93,7 +93,7 @@ describe("ReportSettingsControl — scheduled delivery", () => {
     renderControl();
 
     const local = (await screen.findByLabelText(
-      /Local time/,
+      /^Local$/,
     )) as HTMLInputElement;
     fireEvent.click(local);
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
@@ -112,7 +112,7 @@ describe("ReportSettingsControl — scheduled delivery", () => {
 
     // Loads with Local selected, showing the stored IANA name.
     const local = (await screen.findByLabelText(
-      /Local time/,
+      /^Local$/,
     )) as HTMLInputElement;
     expect(local.checked).toBe(true);
 

@@ -6,6 +6,9 @@ import type { ServiceHealthCapability, ServiceHealthService, ServiceHealthSignal
 import { ServiceHealthExplorer } from "./ServiceHealthExplorer";
 import { tabbableCandidates } from "./peekPanelFocus";
 
+// A heatmap tile is named by what it shows: the impact, then the service.
+const tileName = (service: string) => new RegExp(`^(Degraded|Critical|Warning|Worsening|Unknown|Normal) ${service}( |$)`);
+
 afterEach(cleanup);
 
 function service(name: string, overrides: Partial<ServiceHealthService> = {}): ServiceHealthService {
@@ -49,28 +52,58 @@ const metricCapabilities: ServiceHealthCapability[] = [{ family: "metrics", meas
 describe("ServiceHealthExplorer", () => {
   it("shows ungrouped services directly and never renders missing logs as zero", () => {
     show([service("checkout", { active_incidents: 2 })]);
-    const tile = screen.getByRole("button", { name: "Inspect checkout" });
+    const tile = screen.getByRole("button", { name: tileName("checkout") });
     expect(within(tile).getByText("Not measured")).toBeTruthy();
     expect(within(tile).getByText("2")).toBeTruthy();
     expect(screen.getByRole("heading", { name: "Ungrouped" })).toBeTruthy();
   });
 
+  it("names each tile from its visible text and shows the unmatched-signal bucket as a word", () => {
+    show([service("_unknown", { domain: "Unknown" }), service("checkout", { severity: "pressure" })]);
+    const tiles = screen.getAllByRole("button", { name: tileName("\\S+") });
+    for (const tile of tiles) expect(tile.getAttribute("aria-label")).toBeNull();
+    expect(screen.queryByText("_unknown")).toBeNull();
+    const bucket = screen.getByRole("button", { name: tileName("Unattributed") });
+    fireEvent.click(bucket);
+    expect(screen.getByRole("dialog", { name: "Unattributed" })).toBeTruthy();
+    expect(screen.getByRole("link", { name: /Open service/ }).getAttribute("href")).toBe("/agent/services/_unknown");
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "unattr" } });
+    expect(screen.getByRole("button", { name: tileName("Unattributed") })).toBe(bucket);
+  });
+
   it("preserves filtering across grid/list changes and orders affected services first", () => {
     show([service("catalog", { severity: "nominal" }), service("checkout", { severity: "pressure" })]);
-    expect(screen.getAllByRole("button", { name: /^Inspect / })[0].textContent).toContain("checkout");
+    expect(screen.getAllByRole("button", { name: tileName("\\S+") })[0].textContent).toContain("checkout");
     fireEvent.change(screen.getByRole("searchbox"), { target: { value: "check" } });
     fireEvent.click(screen.getByRole("button", { name: "List view" }));
     expect(screen.getByRole("button", { name: "List view" }).getAttribute("aria-pressed")).toBe("true");
-    expect(screen.queryByRole("button", { name: "Inspect catalog" })).toBeNull();
+    expect(screen.queryByRole("button", { name: tileName("catalog") })).toBeNull();
     fireEvent.change(screen.getByLabelText("Health state"), { target: { value: "nominal" } });
     expect(screen.getByRole("status").textContent).toContain("No services match");
+  });
+
+  it("orders services needing attention first, then Normal before Unknown, by name within a state, in grid and list", () => {
+    show([
+      service("zeta-unknown"), service("alpha-unknown"),
+      service("zeta-normal", { severity: "nominal" }), service("alpha-normal", { severity: "nominal" }),
+      service("worsening", { severity: "creeping" }), service("warning", { severity: "pressure" }),
+      service("critical", { severity: "critical" }), service("degraded", { severity: "degraded" }),
+    ]);
+    const expected = ["degraded", "critical", "warning", "worsening", "alpha-normal", "zeta-normal", "alpha-unknown", "zeta-unknown"];
+    const order = () => {
+      const tiles = screen.getAllByRole("button", { name: tileName("\\S+") });
+      return expected.map((name) => tiles.indexOf(screen.getByRole("button", { name: tileName(name) })));
+    };
+    expect(order()).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+    fireEvent.click(screen.getByRole("button", { name: "List view" }));
+    expect(order()).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
   });
 
   it("labels estimates and stale observations without changing impact with evidence mode", () => {
     const stale = service("checkout", { severity: "pressure", availability: { logs: { state: "stale" } } });
     stale.logs = { ...stale.logs, matched_logs: 18, estimated: true, latest_observation: "2026-09-10T11:59:00Z" };
     show([stale]);
-    const tile = screen.getByRole("button", { name: "Inspect checkout" });
+    const tile = screen.getByRole("button", { name: tileName("checkout") });
     expect(within(tile).getByText("~18")).toBeTruthy();
     expect(within(tile).getByText("Stale")).toBeTruthy();
     expect(tile.textContent).not.toContain("Reporting");
@@ -83,7 +116,7 @@ describe("ServiceHealthExplorer", () => {
   it("opens evidence and restores focus on Escape without losing search", () => {
     show([service("checkout", { assessment_basis: "Patterns + incidents" })]);
     fireEvent.change(screen.getByRole("searchbox"), { target: { value: "check" } });
-    const tile = screen.getByRole("button", { name: "Inspect checkout" });
+    const tile = screen.getByRole("button", { name: tileName("checkout") });
     tile.focus();
     fireEvent.click(tile);
     const dialog = screen.getByRole("dialog");
@@ -103,7 +136,7 @@ describe("ServiceHealthExplorer", () => {
     checkout.availability.logs = { state: "ready" };
     show([checkout]);
     fireEvent.change(screen.getByLabelText("Show data"), { target: { value: "incidents" } });
-    fireEvent.click(screen.getByRole("button", { name: "Inspect checkout" }));
+    fireEvent.click(screen.getByRole("button", { name: tileName("checkout") }));
     const dialog = screen.getByRole("dialog", { name: "checkout" });
     expect(within(dialog).getByText("Log events")).toBeTruthy();
     expect(within(dialog).getByText("18")).toBeTruthy();
@@ -242,7 +275,7 @@ describe("ServiceHealthExplorer", () => {
     ] })], { capabilities: [{ family: "traces", measures: { latency: { state: "ready" } } }] });
     fireEvent.change(screen.getByLabelText("Show data"), { target: { value: "latency" } });
     expect(screen.getByText("Multiple operations")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Inspect checkout" }));
+    fireEvent.click(screen.getByRole("button", { name: tileName("checkout") }));
     const dialog = screen.getByRole("dialog");
     fireEvent.click(within(dialog).getByRole("tab", { name: "Signals" }));
     expect(within(dialog).getByText("GET /cart")).toBeTruthy();
@@ -268,7 +301,7 @@ describe("ServiceHealthExplorer", () => {
     fireEvent.change(screen.getByLabelText("Show data"), { target: { value: "regression" } });
     expect(screen.getByText(expected)).toBeTruthy();
     expect(screen.queryByText("No Versus incident")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Inspect checkout" }));
+    fireEvent.click(screen.getByRole("button", { name: tileName("checkout") }));
     const dialog = screen.getByRole("dialog");
     expect(within(dialog).queryByText(/Confidence 78%/) != null).toBe(score != null);
     expect(dialog.textContent).toContain(expected);
@@ -295,7 +328,7 @@ describe("ServiceHealthExplorer", () => {
     fireEvent.change(screen.getByLabelText("Show data"), { target: { value: "regression" } });
     expect(screen.getByText(expected)).toBeTruthy();
     expect(screen.queryByText("82 / 100")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Inspect checkout" }));
+    fireEvent.click(screen.getByRole("button", { name: tileName("checkout") }));
     const dialog = screen.getByRole("dialog");
     expect(within(dialog).getAllByText(expected).length).toBeGreaterThanOrEqual(2);
     expect(within(dialog).queryByText("82 / 100")).toBeNull();
@@ -314,7 +347,7 @@ describe("ServiceHealthExplorer", () => {
       generated_at: "2026-09-10T12:00:00Z",
       capabilities: [{ family: "assessment", measures: { regression_score: { state: "ready" }, silent: { state: "ready" } } }],
     });
-    fireEvent.click(screen.getByRole("button", { name: "Inspect checkout" }));
+    fireEvent.click(screen.getByRole("button", { name: tileName("checkout") }));
     const dialog = screen.getByRole("dialog");
     expect(within(dialog).getAllByText("Stale").length).toBeGreaterThan(0);
     expect(within(dialog).queryByText("88 / 100")).toBeNull();
@@ -337,7 +370,7 @@ describe("ServiceHealthExplorer", () => {
     fireEvent.change(screen.getByLabelText("Show data"), { target: { value: "regression" } });
     expect(screen.getByText("Unavailable")).toBeTruthy();
     expect(screen.queryByText("No Versus incident")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Inspect checkout" }));
+    fireEvent.click(screen.getByRole("button", { name: tileName("checkout") }));
     expect(within(screen.getByRole("dialog")).queryByText(/Confidence/)).toBeNull();
   });
 
@@ -351,13 +384,13 @@ describe("ServiceHealthExplorer", () => {
       capabilities: [{ family: "assessment", measures: { regression_score: { state: "ready" }, silent: { state: "ready" } } }],
     });
     expect(screen.queryByText("No Versus incident")).toBeNull();
-    expect(within(screen.getByRole("button", { name: "Inspect checkout" })).getByText("1")).toBeTruthy();
+    expect(within(screen.getByRole("button", { name: tileName("checkout") })).getByText("1")).toBeTruthy();
     expect(screen.queryByRole("option", { name: /No Versus incident/ })).toBeNull();
   });
 
   it("expands and collapses the drawer with stable desktop focus boundaries", () => {
     show([service("checkout")]);
-    fireEvent.click(screen.getByRole("button", { name: "Inspect checkout" }));
+    fireEvent.click(screen.getByRole("button", { name: tileName("checkout") }));
     const dialog = screen.getByRole("dialog", { name: "checkout" });
     const expand = within(dialog).getByRole("button", { name: "Expand panel" });
     expect(expand.getAttribute("aria-pressed")).toBe("false");
@@ -372,7 +405,7 @@ describe("ServiceHealthExplorer", () => {
 
   it("wires tab ownership and supports arrow, Home, and End roving focus", () => {
     show([service("checkout", { evidence: [evidence()] })], { capabilities: metricCapabilities });
-    fireEvent.click(screen.getByRole("button", { name: "Inspect checkout" }));
+    fireEvent.click(screen.getByRole("button", { name: tileName("checkout") }));
     const dialog = screen.getByRole("dialog");
     const overview = within(dialog).getByRole("tab", { name: "Overview" });
     const signals = within(dialog).getByRole("tab", { name: "Signals" });
@@ -395,7 +428,7 @@ describe("ServiceHealthExplorer", () => {
   it("shows Overview immediately when Signals disappears for the same service", () => {
     const initial = makeSnapshot([service("checkout", { evidence: [evidence()] })], { capabilities: metricCapabilities });
     const view = render(<MemoryRouter><ServiceHealthExplorer snapshot={initial} /></MemoryRouter>);
-    fireEvent.click(screen.getByRole("button", { name: "Inspect checkout" }));
+    fireEvent.click(screen.getByRole("button", { name: tileName("checkout") }));
     fireEvent.click(within(screen.getByRole("dialog")).getByRole("tab", { name: "Signals" }));
 
     view.rerender(<MemoryRouter><ServiceHealthExplorer snapshot={makeSnapshot([service("checkout")], { capabilities: metricCapabilities })} /></MemoryRouter>);
@@ -409,7 +442,7 @@ describe("ServiceHealthExplorer", () => {
   it("closes the drawer when a refresh removes the inspected service", async () => {
     const initial = makeSnapshot([service("checkout")]);
     const view = render(<MemoryRouter><ServiceHealthExplorer snapshot={initial} /></MemoryRouter>);
-    fireEvent.click(screen.getByRole("button", { name: "Inspect checkout" }));
+    fireEvent.click(screen.getByRole("button", { name: tileName("checkout") }));
     expect(screen.getByRole("dialog")).toBeTruthy();
     view.rerender(<MemoryRouter><ServiceHealthExplorer snapshot={makeSnapshot([])} /></MemoryRouter>);
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -445,7 +478,7 @@ describe("ServiceHealthExplorer", () => {
     const view = render(<MemoryRouter><ServiceHealthExplorer snapshot={premium} /></MemoryRouter>);
     fireEvent.change(screen.getByLabelText("Show data"), { target: { value: "latency" } });
     fireEvent.change(screen.getByLabelText("Health state"), { target: { value: "regressing" } });
-    fireEvent.click(screen.getByRole("button", { name: "Inspect checkout" }));
+    fireEvent.click(screen.getByRole("button", { name: tileName("checkout") }));
     expect(screen.getByRole("dialog")).toBeTruthy();
     view.rerender(<MemoryRouter><ServiceHealthExplorer snapshot={community} /></MemoryRouter>);
     await waitFor(() => expect((screen.getByLabelText("Show data") as HTMLSelectElement).value).toBe("combined"));
@@ -478,7 +511,7 @@ describe("ServiceHealthExplorer", () => {
     const premium = makeSnapshot([service("checkout", { evidence: [evidence()] })], { capabilities: metricCapabilities });
     const transient = makeSnapshot([service("checkout")], { capabilities: [{ family: "metrics", measures: { latency: { state: "error", reason_code: "timeout" } } }] });
     const view = render(<MemoryRouter><ServiceHealthExplorer snapshot={premium} /></MemoryRouter>);
-    fireEvent.click(screen.getByRole("button", { name: "Inspect checkout" }));
+    fireEvent.click(screen.getByRole("button", { name: tileName("checkout") }));
     view.rerender(<MemoryRouter><ServiceHealthExplorer snapshot={transient} /></MemoryRouter>);
     expect(screen.getByRole("dialog")).toBeTruthy();
     expect(screen.queryByText(/Premium Service Health data is no longer available/)).toBeNull();

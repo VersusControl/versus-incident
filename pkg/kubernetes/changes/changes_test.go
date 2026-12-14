@@ -488,6 +488,40 @@ func TestDetectRolloutLifecycleAndConfigVersion(t *testing.T) {
 	}
 }
 
+// A large Deployment is trimmed to fit the index by a size that moves with its
+// status, so one capture keeps every ConfigMap name and the next keeps only
+// the first ones. Its spec never changed: no reference change is recorded in
+// either direction. A real change behind the trimmed part still is one.
+func TestTrimmedReferencesAreNeverAReferenceChange(t *testing.T) {
+	now := time.Now().UTC()
+	all := []string{"accounts-config", "data-retention-config", "vault-service-discovery-config", "vault-version"}
+	full := index.CanonicalReferenceSet(map[string][]string{"config_maps": all})
+	complete := index.Record{Kind: "Deployment", UID: "root", Namespace: "vault", Name: "accounts", Generation: 4497, ReferencesVersion: index.ReferencesProjection, References: map[string][]string{"config_maps": all}}
+	complete.SetReferences(full)
+	trimmed := complete
+	trimmed.References = map[string][]string{"config_maps": all[:2]}
+	trimmed.Summary = map[string]string{"references_partial": "true"}
+	trimmed.SetReferences(full)
+	for _, delta := range []index.Delta{{Old: &complete, New: &trimmed}, {Old: &trimmed, New: &complete}} {
+		for _, change := range DetectAll("cluster", delta, now) {
+			if change.Type == ConfigRefChanged {
+				t.Fatalf("a trimmed reference list was recorded as a reference change: %+v", change)
+			}
+		}
+	}
+	changed := trimmed
+	changed.SetReferences(index.CanonicalReferenceSet(map[string][]string{"config_maps": append(append([]string(nil), all[:3]...), "vault-version-v2")}))
+	var found []Change
+	for _, change := range DetectAll("cluster", index.Delta{Old: &trimmed, New: &changed}, now) {
+		if change.Type == ConfigRefChanged {
+			found = append(found, change)
+		}
+	}
+	if len(found) != 1 || len(found[0].Fields) != 3 || found[0].Fields[1].To != "config_maps/vault-version-v2" || found[0].Fields[2].From != "config_maps/vault-version" {
+		t.Fatalf("a change behind the trimmed part = %+v, want one naming the swap", found)
+	}
+}
+
 func TestReconstructRevisionTypesAndDecoderCanaries(t *testing.T) {
 	now := time.Now().UTC()
 	images, err := DecodeRevision(strings.NewReader(`{"spec":{"template":{"metadata":{"annotations":{"private":"CANARY_ANNOTATION"}},"spec":{"containers":[{"name":"app","image":"api:v2","env":[{"value":"CANARY_ENV"}],"args":["CANARY_ARGS"]}],"volumes":[{"secret":{"secretName":"CANARY_VOLUME"}}]}}}}`))

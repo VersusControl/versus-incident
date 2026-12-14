@@ -1,0 +1,50 @@
+/* Map styles, loaded with the map's own chunk. Colours resolve through the
+   theme's tokens, so light and dark both follow the app. */
+
+/* A square, label-free button in the map's toolbar. Callers give it an aria-label. */
+.map-tool {
+  display: inline-flex;
+  height: 1.75rem;
+  width: 1.75rem;
+  flex-shrink: 0;
+  cursor: pointer;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  padding: 0.25rem;
+  color: rgb(var(--ink-300));
+  transition: background-color 150ms, color 150ms;
+}
+.map-tool:hover:not(:disabled):not([aria-disabled="true"]) {
+  background: rgb(var(--ink-600) / 0.6);
+  color: rgb(var(--ink-100));
+}
+.map-tool:disabled,
+.map-tool[aria-disabled="true"] {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+.map-tool:focus-visible {
+  outline: 2px solid rgb(var(--accent));
+  outline-offset: 1px;
+}
+
+/* React Flow sets the node wrapper's cursor and outline; a card is its own button with its own focus ring. */
+[data-canvas] .react-flow__node {
+  cursor: default;
+}
+[data-canvas] .react-flow__node:focus,
+[data-canvas] .react-flow__node:focus-visible {
+  outline: none;
+}
+
+/* A hovered or focused card, and a broken tile's name tag, draw above their neighbours. */
+[data-canvas] .react-flow__node-card:hover,
+[data-canvas] .react-flow__node-card:focus-within {
+  z-index: 1001 !important;
+}
+[data-canvas] .react-flow__node-card:has([data-tile-broken]) {
+  z-index: 1000 !important;
+}

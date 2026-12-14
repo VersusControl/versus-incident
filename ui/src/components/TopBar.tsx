@@ -19,6 +19,7 @@ import { COUNT_UNAVAILABLE_LABEL } from "@/lib/incidentCounts";
 import { useTheme } from "@/lib/theme";
 import { roleLabel, isAdminRole } from "@/lib/role";
 import { useEffectiveRole } from "@/lib/useEffectiveRole";
+import { agentModeTone, statusChipTone } from "@/lib/statusChipTone";
 import { ShellContext } from "./shellContext";
 
 // TopBar truth table (the old bar showed a red "Agent
@@ -166,7 +167,7 @@ export function TopBar({
   );
 }
 
-function AgentChip({
+export function AgentChip({
   configLoading,
   agentEnabled,
   mode,
@@ -196,23 +197,23 @@ function AgentChip({
   } else if (livenessError) {
     if (failures >= 3) {
       label = "unreachable";
-      cls = "border-sev-critical/40 bg-sev-critical/15 text-sev-critical";
+      cls = statusChipTone.critical;
       dot = "bg-sev-critical";
     } else {
       label = "reconnecting…";
-      cls = "border-sev-warn/40 bg-sev-warn/15 text-sev-warn";
+      cls = statusChipTone.warn;
       dot = "motion-safe:animate-pulse bg-sev-warn";
     }
   } else if (mode) {
     label = mode;
     if (mode === "detect") {
-      cls = "border-sev-ok/40 bg-sev-ok/15 text-sev-ok";
+      cls = agentModeTone.detect;
       dot = "bg-sev-ok";
     } else if (mode === "shadow") {
-      cls = "border-sev-warn/40 bg-sev-warn/15 text-sev-warn";
+      cls = agentModeTone.shadow;
       dot = "bg-sev-warn";
     } else {
-      cls = "border-sev-info/40 bg-sev-info/15 text-sev-info";
+      cls = agentModeTone.training;
       dot = "bg-sev-info";
     }
   }
@@ -308,7 +309,7 @@ function TopBarIdentity() {
         data-testid="topbar-role"
         className={clsx(
           "inline-flex items-center rounded-full px-1.5 py-0.5 text-2xs font-medium uppercase tracking-wide",
-          admin ? "bg-accent-subtle text-accent" : "bg-ink-700 text-ink-200",
+          admin ? "bg-accent-subtle text-link" : "bg-ink-700 text-ink-200",
         )}
       >
         {roleLabel(access.role)}

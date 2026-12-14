@@ -213,10 +213,19 @@ func (a *AgentController) getStatus(c *fiber.Ctx) error {
 func (a *AgentController) listPatterns(c *fiber.Ctx) error {
 	size := parsePatternPageSize(c.Query("page_size"))
 	offset, page := pageOffset(c.Query("page"), c.Query("offset"), size)
+	order, err := agent.ParsePatternSort(c.Query("sort"), c.Query("dir"))
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"error":        err.Error(),
+			"allowed_sort": agent.PatternSortKeys,
+			"allowed_dir":  agent.PatternSortDirections,
+		})
+	}
 	patterns, total, err := a.catalog.PatternsPage(agent.CatalogPageOptions{
 		Offset: offset,
 		Limit:  size,
 		Search: c.Query("q"),
+		Sort:   order,
 	})
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})

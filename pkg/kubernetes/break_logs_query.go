@@ -158,6 +158,9 @@ func (service *Service) BreakLogs(ctx context.Context, query breaklogs.Query) (B
 	if query.From.After(now) && query.OccurrenceID == "" && query.Center.IsZero() && query.Cursor == "" {
 		return BreakLogPage{Window: BreakLogWindow{query.From, query.To}, Pods: []BreakLogPod{}, Lines: []BreakLogLine{}, Markers: []BreakLogMarker{}, Rate: []BreakLogRate{}, Patterns: []BreakLogPattern{}, Sources: []BreakLogSource{}, Containers: []BreakLogContainer{}, Container: breaklogs.AllContainers, Coverage: breaklogs.Coverage{State: "pending", Reason: "pending", Gaps: []breaklogs.Gap{{From: query.From, To: query.To, Reason: "pending"}}}}, nil
 	}
+	if err := service.authorizeStoredRead(ctx); err != nil {
+		return BreakLogPage{}, err
+	}
 	if err := service.authorizeBreakLogHistory(ctx, query.Namespace); err != nil {
 		return BreakLogPage{}, err
 	}
@@ -449,6 +452,16 @@ func (service *Service) BreakLogs(ctx context.Context, query breaklogs.Query) (B
 	}
 	failures = breaklogs.ResolveBudgetGaps(failures, observations)
 	page.Coverage = breaklogs.CoverObserved(query.From, query.To, now, intervals, failures)
+	// Lifetimes Kubernetes reported decide which lines a linked source may
+	// fill, and so whether the coverage tip offers linking at all.
+	reportedPods := supplementLinkedPods(linkedPods, podSnapshots, identityPods, state.PodHistory, snapshot.Kinds["Pod"].ObservedAt)
+	// The linked read sees at most MaxManifestPods; the offer must judge the
+	// same Pods the read will resolve lines against.
+	readPods := reportedPods
+	if len(readPods) > breaklogs.MaxManifestPods {
+		readPods = readPods[:breaklogs.MaxManifestPods]
+	}
+	var refusedLines []breaklogs.RefusedLine
 	if page.Coverage.Tip && query.From.Before(now) {
 		provider, key := service.logSettingsStore()
 		settings, settingsErr := breaklogs.LoadSettings(provider, key)
@@ -459,7 +472,7 @@ func (service *Service) BreakLogs(ctx context.Context, query breaklogs.Query) (B
 			if source.Name != settings.Settings.BreakLogs.LinkedSource {
 				continue
 			}
-			linkedPods = supplementLinkedPods(linkedPods, podSnapshots, identityPods, snapshot.Kinds["Pod"].ObservedAt)
+			linkedPods = reportedPods
 			if len(linkedPods) > breaklogs.MaxManifestPods {
 				linkedPods = linkedPods[:breaklogs.MaxManifestPods]
 				page.Coverage.Gaps = append(page.Coverage.Gaps, breaklogs.Gap{From: query.From, To: query.To, Reason: "budget"})
@@ -483,6 +496,7 @@ func (service *Service) BreakLogs(ctx context.Context, query breaklogs.Query) (B
 			stateDigest := sha256.Sum256(rawState)
 			accepted, result, readErr := service.readLinkedBreak(ctx, query, linkedPods, settings.Settings.BreakLogs, source, true, hex.EncodeToString(stateDigest[:]))
 			ready := query.To.Add(settings.Settings.BreakLogs.IngestionDelay(source.Type))
+			refusedLines = result.Refused
 			if readErr != nil {
 				if errors.Is(readErr, ErrForbidden) || errors.Is(readErr, ErrUnauthorized) || errors.Is(readErr, ErrCredentialUnavailable) {
 					return BreakLogPage{}, readErr
@@ -576,6 +590,7 @@ func (service *Service) BreakLogs(ctx context.Context, query breaklogs.Query) (B
 			}
 		}
 	}
+	breaklogs.MarkLinkedFill(&page.Coverage, readPods, refusedLines)
 	for _, root := range kubebreaks.Classify(snapshot.Records, now) {
 		if root.Root.UID == query.RootUID && root.Root.Namespace == query.Namespace && !root.BrokeAt.IsZero() && query.Center.IsZero() {
 			page.Markers = append(page.Markers, BreakLogMarker{Type: "break", At: root.BrokeAt, Label: "Break"})

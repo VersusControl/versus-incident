@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -192,8 +191,16 @@ func DetectAll(cluster string, delta index.Delta, at time.Time) []Change {
 		if (record.Kind == "ConfigMap" || record.Kind == "Secret") && oldRecord.ResourceVersion != "" && record.ResourceVersion != oldRecord.ResourceVersion {
 			add(ConfigChanged, []FieldChange{{Path: "metadata.resourceVersion", From: oldRecord.ResourceVersion, To: record.ResourceVersion}}, at)
 		}
-		if !equalReferences(oldRecord.References, record.References) {
-			add(ConfigRefChanged, []FieldChange{{Path: "references", From: referenceNames(oldRecord.References), To: referenceNames(record.References)}}, at)
+		// References built by an older projection are a baseline, not a change.
+		// Records of the current projection compare by the digest of their
+		// full reference set, so a large object trimmed to fit the index
+		// compares as exactly as a small one.
+		if oldRecord.ReferencesVersion == index.ReferencesProjection && record.ReferencesVersion == index.ReferencesProjection && oldRecord.ReferencesDigest != record.ReferencesDigest {
+			fields, complete := referenceChangeFields(*oldRecord, *record)
+			add(ConfigRefChanged, fields, at)
+			if !complete {
+				result[len(result)-1].FieldsTruncated = true
+			}
 		}
 		if workload(record.Kind) && record.Generation > oldRecord.Generation {
 			add(RolloutStarted, []FieldChange{{Path: "metadata.generation", From: strconv.FormatInt(oldRecord.Generation, 10), To: strconv.FormatInt(record.Generation, 10)}}, at)
@@ -221,6 +228,46 @@ func DetectAll(cluster string, delta index.Delta, at time.Time) []Change {
 		}
 	}
 	return result
+}
+
+// referenceChangeFields names what a reference change added and removed.
+// When either record could not keep its full list, the change still stands on
+// the digest, and it reports that its fields do not hold every name.
+func referenceChangeFields(oldRecord, record index.Record) ([]FieldChange, bool) {
+	before, beforeComplete := oldRecord.FullReferences()
+	after, afterComplete := record.FullReferences()
+	fields := []FieldChange{{Path: "references", From: strings.Join(before, ", "), To: strings.Join(after, ", ")}}
+	if !beforeComplete || !afterComplete {
+		return fields, false
+	}
+	added, removed := referenceDifference(before, after)
+	if len(added) > 0 {
+		fields = append(fields, FieldChange{Path: "references.added", To: strings.Join(added, ", ")})
+	}
+	if len(removed) > 0 {
+		fields = append(fields, FieldChange{Path: "references.removed", From: strings.Join(removed, ", ")})
+	}
+	return fields, true
+}
+
+func referenceDifference(before, after []string) (added, removed []string) {
+	had := make(map[string]bool, len(before))
+	for _, name := range before {
+		had[name] = true
+	}
+	has := make(map[string]bool, len(after))
+	for _, name := range after {
+		has[name] = true
+		if !had[name] {
+			added = append(added, name)
+		}
+	}
+	for _, name := range before {
+		if !has[name] {
+			removed = append(removed, name)
+		}
+	}
+	return added, removed
 }
 
 func DetectContinuous(cluster string, delta index.Delta, at time.Time) []Change {
@@ -284,29 +331,4 @@ func completed(record index.Record) bool {
 }
 func stalled(record index.Record) bool {
 	return record.ProgressingStatus == "False" && record.ProgressingReason == "ProgressDeadlineExceeded"
-}
-func equalReferences(left, right map[string][]string) bool {
-	for _, kind := range []string{"config_maps", "secrets", "persistent_volume_claims", "service_accounts"} {
-		if len(left[kind]) != len(right[kind]) || len(left[kind]) > 32 {
-			return false
-		}
-		first := append([]string(nil), left[kind]...)
-		second := append([]string(nil), right[kind]...)
-		sort.Strings(first)
-		sort.Strings(second)
-		if !equalStrings(first, second) {
-			return false
-		}
-	}
-	return true
-}
-func referenceNames(refs map[string][]string) string {
-	var names []string
-	for _, kind := range []string{"config_maps", "secrets", "persistent_volume_claims", "service_accounts"} {
-		for _, name := range refs[kind][:min(len(refs[kind]), 32)] {
-			names = append(names, kind+"/"+name)
-		}
-	}
-	sort.Strings(names)
-	return strings.Join(names, ", ")
 }

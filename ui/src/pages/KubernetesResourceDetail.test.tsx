@@ -36,6 +36,9 @@ import {
 } from "@/lib/kubernetesResourceDetail";
 import { projectedResourceYaml } from "@/lib/kubernetesProjection";
 import { KubernetesFirstReadyContext } from "@/lib/useKubernetesCluster";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const now = "2026-10-21T08:00:00Z";
 const pod: KubernetesResource = {
@@ -233,7 +236,7 @@ describe("Resource detail surfaces", () => {
     unmount();
     const invalid = { ...alias, summary: { restart_count: "not a count" } };
     mount(<><ResourceHeader resource={invalid} /><ResourceMetrics resource={invalid} liveSamples={[]} onCrash={vi.fn()} /></>);
-    expect(screen.getByText("? restarts")).toBeTruthy();
+    expect(screen.getByText("Restarts unknown")).toBeTruthy();
     expect(screen.getByLabelText("Restarts metric tile").querySelector("p")?.textContent).toMatch(/^Unavailable/);
     expect(document.body.textContent).not.toContain("NaN");
   });
@@ -263,6 +266,30 @@ describe("Resource detail surfaces", () => {
     fireEvent.click(hpa);
     expect(onOpen).toHaveBeenCalledWith(expect.objectContaining({ kind: "HorizontalPodAutoscaler", namespace: "shop" }));
   });
+  it("wraps a long related name at word boundaries, never mid-word", async () => {
+    const long = "checkout-frontend-canary-rollout-2026";
+    vi.mocked(api.kubernetesRelated).mockResolvedValue({
+      nodes: [
+        { id: "p", kind: "Pod", namespace: "shop", name: pod.name, group: "workload", health: "healthy" },
+        { id: "rs", kind: "ReplicaSet", namespace: "shop", name: long, group: "workload", health: "healthy" },
+      ],
+      edges: [{ from: "rs", to: "p", type: "manages" }],
+      omitted: {}, sync: { state: "ready", age_s: 0, partial: false },
+    });
+    mount(<ResourceRelations resource={pod} related={[]} onOpen={vi.fn()} />);
+    const owned = (await screen.findByRole("heading", { name: "Owned by" })).closest("section")!;
+    const name = await within(owned).findByText(long);
+    const classes = name.className.split(/\s+/);
+    // A name keeps room for a short name and breaks at hyphens; a token longer than the row still wraps.
+    expect(classes).toEqual(expect.arrayContaining(["min-w-[7rem]", "flex-1", "basis-28", "break-words"]));
+    expect(classes).not.toContain("break-all");
+    expect(classes).not.toContain("min-w-0");
+    expect(classes.some((c) => c.includes("anywhere"))).toBe(false);
+    // The status and Open come after the name in a row that wraps, so they take a line of their own first.
+    const row = name.closest("[data-related-row]") as HTMLElement;
+    expect(row.className.split(/\s+/)).toContain("flex-wrap");
+    expect([...row.children].map((c) => c.matches("[data-related-name]") ? "name" : c.classList.contains("relationship-status") ? "status" : c.tagName.toLowerCase())).toEqual(["span", "name", "status", "button"]);
+  });
   it("keeps published relationships through a transport failure but removes projected and cached data on denial", async () => {
     const { client, container } = mount(<ResourceRelations resource={pod} related={[{ kind: "ConfigMap", name: "checkout-config" }]} onOpen={vi.fn()} />);
     await waitFor(() => expect(container.querySelector('[data-relationship-node="pod"]')).toBeTruthy());
@@ -285,7 +312,18 @@ describe("Resource detail surfaces", () => {
     const references = within(section).getByRole("heading", { name: "References" }).closest("section")!;
     expect(within(references).getByText("checkout-config")).toBeTruthy();
     expect(within(references).getByText("checkout-svc")).toBeTruthy();
-    expect(within(references).queryByText("No projected relationships.")).toBeNull();
+    expect(within(references).queryByText("No related resources.")).toBeNull();
+  });
+  it("names an empty relationship group in readable text", async () => {
+    vi.mocked(api.kubernetesRelated).mockResolvedValue({
+      nodes: [{ id: "p", kind: "Pod", namespace: "shop", name: pod.name, group: "workload", health: "healthy" }],
+      edges: [], omitted: {}, sync: { state: "ready", age_s: 0, partial: false },
+    });
+    mount(<ResourceRelations resource={pod} related={[]} onOpen={vi.fn()} />);
+    const owned = (await screen.findByRole("heading", { name: "Owned by" })).closest("section")!;
+    const empty = within(owned).getByText("No related resources.");
+    expect(empty.className.split(/\s+/)).toContain("text-ink-300");
+    expect(screen.queryByText(/projected relationships/)).toBeNull();
   });
   it("keeps references to kinds the graph is still loading", async () => {
     vi.mocked(api.kubernetesRelated).mockResolvedValue({
@@ -409,17 +447,24 @@ describe("Resource detail surfaces", () => {
     }
     expect(container.querySelector('g[data-relationship-from="svc"][data-relationship-to="d"]')?.textContent).toBe("selected by");
   });
-  it.each(["next", "gap", "permission"])("keeps resource Timeline coverage quiet for %s without extra caveats", async (kind) => {
+  it.each(["complete", "next", "gap", "pruned", "permission", "stale"])("keeps resource Timeline coverage to one marker for %s and says what the window recorded", async (kind) => {
     vi.mocked(api.kubernetesTimeline).mockResolvedValue(timelinePage([], {
       next: kind === "next" ? "more" : undefined,
-      gaps: kind === "gap" ? [{ from: "2026-10-21T04:00:00Z", to: now }] : [],
+      // Retention pruning reaches the page as a gap at the start of the window.
+      gaps: kind === "gap" ? [{ from: "2026-10-21T04:00:00Z", to: now }] : kind === "pruned" ? [{ from: "2026-10-21T00:00:00Z", to: "2026-10-21T03:00:00Z" }] : [],
       partial_failures: kind === "permission" ? [{ resource_id: "core~v1~pods", class: "forbidden" }] : [],
+      ...(kind === "stale" ? { sync: { state: "stale", age_s: 600, partial: false } } : {}),
     }));
     const { client } = mount(<ResourceTimeline resource={pod} onCrash={vi.fn()} />);
     await waitFor(() => expect(client.getQueryCache().getAll().find((query) => query.queryKey.includes("resource-detail-timeline"))?.state.status).toBe("success"));
-    expect(screen.queryByText("No changes or crashes in this range.")).toBeNull();
+    // A later page may still hold changes, so it gets no empty line. With a
+    // gap, pruning, a permission limit or a stale read, "none" holds only for
+    // the covered part, and the one marker says why.
+    const incomplete = !["complete", "next"].includes(kind);
+    expect(Boolean(screen.queryByText("No changes recorded in this window."))).toBe(kind === "complete");
+    expect(Boolean(screen.queryByText("No changes recorded in the covered part of this window."))).toBe(incomplete);
     expect(screen.queryByText(/Partial history; capture gaps or bounded results/)).toBeNull();
-    expect(screen.queryAllByRole("button", { name: "Resource coverage" })).toHaveLength(kind === "next" ? 0 : 1);
+    expect(screen.queryAllByRole("button", { name: "Incomplete data" })).toHaveLength(incomplete ? 1 : 0);
     expect(screen.queryByText(/^No history before/)).toBeNull();
   });
   it("defines only the six approved views", () => {
@@ -447,12 +492,30 @@ describe("Resource detail surfaces", () => {
       "up 1h 0m",
     );
   });
+  it("says one restart in the singular in the header", () => {
+    mount(<ResourceHeader resource={{ ...pod, summary: { ...pod.summary, restart_count: 1 } }} />);
+    expect(screen.getByText("1 restart")).toBeTruthy();
+    expect(screen.queryByText("1 restarts")).toBeNull();
+  });
+  it("says a workload's unknown ready count in words instead of a bare question mark", () => {
+    const deployment = { ...pod, kind: "Deployment", resource_id: "apps~v1~deployments", summary: {} };
+    const { container, unmount } = mount(<ResourceHeader resource={deployment} workload={{ desired: 1 } as KubernetesWorkload} />);
+    expect(screen.getByText("Ready unknown of 1")).toBeTruthy();
+    expect(container.textContent).not.toContain("?");
+    unmount();
+    const neither = mount(<ResourceHeader resource={deployment} workload={{} as KubernetesWorkload} />);
+    expect(screen.getByText("Ready count unknown")).toBeTruthy();
+    expect(neither.container.textContent).not.toContain("?");
+    neither.unmount();
+    mount(<ResourceHeader resource={deployment} workload={{ ready: 1, desired: 1 } as KubernetesWorkload} />);
+    expect(screen.getByText("Ready 1/1")).toBeTruthy();
+  });
   it("keeps unknown resource status neutral and makes mobile facts available on demand", () => {
     const unknown = { ...pod, summary: {}, conditions: [] };
     const { unmount } = mount(<ResourceHeader resource={unknown} />);
     expect(screen.getByText("Status unavailable")).toBeTruthy();
-    expect(screen.getByText("Ready ?")).toBeTruthy();
-    expect(screen.getByText("? restarts")).toBeTruthy();
+    expect(screen.getByText("Ready count unknown")).toBeTruthy();
+    expect(screen.getByText("Restarts unknown")).toBeTruthy();
     expect(screen.queryByText("0 restarts")).toBeNull();
     unmount();
     mount(<ResourceFacts resource={pod} onOpen={vi.fn()} />);
@@ -672,6 +735,40 @@ describe("Resource detail surfaces", () => {
       screen.getByRole("button", { name: "6h" }).getAttribute("aria-pressed"),
     ).toBe("true");
   });
+  it("says a known usage has no limit when a container sets none, and keeps an unreadable limit unknown", async () => {
+    const workload = (limits?: Record<string, string>) => ({
+      resource_id: pod.resource_id, kind: "Pod", namespace: "shop", name: pod.name, truncated: false,
+      containers: [{ name: "app", requests: { cpu: "250m", memory: "64Mi" }, ...(limits ? { limits } : {}) }],
+    });
+    const tile = (name: string) => screen.getByLabelText(`${name} metric tile`);
+    const { rerender } = mount(<ResourceMetrics resource={pod} workload={workload()} liveSamples={[]} onCrash={vi.fn()} />);
+    expect(await screen.findByLabelText("950 mCPU")).toBeTruthy();
+    expect(within(tile("CPU")).getByText("· no limit")).toBeTruthy();
+    expect(within(tile("Memory")).getByText("· no limit")).toBeTruthy();
+    expect(within(tile("CPU")).queryByText(/Unavailable/)).toBeNull();
+
+    // A limit that is set but cannot be read stays unknown.
+    rerender(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <ResourceMetrics resource={pod} workload={workload({ cpu: "bogus", memory: "bogus" })} liveSamples={[]} onCrash={vi.fn()} />
+      </QueryClientProvider>,
+    );
+    expect(await within(tile("CPU")).findByText("of Unavailable")).toBeTruthy();
+    expect(within(tile("CPU")).queryByText("· no limit")).toBeNull();
+  });
+  it("never says a workload has no limit: its Pod template may still get one at admission", async () => {
+    const deployment = { ...pod, kind: "Deployment", name: "checkout", resource_id: "apps~v1~deployments" };
+    const workload = {
+      resource_id: deployment.resource_id, kind: "Deployment", namespace: "shop", name: "checkout", truncated: false,
+      pods: [{ name: pod.name, restart_count: 0 }],
+      containers: [{ name: "app", requests: { cpu: "250m", memory: "64Mi" } }],
+    };
+    mount(<ResourceMetrics resource={deployment} workload={workload} liveSamples={[]} onCrash={vi.fn()} />);
+    const cpu = await screen.findByLabelText("CPU metric tile");
+    await waitFor(() => expect(within(cpu).queryByText("Unavailable")).toBeNull());
+    expect(within(cpu).getByText("of Unavailable")).toBeTruthy();
+    expect(screen.queryByText("· no limit")).toBeNull();
+  });
   it("falls back to since-opened live samples instead of inventing empty history", async () => {
     vi.mocked(api.kubernetesUsageHistory).mockRejectedValue(
       new Error("unavailable"),
@@ -863,7 +960,7 @@ describe("Resource detail surfaces", () => {
     await act(async () => { await client.invalidateQueries(); });
     await screen.findByText("History unavailable.");
     expect(screen.queryByRole("button", { name: "View logs before crash" })).toBeNull();
-    expect(screen.queryByText("No changes or crashes in this range.")).toBeNull();
+    expect(screen.queryByText("No changes recorded in this window.")).toBeNull();
   });
 
   it("uses the existing drawer time selector for all retained evidence without unbounding the page", async () => {
@@ -884,7 +981,7 @@ describe("Resource detail surfaces", () => {
     const { client } = mount(<ResourceTimeline resource={pod} onCrash={vi.fn()} />);
     await waitFor(() => expect(client.getQueryCache().getAll().find((query) => query.queryKey.includes("resource-detail-timeline"))?.state.status).toBe("success"));
     expect(screen.getByText("Loading resource history.")).toBeTruthy();
-    expect(screen.queryByText("No changes or crashes in this range.")).toBeNull();
+    expect(screen.queryByText("No changes recorded in this window.")).toBeNull();
   });
   it("restarts an expired resource snapshot without reusing a continuation or changing its filters", async () => {
     const first = timelinePage([{ type: "crash", id: crash.id, at: crash.at, crash }], { next: "expired-snapshot" });
@@ -917,7 +1014,7 @@ describe("Resource detail surfaces", () => {
     await screen.findByRole("button", { name: "View logs before crash" });
     fireEvent.click(screen.getByRole("button", { name: "Next page" }));
     await waitFor(() => expect(cursors).toContain("timeline-page-2"));
-    await waitFor(() => expect((screen.getByRole("button", { name: "Previous page" }) as HTMLButtonElement).disabled).toBe(true));
+    await waitFor(() => expect((screen.getByRole("button", { name: "Prev page" }) as HTMLButtonElement).disabled).toBe(true));
     expect(screen.queryByRole("button", { name: "Restart history" })).toBeNull();
     expect(cursors.filter(Boolean)).toEqual(["timeline-page-2"]);
   });
@@ -940,7 +1037,7 @@ describe("Resource detail surfaces", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(30000); });
     expect(api.kubernetesCrashes).toHaveBeenCalledTimes(2);
     expect(screen.getByText("2400 captured crashes in the last 24h")).toBeTruthy();
-    fireEvent.click(within(pager).getByRole("button", { name: "Previous page" }));
+    fireEvent.click(within(pager).getByRole("button", { name: "Prev page" }));
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     await act(async () => { await vi.advanceTimersByTimeAsync(30000); });
     expect(api.kubernetesCrashes).toHaveBeenCalledTimes(3);
@@ -983,7 +1080,7 @@ describe("Resource detail surfaces", () => {
     const pager = await screen.findByRole("navigation", { name: "Captured crash pages" });
     fireEvent.click(within(pager).getByRole("button", { name: "Next page" }));
     await waitFor(() => expect(cursors).toContain("crash-page-2"));
-    await waitFor(() => expect((within(screen.getByRole("navigation", { name: "Captured crash pages" })).getByRole("button", { name: "Previous page" }) as HTMLButtonElement).disabled).toBe(true));
+    await waitFor(() => expect((within(screen.getByRole("navigation", { name: "Captured crash pages" })).getByRole("button", { name: "Prev page" }) as HTMLButtonElement).disabled).toBe(true));
     expect(screen.getByRole("navigation", { name: "Captured crash pages" }).textContent).not.toMatch(/Page 2/);
     // The expired link is asked for once and never retried as page 1 by the reader.
     expect(cursors.filter(Boolean)).toEqual(["crash-page-2"]);
@@ -1021,6 +1118,61 @@ describe("Resource detail surfaces", () => {
     expect(screen.queryByRole("button", { name: "Next page" })).toBeNull();
   });
 
+  it("keeps the restart count and the captured crash count in one card with scopes that cannot contradict", async () => {
+    // Zero restarts in the running containers and one crash captured from a
+    // replaced Pod that is not on this crash page.
+    const deployment: KubernetesResource = { ...pod, kind: "Deployment", resource_id: "apps~v1~deployments", uid: "workload-uid", summary: { restart_count: 0 } };
+    const page = { items: [{ ...crash, root_uid: "another-root" }], crash_count: 1, since: "2026-10-20T08:00:00Z", until: now, started_at: now, retention_from: now, retention_basis: "capture", gaps: [], capture_gaps: [], coverage: {}, limitations: [], capture: { mode: "continuous", behind: false }, sync: { state: "ready", age_s: 0, partial: false } };
+    vi.mocked(api.kubernetesCrashes).mockResolvedValue(page as never);
+    mount(<ResourceMetrics resource={deployment} liveSamples={[]} onCrash={vi.fn()} />);
+    const tile = screen.getByLabelText("Restarts metric tile");
+    await waitFor(() => expect(tile.querySelector("[data-crash-journal-count]")?.textContent).toBe("1 captured crash in the last 24h"));
+    expect(tile.querySelector("p")?.textContent).toBe("0in current Pods");
+    expect(tile.textContent).not.toMatch(/No captured crash|page/);
+    // The count is said once, in the card, not again under the cards.
+    expect(screen.getAllByText("1 captured crash in the last 24h")).toHaveLength(1);
+  });
+  it.each([
+    ["a capture gap and a known zero", { crash_count: 0, capture_gaps: [{ from: "2026-10-21T01:00:00Z", to: "2026-10-21T02:00:00Z" }] }, "None captured in the covered part of the last 24h"],
+    ["a history gap and a count", { crash_count: 3, gaps: [{ from: "2026-10-21T01:00:00Z", to: "2026-10-21T02:00:00Z" }] }, "3 captured crashes in the covered part of the last 24h"],
+    ["a capped count", { crash_count: 1000, count_capped: true }, "1,000+ captured crashes in the last 24h"],
+    ["a capped count with a gap", { crash_count: 1000, count_capped: true, capture_gaps: [{ from: "2026-10-21T01:00:00Z", to: "2026-10-21T02:00:00Z" }] }, "1,000+ captured crashes in the covered part of the last 24h"],
+  ] as const)("scopes the captured crash line for %s", async (_name, extra, line) => {
+    const page = { items: [], crash_count: 0, since: "2026-10-20T08:00:00Z", until: now, started_at: now, retention_from: now, retention_basis: "capture", gaps: [], capture_gaps: [], coverage: {}, limitations: [], capture: { mode: "continuous", behind: false }, sync: { state: "ready", age_s: 0, partial: false }, ...extra };
+    vi.mocked(api.kubernetesCrashes).mockResolvedValue(page as never);
+    mount(<ResourceMetrics resource={pod} liveSamples={[]} onCrash={vi.fn()} />);
+    const tile = screen.getByLabelText("Restarts metric tile");
+    await waitFor(() => expect(tile.querySelector("[data-crash-journal-count]")?.textContent).toBe(line));
+  });
+  it("never says none were captured when the server did not count", async () => {
+    const page = { items: [], crash_count: 0, count_unknown: true, since: "2026-10-20T08:00:00Z", until: now, started_at: now, retention_from: now, retention_basis: "capture", gaps: [], capture_gaps: [], coverage: {}, limitations: [], capture: { mode: "continuous", behind: false }, sync: { state: "ready", age_s: 0, partial: false } };
+    vi.mocked(api.kubernetesCrashes).mockResolvedValue(page as never);
+    mount(<ResourceMetrics resource={pod} liveSamples={[]} onCrash={vi.fn()} />);
+    const tile = screen.getByLabelText("Restarts metric tile");
+    await waitFor(() => expect(tile.querySelector("[data-crash-journal-count]")?.textContent).toBe("Crash count unknown"));
+    expect(document.body.textContent).not.toContain("None captured");
+  });
+  it("shows one Unavailable per card when memory, CPU and uptime are unknown", () => {
+    const unknown: KubernetesResource = { ...pod, created_at: undefined, summary: {} };
+    mount(<ResourceMetrics resource={unknown} liveSamples={[]} onCrash={vi.fn()} />);
+    for (const name of ["CPU metric tile", "Memory metric tile", "Uptime metric tile"]) {
+      const tile = screen.getByLabelText(name);
+      expect({ name, count: tile.textContent!.match(/Unavailable/g)?.length }).toEqual({ name, count: 1 });
+    }
+    expect(screen.getByLabelText("Uptime metric tile").textContent).not.toContain("since restart");
+  });
+  it("gives an unknown uptime the same value style as unknown CPU and Memory", () => {
+    const unknown: KubernetesResource = { ...pod, created_at: undefined, summary: {} };
+    mount(<ResourceMetrics resource={unknown} liveSamples={[]} onCrash={vi.fn()} />);
+    const value = (name: string) => screen.getByLabelText(name).querySelector("p")!;
+    expect(value("Uptime metric tile").textContent).toBe("Unavailable");
+    expect(value("Uptime metric tile").className).toBe(value("CPU metric tile").className);
+    expect(value("Memory metric tile").className).toBe(value("CPU metric tile").className);
+    // The phone's small type is for the "since restart" line only, never the value.
+    const resourceDetailCss = readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "KubernetesResourceDetail.css"), "utf8");
+    expect(resourceDetailCss).toContain(".metric-tile:nth-child(4) > .metric-uptime-since {");
+    expect(resourceDetailCss).not.toMatch(/\.metric-tile:nth-child\(4\) > p:last-child/);
+  });
   it("says one captured crash in the singular", async () => {
     const page = { items: [crash], crash_count: 1, since: "2026-10-20T08:00:00Z", until: now, started_at: now, retention_from: now, retention_basis: "capture", gaps: [], capture_gaps: [], coverage: {}, limitations: [], capture: { mode: "continuous", behind: false }, sync: { state: "ready", age_s: 0, partial: false } };
     vi.mocked(api.kubernetesCrashes).mockResolvedValue(page as never);
@@ -1033,6 +1185,13 @@ describe("Resource detail surfaces", () => {
     mount(<ResourceFacts resource={pod} onOpen={vi.fn()} />);
     expect(screen.getByText("Details")).toBeTruthy();
     expect(screen.getByText("Conditions")).toBeTruthy();
+  });
+  it("names the last termination without an exit when its exit code is unknown", () => {
+    const resource: KubernetesResource = { ...pod, summary: { log_container_states: [{ name: "app", last_terminated_reason: "Error" }] } };
+    mount(<ResourceFacts resource={resource} onOpen={vi.fn()} />);
+    const line = screen.getByText(/Last state/).textContent!;
+    expect(line).toBe("Last state app: Error");
+    expect(line).not.toMatch(/exit|\?/);
   });
   it("keeps zero or invalid projected dates unknown while retaining real ages and transition dates", () => {
     const zero = "0001-01-01T00:00:00Z";

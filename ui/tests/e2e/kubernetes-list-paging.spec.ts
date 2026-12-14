@@ -447,7 +447,7 @@ async function assertPagerFits(page: Page, scope = issuesSection(page)) {
  * pager.
  */
 async function assertMarkerLayout(page: Page, row: Locator, section: Locator) {
-  const marker = row.getByRole("button", { name: "Resource coverage" });
+  const marker = row.locator("button[data-coverage-marker]");
   await expect(marker).toHaveCount(1);
   const box = await marker.evaluate(el => {
     const rect = el.getBoundingClientRect();
@@ -568,7 +568,7 @@ test.describe("Kubernetes list paging, order and history warnings", () => {
       await page.screenshot({ path: capturePath("kubernetes-list-paging-issues-pager", viewport.width, "dark", "page-3"), fullPage: true, animations: "disabled" });
 
       // Prev returns with the same counts, proving the first page's total is kept.
-      await section.getByRole("button", { name: "Previous page" }).click();
+      await section.getByRole("button", { name: "Prev page" }).click();
       await expect.poll(() => pagerText(page)).toContain("Page 2 / 9");
       await expect.poll(() => pagerText(page)).toContain("6–10 of 42");
 
@@ -651,15 +651,15 @@ test.describe("Kubernetes list paging, order and history warnings", () => {
       await expect(capped).toBeVisible({ timeout: 30_000 });
       await expect(clean).toBeVisible();
       await expect(section).not.toContainText("Change history");
-      await expect(section.locator(':scope > button[aria-label="Resource coverage"]'), "no list-level marker for a cap").toHaveCount(0);
+      await expect(section.locator(':scope > button[data-coverage-marker]'), "no list-level marker for a cap").toHaveCount(0);
 
-      const markers = capped.getByRole("button", { name: "Resource coverage" });
+      const markers = capped.locator("button[data-coverage-marker]");
       const panel = page.getByRole("region", { name: "Resource coverage details" });
       const panelReasons = panel.getByRole("list", { name: "Coverage reasons" }).getByRole("listitem");
 
       // Collapsed: the marker travels with the row itself.
       await expect(markers, "the capped issue must carry one coverage marker while collapsed").toHaveCount(1);
-      await expect(clean.getByRole("button", { name: "Resource coverage" }), "a clean row must stay marker-free").toHaveCount(0);
+      await expect(clean.locator("button[data-coverage-marker]"), "a clean row must stay marker-free").toHaveCount(0);
       await markers.click();
       await expect(panelReasons).toHaveText([capCopy]);
       // A cap is not a read failure, so the headline must not claim one.
@@ -686,7 +686,7 @@ test.describe("Kubernetes list paging, order and history warnings", () => {
 
       // A genuinely empty, complete row keeps the old copy and gains no marker.
       await clean.getByRole("button", { name: "Expand ledger" }).click();
-      await expect(clean.getByRole("button", { name: "Resource coverage" })).toHaveCount(0);
+      await expect(clean.locator("button[data-coverage-marker]")).toHaveCount(0);
       await expect(clean).toContainText("No change on it, its config or its nodes");
       await expect(clean).not.toContainText(capCopy);
       await noHorizontalOverflow(page, `truncated issues expanded ${viewport.name}`);
@@ -708,7 +708,7 @@ test.describe("Kubernetes list paging, order and history warnings", () => {
         // Issues card, and never the change-capture wording.
         await expect(section.getByText(sentence)).toHaveCount(0);
         await expect(section).not.toContainText("Change history");
-        await expect(section.locator(':scope > button[aria-label="Resource coverage"]'), "no list-level marker in the card").toHaveCount(0);
+        await expect(section.locator(':scope > button[data-coverage-marker]'), "no list-level marker in the card").toHaveCount(0);
         // The card shows no state pill for an incomplete page: neither ready nor partial.
         await expect(section.locator(":scope > header .pill")).toHaveCount(0);
         // Every broken row reads as unknown and gives its reason.
@@ -724,7 +724,7 @@ test.describe("Kubernetes list paging, order and history warnings", () => {
         await page.screenshot({ path: capturePath("kubernetes-issues-saved-history-unavailable", viewport.width, theme, "partial-page"), fullPage: true, animations: "disabled" });
         // The top bar's coverage marker is the only one on the page, and it
         // carries the saved-history sentence.
-        const topBarMarker = page.getByRole("button", { name: "Resource coverage" });
+        const topBarMarker = page.locator("button[data-coverage-marker]");
         await expect(topBarMarker).toHaveCount(1);
         await topBarMarker.click();
         const panel = page.getByRole("region", { name: "Resource coverage details" });
@@ -858,7 +858,8 @@ test.describe("Kubernetes list paging, order and history warnings", () => {
       const drawer = page.locator("[data-resource-detail]");
       const pager = drawer.getByRole("navigation", { name: "Captured crash pages" });
       await expect(pager).toBeVisible({ timeout: 30_000 });
-      await expect(pager).toContainText("120 captured crashes in the last 24h");
+      // The 24h captured-crash count is one line inside the Restarts card ("the covered part of" when capture or retention leaves gaps).
+      await expect(drawer.locator("[data-crash-journal-count]")).toHaveText(/^120 captured crashes in (the covered part of )?the last 24h$/);
       await expect(drawer.getByRole("button", { name: "Restart crashes" })).toHaveCount(0);
       await pager.getByRole("button", { name: "Next page" }).click();
       const restart = drawer.getByRole("button", { name: "Restart crashes" });
@@ -866,7 +867,7 @@ test.describe("Kubernetes list paging, order and history warnings", () => {
       const notice = drawer.getByRole("status").filter({ hasText: "This crash page could not be loaded; its link may have expired." });
       await expect(notice).toHaveCount(1);
       await expect(notice.getByRole("button", { name: "Restart crashes" })).toBeVisible();
-      await expect(drawer.locator(".metric-restart-description")).toContainText("Crash evidence unavailable");
+      await expect(drawer.locator("[data-crash-journal-count]")).toHaveText("Crash evidence unavailable");
       await noHorizontalOverflow(page, `crash restart notice ${viewport.name} ${theme}`);
       // Keyboard path: the button is reachable and shows its focus ring.
       await restart.focus();
@@ -881,19 +882,124 @@ test.describe("Kubernetes list paging, order and history warnings", () => {
       await expect(heading).toBeFocused();
       await expect(restart).toHaveCount(0);
       await expect(pager).toBeVisible();
-      await expect(pager).toContainText("120 captured crashes in the last 24h");
-      await expect(pager.getByRole("button", { name: "Previous page" })).toBeDisabled();
+      // The 24h captured-crash count is one line inside the Restarts card.
+      await expect(drawer.locator("[data-crash-journal-count]")).toHaveText(/^120 captured crashes in (the covered part of )?the last 24h$/);
+      await expect(pager.getByRole("button", { name: "Prev page" })).toBeDisabled();
       // The first page comes back (from cache or a fresh read), never the
       // failed cursor again.
       const failedReads = cursors.filter(Boolean).length;
       expect(failedReads, "the failed page was asked for").toBeGreaterThan(0);
-      await expect(drawer.locator(".metric-restart-description")).toContainText("shown OOMKilled");
+      await expect(drawer.locator("[data-crash-journal-count]")).toHaveText(/^120 captured crashes in (the covered part of )?the last 24h$/);
+      await expect(drawer.locator(".metric-restart-description")).toHaveText(/^in (this Pod|current Pods)$/);
       await page.waitForTimeout(500);
       expect(cursors.filter(Boolean).length, "the restart does not ask for the failed page again").toBe(failedReads);
       await noHorizontalOverflow(page, `crash restart done ${viewport.name} ${theme}`);
       await testInfo.attach(`crash-restart-${viewport.name}-${theme}`, { body: JSON.stringify({ cursors, ring, active: await page.evaluate(() => document.activeElement?.textContent) }, null, 2), contentType: "application/json" });
       await page.screenshot({ path: capturePath("kubernetes-resource-crashes", viewport.width, theme, "restarted-first-page"), fullPage: false, animations: "disabled" });
       await page.unrouteAll({ behavior: "ignoreErrors" });
+    }
+  });
+
+  test("the crash pager keeps keyboard focus while a page loads and hands it across at the ends", async ({ page }, testInfo) => {
+    test.setTimeout(240_000);
+    const podName = "checkout-7d9f8c-x2k4q";
+    const podUID = "pod-x2k4q";
+    const iso = (minutesAgo: number) => new Date(Date.now() - minutesAgo * 60_000).toISOString();
+    const crashOf = (id: string, minutesAgo: number) => ({
+      id, sequence: 1, cluster: "default", namespace: "shop", pod: podName, pod_uid: podUID,
+      root_uid: "deploy-checkout", root_kind: "Deployment", root_name: "checkout", container: "api",
+      type: "termination", termination_slot: "previous", exit_code: 137, reason: "OOMKilled",
+      restart_count: 6, at: iso(minutesAgo), time_source: "finished_at", observed_at: iso(minutesAgo),
+    });
+    for (const [viewport, theme] of [[viewports[0], "dark"], [viewports[1], "light"]] as const) {
+      const cursors: Array<string | null> = [];
+      // The last check answers page 2 as an expired link, which sends the pager back to page 1 on its own.
+      let expirePage2 = false;
+      await open(page, fixture(), viewport, theme, "/agent/kubernetes?view=issues");
+      await page.route("**/api/admin/kubernetes/resources/core~v1~pods/**/describe**", route => route.fulfill({
+        json: {
+          resource: {
+            resource_id: "core~v1~pods", api_version: "v1", kind: "Pod", namespace: "shop", name: podName, uid: podUID,
+            created_at: iso(180), owners: [], conditions: [{ type: "Ready", status: "True", reason: "ContainersReady", last_transition_at: iso(134) }],
+            summary: { phase: "Running", node: "node-01", restart_count: 6, main_container: "api", containers: [{ name: "api", image: "checkout:v42" }] },
+          },
+          events: [], related_resources: [], sync,
+        },
+      }));
+      await page.route("**/api/admin/kubernetes/crashes**", async route => {
+        const url = new URL(route.request().url());
+        const cursor = url.searchParams.get("cursor");
+        cursors.push(cursor);
+        // Page 2 takes a moment, so the busy state is observable.
+        if (cursor) await new Promise(resolve => setTimeout(resolve, expirePage2 ? 3_000 : 1_500)); // testlint:allow holds the page-2 answer so the loading state can be observed
+        if (cursor && expirePage2) return route.fulfill({ status: 400, json: { error: "The list changed since this page was loaded.", code: "cursor_expired" } }).catch(() => {});
+        return route.fulfill({
+          json: {
+            items: cursor ? [crashOf("c3", 300)] : [crashOf("c1", 8), crashOf("c2", 134)], crash_count: 3, ...(cursor ? {} : { next: "crash-page-2" }),
+            since: url.searchParams.get("since") ?? iso(1440), until: url.searchParams.get("until") ?? iso(0),
+            started_at: iso(1500), retention_from: iso(1440), retention_basis: "observed_at", gaps: [], capture_gaps: [], limitations: [],
+            coverage: { Pod: { from: iso(1440), to: iso(0) } }, capture: { mode: "continuous", behind: false, last_cycle_at: iso(0) }, sync,
+          },
+        }).catch(() => {});
+      }).catch(() => {});
+      await page.goto(`/agent/kubernetes?view=issues&r=${encodeURIComponent(`core~v1~pods/shop/${podName}`)}`);
+      const drawer = page.locator("[data-resource-detail]");
+      const pager = drawer.getByRole("navigation", { name: "Captured crash pages" });
+      await expect(pager).toBeVisible({ timeout: 30_000 });
+      const next = pager.getByRole("button", { name: "Next page", exact: true });
+      const prev = pager.getByRole("button", { name: "Prev page", exact: true });
+      const activeLabel = () => page.evaluate(() => document.activeElement?.getAttribute("aria-label") ?? document.activeElement?.tagName ?? null);
+      // toBeDisabled also accepts aria-disabled, which the busy state sets; the ends are the native property.
+      const nativelyDisabled = (button: typeof next, disabled: boolean) => expect(button).toHaveJSProperty("disabled", disabled);
+      await nativelyDisabled(prev, true);
+
+      // 1. Next while page 2 loads: busy, not disabled, keeps focus, a second Enter asks nothing more.
+      await next.focus();
+      await page.keyboard.press("Enter");
+      await expect(next).toHaveAttribute("aria-disabled", "true");
+      await expect(next).not.toHaveAttribute("disabled", /.*/);
+      await expect(next).toBeFocused();
+      await page.keyboard.press("Enter");
+      await page.screenshot({ path: capturePath("kubernetes-crash-pager", viewport.width, theme, "next-busy"), animations: "disabled" });
+      // 2. Page 2 lands: Next is disabled and focus moves to Prev, not to the page.
+      await expect(prev).toBeFocused({ timeout: 15_000 });
+      await nativelyDisabled(next, true);
+      await expect(next).not.toHaveAttribute("aria-disabled", "true");
+      expect(cursors.filter(cursor => cursor === "crash-page-2"), "the second Enter while busy asks nothing more").toHaveLength(1);
+      // 3. Prev back to page 1: Prev is disabled and focus moves to Next.
+      await page.keyboard.press("Enter");
+      await expect(next).toBeFocused({ timeout: 15_000 });
+      await nativelyDisabled(prev, true);
+      await page.screenshot({ path: capturePath("kubernetes-crash-pager", viewport.width, theme, "back-on-first"), animations: "disabled" });
+
+      // 4. On page 2, focus Prev, then click blank drawer space; the pager then returns to page 1
+      // another way (page 2 comes back as an expired link). Focus stays where the click left it.
+      // A reload drops the cached page 2, so this press starts a fresh read.
+      expirePage2 = true;
+      await page.reload();
+      await expect(pager).toBeVisible({ timeout: 30_000 });
+      const pagesBefore = cursors.length;
+      await next.focus();
+      await page.keyboard.press("Enter");
+      await expect(next).toHaveAttribute("aria-disabled", "true");
+      await nativelyDisabled(prev, false);
+      await prev.focus();
+      await expect(prev).toBeFocused();
+      await drawer.locator("[data-crash-journal-count]").click();
+      const afterClick = await activeLabel();
+      // The drawer takes the click as focus; the pager must leave it there.
+      expect(afterClick).toBe("ASIDE");
+      expect(afterClick === "Prev page" || afterClick === "Next page", "a click on blank space takes focus off the pager").toBe(false);
+      // The click landed while page 2 was still loading, so the reset below comes after it.
+      await expect(next).toHaveAttribute("aria-disabled", "true");
+      await expect.poll(() => cursors.slice(pagesBefore)).toContain("crash-page-2");
+      await expect(next).not.toHaveAttribute("aria-disabled", "true", { timeout: 15_000 });
+      await nativelyDisabled(prev, true);
+      await nativelyDisabled(next, false);
+      expect(await activeLabel(), "a reset to page 1 does not pull focus to the pager").toBe(afterClick);
+      await page.screenshot({ path: capturePath("kubernetes-crash-pager", viewport.width, theme, "reset-keeps-focus"), animations: "disabled" });
+      await testInfo.attach(`crash-pager-focus-${viewport.name}-${theme}`, { body: JSON.stringify({ cursors, afterClick }, null, 2), contentType: "application/json" });
+      await page.unrouteAll({ behavior: "wait" });
     }
   });
 
@@ -943,12 +1049,12 @@ test.describe("Kubernetes list paging, order and history warnings", () => {
       cursors,
       pager: (await pager.innerText().catch(() => "")).replace(/\s+/g, " ").trim(),
       restartButton: await drawer.getByRole("button", { name: "Restart crashes" }).count(),
-      restartsTile: (await drawer.locator(".metric-restart-description").innerText().catch(() => "")).trim(),
+      restartsTile: (await drawer.locator("[data-crash-journal-count]").innerText().catch(() => "")).trim(),
     };
     await testInfo.attach("crash-cursor-expired-400", { body: JSON.stringify(seen, null, 2), contentType: "application/json" });
     await pager.scrollIntoViewIfNeeded();
     await page.screenshot({ path: capturePath("kubernetes-resource-crashes", 1440, "dark", "cursor-expired-400"), fullPage: false, animations: "disabled" });
-    const backOnFirstPage = !/\bPage 2\b/.test(seen.pager) && await pager.getByRole("button", { name: "Previous page" }).isDisabled().catch(() => true);
+    const backOnFirstPage = !/\bPage 2\b/.test(seen.pager) && await pager.getByRole("button", { name: "Prev page" }).isDisabled().catch(() => true);
     expect(seen.restartButton === 1 || backOnFirstPage, `after an expired crash link the pager read "${seen.pager}" with ${seen.restartButton} Restart crashes button(s)`).toBe(true);
   });
 
@@ -988,7 +1094,7 @@ test.describe("Kubernetes list paging, order and history warnings", () => {
         await expect(section.locator("article[aria-label]").first()).toBeVisible({ timeout: 30_000 });
         // The list-level marker is a direct child of the Issues section; row
         // markers live inside their articles.
-        const listMarker = section.locator(':scope > button[aria-label="Resource coverage"]');
+        const listMarker = section.locator(':scope > button[data-coverage-marker]');
         await expect(listMarker).toHaveCount(1);
         await listMarker.click();
         const detail = page.getByRole("region", { name: "Resource coverage details" });
@@ -1064,12 +1170,12 @@ test.describe("Kubernetes list paging, order and history warnings", () => {
       await expect(timeline.getByRole("navigation", { name: "Timeline pages" })).toBeVisible({ timeout: 30_000 });
       expect(await pagerText(page, timeline)).toContain("1–50 of 120");
       expect(await pagerText(page, timeline)).toContain("Page 1 / 3");
-      await expect(timeline.locator("[data-timeline-count]")).toHaveText("120 events and 0 crashes");
+      await expect(timeline.locator("[data-timeline-count]")).toHaveText("120 changes");
       // A later page carries no count; the first page's count and pager total stay.
       await timeline.getByRole("navigation", { name: "Timeline pages" }).getByRole("button", { name: "Next page" }).click();
       await expect.poll(() => pagerText(page, timeline)).toContain("of 120");
-      await expect(timeline.locator("[data-timeline-count]")).toHaveText("120 events and 0 crashes");
-      await timeline.getByRole("navigation", { name: "Timeline pages" }).getByRole("button", { name: "Previous page" }).click();
+      await expect(timeline.locator("[data-timeline-count]")).toHaveText("120 changes");
+      await timeline.getByRole("navigation", { name: "Timeline pages" }).getByRole("button", { name: "Prev page" }).click();
       await expect.poll(() => pagerText(page, timeline)).toContain("1–50 of 120");
       await assertPagerFits(page, timeline);
       await noHorizontalOverflow(page, `timeline totals ${viewport.name}`);

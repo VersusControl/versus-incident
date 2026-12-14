@@ -5,6 +5,7 @@ import {
   screen,
   cleanup,
   fireEvent,
+  waitFor,
   within,
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -267,7 +268,11 @@ describe("PatternsPage — server-side paging", () => {
 
     // The second page is fetched and appended.
     expect(await screen.findByText("second page <*>")).toBeTruthy();
-    expect(api.listPatternsIndex).toHaveBeenCalledWith({ offset: 1 });
+    expect(api.listPatternsIndex).toHaveBeenCalledWith({
+      offset: 1,
+      sort: "count",
+      dir: "desc",
+    });
   });
 });
 
@@ -374,3 +379,242 @@ describe("PatternsPage — group by service and facet filters", () => {
   });
 });
 
+
+// The list is paged on the server, so Count and Last seen sort the whole set
+// there: a header click refetches from offset 0 with the new sort, the rows
+// keep the server's order, and a row that moves between pages during a
+// refetch shows once.
+describe("PatternsPage — server-side sort and Last seen", () => {
+  const sortButton = (name: RegExp) =>
+    within(screen.getByRole("columnheader", { name })).getByTitle(
+      "Sort by this column",
+    );
+
+  beforeEach(() => {
+    vi.mocked(api.listServiceOverrides).mockResolvedValue([]);
+    vi.mocked(api.getPattern).mockResolvedValue(detail());
+    vi.mocked(api.listPatternsIndex).mockReset();
+  });
+
+  it("sends the sort to the server and reloads from offset 0", async () => {
+    vi.mocked(api.listPatternsIndex).mockImplementation(async (opts) => {
+      if (opts?.sort === "last_seen") {
+        // Server order is kept as sent, even though it is not count order.
+        return {
+          patterns: [
+            listRow({ id: "n-low", template: "newest low <*>", count: 5 }),
+            listRow({ id: "n-high", template: "newest high <*>", count: 900 }),
+          ],
+          total: 2,
+          next_offset: null,
+        };
+      }
+      return opts?.offset
+        ? {
+            patterns: [listRow({ id: "c-2", template: "count page two <*>" })],
+            total: 2,
+            next_offset: null,
+          }
+        : {
+            patterns: [listRow({ id: "c-1", template: "count page one <*>" })],
+            total: 2,
+            next_offset: 1,
+          };
+    });
+    renderPage("/agent/logs?group=flat");
+
+    expect(await screen.findByText("count page one <*>")).toBeTruthy();
+    expect(api.listPatternsIndex).toHaveBeenLastCalledWith({
+      offset: 0,
+      sort: "count",
+      dir: "desc",
+    });
+    fireEvent.click(
+      within(await screen.findByTestId("pattern-load-more")).getByRole("button"),
+    );
+    expect(await screen.findByText("count page two <*>")).toBeTruthy();
+
+    fireEvent.click(sortButton(/Last seen/));
+
+    expect(await screen.findByText("newest low <*>")).toBeTruthy();
+    expect(api.listPatternsIndex).toHaveBeenLastCalledWith({
+      offset: 0,
+      sort: "last_seen",
+      dir: "desc",
+    });
+    expect(screen.queryByText("count page two <*>")).toBeNull();
+    const order = screen
+      .getAllByRole("button", { name: /^View pattern / })
+      .map((b) => b.getAttribute("aria-label"));
+    expect(order).toEqual(["View pattern n-low", "View pattern n-high"]);
+  });
+
+  it("keeps the total and actions while the new sort loads, and marks the table busy", async () => {
+    let releaseLastSeen: (() => void) | undefined;
+    const lastSeenPage = {
+      patterns: [listRow({ id: "n-1", template: "newest <*>" })],
+      total: 2,
+      next_offset: null,
+    };
+    vi.mocked(api.listPatternsIndex).mockImplementation((opts) =>
+      opts?.sort === "last_seen"
+        ? new Promise((resolve) => {
+            releaseLastSeen = () => resolve(lastSeenPage);
+          })
+        : Promise.resolve({
+            patterns: [listRow({ id: "c-1", template: "by count <*>" })],
+            total: 2,
+            next_offset: 1,
+          }),
+    );
+    renderPage("/agent/logs?group=flat");
+    expect(await screen.findByText("by count <*>")).toBeTruthy();
+    const table = () => screen.getByRole("table");
+    expect(table().getAttribute("aria-busy")).toBe("false");
+
+    fireEvent.click(sortButton(/Last seen/));
+    await waitFor(() => expect(releaseLastSeen).toBeDefined());
+
+    expect(screen.getByText("2 log templates learned")).toBeTruthy();
+    expect(
+      (screen.getByRole("button", { name: /Clear all logs/ }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+    expect(screen.getByText("by count <*>")).toBeTruthy();
+    expect(table().getAttribute("aria-busy")).toBe("true");
+    expect(screen.queryByTestId("pattern-load-more")).toBeNull();
+
+    releaseLastSeen?.();
+    expect(await screen.findByText("newest <*>")).toBeTruthy();
+    expect(table().getAttribute("aria-busy")).toBe("false");
+    expect(screen.queryByText("by count <*>")).toBeNull();
+    expect(api.listPatternsIndex).toHaveBeenLastCalledWith({
+      offset: 0,
+      sort: "last_seen",
+      dir: "desc",
+    });
+  });
+
+  it("shows a row once when it appears on two loaded pages", async () => {
+    vi.mocked(api.listPatternsIndex).mockImplementation(async (opts) =>
+      opts?.offset
+        ? {
+            // p-2 moved down between the two reads and is served again.
+            patterns: [
+              listRow({ id: "p-2", template: "moving <*>" }),
+              listRow({ id: "p-3", template: "third <*>" }),
+            ],
+            total: 3,
+            next_offset: null,
+          }
+        : {
+            patterns: [
+              listRow({ id: "p-1", template: "first <*>" }),
+              listRow({ id: "p-2", template: "moving <*>" }),
+            ],
+            total: 3,
+            next_offset: 2,
+          },
+    );
+    renderPage("/agent/logs?group=flat");
+
+    fireEvent.click(
+      within(await screen.findByTestId("pattern-load-more")).getByRole("button"),
+    );
+    expect(await screen.findByText("third <*>")).toBeTruthy();
+    expect(screen.getAllByText("moving <*>")).toHaveLength(1);
+    expect(
+      screen.getAllByRole("button", { name: /^View pattern / }),
+    ).toHaveLength(3);
+  });
+
+  it("marks the active sort with aria-sort and flips it on a second click", async () => {
+    vi.mocked(api.listPatternsIndex).mockResolvedValue({
+      patterns: [listRow()],
+      total: 1,
+      next_offset: null,
+    });
+    renderPage("/agent/logs?group=flat");
+    await screen.findByText("payment <*> failed");
+
+    const count = () => screen.getByRole("columnheader", { name: /Count/ });
+    const lastSeen = () =>
+      screen.getByRole("columnheader", { name: /Last seen/ });
+    expect(count().getAttribute("aria-sort")).toBe("descending");
+    expect(lastSeen().getAttribute("aria-sort")).toBe("none");
+
+    fireEvent.click(sortButton(/Last seen/));
+    expect(lastSeen().getAttribute("aria-sort")).toBe("descending");
+    expect(count().getAttribute("aria-sort")).toBe("none");
+
+    fireEvent.click(sortButton(/Last seen/));
+    expect(lastSeen().getAttribute("aria-sort")).toBe("ascending");
+    await waitFor(() =>
+      expect(api.listPatternsIndex).toHaveBeenLastCalledWith({
+        offset: 0,
+        sort: "last_seen",
+        dir: "asc",
+      }),
+    );
+  });
+
+  it("shows a last-seen stamp ahead of the browser clock as just now", async () => {
+    const ahead = new Date(Date.now() + 3 * 60_000).toISOString();
+    vi.mocked(api.listPatternsIndex).mockResolvedValue({
+      patterns: [listRow({ last_seen: ahead })],
+      total: 1,
+      next_offset: null,
+    });
+    renderPage("/agent/logs?group=flat");
+    const row = (await screen.findByText("payment <*> failed")).closest("tr")!;
+    const cell = within(row).getByText("just now");
+    expect(cell.getAttribute("title")).toMatch(/^\d{4}-\d{2}-\d{2} /);
+  });
+
+  it("spans every header column in the empty state", async () => {
+    vi.mocked(api.listPatternsIndex).mockResolvedValue({
+      patterns: [],
+      total: 0,
+      next_offset: null,
+    });
+    renderPage();
+    const empty = await screen.findByText("No patterns learned yet");
+    const headers = screen.getAllByRole("columnheader");
+    expect(empty.closest("td")?.getAttribute("colspan")).toBe(
+      String(headers.length),
+    );
+  });
+});
+
+describe("PatternsPage — table on a phone", () => {
+  beforeEach(() => {
+    vi.mocked(api.listServiceOverrides).mockResolvedValue([]);
+    vi.mocked(api.listPatternsIndex).mockResolvedValue({ patterns: [listRow()], total: 1, next_offset: null });
+    vi.mocked(api.getPattern).mockResolvedValue(detail());
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  // jsdom lays nothing out: give the table's box a phone width and the table
+  // its desktop width, as at 390 px.
+  it("fades the right edge of the table's own scroller when columns are hidden", async () => {
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (this: HTMLElement) {
+      return this.querySelector(":scope > table.ddt") ? 356 : 0;
+    });
+    vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockImplementation(function (this: HTMLElement) {
+      return this.querySelector(":scope > table.ddt") ? 691 : 0;
+    });
+    renderPage("/agent/logs?group=flat");
+    const header = await screen.findByRole("columnheader", { name: /Last seen/ });
+    const scroller = header.closest("table")!.parentElement as HTMLElement;
+    await waitFor(() => expect(scroller.dataset.overflowEnd).toBe("true"));
+    expect(scroller.dataset.overflowStart).toBeUndefined();
+    expect(scroller.style.maskImage || scroller.style.getPropertyValue("-webkit-mask-image")).toContain("transparent 100%");
+  });
+
+  it("does not fade when the table fits (desktop)", async () => {
+    renderPage("/agent/logs?group=flat");
+    const header = await screen.findByRole("columnheader", { name: /Last seen/ });
+    const scroller = header.closest("table")!.parentElement as HTMLElement;
+    expect(scroller.dataset.overflowEnd).toBeUndefined();
+    expect(scroller.style.maskImage).toBe("");
+  });
+});

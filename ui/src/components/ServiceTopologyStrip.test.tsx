@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { api, ApiError, type ServiceHealthSnapshot, type ServiceTopology } from "@/lib/api";
 import { topologyErrorCopy } from "@/lib/serviceTopologyPresentation";
@@ -72,7 +72,7 @@ describe("ServiceTopologyStrip", () => {
     ]);
     expect(screen.queryByText("Configured")).toBeNull();
     expect(screen.getAllByText("Learned").length).toBeGreaterThan(0);
-    expect(screen.getAllByRole("button", { name: "Inspect api, health Critical" })[0].getAttribute("data-impact")).toBe("critical");
+    expect(screen.getAllByRole("button", { name: "api, Critical" })[0].getAttribute("data-impact")).toBe("critical");
     expect(screen.getByTestId("service-topology-strip").getAttribute("tabindex")).toBe("0");
   });
 
@@ -133,7 +133,7 @@ describe("ServiceTopologyStrip", () => {
       nodes: [...graph().nodes, { service: "worker" }],
     }));
     renderStrip();
-    const unmatchedNode = await screen.findByRole("button", { name: "worker, no health snapshot available" });
+    const unmatchedNode = await screen.findByRole("button", { name: "worker, No health snapshot" });
     const status = screen.getByTestId("service-topology-announcement");
     vi.useFakeTimers();
 
@@ -164,7 +164,20 @@ describe("ServiceTopologyStrip", () => {
     expect(await screen.findByText("Showing saved topology. Refresh failed.")).toBeTruthy();
     expect(screen.getByRole("listitem", { name: "web depends on db" })).toBeTruthy();
     expect(screen.queryByText("private upstream response")).toBeNull();
-    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    const retry = screen.getByRole("button", { name: "Retry" });
+
+    // Retrying keeps the button enabled and focused, and a second press waits for the first.
+    const again = deferred<ServiceTopology>();
+    vi.mocked(api.getServiceTopology).mockReturnValueOnce(again.promise);
+    const asked = vi.mocked(api.getServiceTopology).mock.calls.length;
+    retry.focus();
+    fireEvent.click(retry);
+    await waitFor(() => expect(retry.getAttribute("aria-disabled")).toBe("true"));
+    expect(retry.hasAttribute("disabled")).toBe(false);
+    expect(document.activeElement).toBe(retry);
+    fireEvent.click(retry);
+    expect(vi.mocked(api.getServiceTopology).mock.calls.length).toBe(asked + 1);
+    await act(async () => { again.resolve(graph()); });
   });
 
   it.each([401, 403])("removes all prior topology presentation after an explicit %s refetch failure", async (status) => {
@@ -179,7 +192,7 @@ describe("ServiceTopologyStrip", () => {
     const { client } = renderStrip();
 
     expect(await screen.findByRole("listitem", { name: "web depends on db" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "worker, no health snapshot available" }));
+    fireEvent.click(screen.getByRole("button", { name: "worker, No health snapshot" }));
     expect(await screen.findByText("worker is not represented in the current health snapshot.")).toBeTruthy();
     expect(screen.queryByText("Configured")).toBeNull();
     expect(screen.getByText("2 services and 3 relationships omitted.")).toBeTruthy();

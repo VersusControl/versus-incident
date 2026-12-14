@@ -13,7 +13,8 @@ import { captureDir } from "./support/capture";
 //      whole-set total, not the loaded count;
 //   2. "Load more" fetches the next page ON DEMAND via offset (not a
 //      whole-table pull), appends rows, and the offset advances with no dupes;
-//   3. click-to-sort reorders the LOADED rows;
+//   3. click-to-sort reorders the rows (Logs sorts on the server and reloads
+//      from offset 0; Services reorders the loaded rows);
 //   4. no console / page errors surface on a large catalog.
 //
 // Bring the stack up first with the local test harness (`harness.sh up oss`; it uses Postgres),
@@ -122,9 +123,11 @@ test("patterns list: whole-set total, load-more appends next page, sort works, n
   await expect(loadMore).toContainText(total.toLocaleString());
 
   // Capture the top rendered row id before appending / sorting.
+  // The list opens grouped by service, so skip the group header rows.
   const topBtn = () =>
     page
       .locator("table.ddt tbody tr")
+      .filter({ has: page.getByRole("button", { name: /View pattern/ }) })
       .first()
       .getByRole("button", { name: /View pattern/ });
   const topBefore = await topBtn().getAttribute("aria-label");
@@ -157,13 +160,21 @@ test("patterns list: whole-set total, load-more appends next page, sort works, n
     fullPage: true,
   });
 
-  // 5) Click-to-sort reorders the LOADED rows. Count sorts descending on the
-  //    first click (already the incoming order), ascending on the second — so
-  //    two clicks flip the top row to the lowest loaded count.
+  // 5) Click-to-sort asks the server for the whole set in the new order. Count
+  //    descending is the default, so one click flips it to ascending and the
+  //    list reloads from offset 0 with the lowest counts on top.
   const countHeader = page.getByRole("columnheader", { name: /Count/ });
   const countSort = countHeader.getByRole("button").first();
+  await expect(countHeader).toHaveAttribute("aria-sort", "descending");
+  const ascResp = page.waitForResponse(
+    (r) =>
+      isFirstPage("/api/agent/patterns")(r) &&
+      r.url().includes("sort=count") &&
+      r.url().includes("dir=asc"),
+    { timeout: 30_000 },
+  );
   await countSort.click();
-  await countSort.click();
+  await ascResp;
   await expect(countHeader).toHaveAttribute("aria-sort", "ascending");
   const topAfter = await topBtn().getAttribute("aria-label");
   expect(topAfter).not.toBe(topBefore);

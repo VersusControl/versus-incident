@@ -44,12 +44,15 @@ export function ErrorBox({ error }: { error: unknown }) {
 // value across every table (severity, service, rule, duration, …): a quiet,
 // muted em dash. Using a single component keeps "no value here" reading the
 // same everywhere instead of drifting between a bare dot, a plain "—", and
-// differently-toned dashes. It is decorative — screen readers get an explicit
-// "none" label rather than an ambiguous punctuation glyph.
-export function EmptyValue({ className }: { className?: string }) {
+// differently-toned dashes. The dash is decorative — screen readers read
+// `label` ("Not set" unless the cell means something more specific) instead
+// of an ambiguous punctuation glyph. The words are hidden text, not an
+// aria-label: a label on a span with no role is not allowed.
+export function EmptyValue({ className, label = "Not set" }: { className?: string; label?: string }) {
   return (
-    <span className={clsx("text-ink-400", className)} aria-label="none">
+    <span data-empty-value className={clsx("text-ink-400", className)}>
       <span aria-hidden>—</span>
+      <span className="sr-only">{label}</span>
     </span>
   );
 }

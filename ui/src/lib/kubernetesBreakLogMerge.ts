@@ -45,3 +45,25 @@ export function mergeBreakLogData(previous: BreakLogData | undefined, incoming: 
   provenance.set(result, raw);
   return result;
 }
+
+const readable = (gap: { from: string; to: string }) => Number.isFinite(Date.parse(gap.from)) && Number.isFinite(Date.parse(gap.to));
+
+/**
+ * Each stretch of missing logs once: equal, overlapping and touching gaps
+ * merge. A gap whose times cannot be read is still a gap; it is kept as sent,
+ * after the merged ones.
+ */
+export function mergedLogGaps(gaps: ReadonlyArray<{ from: string; to: string }>): Array<{ from: string; to: string }> {
+  const sorted = gaps
+    .filter(readable)
+    .map((gap) => ({ from: gap.from, to: gap.to, start: Date.parse(gap.from), end: Date.parse(gap.to) }))
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: typeof sorted = [];
+  for (const gap of sorted) {
+    const last = merged.at(-1);
+    if (last && gap.start <= last.end) {
+      if (gap.end > last.end) { last.end = gap.end; last.to = gap.to; }
+    } else merged.push({ ...gap });
+  }
+  return [...merged.map(({ from, to }) => ({ from, to })), ...gaps.filter((gap) => !readable(gap)).map(({ from, to }) => ({ from, to }))];
+}

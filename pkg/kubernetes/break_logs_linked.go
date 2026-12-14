@@ -346,7 +346,11 @@ func (service *Service) resolveBreakLogSelection(ctx context.Context, query brea
 	return query, nil
 }
 
-func supplementLinkedPods(manifest []breaklogs.ManifestPod, snapshots []breaklogs.Snapshot, live []kubeindex.Record, observations ...time.Time) []breaklogs.ManifestPod {
+// supplementLinkedPods fills the pinned Pods with what newer inventory proves:
+// bounds of the pinned incarnation, and later lifetimes Kubernetes reported in
+// live status or stored Pod history for the same Pod UID. Live status may
+// already be past a restart whose lifetime only history still holds.
+func supplementLinkedPods(manifest []breaklogs.ManifestPod, snapshots []breaklogs.Snapshot, live []kubeindex.Record, history []breaklogs.ManifestPod, observations ...time.Time) []breaklogs.ManifestPod {
 	pods := append([]breaklogs.ManifestPod(nil), manifest...)
 	positions := map[string]int{}
 	liveUIDs := map[string]bool{}
@@ -424,6 +428,29 @@ func supplementLinkedPods(manifest []breaklogs.ManifestPod, snapshots []breaklog
 			}
 		}
 	}
+	reports := map[string][]breaklogs.ManifestContainer{}
+	for _, pod := range history {
+		reports[pod.UID] = append(reports[pod.UID], pod.Containers...)
+	}
+	for _, record := range live {
+		for _, current := range record.Containers {
+			reports[record.UID] = append(reports[record.UID], breaklogs.ManifestContainer{Name: current.Name, Init: current.Init, Restarts: current.RestartCount, StartedAt: current.StartedAt, PreviousStartedAt: current.PreviousStartedAt, TerminationAt: current.TerminatedAt, TerminationReason: current.TerminatedReason, TerminationExitCode: current.ExitCode, CurrentTermination: current.CurrentTermination})
+		}
+	}
+	for i := range pods {
+		found := reports[pods[i].UID]
+		if len(found) == 0 {
+			continue
+		}
+		containers := append([]breaklogs.ManifestContainer(nil), pods[i].Containers...)
+		for j := range containers {
+			containers[j].Lifetimes = breaklogs.ReportedLifetimes(containers[j], found)
+			if len(containers[j].Lifetimes) == 0 {
+				containers[j].Lifetimes = nil
+			}
+		}
+		pods[i].Containers = containers
+	}
 	return pods
 }
 
@@ -497,6 +524,9 @@ func (service *Service) readLinkedBreak(ctx context.Context, query breaklogs.Que
 				}
 			}
 			add(container.StartedAt, breaklogs.TerminationEnd(container.TerminationAt))
+			for _, lifetime := range container.Lifetimes {
+				add(lifetime.StartedAt.Truncate(time.Second), breaklogs.TerminationEnd(lifetime.EndedAt))
+			}
 		}
 	}
 	if terminatedOnly && !first.IsZero() {
@@ -534,6 +564,7 @@ func (service *Service) readLinkedBreak(ctx context.Context, query breaklogs.Que
 			}
 			if _, _, verified := breaklogs.ResolveLinkedLine(pods, line); !verified {
 				invalid = true
+				result.Refused = append(result.Refused, breaklogs.RefusedLine{At: line.At, Pod: line.Pod, Container: line.Container})
 				continue
 			}
 			line.Text = service.scrubber.Scrub(line.Text)
@@ -761,7 +792,12 @@ func (service *Service) settleBreakLogs(parent context.Context, store *kubechang
 		if index, indexErr := service.indexes.ForScope(service.indexScope()); indexErr == nil {
 			snapshot = index.Snapshot()
 		}
-		pods := supplementLinkedPods(manifest.Pods, nil, breakLogPods(snapshot.Records, manifest.Namespace, manifest.RootUID), snapshot.Kinds["Pod"].ObservedAt)
+		// Stored Pod history can hold a reported lifetime live status has moved past.
+		var history []breaklogs.ManifestPod
+		if state, stateErr := store.BreakLogsContext(ctx, time.Now().UTC()); stateErr == nil {
+			history = state.PodHistory
+		}
+		pods := supplementLinkedPods(manifest.Pods, nil, breakLogPods(snapshot.Records, manifest.Namespace, manifest.RootUID), history, snapshot.Kinds["Pod"].ObservedAt)
 		if len(pods) > breaklogs.MaxManifestPods {
 			pods = pods[:breaklogs.MaxManifestPods]
 			manifest.Truncated = true
@@ -797,6 +833,10 @@ func (service *Service) linkedBreakSnapshots(manifest breaklogs.Manifest, lines 
 					break
 				}
 			}
+		}
+		// A line from a later reported lifetime keeps that incarnation's bounds.
+		if resolved, incarnation, ok := breaklogs.ResolveLinkedLine(manifest.Pods, breaklogs.LinkedLine{At: line.At, Pod: line.Pod, Container: line.Container}); ok && resolved.UID == line.PodUID {
+			container = incarnation
 		}
 		item := breaklogs.Snapshot{Source: "linked", OccurrenceID: manifest.ID, BreakAt: manifest.BreakAt, Cluster: service.scope.ClusterID, Namespace: manifest.Namespace, RootUID: manifest.RootUID, Pod: line.Pod, PodUID: line.PodUID, PodCreatedAt: pod.CreatedAt, Container: line.Container, Init: line.Init, Slot: line.Slot, Restarts: container.Restarts, TerminationAt: container.TerminationAt, TerminationReason: safeBreakReason(service.scrubber.Scrub(safeBreakReason(container.TerminationReason))), TerminationExitCode: container.TerminationExitCode, From: manifest.From, To: manifest.To, CapturedAt: time.Now().UTC(), Truncated: truncated}
 		item.From = maxTime(item.From, pod.CreatedAt)

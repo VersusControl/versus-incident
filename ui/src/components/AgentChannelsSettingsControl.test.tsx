@@ -6,6 +6,7 @@ import {
   cleanup,
   fireEvent,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ToastProvider } from "@/components/Toast";
@@ -115,5 +116,15 @@ describe("AgentChannelsSettingsControl — prominent enable toggle", () => {
         expect.objectContaining({ enable: true }),
       ),
     );
+  });
+
+  it("names the channel card by the channel and holds its Save", async () => {
+    vi.mocked(api.getChannelSettings).mockResolvedValue(channelMap(false));
+    renderControl();
+    const card = await screen.findByRole("region", { name: "Slack", exact: true });
+    expect(card.tagName).toBe("SECTION");
+    expect(card.getAttribute("data-testid")).toBe("channel-card-slack");
+    expect(within(card).getByTestId("channel-enable-toggle-slack")).toBeTruthy();
+    expect(within(card).getByRole("button", { name: "Save" })).toBeTruthy();
   });
 });

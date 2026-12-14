@@ -20,13 +20,14 @@ import {
   type ServiceHealthSnapshot,
   type ServiceHealthState,
 } from "@/lib/api";
-import { fmtAbs, fmtRel } from "@/lib/format";
+import { fmtAbs, fmtRel, fmtUntil } from "@/lib/format";
 import { RetryableError } from "@/components/RetryableError";
 import { useEffectiveRole } from "@/lib/useEffectiveRole";
 import { useServiceHealthQuery } from "@/lib/useServiceHealth";
 import { SERVICE_HEALTH_STATE_COPY } from "@/lib/serviceHealthPresentation";
 import { ServiceHealthExplorer } from "@/components/ServiceHealthExplorer";
 import { ServiceTopologyStrip } from "@/components/ServiceTopologyStrip";
+import { busyButtonProps } from "@/lib/busyButton";
 
 const STATE_PRESENTATION: Record<
   ServiceHealthState,
@@ -195,7 +196,7 @@ function GapAction({ snapshot }: { snapshot: ServiceHealthSnapshot }) {
     href = "/agent/traces";
   } else if (gap.state === "collecting") {
     title = meaningfulTimestamp(snapshot.next_collection_at)
-      ? `Next update ${fmtRel(snapshot.next_collection_at)}`
+      ? `Next update ${fmtUntil(snapshot.next_collection_at)}`
       : "Waiting for logs";
     label = "View timing settings";
     href = "/settings?section=service-health";
@@ -322,7 +323,7 @@ export function ServiceHealthSection() {
           <span className="inline-flex items-center gap-1.5"><Clock3 size={13} aria-hidden />Last {Math.round(snapshot.window_seconds / 60)} min</span>
           {meaningfulTimestamp(snapshot.generated_at) && <span title={fmtAbs(snapshot.generated_at)}>Updated {fmtRel(snapshot.generated_at)}</span>}
           <div className="flex items-center gap-1">
-            <button type="button" className="btn h-8 w-8 justify-center p-0" aria-label="Refresh service health" title="Refresh service health" disabled={query.isFetching} onClick={() => query.refetch()}><RefreshCw size={14} className={query.isFetching ? "animate-spin" : ""} aria-hidden /></button>
+            <button type="button" className="btn h-8 w-8 justify-center p-0" aria-label="Refresh service health" title="Refresh service health" {...busyButtonProps(query.isFetching, () => void query.refetch())}><RefreshCw size={14} className={query.isFetching ? "animate-spin" : ""} aria-hidden /></button>
             <Link className="btn h-8 w-8 justify-center p-0" to="/settings?section=service-health" aria-label="Service Health Timing settings" title="Service Health Timing settings"><Settings2 size={14} aria-hidden /></Link>
           </div>
         </div>
@@ -330,11 +331,11 @@ export function ServiceHealthSection() {
 
       <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-ink-300" data-testid="service-health-coverage-summary">
         <span>{snapshot.coverage.total_services} services</span>
-        <span className={affected ? "font-medium text-sev-warn" : ""}>{realEvidence ? `${affected} need attention` : "Not yet assessed"}</span>
+        <span className={affected ? "font-medium text-sev-warning-text" : ""}>{realEvidence ? `${affected} need attention` : "Not yet assessed"}</span>
         <span>{snapshot.coverage.observed_services} with data</span>
-        {(snapshot.coverage.partial || snapshot.coverage.observed_services < snapshot.coverage.total_services) && <span className="text-sev-warn">Incomplete data</span>}
+        {(snapshot.coverage.partial || snapshot.coverage.observed_services < snapshot.coverage.total_services) && <span className="text-sev-warning-text">Incomplete data</span>}
       </div>
-      {query.isError && <p className="mt-3 text-xs text-sev-warn" role="status">Refresh failed. Showing the last assessment.</p>}
+      {query.isError && <p className="mt-3 text-xs text-sev-warning-text" role="status">Refresh failed. Showing the last assessment.</p>}
       {snapshot.pending_settings && <p className="mt-2 text-xs text-ink-400">New timing applies on the next collection</p>}
 
       {snapshot.services.length > 0 && <ServiceHealthExplorer snapshot={snapshot} selectedService={selectedService} onSelectedServiceChange={setSelectedService} />}

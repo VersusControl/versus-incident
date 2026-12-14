@@ -4,7 +4,6 @@ import { CoverageMarker } from "@/components/CoverageMarker";
 import { KubernetesHistorySaveNotice } from "@/components/KubernetesHistorySaveNotice";
 import { CursorPagination } from "@/components/Pagination";
 import { useCursorPagination } from "@/lib/pagination";
-import { incompleteKubernetesSnapshot } from "@/lib/kubernetesContinuity";
 import { clock } from "@/lib/kubernetesResourcePresentation";
 import { counted } from "@/lib/kubernetesEvidence";
 import { useKubernetesCluster, useKubernetesFirstReady, useKubernetesQuery, useKubernetesCursorReset } from "@/lib/useKubernetesCluster";
@@ -166,9 +165,11 @@ export function ResourceTimeline({
           </li>
         ))}
       </ol>
-      {data && !history.length && !data.next && !data.gaps?.length && !timeline.isFetching && !syncing && !timeline.isError && !incompleteKubernetesSnapshot(data) && (
-        <p className="py-4 text-xs text-ink-400">
-          No changes or crashes in this range.
+      {/* With incomplete coverage "none" is only known for the part that was
+          read; the marker beside the range says why the rest is missing. */}
+      {data && !history.length && !data.next && data.sync.state !== "syncing" && !timeline.isFetching && !syncing && !timeline.isError && (
+        <p className="py-4 text-xs text-ink-300">
+          {coverageReasons.length ? "No changes recorded in the covered part of this window." : "No changes recorded in this window."}
         </p>
       )}
       {data && !data.count_unknown && data.total !== undefined && data.total >= Math.max(1, data.items.length) && <p className="text-2xs text-ink-300">{counted(data.total, "event")} and {counted(data.crash_count ?? 0, "crash")}</p>}

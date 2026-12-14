@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
 	"sync"
 	"time"
@@ -102,14 +103,7 @@ func (registry *ServiceRegistry) Summaries(ctx context.Context, orgID string, al
 			defer cancel()
 			service, err := registry.ResolveCluster(orgID, info.ID)
 			if err != nil {
-				var build *connectorBuildError
-				if errors.As(err, &build) {
-					// A connector that could not be built says why, not that
-					// the cluster did not answer.
-					detail := DiagnoseError(err)
-					unreachable.Error = &detail
-				}
-				result[index] = unreachable
+				result[index] = failedSummary(unreachable, registry.configuredService(info.ID).summaryFailure(err))
 				return
 			}
 			readCtx, cancelIdentity := service.credentialContext(readCtx)
@@ -120,7 +114,7 @@ func (registry *ServiceRegistry) Summaries(ctx context.Context, orgID string, al
 			registry.mu.Unlock()
 			if ok && time.Now().Before(cached.expires) {
 				if err := service.validateCredential(readCtx); err != nil {
-					result[index] = unreachable
+					result[index] = failedSummary(unreachable, service.summaryFailure(err))
 					return
 				}
 				result[index] = cached.value
@@ -164,9 +158,10 @@ func (registry *ServiceRegistry) Summaries(ctx context.Context, orgID string, al
 				}
 			}
 			if err := service.validateCredential(readCtx); err != nil {
-				result[index] = unreachable
+				result[index] = failedSummary(unreachable, service.summaryFailure(err))
 				return
 			}
+			value = summaryWhileRecovering(value, readErr, service.recovery.credentialRejected())
 			if ctx.Err() == nil && value.Error == nil && value.Sync.State != "syncing" {
 				registry.mu.Lock()
 				if len(registry.summaries) >= 256 {
@@ -186,4 +181,110 @@ func (registry *ServiceRegistry) Summaries(ctx context.Context, orgID string, al
 	}
 	workers.Wait()
 	return result
+}
+
+// HealthCredentialRejected is the health of a cluster whose API server
+// rejected the connector's credential. It is never healthy: the cluster is
+// not read until the credential is restored or rotated, and the next
+// successful sync reports its normal health again.
+const HealthCredentialRejected = "credential_rejected"
+
+// failedSummary is the summary of a cluster with no current read. A
+// credential the cluster rejected has its own health, so the fleet asks the
+// user to fix the credential instead of offering a retry; every other cause,
+// including a routine credential renewal, stays unreachable.
+func failedSummary(unreachable ClusterSummary, detail *ErrorDetail) ClusterSummary {
+	if detail == nil {
+		return unreachable
+	}
+	unreachable.Error = detail
+	if detail.Code == "connector_credential_unresolved" {
+		unreachable.Health = HealthCredentialRejected
+	}
+	return unreachable
+}
+
+// summaryWhileRecovering is the summary of a cluster whose credential passed
+// its check. When its read answered that the first load is under way while
+// the rejection of the credential before it stands (until the first
+// publication clears it), it reads as syncing, never as a cluster that did
+// not respond. Any other failed read keeps its own answer.
+func summaryWhileRecovering(value ClusterSummary, readErr error, rejectionStands bool) ClusterSummary {
+	if value.Health != "unreachable" || !rejectionStands || !errors.Is(readErr, ErrInventoryNotReady) {
+		return value
+	}
+	return ClusterSummary{ClusterInfo: value.ClusterInfo, Health: "syncing", ObservedAt: value.ObservedAt, Sync: SyncStatus{State: "syncing"}}
+}
+
+// summaryFailure names why a cluster has no summary when the cause is known,
+// or nil for a cluster that did not respond. A connector that could not be
+// built says why, and a token or proof host that gave no answer keeps its own
+// retrying remedy. Only a credential the cluster rejected is named as the
+// credential to restore or rotate, the same answer every other read of that
+// cluster gives. A credential retired by a routine renewal is a connector
+// that reconnects on its own, never a credential to fix.
+func (service *Service) summaryFailure(err error) *ErrorDetail {
+	var build *connectorBuildError
+	switch {
+	case errors.As(err, &build), IsCredentialHostFailure(err):
+		detail := DiagnoseError(err)
+		return &detail
+	case !errors.Is(err, ErrCredentialUnavailable) && !errors.Is(err, ErrUnauthorized):
+		return nil
+	case errors.Is(err, ErrUnauthorized) || service.credentialRejected():
+		detail := DiagnoseError(fmt.Errorf("%w: %w", ErrConnectorCredentialUnresolved, err))
+		return &detail
+	case service.credentialRenewing():
+		detail := DiagnoseError(errConnectorReconnecting)
+		return &detail
+	}
+	return nil
+}
+
+// configuredService is the service configured for a cluster, or nil.
+func (registry *ServiceRegistry) configuredService(clusterID string) *Service {
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	for _, entry := range registry.entries {
+		if entry.Info.ID == clusterID && entry.Err == nil {
+			return entry.Service
+		}
+	}
+	return nil
+}
+
+// credentialRejected reports whether the cluster answered this service's
+// credential with a definite rejection: the retired epoch kept it, the token
+// source or the API server answered its token with 401 or 403, or the
+// recovery recorded the API server refusing the identity.
+func (service *Service) credentialRejected() bool {
+	if service == nil {
+		return false
+	}
+	if service.identity != nil {
+		service.identity.mu.Lock()
+		rejection, refused := service.identity.rejection, service.identity.refused
+		service.identity.mu.Unlock()
+		if refused || errors.Is(rejection, ErrUnauthorized) {
+			return true
+		}
+	}
+	return service.recovery.credentialRejected()
+}
+
+// credentialRenewing reports whether the credential epoch was retired by a
+// routine token renewal, which the connector rebuilds on its own.
+func (service *Service) credentialRenewing() bool {
+	if service == nil {
+		return false
+	}
+	if service.identity != nil {
+		service.identity.mu.Lock()
+		renewal := service.identity.renewal
+		service.identity.mu.Unlock()
+		if renewal {
+			return true
+		}
+	}
+	return service.recovery.rebuildingForRenewal()
 }

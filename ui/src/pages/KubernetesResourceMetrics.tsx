@@ -15,6 +15,7 @@ import {
   useResourceCrashes,
   metricThreshold,
   metricAllocation,
+  metricLimitUnset,
   mergeUsageHistory,
   type ResourceMetricSample,
   resourceRestarts,
@@ -122,7 +123,20 @@ export function ResourceMetrics({
     typeof start === "string"
       ? Math.max(0, Math.floor((now - Date.parse(start)) / 60000))
       : null;
+  const uptimeKnown = elapsedMinutes !== null && Number.isFinite(elapsedMinutes);
   const restarts = resourceRestarts(resource, workload);
+  const crashPage = crashesQuery.data;
+  const crashCount = crashPage && !crashPage.count_unknown ? crashPage.crash_count ?? 0 : undefined;
+  // A gap in capture means a count holds only for the part that was captured.
+  const crashScope = crashPage?.gaps?.length || crashPage?.capture_gaps?.length ? "in the covered part of the last 24h" : "in the last 24h";
+  const crashJournalLine = crashesQuery.historyOff ? historyOffMessage
+    : crashesQuery.isError ? "Crash evidence unavailable"
+    : crashesQuery.isFetching && !crashPage ? "Loading captured crashes"
+    : crashCount === 0 && !crashPage?.count_capped ? `None captured ${crashScope}`
+    : crashCount !== undefined && crashPage?.count_capped ? `${Math.min(crashCount, 1000).toLocaleString("en-US")}+ captured crashes ${crashScope}`
+    : crashCount !== undefined ? `${counted(crashCount, "captured crash")} ${crashScope}`
+    : lastCrash ? `Last crash ${lastCrash.reason || lastCrash.waiting_reason || "Termination"} ${clockLabel(lastCrash.at, { hour: "2-digit", minute: "2-digit", hour12: false })}`
+    : "Crash count unknown";
   const mainContainer = typeof resource.summary?.main_container === "string" ? resource.summary.main_container : workload?.containers?.length === 1 ? workload.containers[0].name : null;
   return (
     <section aria-label="Live workload metrics" className="resource-metrics space-y-4">
@@ -154,7 +168,10 @@ export function ResourceMetrics({
                 className={`mt-2 text-lg font-semibold ${metricThreshold(value === null ? null : (percent ?? 0))}`}
               >
                 {value === null ? "Unavailable" : field === "cpu" ? `${Math.round(value * 1000)}m` : metricValue(value, field).replace(/\.0(?= MiB)/, "")}
-                <span className="metric-allocation">of {field === "cpu" && limit !== null && limit >= 1 ? `${limit} ${limit === 1 ? "core" : "cores"}` : metricValue(limit, field)}</span>
+                {/* Nothing known reads as one "Unavailable", not "Unavailable of Unavailable". */}
+                {value !== null && limit === null && metricLimitUnset(workload, field, resource) ? (
+                  <span className="metric-allocation" data-no-limit>· no limit</span>
+                ) : (value !== null || limit !== null) && <span className="metric-allocation">of {field === "cpu" && limit !== null && limit >= 1 ? `${limit} ${limit === 1 ? "core" : "cores"}` : metricValue(limit, field)}</span>}
               </p>
               {partial && (
                 <p className="text-2xs text-ink-400">
@@ -180,7 +197,7 @@ export function ResourceMetrics({
             className={`mt-2 text-lg font-semibold ${restarts === null ? "text-ink-400" : "text-ink-50"}`}
           >
             {restarts ?? "Unavailable"}
-            <span className="metric-restart-description">{crashesQuery.historyOff ? historyOffMessage : crashesQuery.isError ? "Crash evidence unavailable" : lastCrash ? `shown ${lastCrash.reason || lastCrash.waiting_reason || "Termination"} ${clockLabel(lastCrash.at, { hour: "2-digit", minute: "2-digit", hour12: false })}` : crashesQuery.isFetching && !crashesQuery.data ? "Loading captured crashes" : "No captured crash on this page"}</span>
+            {restarts !== null && <span className="metric-restart-description">{resource.kind === "Pod" ? "in this Pod" : "in current Pods"}</span>}
           </p>
           <div
             className="relative mt-3 h-6 border-b border-ink-700"
@@ -201,27 +218,25 @@ export function ResourceMetrics({
                 />
               ))}
           </div>
-          <p className="mt-1 text-2xs text-ink-500">24h crash journal</p>
+          {/* The big number counts restarts of the containers running now; this
+              line counts captured crashes over 24 hours, replaced Pods included,
+              so the two never read as one count. */}
+          <p data-crash-journal-count className="mt-1 text-2xs text-ink-300">{crashJournalLine}</p>
         </div>
         <div aria-label="Uptime metric tile" className="metric-tile rounded-control border border-ink-700 bg-surface-sunken p-3">
           <h3 className="text-2xs text-ink-300">Uptime</h3>
           {resource.kind === "Pod" && mainContainer && <span title={mainContainer} className="metric-container-label block max-w-full truncate text-2xs text-ink-400">{mainContainer}</span>}
-          <p className="mt-2 text-lg font-semibold">
-            {elapsedMinutes !== null && Number.isFinite(elapsedMinutes)
-              ? `${Math.floor(elapsedMinutes / 60)}h ${elapsedMinutes % 60}m`
-              : "Unavailable"}
+          <p className={`mt-2 text-lg font-semibold ${uptimeKnown ? "text-ink-50" : "text-ink-400"}`}>
+            {uptimeKnown && elapsedMinutes !== null ? `${Math.floor(elapsedMinutes / 60)}h ${elapsedMinutes % 60}m` : "Unavailable"}
           </p>
-          <p className="mt-1 text-2xs text-ink-400">
+          {typeof start === "string" && <p className="metric-uptime-since mt-1 text-2xs text-ink-400">
             since restart at{" "}
-            {typeof start === "string"
-              ? <time dateTime={start} title={new Date(start).toLocaleString()}>{clockLabel(start, { hour: "2-digit", minute: "2-digit", hour12: false })}</time>
-              : "Unavailable"}
-          </p>
+            <time dateTime={start} title={new Date(start).toLocaleString()}>{clockLabel(start, { hour: "2-digit", minute: "2-digit", hour12: false })}</time>
+          </p>}
         </div>
       </div>
-      {!crashesQuery.isError && crashesQuery.data && ((crashesQuery.data.crash_count ?? 0) > 0 || crashesQuery.paging.canPrevious) && <nav aria-label="Captured crash pages" className="text-2xs text-ink-300">
-        {!crashesQuery.data.count_unknown && (crashesQuery.data.crash_count ?? 0) > 0 && <p>{`${counted(crashesQuery.data.crash_count ?? 0, "captured crash")} in the last 24h`}</p>}
-        {(crashesQuery.data.next || crashesQuery.paging.canPrevious) && <CursorPagination state={crashesQuery.paging} busy={crashesQuery.isFetching} next={crashesQuery.data.next} total={crashesQuery.data.count_unknown ? undefined : crashesQuery.data.total} limit={crashesQuery.data.limit} capped={crashesQuery.data.count_capped} count={crashesQuery.data.items?.length} />}
+      {!crashesQuery.isError && crashesQuery.data && (crashesQuery.data.next || crashesQuery.paging.canPrevious) && <nav aria-label="Captured crash pages" className="text-2xs text-ink-300">
+        <CursorPagination state={crashesQuery.paging} busy={crashesQuery.isFetching} next={crashesQuery.data.next} total={crashesQuery.data.count_unknown ? undefined : crashesQuery.data.total} limit={crashesQuery.data.limit} capped={crashesQuery.data.count_capped} count={crashesQuery.data.items?.length} />
       </nav>}
       {/* A later crash page whose link expired cannot load again; restart
           from the first page, like the Timeline's "Restart history". The

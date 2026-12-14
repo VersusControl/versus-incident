@@ -354,13 +354,120 @@ describe("Kubernetes fleet", () => {
     expect(screen.getByTestId("location").textContent).toBe("?cluster=ready&view=issues");
   });
 
+  it("shows a rejected credential as its own failed state with Retry, even over an older ready report", () => {
+    const { retry } = mount([summary("rejected", "credential_rejected"), summary("fine", "healthy")], { rejected: readyReport(), fine: readyReport() });
+    const row = screen.getByRole("article", { name: "Cluster rejected" });
+    expect(within(row).getByText("Credential rejected: check the cluster's access settings")).toBeTruthy();
+    expect(within(row).queryByText("Unavailable")).toBeNull();
+    expect(within(row).queryByText("The cluster did not respond.")).toBeNull();
+    const pill = row.querySelector("[data-sync-state-label]")!;
+    expect(pill.textContent).toBe("Failed");
+    expect(pill.className).toBe("pill pill-bad");
+    expect(within(row).queryByRole("meter")).toBeNull();
+    expect(within(row).queryByText("0 warnings")).toBeNull();
+    expect(within(row).queryByText("Not ready")).toBeNull();
+    expect(orderIn()).toEqual(["Cluster rejected", "Cluster fine"]);
+    expect(screen.getByText("2 clusters, 1 failed, 0 degraded, 0 not ready, 0 preparing, 0 syncing, 1 ready")).toBeTruthy();
+    fireEvent.click(within(row).getByRole("button", { name: "Retry" }));
+    expect(retry).toHaveBeenCalledOnce();
+    expect(within(row).queryByRole("link", { name: "Review issues" })).toBeNull();
+  });
+
+  it("shows a rejected credential with no report the same way", () => {
+    mount([summary("rejected", "credential_rejected")], {});
+    const row = screen.getByRole("article", { name: "Cluster rejected" });
+    expect(within(row).getByText("Credential rejected: check the cluster's access settings")).toBeTruthy();
+    expect(within(row).queryByText("Unavailable")).toBeNull();
+    expect(row.querySelector("[data-sync-state-label]")!.textContent).toBe("Failed");
+    // The failed pill and the credential message say it; no "Not ready" beside them.
+    expect(within(row).queryByText("Not ready")).toBeNull();
+    expect(within(row).getByRole("button", { name: "Retry" })).toBeTruthy();
+  });
+
+  it("gives a failed row a short message and Retry before the server names the cause", () => {
+    // A credential was just revoked: the report already fails, but the cluster's health has not caught up.
+    const { retry } = mount([summary("revoked", "healthy")], { revoked: failedReport });
+    const row = screen.getByRole("article", { name: "Cluster revoked" });
+    expect(row.querySelector("[data-sync-state-label]")!.textContent).toBe("Failed");
+    expect(within(row).getByText("Can't read this cluster right now")).toBeTruthy();
+    fireEvent.click(within(row).getByRole("button", { name: "Retry" }));
+    expect(retry).toHaveBeenCalledOnce();
+    expect(within(row).queryByRole("link", { name: "Review issues" })).toBeNull();
+  });
+
+  it("replaces the general failed message once the server names the cause", () => {
+    mount([summary("rejected", "credential_rejected"), summary("offline", "unreachable")], { rejected: failedReport });
+    for (const id of ["rejected", "offline"]) {
+      const row = screen.getByRole("article", { name: `Cluster ${id}` });
+      expect(within(row).queryByText("Can't read this cluster right now")).toBeNull();
+      expect(within(row).getAllByRole("button", { name: "Retry" })).toHaveLength(1);
+    }
+  });
+
+  it("stacks a row on a phone, so the rejected-credential message wraps and Retry stays on screen", () => {
+    mount([summary("rejected", "credential_rejected")], {});
+    const region = screen.getByRole("region", { name: "Cluster rows" });
+    // The wide table width applies only on a wide screen; a phone gets no sideways scroll.
+    const table = region.firstElementChild as HTMLElement;
+    expect(table.className.split(" ")).not.toContain("min-w-[1160px]");
+    expect(table.className.split(" ")).toContain("lg:min-w-[1160px]");
+    const row = screen.getByRole("article", { name: "Cluster rejected" });
+    const grid = row.querySelector<HTMLElement>("[data-row-grid]")!;
+    const classes = grid.className.split(" ");
+    expect(classes).toContain("grid-cols-2");
+    expect(classes.filter((c) => c.startsWith("grid-cols-[")).length).toBe(0);
+    expect(classes.some((c) => c.startsWith("lg:grid-cols-["))).toBe(true);
+    // The message and the action each take the full phone width.
+    const health = row.querySelector<HTMLElement>("[data-health-cell]")!;
+    expect(health.className.split(" ")).toContain("col-span-2");
+    const message = within(row).getByText("Credential rejected: check the cluster's access settings");
+    expect(message.className).toContain("break-words");
+    expect(message.className).not.toMatch(/truncate|whitespace-nowrap/);
+    const actions = row.querySelector<HTMLElement>("[data-actions-cell]")!;
+    expect(actions.className.split(" ")).toContain("col-span-2");
+    expect(within(actions).getByRole("button", { name: "Retry" })).toBeTruthy();
+    // Column headings show on a wide screen only; on a phone each count names itself.
+    const heading = region.querySelector<HTMLElement>('[aria-hidden="true"]')!;
+    expect(heading.className.split(" ")).toEqual(expect.arrayContaining(["hidden", "lg:grid"]));
+  });
+
+  it("keeps an unreachable cluster unchanged: Not ready, Unavailable and Retry, with no credential message", () => {
+    mount([summary("offline", "unreachable")], {});
+    const row = screen.getByRole("article", { name: "Cluster offline" });
+    expect(row.querySelector("[data-sync-state-label]")!.textContent).toBe("Not ready");
+    expect(within(row).getByText("The cluster did not respond.")).toBeTruthy();
+    expect(within(row).getAllByText("Unavailable")).toHaveLength(3);
+    expect(within(row).queryByText(/Credential rejected/)).toBeNull();
+    expect(within(row).getByRole("button", { name: "Retry" })).toBeTruthy();
+  });
+
+  it("falls back to not ready for a health value this version does not know", () => {
+    const future = { ...summary("future", "healthy"), health: "paused_by_operator" } as unknown as KubernetesClusterSummary;
+    mount([future], {});
+    const row = screen.getByRole("article", { name: "Cluster future" });
+    const pill = row.querySelector("[data-sync-state-label]")!;
+    expect(pill.textContent).toBe("Not ready");
+    expect(pill.className).not.toContain("pill-good");
+    expect(within(row).queryByRole("meter")).toBeNull();
+    expect(within(row).queryByText("Unavailable")).toBeNull();
+    expect(within(row).queryByText(/Credential rejected/)).toBeNull();
+    expect(screen.getByText("1 clusters, 0 failed, 0 degraded, 1 not ready, 0 preparing, 0 syncing, 0 ready")).toBeTruthy();
+  });
+
   it("keeps rows horizontally scrollable and avoids readiness meters for an unreachable cluster", () => {
-    mount([summary("offline", "unreachable"), { ...summary("healthy", "healthy"), issues: 0 }], undefined, true);
+    const { retry } = mount([summary("offline", "unreachable"), { ...summary("healthy", "healthy"), issues: 0 }], undefined, true);
     const rows = screen.getByRole("region", { name: "Cluster rows" });
     expect(rows.tabIndex).toBe(0);
     expect(rows.className).toContain("overflow-x-auto");
     expect(screen.getAllByRole("meter")).toHaveLength(2);
-    expect(screen.getByRole("button", { name: "Retry" }).hasAttribute("disabled")).toBe(true);
+    // Busy, not disabled: it keeps focus, and a press while retrying does nothing.
+    const busy = screen.getByRole("button", { name: "Retry" });
+    expect(busy.hasAttribute("disabled")).toBe(false);
+    expect(busy.getAttribute("aria-disabled")).toBe("true");
+    busy.focus();
+    fireEvent.click(busy);
+    expect(retry).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(busy);
     expect(screen.getByRole("link", { name: "Review issues" }).getAttribute("href")).toBe("/?cluster=healthy&view=issues");
   });
 });

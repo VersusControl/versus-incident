@@ -511,8 +511,7 @@ func (service *Service) admitProvenLocked(ctx context.Context, source provenCred
 	slot, wait := proofs.lookup(kind, header, service.proofRunner(source, kind, header, certificate))
 	switch {
 	case slot.rejected != nil:
-		service.retireLocked(true)
-		return credentialAdmission{}, nil, credentialFault(slot.rejected)
+		return credentialAdmission{}, nil, service.retireRejectedLocked(true, slot.rejected)
 	case slot.attempted && slot.outcome == proofProven:
 		principalHash := sha256.Sum256([]byte(slot.principal))
 		if subtle.ConstantTimeCompare(principalHash[:], epoch.principal[:]) != 1 {
@@ -557,8 +556,7 @@ func (service *Service) initializeProvenLocked(source provenCredentialSource, he
 		return credentialAdmission{}, wait, nil
 	}
 	if review.rejected != nil {
-		service.retireLocked(false)
-		return credentialAdmission{}, nil, credentialFault(review.rejected)
+		return credentialAdmission{}, nil, service.retireRejectedLocked(false, review.rejected)
 	}
 	principal, from := "", principalUnknown
 	switch review.outcome {
@@ -575,8 +573,7 @@ func (service *Service) initializeProvenLocked(source provenCredentialSource, he
 			return credentialAdmission{}, wait, nil
 		}
 		if provider.rejected != nil {
-			service.retireLocked(false)
-			return credentialAdmission{}, nil, credentialFault(provider.rejected)
+			return credentialAdmission{}, nil, service.retireRejectedLocked(false, provider.rejected)
 		}
 		if provider.outcome == proofProven {
 			principal, from = provider.principal, principalProvider
@@ -642,8 +639,7 @@ func (service *Service) upgradeUnknownLocked(source provenCredentialSource, head
 		}
 	}
 	if rejected != nil {
-		service.retireLocked(false)
-		return credentialFault(rejected)
+		return service.retireRejectedLocked(false, rejected)
 	}
 	if !proven {
 		return nil
@@ -775,6 +771,14 @@ func (service *Service) retireLocked(renewal bool) {
 	}
 	epoch.retired = true
 	epoch.cancel()
+}
+
+// retireRejectedLocked ends the epoch on a definite rejection and keeps it,
+// so a caller that reaches the retired epoch later reports the same answer.
+func (service *Service) retireRejectedLocked(renewal bool, rejected error) error {
+	service.identity.rejection = rejected
+	service.retireLocked(renewal)
+	return credentialFault(rejected)
 }
 
 // proofRunner returns the proof call for one token and kind.

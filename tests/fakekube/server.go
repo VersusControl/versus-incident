@@ -25,6 +25,9 @@ type Config struct {
 	// item reads keep working, so a connector can attach and then record a
 	// permission failure for the whole inventory.
 	ForbidLists bool
+	// Shapes adds the workload-shape namespaces (seedWorkloadShapes) next to
+	// the scenario's objects.
+	Shapes bool
 	// LogStart dates the timestamped follow stream's lines. It defaults to a
 	// fixed day so raw reads have stable bytes; a client test that resumes
 	// from a cursor sets a recent time, because a connector clamps a resume
@@ -173,6 +176,11 @@ func NewServer(config Config) (*Server, error) {
 	}
 	if config.Scenario != "" {
 		if err := SeedScenario(store, config.Scenario, config.Seed); err != nil {
+			return nil, err
+		}
+	}
+	if config.Shapes {
+		if err := seedWorkloadShapes(store, time.Now()); err != nil {
 			return nil, err
 		}
 	}

@@ -16,6 +16,7 @@ import {
 } from "@/lib/api";
 import { isServiceHealthAccessDenied, useServiceTopologyQuery } from "@/lib/useServiceHealth";
 import { topologyErrorCopy } from "@/lib/serviceTopologyPresentation";
+import { busyButtonProps } from "@/lib/busyButton";
 
 const impactLabels: Record<string, string> = {
   degraded: "Degraded",
@@ -63,10 +64,11 @@ function NodeButton({
       type="button"
       className="topology-node"
       data-impact={health?.severity ?? "unmatched"}
-      aria-label={health ? `Inspect ${name}, health ${status}` : `${name}, no health snapshot available`}
+      aria-label={`${name}, ${status}`}
       onClick={() => health ? onSelect(name) : onUnavailable(name)}
     >
-      <span className="topology-node-name">{name}</span>
+      {/* The space keeps name and status apart in the button's text; flex ignores it. */}
+      <span className="topology-node-name">{name}</span>{" "}
       <span className="topology-node-status"><Icon size={12} aria-hidden />{status}</span>
     </button>
   );
@@ -129,7 +131,7 @@ export function ServiceTopologyStrip({
   } else if (query.isError && !query.data) {
     body = <div className="flex flex-wrap items-center gap-2">
       <p className="topology-state"><AlertCircle size={13} aria-hidden />{topologyErrorCopy(query.error)}</p>
-      <button type="button" className="btn h-7 px-2 text-2xs" disabled={query.isRefetching} onClick={() => query.refetch()}>Retry</button>
+      <button type="button" className="btn h-7 px-2 text-2xs" {...busyButtonProps(query.isRefetching, () => void query.refetch())}>Retry</button>
     </div>;
   } else {
     const topology = query.data;
@@ -150,7 +152,7 @@ export function ServiceTopologyStrip({
 
     const refreshWarning = query.isError && <div className="mb-2 flex flex-wrap items-center gap-2" role="status">
       <p className="topology-state"><AlertCircle size={13} aria-hidden />Showing saved topology. Refresh failed.</p>
-      <button type="button" className="btn h-7 px-2 text-2xs" disabled={query.isRefetching} onClick={() => query.refetch()}>Retry</button>
+      <button type="button" className="btn h-7 px-2 text-2xs" {...busyButtonProps(query.isRefetching, () => void query.refetch())}>Retry</button>
     </div>;
 
     body = hasGraph ? <>

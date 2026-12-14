@@ -195,6 +195,10 @@ func (page CrashPage) MarshalJSON() ([]byte, error) {
 }
 
 func (service *Service) Crashes(ctx context.Context, query kubechanges.CrashQuery) (CrashPage, error) {
+	// Stored history follows the same authority as every stored read.
+	if err := service.authorizeStoredRead(ctx); err != nil {
+		return CrashPage{}, err
+	}
 	if service.evidenceStore() != nil {
 		return service.evidenceCrashes(ctx, query)
 	}

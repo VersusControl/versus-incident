@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
 )
 
 const (
@@ -70,8 +73,12 @@ type WorkloadListOptions struct {
 	Namespace string
 	Kind      string
 	Query     string
-	Limit     int
-	Cursor    string
+	// Owner is Kind/name: only the resources whose controlling owners lead,
+	// at any depth, to that workload in Namespace (a Deployment's ReplicaSets
+	// and Pods). It requires Namespace.
+	Owner  string
+	Limit  int
+	Cursor string
 }
 
 // WorkloadContainer is the bounded operational view of one workload container.
@@ -254,8 +261,14 @@ func projectResourceReferences(kind string, metadata, spec, summary map[string]a
 	case "HTTPRoute":
 		addNames("services", routeServices(spec)...)
 		addNames("gateways", routeGateways(spec)...)
+		addNames("linked_refs", routeLinkedRefs(stringValue(metadata["namespace"]), spec)...)
 	case "Gateway":
 		addNames("services", routeServices(spec)...)
+		addNames("linked_refs", routeLinkedRefs(stringValue(metadata["namespace"]), spec)...)
+	case "Service":
+		if stringValue(spec["type"]) == "ExternalName" {
+			addNames("linked_refs", externalNameRef(stringValue(spec["externalName"])))
+		}
 	case "HorizontalPodAutoscaler":
 		if target, ok := spec["scaleTargetRef"].(map[string]any); ok {
 			summary["target"] = ObjectRef{Kind: boundString(stringValue(target["kind"])), Name: boundString(stringValue(target["name"])), Namespace: boundString(stringValue(metadata["namespace"]))}
@@ -266,6 +279,38 @@ func projectResourceReferences(kind string, metadata, spec, summary map[string]a
 	case "PersistentVolume":
 		addNames("storage_classes", stringValue(spec["storageClassName"]))
 	}
+}
+
+// fullReferenceSet lists every ConfigMap, Secret, claim and service account an
+// object's spec names, before any projection or index bound trims them, so a
+// record's reference digest is exact for an object of any size.
+func fullReferenceSet(raw map[string]any) []string {
+	spec, _ := raw["spec"].(map[string]any)
+	var configMaps, secrets, claims []string
+	collectPodSpecReferences(spec, &configMaps, &secrets, &claims)
+	podSpec := spec
+	if template, ok := spec["template"].(map[string]any); ok {
+		if nested, ok := template["spec"].(map[string]any); ok {
+			podSpec = nested
+			collectPodSpecReferences(nested, &configMaps, &secrets, &claims)
+		}
+	}
+	keep := func(values []string) []string {
+		var names []string
+		for _, value := range values {
+			value = boundString(value)
+			if value != "" && len(value) <= 253 && strings.TrimSpace(value) == value && !strings.ContainsAny(value, "\x00\r\n") {
+				names = append(names, value)
+			}
+		}
+		return names
+	}
+	return kubeindex.CanonicalReferenceSet(map[string][]string{
+		"config_maps":              keep(configMaps),
+		"secrets":                  keep(secrets),
+		"persistent_volume_claims": keep(claims),
+		"service_accounts":         keep([]string{stringValue(podSpec["serviceAccountName"])}),
+	})
 }
 
 func collectPodSpecReferences(spec map[string]any, configMaps, secrets, claims *[]string) {
@@ -300,6 +345,17 @@ func collectPodSpecReferences(spec map[string]any, configMaps, secrets, claims *
 		if ref, ok := volume["persistentVolumeClaim"].(map[string]any); ok {
 			*claims = append(*claims, stringValue(ref["claimName"]))
 		}
+		// A projected volume mounts ConfigMaps and Secrets as its sources,
+		// as every Pod's default API access volume mounts kube-root-ca.crt.
+		projected, _ := volume["projected"].(map[string]any)
+		for _, source := range mapSlice(projected["sources"]) {
+			if ref, ok := source["configMap"].(map[string]any); ok {
+				*configMaps = append(*configMaps, stringValue(ref["name"]))
+			}
+			if ref, ok := source["secret"].(map[string]any); ok {
+				*secrets = append(*secrets, stringValue(ref["name"]))
+			}
+		}
 	}
 }
 
@@ -333,6 +389,51 @@ func routeServices(spec map[string]any) []string {
 		}
 	}
 	return result
+}
+
+// routeLinkedRefs names, as Kind/namespace/name, the Services and Gateways a
+// route or gateway names in another namespace. The same-namespace names stay in
+// "services" and "gateways"; only an explicit other namespace is kept here.
+func routeLinkedRefs(namespace string, spec map[string]any) []string {
+	var result []string
+	for _, rule := range mapSlice(spec["rules"]) {
+		for _, ref := range mapSlice(rule["backendRefs"]) {
+			if kind := stringValue(ref["kind"]); kind != "" && kind != "Service" {
+				continue
+			}
+			if other := stringValue(ref["namespace"]); other != "" && other != namespace && safeSegment(other) && safeSegment(stringValue(ref["name"])) {
+				result = append(result, "Service/"+other+"/"+stringValue(ref["name"]))
+			}
+		}
+	}
+	for _, ref := range mapSlice(spec["parentRefs"]) {
+		if kind := stringValue(ref["kind"]); kind != "" && kind != "Gateway" {
+			continue
+		}
+		if other := stringValue(ref["namespace"]); other != "" && other != namespace && safeSegment(other) && safeSegment(stringValue(ref["name"])) {
+			result = append(result, "Gateway/"+other+"/"+stringValue(ref["name"]))
+		}
+	}
+	return result
+}
+
+// externalNameRef names the in-cluster Service an ExternalName Service points
+// at (name.namespace.svc[.cluster-domain]), as Service/namespace/name, or ""
+// for a name outside the cluster.
+func externalNameRef(host string) string {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if position := strings.Index(host, ".svc."); position >= 0 {
+		host = host[:position]
+	} else if strings.HasSuffix(host, ".svc") {
+		host = strings.TrimSuffix(host, ".svc")
+	} else {
+		return ""
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) != 2 || !safeSegment(parts[0]) || !safeSegment(parts[1]) {
+		return ""
+	}
+	return "Service/" + parts[1] + "/" + parts[0]
 }
 
 func routeGateways(spec map[string]any) []string {
@@ -698,6 +799,10 @@ func (service *Service) Workloads(ctx context.Context, options WorkloadListOptio
 	if options.Kind != "" && !isWorkloadKind(options.Kind) {
 		return WorkloadPage{}, ErrInvalidArguments
 	}
+	ownerKind, ownerName, hasOwner := strings.Cut(options.Owner, "/")
+	if options.Owner != "" && (!hasOwner || options.Namespace == "" || !isWorkloadKind(ownerKind) || !safeSegment(ownerName)) {
+		return WorkloadPage{}, ErrInvalidArguments
+	}
 	limit := normalizePageLimit(options.Limit)
 	ctx, cancel := ensureOperationBudget(ctx)
 	defer cancel()
@@ -707,8 +812,16 @@ func (service *Service) Workloads(ctx context.Context, options WorkloadListOptio
 	}
 	var resources []ProjectedResource
 	indexKinds := make([]string, 0, len(workloadResources))
+	listed := make(map[string]bool, len(workloadResources))
 	for _, candidate := range workloadResources {
 		indexKinds = append(indexKinds, candidate.Kind)
+		listed[candidate.Kind] = true
+	}
+	if ownerKind == "Deployment" && !service.resourceExcluded("ReplicaSet") {
+		// A Pod reaches its Deployment through its ReplicaSet. The same
+		// snapshot holds them, so the chain and the rows are one generation;
+		// the ReplicaSets themselves are not listed.
+		indexKinds = append(indexKinds, "ReplicaSet")
 	}
 	view, status, indexErr := service.CachedNamespaceSnapshot(ctx, options.Namespace, indexKinds...)
 	// Cold, unobserved pending pages contain no rows or authorized counts.
@@ -756,6 +869,39 @@ func (service *Service) Workloads(ctx context.Context, options WorkloadListOptio
 			result.Partial = append(result.Partial, PartialFailure{ResourceID: candidate.ResourceID, Class: state.Error})
 		}
 	}
+	if chainKind := ownerChainKinds[ownerKind]; chainKind != "" {
+		// The owner filter reaches a Deployment's Pods through ReplicaSets and
+		// a CronJob's through Jobs. When that middle kind is not collected or
+		// could not be read, the Pods it leads to are unknown, not absent: the
+		// answer says why instead of reading as a workload that owns nothing.
+		// Other owners control their Pods directly, so their count stands.
+		chainID := indexedResourceIDs[chainKind]
+		partial := func(class string) {
+			if !slices.ContainsFunc(result.Partial, func(item PartialFailure) bool { return item.ResourceID == chainID && item.Class == class }) {
+				result.Partial = append(result.Partial, PartialFailure{ResourceID: chainID, Class: class})
+			}
+		}
+		chain, read := status.Kinds[chainKind]
+		switch {
+		case service.resourceExcluded(chainKind):
+			delete(result.Counts, "Pod")
+			partial("not_collected")
+		case !read || chain.State == "pending" || containsString(status.Pending, chainID):
+			delete(result.Counts, "Pod")
+			if !containsString(result.Sync.Pending, chainID) {
+				result.Sync.Pending = append(result.Sync.Pending, chainID)
+			}
+		}
+		if !service.resourceExcluded(chainKind) {
+			if chain.ObservedAt.IsZero() || chain.Error == "forbidden" || chain.Error == "unauthorized" ||
+				chain.Error == "namespace_scope" || chain.Error == "credential_unavailable" {
+				delete(result.Counts, "Pod")
+			}
+			if chain.Error != "" {
+				partial(chain.Error)
+			}
+		}
+	}
 	if len(status.Kinds) == 0 && status.State == "syncing" {
 		result.Sync.PendingKinds = len(indexedResourceIDs)
 	} else {
@@ -766,14 +912,21 @@ func (service *Service) Workloads(ctx context.Context, options WorkloadListOptio
 	// could cross a publication boundary and mix rows, counts and observation
 	// times from different generations.
 	for _, record := range view.Records {
-		if isWorkloadKind(record.Kind) {
+		if listed[record.Kind] {
 			resources = append(resources, projectedWorkloadIndexRecord(record))
 		}
 	}
 	query := strings.ToLower(strings.TrimSpace(options.Query))
+	var owned map[string]bool
+	if options.Owner != "" {
+		owned = ownedWorkloadRecords(view.Records, options.Namespace, ownerKind, ownerName)
+	}
 	filtered := make([]ProjectedResource, 0, len(resources))
 	for _, resource := range resources {
 		if options.Namespace != "" && resource.Namespace != options.Namespace || query != "" && !strings.Contains(strings.ToLower(resource.Name), query) && !strings.Contains(strings.ToLower(resource.Namespace), query) {
+			continue
+		}
+		if owned != nil && !owned[resource.UID] {
 			continue
 		}
 		if _, known := result.Counts[resource.Kind]; known {
@@ -799,7 +952,7 @@ func (service *Service) Workloads(ctx context.Context, options WorkloadListOptio
 	for position, resource := range filtered {
 		rows[position] = projectedResourceIdentity(resource)
 	}
-	cursor, err := bindSnapshotCursor("workloads", service.indexScope(), struct{ Namespace, Kind, Query string }{options.Namespace, options.Kind, query}, rows)
+	cursor, err := bindSnapshotCursor("workloads", service.indexScope(), struct{ Namespace, Kind, Query, Owner string }{options.Namespace, options.Kind, query, options.Owner}, rows)
 	if err != nil {
 		return WorkloadPage{}, err
 	}
@@ -1490,6 +1643,112 @@ func (service *Service) authorizeWorkloadRead(ctx context.Context, namespace str
 // left out, and the inventory is asked to read the namespaces again so its
 // published state catches up.
 func (service *Service) authorizeWorkloadScope(ctx context.Context, namespace string) (map[string]bool, error) {
+	// The decision belongs to the credential that was serving when it
+	// started; one that finishes after a credential change, or after a
+	// decision that started later, is dropped.
+	generation := service.decisionGeneration()
+	proved, err := service.decideWorkloadScope(ctx, namespace)
+	if namespace == "" {
+		// The whole-cluster decision is what reads of stored data follow.
+		switch {
+		case err == nil:
+			service.recordWorkloadDecision(generation, nil)
+		case errors.Is(err, ErrForbidden) || errors.Is(err, ErrUnauthorized):
+			service.recordWorkloadDecision(generation, err)
+		}
+	}
+	return proved, err
+}
+
+// workloadRefusal is a refused whole-cluster workload authority decision,
+// with the credential generation it was made under.
+type workloadRefusal struct {
+	err        error
+	generation uint64
+}
+
+// workloadDecision names when a whole-cluster decision started: the serving
+// credential's generation, and its place among the decisions of that
+// credential.
+type workloadDecision struct {
+	generation, order uint64
+}
+
+// workloadDecisionKey names the org and cluster a decision was made for.
+func (service *Service) workloadDecisionKey() string {
+	return service.scope.OrgID + "\x00" + service.scope.ClusterID
+}
+
+// decisionGeneration names a decision starting now: the credential
+// generation it is made under and its order among decisions.
+func (service *Service) decisionGeneration() workloadDecision {
+	if service.identity == nil {
+		return workloadDecision{}
+	}
+	return workloadDecision{generation: service.identity.requestGeneration.Load(), order: service.identity.decisionOrder.Add(1)}
+}
+
+// recordWorkloadDecision keeps a refused decision (err set) or clears the
+// refusal (err nil) for this org and cluster, for a decision that started
+// under credential generation. A decision whose credential has changed since
+// it started is dropped, and an allow clears only a refusal of its own
+// generation, so a proof still running across a credential change can neither
+// refuse nor clear for the new credential.
+//
+// Decisions are kept in the order they started: one that finishes after a
+// later-started decision of the same org and cluster was recorded is
+// dropped, so a refusal that was already in flight when access returned
+// never refuses again after an allow.
+func (service *Service) recordWorkloadDecision(decision workloadDecision, err error) {
+	epoch := service.identity
+	if epoch == nil {
+		return
+	}
+	epoch.refusalMu.Lock()
+	defer epoch.refusalMu.Unlock()
+	generation := decision.generation
+	if generation != epoch.requestGeneration.Load() {
+		return
+	}
+	key := service.workloadDecisionKey()
+	if decision.order < epoch.decided[key] {
+		return
+	}
+	if epoch.decided == nil {
+		epoch.decided = map[string]uint64{}
+	}
+	epoch.decided[key] = decision.order
+	if err == nil {
+		if refusal, found := epoch.refusals[key]; found && refusal.generation == generation {
+			delete(epoch.refusals, key)
+		}
+		return
+	}
+	if epoch.refusals == nil {
+		epoch.refusals = map[string]workloadRefusal{}
+	}
+	epoch.refusals[key] = workloadRefusal{err: err, generation: generation}
+}
+
+// storedReadRefusal returns the refusal of the latest whole-cluster workload
+// authority decision for this org and cluster under the serving credential,
+// or nil when it allowed the read, none was made, or the credential changed
+// since.
+func (service *Service) storedReadRefusal() error {
+	epoch := service.identity
+	if epoch == nil {
+		return nil
+	}
+	epoch.refusalMu.Lock()
+	defer epoch.refusalMu.Unlock()
+	refusal, found := epoch.refusals[service.workloadDecisionKey()]
+	if !found || refusal.generation != epoch.requestGeneration.Load() {
+		return nil
+	}
+	return refusal.err
+}
+
+func (service *Service) decideWorkloadScope(ctx context.Context, namespace string) (map[string]bool, error) {
 	if namespace != "" {
 		return nil, service.authorizeNamespaceWorkloadRead(ctx, namespace)
 	}
@@ -1569,4 +1828,46 @@ func (service *Service) proveNamespaceWorkloadRead(ctx context.Context, namespac
 		return unverifiedInventoryAuthority(unavailable)
 	}
 	return ErrForbidden
+}
+
+// ownerChainKinds names, by owner kind, the kind between an owner and the
+// Pods it controls. Other workload kinds control their Pods directly.
+var ownerChainKinds = map[string]string{"Deployment": "ReplicaSet", "CronJob": "Job"}
+
+// ownedWorkloadRecords returns the UIDs of the records in namespace whose
+// controlling owners lead, at any depth, to the workload kind/name. The
+// workload itself is not one of them.
+func ownedWorkloadRecords(records []kubeindex.Record, namespace, kind, name string) map[string]bool {
+	byUID := map[string]kubeindex.Record{}
+	byName := map[string]kubeindex.Record{}
+	for _, record := range records {
+		if record.Namespace != namespace || record.UID == "" {
+			continue
+		}
+		byUID[record.UID] = record
+		byName[record.Kind+"\x00"+record.Name] = record
+	}
+	owned := map[string]bool{}
+	for _, record := range byUID {
+		current := record
+		for depth := 0; depth < 16; depth++ {
+			ref, ok := topologyControllingOwner(current.Owners)
+			if !ok {
+				break
+			}
+			if ref.Kind == kind && ref.Name == name {
+				owned[record.UID] = true
+				break
+			}
+			next, found := byUID[ref.UID]
+			if !found {
+				next, found = byName[ref.Kind+"\x00"+ref.Name]
+			}
+			if !found || next.UID == record.UID {
+				break
+			}
+			current = next
+		}
+	}
+	return owned
 }

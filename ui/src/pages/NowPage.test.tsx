@@ -257,7 +257,16 @@ describe("NowPage Agent pulse", () => {
     renderPageAt();
 
     const pulse = screen.getByRole("region", { name: "Agent pulse" });
-    expect(await within(pulse).findByRole("link", { name: "Enterprise license" })).toBeTruthy();
+    const license = await within(pulse).findByRole("link", { name: "Enterprise license" });
+    // The link sits inside a sentence of grey text, so colour alone does not
+    // set it apart; it stays underlined.
+    expect(license.className.split(/\s+/)).toContain("underline");
+    // The decision tiles sit on a raised wash, where faint ink-400 falls under
+    // 4.5:1 in the dark theme; their small words use ink-300.
+    for (const name of [/^Shadow/, /^Detect/]) {
+      const unit = within(pulse).getByRole("link", { name }).querySelector("[data-pulse-unit]")!;
+      expect(unit.className.split(/\s+/)).toContain("text-ink-300");
+    }
     expect(within(pulse).getByRole("link", { name: /Logs 12 patterns/ })).toBeTruthy();
     expect(within(pulse).queryByRole("link", { name: /Metrics 0 signals/ })).toBeNull();
     expect(within(pulse).queryByRole("link", { name: /Traces 0 signals/ })).toBeNull();

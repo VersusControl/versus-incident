@@ -1,7 +1,7 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import * as fs from "node:fs";
 import * as https from "node:https";
-import { openApp } from "./helpers";
+import { openApp, workloadRowName } from "./helpers";
 import { capturePath } from "./support/capture";
 
 const mode = process.env.E2E_EXPLORER_FLOW_MODE || "fakekube";
@@ -498,7 +498,7 @@ test.describe("Kubernetes explorer flow and first-sync experience", () => {
           const elements = [
             row.querySelector<HTMLElement>(`button[aria-label*="app-00000"]`)!, // chevron
             ...Array.from(row.querySelectorAll<HTMLElement>(".pill")),
-            row.querySelector<HTMLElement>(`button[aria-label="Open resource app-00000"]`)!,
+            row.querySelector<HTMLElement>(`button[data-issue-subject][aria-label$="app-00000"]`)!,
             ...Array.from(row.children[2]?.querySelectorAll<HTMLElement>(":scope > span") ?? []),
             timelineBtn,
             investigateBtn,
@@ -882,7 +882,7 @@ test.describe("Kubernetes explorer flow and first-sync experience", () => {
         await page.keyboard.press("Enter");
         await expect(workloadNs).toHaveValue("load-0000");
 
-        await page.getByRole("button", { name: /Select Deployment load-0000\/app-00000/ }).click();
+        await page.getByRole("button", { name: workloadRowName("Deployment", "load-0000", "app-00000") }).click();
         const drawer = page.getByRole("dialog", { name: "Details panel" });
         await expect(drawer).toBeVisible();
         await openDrawerTab(page, drawer, "related", "Related");
@@ -990,7 +990,7 @@ test.describe("Explorer flow recheck: timeline filter bar and break detail", () 
         await expect(workloadNs).toHaveValue("load-0000");
 
         // Open resource drawer -> switch drawer tab to Logs -> close drawer
-        await page.getByRole("button", { name: /Select Deployment load-0000\/app-00000/ }).click();
+        await page.getByRole("button", { name: workloadRowName("Deployment", "load-0000", "app-00000") }).click();
         const drawer = page.getByRole("dialog", { name: "Details panel" });
         await expect(drawer).toBeVisible();
         expect(new URL(page.url()).searchParams.get("r")).toBe("apps~v1~deployments/load-0000/app-00000");
@@ -1337,7 +1337,7 @@ test.describe("Drawer close from every drawer tab and stream stability", () => {
         await workloadNs.focus();
         await workloadNs.fill("load-0000");
         await page.keyboard.press("Enter");
-        await page.getByRole("button", { name: /Select Deployment load-0000\/app-00000/ }).click();
+        await page.getByRole("button", { name: workloadRowName("Deployment", "load-0000", "app-00000") }).click();
         await expect(drawer).toBeVisible();
         await openDrawerTab(page, drawer, "events", "Events");
         await openDrawerTab(page, drawer, "logs", "Logs");
