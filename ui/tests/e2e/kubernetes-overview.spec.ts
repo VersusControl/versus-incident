@@ -4429,12 +4429,14 @@ test.describe("Pod log streaming fixtures", () => {
       await expect(details).toContainText("exit 137");
       await page.keyboard.press("Escape");
       await expect(marker).toBeFocused();
-      const disclosure = list.getByRole("listitem").nth(1).locator("summary");
+      // Rows observed at the same moment are ordered by ID, so find the row by its pod rather than its position.
+      const crashRow = list.getByRole("listitem").filter({ has: page.locator("[data-crash-pod]", { hasText: /-removed-pod-1$/ }) });
+      const disclosure = crashRow.locator("summary");
       await disclosure.focus();
       await page.keyboard.press("Enter");
-      await expect(list.getByRole("listitem").nth(1)).toContainText("not proof of SIGKILL");
-      await expect(list.getByRole("listitem").nth(1).getByRole("term").filter({ hasText: /^Pod UID$/ }).locator("xpath=following-sibling::dd[1]")).toHaveText("removed-pod-uid-1");
-      await expect(list.getByRole("listitem").nth(1)).not.toContainText(", signal 9");
+      await expect(crashRow).toContainText("not proof of SIGKILL");
+      await expect(crashRow.getByRole("term").filter({ hasText: /^Pod UID$/ }).locator("xpath=following-sibling::dd[1]")).toHaveText("removed-pod-uid-1");
+      await expect(crashRow).not.toContainText(", signal 9");
       await journal.scrollIntoViewIfNeeded();
       await disclosure.scrollIntoViewIfNeeded();
       expect(await journal.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);

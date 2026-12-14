@@ -11,8 +11,19 @@ function unique<T>(values: T[]): T[] {
   return [...new Map(values.map(value => [JSON.stringify(value), value])).values()];
 }
 
-async function collect<T extends { id: string; at: string }, P extends Page<T>>(
-  fetch: (cursor?: string) => Promise<P>, signal: AbortSignal, itemBudget: number,
+/** Changes read oldest event first. */
+const eventTimeOrder = (a: { id: string; at: string }, b: { id: string; at: string }) => Date.parse(a.at) - Date.parse(b.at) || a.id.localeCompare(b.id);
+
+/** Newest observation first, the server's crash order. The sort is stable, so
+ * rows observed at the same moment keep the order the server paged them in. */
+const observedFirstOrder = (a: KubernetesCrashEvent, b: KubernetesCrashEvent) => observedTime(b) - observedTime(a);
+function observedTime(event: KubernetesCrashEvent) {
+  const at = Date.parse(event.observed_at);
+  return Number.isFinite(at) ? at : -Infinity;
+}
+
+async function collect<T extends { id: string }, P extends Page<T>>(
+  fetch: (cursor?: string) => Promise<P>, signal: AbortSignal, itemBudget: number, order: (a: T, b: T) => number,
 ) {
   const pages: P[] = [];
   const items = new Map<string, T>();
@@ -44,7 +55,7 @@ async function collect<T extends { id: string; at: string }, P extends Page<T>>(
     seen.add(next);
   }
   return {
-    pages, items: [...items.values()].sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || a.id.localeCompare(b.id)),
+    pages, items: [...items.values()].sort(order),
     next, incomplete_range: Boolean(next || limited || failed), continuation_failed: failed,
   };
 }
@@ -63,7 +74,7 @@ function historySave(pages: Array<{ capture?: KubernetesCaptureStatus }>): { his
 }
 
 export async function focusedChanges(fetch: (cursor?: string) => Promise<KubernetesChangesPage>, signal: AbortSignal): Promise<KubernetesChangesPage & FocusedCoverage> {
-  const { pages, ...result } = await collect<KubernetesChange, KubernetesChangesPage>(fetch, signal, 500);
+  const { pages, ...result } = await collect<KubernetesChange, KubernetesChangesPage>(fetch, signal, 500, eventTimeOrder);
   const save = historySave(pages);
   const capture = pages[0].capture ?? pages.find(page => page.capture)?.capture;
   return { ...pages[0], ...result, sync: syncOf(pages),
@@ -74,7 +85,7 @@ export async function focusedChanges(fetch: (cursor?: string) => Promise<Kuberne
 }
 
 export async function focusedCrashes(fetch: (cursor?: string) => Promise<KubernetesCrashPage>, signal: AbortSignal): Promise<KubernetesCrashPage & FocusedCoverage> {
-  const { pages, ...result } = await collect<KubernetesCrashEvent, KubernetesCrashPage>(fetch, signal, 250);
+  const { pages, ...result } = await collect<KubernetesCrashEvent, KubernetesCrashPage>(fetch, signal, 250, observedFirstOrder);
   const first = pages[0];
   const captureFailure = pages.find(page => page.capture.evidence_error);
   // Coverage is an intersection: later pages cannot erase an earlier gap.

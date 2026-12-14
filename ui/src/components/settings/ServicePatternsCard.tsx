@@ -16,6 +16,7 @@ const SKIP_WORDS: Record<SkipReason, string> = {
   level: "a log level",
   method: "an HTTP method",
   number: "a number",
+  unit: "a number with a unit",
   thread: "a thread name",
   logger: "a logger class",
   reserved: "a reserved word",

@@ -709,16 +709,59 @@ describe("Break timeline", () => {
     expect(path.childNodes).toHaveLength(1);
     expect(path.textContent).toBe(whole);
     expect(path.className.split(" ")).toEqual(expect.arrayContaining(["block", "truncate", "min-w-0"]));
-    // Every box from the summary down lets the path shrink: a clipping flex item, a flex row of its own, and a summary that is a plain block, not the flex container.
+    // Every box from the summary down lets the path shrink: a clipping grid cell, a grid row of its own, and a summary that is a plain block, not the grid container.
     const clip = path.parentElement as HTMLElement;
     expect(clip.className.split(" ")).toEqual(expect.arrayContaining(["min-w-0", "max-w-full", "overflow-hidden"]));
     const row = clip.parentElement as HTMLElement;
     expect(row.tagName).toBe("SPAN");
-    expect(row.className.split(" ")).toEqual(expect.arrayContaining(["flex", "min-w-0"]));
+    expect(row.className.split(" ")).toEqual(expect.arrayContaining(["grid", "min-w-0"]));
     const summary = row.parentElement as HTMLElement;
     expect(summary.tagName).toBe("SUMMARY");
     expect(summary.className.split(" ")).toEqual(expect.arrayContaining(["block", "min-w-0"]));
     expect(summary.className.split(" ")).not.toContain("flex");
+    expect(summary.className.split(" ")).not.toContain("grid");
+  });
+
+  it("lays every observation summary out in the same columns, with the observed time in its own one-line cell", async () => {
+    const status: KubernetesCrashEvent = { ...observation, id: "status", type: "status", waiting_reason: undefined, time_source: "observed_at", pod: "checkout-with-a-much-longer-generated-pod-name-7f9c2", observed_at: "2026-10-14T12:07:00Z" };
+    const init: KubernetesCrashEvent = { ...observation, id: "init", init: true, container: "setup", reason: "CrashLoopBackOff", observed_at: "2026-10-14T12:08:00Z" };
+    vi.spyOn(api, "kubernetesCrashes").mockResolvedValue({ ...journalPage, items: [observation, status, init] });
+    mount(<JournalScenario />);
+    const journal = screen.getByRole("region", { name: "Captured crash evidence" });
+    await waitFor(() => expect(within(within(journal).getByRole("list", { name: "Crash observations" })).getAllByRole("listitem")).toHaveLength(3));
+    const rows = Array.from(journal.querySelectorAll<HTMLElement>("summary [data-crash-summary-row]"));
+    expect(rows).toHaveLength(3);
+    // One column template for every row, so the reason, pod, container and time line up down the list.
+    const templates = new Set(rows.map((row) => row.className));
+    expect(templates.size).toBe(1);
+    expect(rows[0].className).toContain("sm:grid-cols-[0.75rem_11rem_minmax(0,3fr)_minmax(0,2fr)_14rem]");
+    for (const row of rows) {
+      const cells = Array.from(row.querySelectorAll<HTMLElement>(":scope > [data-crash-cell]")).map((cell) => cell.dataset.crashCell);
+      expect(cells).toEqual(["reason", "pod", "container", "observed"]);
+      const reason = row.querySelector<HTMLElement>(':scope > [data-crash-cell="reason"]')!;
+      expect(reason.className.split(" ")).toEqual(expect.arrayContaining(["truncate", "col-start-2", "row-start-1"]));
+      expect(reason.title).toBe(reason.textContent);
+      const pod = row.querySelector<HTMLElement>("[data-crash-pod]")!;
+      expect(pod.title).toBe(pod.textContent);
+      const container = row.querySelector<HTMLElement>(':scope > [data-crash-cell="container"]')!;
+      expect(container.className).toContain("truncate");
+      const time = row.querySelector<HTMLElement>(':scope > [data-crash-cell="observed"]')!;
+      expect(time.className.split(" ")).toEqual(expect.arrayContaining(["whitespace-nowrap", "tabular-nums", "text-right", "sm:col-start-5"]));
+      expect(time.querySelectorAll("time")).toHaveLength(1);
+      expect(time.textContent).toMatch(/^Observed /);
+    }
+    expect(rows.map((row) => row.querySelector('[data-crash-cell="reason"]')!.textContent)).toEqual(["CrashLoopBackOff", "Status observation", "Error"]);
+    expect(rows[0].querySelector('[data-crash-cell="container"]')!.getAttribute("title")).toBe("Init container setup");
+  });
+
+  it("lists observations in the order the crash hook gives them, without re-sorting", () => {
+    // The hook owns the order (newest observed first, server order for ties); the list must not reorder it.
+    const at = (id: string, observed_at: string): KubernetesCrashEvent => ({ ...observation, id, pod: `pod-${id}`, observed_at });
+    const items = [at("a", "2026-10-14T12:03:00Z"), at("b", "2026-10-14T12:14:00Z"), at("c", "2026-10-14T12:05:00Z")];
+    const journal = { data: { ...coveredJournalPage, items }, isPending: false, isError: false, refetch: vi.fn() } as unknown as ReturnType<typeof useKubernetesCrashes>;
+    mount(<CrashJournal journal={journal} />);
+    const list = screen.getByRole("list", { name: "Crash observations" });
+    expect(Array.from(list.querySelectorAll("summary [data-crash-pod]")).map((cell) => cell.textContent)).toEqual(["shop/pod-a", "shop/pod-b", "shop/pod-c"]);
   });
 
   it("keeps newly observed terminations with finishes 48 hours earlier visible without implying a chart marker", async () => {

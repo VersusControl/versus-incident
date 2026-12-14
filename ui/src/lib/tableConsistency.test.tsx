@@ -120,15 +120,15 @@ describe("Decisions Shadow + Spike — a Service column was ADDED (Service first
   });
 });
 
-describe("Agent overview service-first navigation", () => {
+describe("Agent overview tab navigation", () => {
   const src = read("../pages/AgentOverviewPage.tsx");
-  it("orders Services before Activity and Learning instead of lifetime tiles", () => {
+  it("orders Activity, Services, Learning instead of lifetime tiles", () => {
     const services = src.indexOf('id: "services"');
     const activity = src.indexOf('id: "activity"');
     const learning = src.indexOf('id: "learning"');
-    expect(services).toBeGreaterThan(-1);
-    expect(services).toBeLessThan(activity);
-    expect(activity).toBeLessThan(learning);
+    expect(activity).toBeGreaterThan(-1);
+    expect(activity).toBeLessThan(services);
+    expect(services).toBeLessThan(learning);
     expect(src.includes("KpiTile")).toBe(false);
   });
 });
