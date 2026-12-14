@@ -15,3 +15,5 @@ storage: 2Gi
 persistentVolumeClaim:
 gateway_secret:
 name: tmp
+reasoning_effort: ""
+!reasoning_effort: "none"

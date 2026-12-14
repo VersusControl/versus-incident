@@ -329,9 +329,7 @@ data:
         base_url: {{ $ai.baseUrl | default "" | quote }}
         api_key: ${AGENT_AI_API_KEY}
         model: {{ $ai.model | default "gpt-6-luna" | quote }}
-        {{- if $ai.reasoningEffort }}
-        reasoning_effort: {{ $ai.reasoningEffort | quote }}
-        {{- end }}
+        reasoning_effort: {{ $ai.reasoningEffort | default "" | quote }}
         temperature: {{ $ai.temperature | default 0.2 }}
         max_tokens: {{ $ai.maxTokens | default 512 }}
         max_calls_per_hour: {{ $ai.maxCallsPerHour | default 60 }}

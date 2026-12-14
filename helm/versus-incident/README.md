@@ -189,7 +189,7 @@ alert:
 | `agent.ai.provider` | Model backend: `openai`, `deepseek`, `qwen`, `ollama`, `claude`, `gemini` | `"openai"` |
 | `agent.ai.apiKey` | API key for the selected provider (stored in chart Secret) | `""` |
 | `agent.ai.model` | Model identifier | `"gpt-6-luna"` |
-| `agent.ai.reasoningEffort` | OpenAI `reasoning_effort`, sent when set; empty sends none. `gpt-6-luna` takes tools in Chat Completions and an explicit temperature only with `"none"`; at any other effort the chart's temperature is left out for `gpt-6` models | `"none"` |
+| `agent.ai.reasoningEffort` | OpenAI `reasoning_effort`: `none`, `low`, `medium`, `high`, `xhigh` or `max`, sent when set. Empty sends no `reasoning_effort`, except that `gpt-6-luna` on OpenAI's own API (no `baseUrl`) gets `"none"`, the only effort at which it takes tools in Chat Completions; with any other effort on `gpt-6-luna` the analyze and chat agents do not start (config error in the log). Ignored by other providers | `""` |
 | `agent.ai.temperature` | Randomness control. Set `-1` to omit the field for beta-limited / reasoning models that reject explicit temperature values. | `0.2` |
 | `agent.ai.maxCallsPerHour` | Per-hour AI call rate limit (`0` = unlimited) | `60` |
 | `agent.ai.analyze.model` | Override model for the on-demand analyze agent (empty inherits `agent.ai.model`) | `""` |
