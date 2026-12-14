@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -143,6 +144,54 @@ func TestAgentAIBaseURL(t *testing.T) {
 			}
 			if got := loaded.Agent.AI.Resolve(AgentAITaskConfig{}).BaseURL; got != testCase.want {
 				t.Fatalf("resolved BaseURL = %q, want %q", got, testCase.want)
+			}
+		})
+	}
+}
+
+// TestAgentAIReasoningEffort proves agent.ai.reasoning_effort is lowercased
+// and checked at load, and that AGENT_AI_REASONING_EFFORT overrides the YAML
+// value (an empty env value clears it).
+func TestAgentAIReasoningEffort(t *testing.T) {
+	for _, testCase := range []struct {
+		name    string
+		yaml    string
+		setEnv  bool
+		env     string
+		want    string
+		wantErr bool
+	}{
+		{name: "unset", yaml: "", want: ""},
+		{name: "yaml", yaml: "low", want: "low"},
+		{name: "yaml is lowercased", yaml: "None", want: "none"},
+		{name: "env override", yaml: "none", setEnv: true, env: "XHIGH", want: "xhigh"},
+		{name: "env max", yaml: "", setEnv: true, env: "max", want: "max"},
+		{name: "empty env clears", yaml: "high", setEnv: true, env: "", want: ""},
+		{name: "trailing space fails", yaml: "max ", wantErr: true},
+		{name: "unknown value fails", yaml: "hgih", wantErr: true},
+		{name: "env typo fails", yaml: "none", setEnv: true, env: "None ", wantErr: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			if testCase.setEnv {
+				t.Setenv("AGENT_AI_REASONING_EFFORT", testCase.env)
+			}
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			userYAML := fmt.Sprintf("agent:\n  ai:\n    reasoning_effort: %q\n", testCase.yaml)
+			if err := os.WriteFile(path, []byte(userYAML), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := loadConfigFromPath(path)
+			if testCase.wantErr {
+				if err == nil {
+					t.Fatalf("reasoning_effort %q loaded as %q, want a config error", testCase.yaml, loaded.Agent.AI.ReasoningEffort)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := loaded.Agent.AI.ReasoningEffort; got != testCase.want {
+				t.Fatalf("ReasoningEffort = %q, want %q", got, testCase.want)
 			}
 		})
 	}
