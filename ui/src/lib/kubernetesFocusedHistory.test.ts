@@ -97,6 +97,21 @@ describe("Focused history continuation", () => {
     expect(result.incomplete_range).toBe(false);
   });
 
+  it("keeps stitched crash pages newest observed first, not in event-time order", async () => {
+    // One crash-looping pod: terminations are observed minutes after they
+    // finish, waiting statuses when they are seen, so event time and
+    // observation time disagree. The server pages by observation.
+    const crash = (id: string, at: string, observed: string, type: KubernetesCrashEvent["type"]) =>
+      ({ ...event, id, at: `2026-12-14T${at}Z`, observed_at: `2026-12-14T${observed}Z`, type });
+    const first = [crash("error-late", "12:57:40", "13:04:13", "termination"), crash("status-tie-b", "12:58:57", "12:58:57", "status"), crash("status-tie-a", "12:58:57", "12:58:57", "status")];
+    const second = [crash("error-early", "12:53:00", "12:58:26", "termination"), crash("backoff", "12:55:04", "12:55:04", "status"), crash("status-early", "12:53:25", "12:53:25", "status")];
+    const fetch = vi.fn<(cursor?: string) => Promise<KubernetesCrashPage>>()
+      .mockResolvedValueOnce({ ...crashPage, items: first, next: "next" })
+      .mockResolvedValueOnce({ ...crashPage, items: second });
+    const result = await focusedCrashes(fetch, new AbortController().signal);
+    expect(result.items.map(item => item.id)).toEqual(["error-late", "status-tie-b", "status-tie-a", "error-early", "backoff", "status-early"]);
+  });
+
   it("keeps a later-page capture failure rather than presenting first-page coverage as complete", async () => {
     const fetch = vi.fn<(cursor?: string) => Promise<KubernetesCrashPage>>()
       .mockResolvedValueOnce({ ...crashPage, next: "next" })

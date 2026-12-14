@@ -19,7 +19,8 @@ const MODE_LABELS: Record<EvidenceMode, string> = {
   regression: "Regression",
 };
 
-const impactOrder = ["degraded", "critical", "pressure", "creeping", "unknown", "nominal"];
+// Services that need attention lead, then Normal, then services with no health reading.
+const impactOrder = ["degraded", "critical", "pressure", "creeping", "nominal", "unknown"];
 const impactLabels: Record<string, string> = {
   degraded: "Degraded", critical: "Critical", pressure: "Warning",
   creeping: "Worsening", unknown: "Unknown", nominal: "Normal",

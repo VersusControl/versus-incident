@@ -258,14 +258,15 @@ function crashObservationDetail(event: KubernetesCrashEvent) {
 
 /** One label/value row of a crash observation. Names and IDs are mono, cut to one line, with the full value in the tooltip. */
 function CrashFact({ label, value, mono = false, children }: { label: string; value?: string; mono?: boolean; children?: ReactNode }) {
-  return <div className="grid gap-x-4 gap-y-0.5 py-1 sm:grid-cols-[9rem_minmax(0,1fr)]">
+  return <div className="grid gap-x-3 gap-y-0.5 py-1 sm:grid-cols-[11rem_minmax(0,1fr)]">
     <dt className="text-ink-400">{label}</dt>
     <dd className={`m-0 min-w-0 text-ink-100 ${mono ? "truncate font-mono" : ""}`} title={mono ? value : undefined}>{children ?? value}</dd>
   </div>;
 }
 
 function CrashFacts({ event }: { event: KubernetesCrashEvent }) {
-  return <div className="pb-2 pl-5">
+  // Starts under the summary's reason column (chevron 0.75rem + 0.75rem gap), so labels sit under reasons and values under pods.
+  return <div className="pb-2 pl-6">
     {event.ancestry_partial && <p className="py-1 text-sev-warning">Capture-time ancestry is incomplete.</p>}
     <dl className="m-0">
       <CrashFact label="Cluster" value={event.cluster} mono />
@@ -310,22 +311,28 @@ export function CrashJournal({ journal, reasons = [] }: { journal: ReturnType<ty
         <p>Capture started: {journalTime(page.started_at)}</p>
       </div></details>
       {!page.items.length && <p role="status" className="px-4 pb-3 text-ink-300">No captured observations in the loaded range.</p>}
-      <ul className="max-h-96 divide-y divide-ink-700 overflow-y-auto" aria-label="Crash observations">{page.items.map((event) => <li key={event.id} className="min-w-0 px-4 py-1.5">
-        {/* The summary is a plain block holding its own flex row: a truncating span directly inside a flex <summary> paints no "…" in Chromium. */}
+      <ul className="max-h-96 divide-y divide-ink-700 overflow-y-auto" aria-label="Crash observations">{page.items.map((event) => {
+        const reason = event.type === "termination" ? event.reason || "Terminated" : event.waiting_reason || "Status observation";
+        const container = `${event.init ? "Init " : ""}${event.container}`;
+        return <li key={event.id} className="min-w-0 px-4 py-1.5">
+        {/* The summary is a plain block holding its own grid row: a truncating span directly inside a grid or flex <summary> paints no "…" in Chromium.
+            Every row uses the same column template on the same list width, so the columns line up from row to row.
+            Phone: reason and time, then pod, then container, each on its own line. */}
         <details className="group"><summary className="block min-w-0 cursor-pointer list-none py-1 text-ink-200 [&::-webkit-details-marker]:hidden">
-          <span className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5" data-crash-summary-row>
-          <ChevronRight size={12} className="shrink-0 text-ink-400 transition-transform group-open:rotate-90" aria-hidden="true" />
-          <span className="font-semibold text-ink-50">{event.type === "termination" ? event.reason || "Terminated" : event.waiting_reason || "Status observation"}</span>
-          {/* One text run in a block box inside a clipping flex item, so the browser paints "…" where it cuts the path. */}
-          <span className="min-w-0 max-w-full overflow-hidden" data-crash-pod-clip><span className="block min-w-0 truncate font-mono" title={`${event.namespace}/${event.pod}`} data-crash-pod>{`${event.namespace}/${event.pod}`}</span></span>
-          <span className="min-w-0 max-w-full truncate font-mono text-ink-300" title={`${event.init ? "Init container " : ""}${event.container}`}>{event.init ? "Init " : ""}{event.container}</span>
-          {event.time_source === "finished_at" && (Date.parse(event.at) < Date.parse(page.since) || Date.parse(event.at) > Date.parse(page.until)) && <span className="text-sev-warning">Reported finish outside observed window</span>}
-          <span className="ml-auto whitespace-nowrap text-ink-400">Observed <time dateTime={event.observed_at} className="text-ink-200">{journalTime(event.observed_at)}</time></span>
+          <span className="grid min-w-0 grid-cols-[0.75rem_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-0.5 sm:grid-cols-[0.75rem_11rem_minmax(0,3fr)_minmax(0,2fr)_14rem]" data-crash-summary-row>
+          <ChevronRight size={12} className="col-start-1 row-start-1 shrink-0 text-ink-400 transition-transform group-open:rotate-90" aria-hidden="true" />
+          <span className="col-start-2 row-start-1 min-w-0 truncate font-semibold text-ink-50" title={reason} data-crash-cell="reason">{reason}</span>
+          {/* One text run in a block box inside a clipping grid cell, so the browser paints "…" where it cuts the path. */}
+          <span className="col-span-2 col-start-2 row-start-2 min-w-0 max-w-full overflow-hidden select-text sm:col-span-1 sm:col-start-3 sm:row-start-1" data-crash-pod-clip data-crash-cell="pod"><span className="block min-w-0 truncate font-mono" title={`${event.namespace}/${event.pod}`} data-crash-pod>{`${event.namespace}/${event.pod}`}</span></span>
+          <span className="col-span-2 col-start-2 row-start-3 min-w-0 truncate font-mono text-ink-300 sm:col-span-1 sm:col-start-4 sm:row-start-1" title={event.init ? `Init container ${event.container}` : event.container} data-crash-cell="container">{container}</span>
+          <span className="col-start-3 row-start-1 min-w-0 truncate whitespace-nowrap text-right tabular-nums text-ink-400 sm:col-start-5" title={`Observed ${journalTime(event.observed_at)}`} data-crash-cell="observed">Observed <time dateTime={event.observed_at} className="text-ink-200">{journalTime(event.observed_at)}</time></span>
+          {event.time_source === "finished_at" && (Date.parse(event.at) < Date.parse(page.since) || Date.parse(event.at) > Date.parse(page.until)) && <span className="col-span-2 col-start-2 row-start-4 min-w-0 text-sev-warning sm:col-span-3 sm:col-start-3 sm:row-start-2">Reported finish outside observed window</span>}
           </span>
         </summary>
           <CrashFacts event={event} />
         </details>
-      </li>)}</ul>
+      </li>;
+      })}</ul>
     </>}
   </section>;
 }

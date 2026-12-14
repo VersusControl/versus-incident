@@ -29,6 +29,8 @@ const PERMISSIVE = [
   String.raw`(?i)\b(?:service|svc|app|component)\s*=\s*"?([A-Za-z0-9._-]+)`,
 ];
 const PADDED_BRACKET = [String.raw`\[\s*([A-Za-z0-9._-]+)\s*\]`];
+const ANY_BRACKET = [String.raw`\[([^\] ]+)\]`];
+const BRACKET_THEN_KEY = [ANY_BRACKET[0], PERMISSIVE[1]];
 const LEVEL_FIRST = [
   String.raw`^\s*\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?\s+([A-Za-z][A-Za-z0-9._-]*)`,
   String.raw`(?i)\b(?:service|svc|app|component)\s*=\s*"?([A-Za-z0-9._-]+)`,
@@ -83,6 +85,38 @@ const PARITY_CASES: Array<{ name: string; patterns: readonly string[]; line: str
   { name: "dotted host kept", patterns: PERMISSIVE, line: "api.prod healthy", want: "api.prod" },
   { name: "padded ip skipped", patterns: PADDED_BRACKET, line: "peer [ 10.0.0.1 ]", want: "" },
   { name: "padded name with digit kept", patterns: PADDED_BRACKET, line: "worker [ api2 ]", want: "api2" },
+  { name: "bracketed duration in seconds", patterns: DEFAULT_PATTERNS, line: "GET /orders 200 [0.011s]", want: "" },
+  { name: "duration bracket before the service", patterns: DEFAULT_PATTERNS, line: "[0.008s] [payments] handled", want: "payments" },
+  { name: "milliseconds", patterns: ANY_BRACKET, line: "took [250ms]", want: "" },
+  { name: "nanoseconds", patterns: ANY_BRACKET, line: "took [120ns]", want: "" },
+  { name: "microseconds, ASCII u", patterns: ANY_BRACKET, line: "took [15us]", want: "" },
+  { name: "microseconds, micro sign", patterns: ANY_BRACKET, line: "took [15µs]", want: "" },
+  { name: "microseconds, Greek mu", patterns: ANY_BRACKET, line: "took [15μs]", want: "" },
+  { name: "minutes", patterns: ANY_BRACKET, line: "uptime [5m]", want: "" },
+  { name: "hours", patterns: ANY_BRACKET, line: "uptime [2h]", want: "" },
+  { name: "days", patterns: ANY_BRACKET, line: "uptime [3d]", want: "" },
+  { name: "compound duration", patterns: ANY_BRACKET, line: "uptime [1m30s]", want: "" },
+  { name: "compound duration with fraction", patterns: ANY_BRACKET, line: "uptime [1h2m3.5s]", want: "" },
+  { name: "bytes", patterns: ANY_BRACKET, line: "body [512B]", want: "" },
+  { name: "lower-case kilobytes", patterns: ANY_BRACKET, line: "body [10kb]", want: "" },
+  { name: "megabytes", patterns: ANY_BRACKET, line: "heap [256MB]", want: "" },
+  { name: "gigabytes", patterns: ANY_BRACKET, line: "disk [2GB]", want: "" },
+  { name: "terabytes", patterns: ANY_BRACKET, line: "disk [4TB]", want: "" },
+  { name: "kibibytes", patterns: ANY_BRACKET, line: "body [64KiB]", want: "" },
+  { name: "mebibytes", patterns: ANY_BRACKET, line: "heap [3MiB]", want: "" },
+  { name: "gibibytes, mixed case", patterns: ANY_BRACKET, line: "heap [1.5gib]", want: "" },
+  { name: "whole percentage skipped by the number check", patterns: ANY_BRACKET, line: "cpu [12%]", want: "" },
+  { name: "fractional percentage skipped by the number check", patterns: ANY_BRACKET, line: "loss [0.5%]", want: "" },
+  { name: "Kelvin sign is not a size unit", patterns: ANY_BRACKET, line: "body [10\u212Ab]", want: "10\u212Ab" },
+  { name: "measurement falls through to the key", patterns: BRACKET_THEN_KEY, line: "[0.011s] service=order-service", want: "order-service" },
+  { name: "name s3 kept", patterns: ANY_BRACKET, line: "[s3] put object", want: "s3" },
+  { name: "name k8s kept", patterns: ANY_BRACKET, line: "[k8s] watch", want: "k8s" },
+  { name: "name api-v2 kept", patterns: ANY_BRACKET, line: "[api-v2] ready", want: "api-v2" },
+  { name: "name 2fa kept", patterns: ANY_BRACKET, line: "[2fa] code sent", want: "2fa" },
+  { name: "name web-1 kept", patterns: ANY_BRACKET, line: "[web-1] ready", want: "web-1" },
+  { name: "name v2 kept", patterns: ANY_BRACKET, line: "[v2] ready", want: "v2" },
+  { name: "name log4j kept", patterns: ANY_BRACKET, line: "[log4j] config", want: "log4j" },
+  { name: "name 5g-core kept", patterns: ANY_BRACKET, line: "[5g-core] attach", want: "5g-core" },
 ];
 
 describe("service detection parity with the agent", () => {
@@ -270,6 +304,12 @@ describe("testServiceLine", () => {
     expect(result.outcomes[8]).toEqual({ kind: "also", service: "checkout" });
     expect(result.outcomes[9]).toEqual({ kind: "skipped", capture: "4127", reason: "number" });
     expect(result.outcomes[0]).toEqual({ kind: "no-match" });
+  });
+
+  it("reports a number with a unit as skipped for its unit", () => {
+    const result = testServiceLine(compilePatterns(BRACKET_THEN_KEY), "[0.011s] service=order-service");
+    expect(result.outcomes[0]).toEqual({ kind: "skipped", capture: "0.011s", reason: "unit" });
+    expect(result.outcomes[1]).toEqual({ kind: "used", service: "order-service" });
   });
 
   it("only reads the first 4 KB of a line", () => {

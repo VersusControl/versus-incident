@@ -372,7 +372,7 @@ test("overview heatmap wraps many services without widening the page", async ({ 
     })) };
     for (const width of [1440, 1024, 768, 390, 320]) {
       await page.setViewportSize({ width, height: 900 });
-      await openAuthenticated(page, "/agent");
+      await openAuthenticated(page, "/agent?view=services");
       const main = page.locator("main.agent-overview");
       const canvas = page.getByTestId("service-health-domains");
       const tiles = canvas.getByRole("button", { name: anyTile });
@@ -419,7 +419,7 @@ test("overview heatmap wraps many services without widening the page", async ({ 
 test("no-source preview is labeled, isolated, and responsive", async ({ page }) => {
   await installApi(page, emptySnapshot());
   await page.setViewportSize({ width: 1440, height: 1000 });
-  await openAuthenticated(page, "/agent");
+  await openAuthenticated(page, "/agent?view=services");
   const preview = page.getByTestId("service-health-preview");
   const topologyHeading = page.getByRole("heading", { name: "Service dependencies" });
   const topologyRegion = page.getByRole("region", { name: "Service dependencies" });
@@ -444,7 +444,7 @@ test("no-source preview is labeled, isolated, and responsive", async ({ page }) 
 
 test("live OSS evidence supports mode, facet, domain drill-down, and service navigation", async ({ page }) => {
   await installApi(page, liveSnapshot());
-  await openAuthenticated(page, "/agent");
+  await openAuthenticated(page, "/agent?view=services");
   await expect(page.getByRole("button", { name: tileName("catalog") })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Service Heatmap", exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Service dependencies" })).toBeVisible();
@@ -549,7 +549,7 @@ test("partial topology scrolls on mobile and supports keyboard activation", asyn
     omitted_edges: 3,
   };
   await page.setViewportSize({ width: 390, height: 844 });
-  await openAuthenticated(page, "/agent");
+  await openAuthenticated(page, "/agent?view=services");
 
   const strip = page.getByTestId("service-topology-strip");
   await expect(strip).toBeVisible();
@@ -591,7 +591,7 @@ for (const status of [401, 403]) test(`topology refetch fails closed after a ${s
     omitted_nodes: 2,
     omitted_edges: 3,
   };
-  await openAuthenticated(page, "/agent");
+  await openAuthenticated(page, "/agent?view=services");
 
   await expect(page.getByRole("listitem", { name: "checkout-service-with-a-long-production-name depends on catalog" })).toBeVisible();
   await expect(page.getByText("Configured")).toHaveCount(0);
@@ -619,7 +619,7 @@ for (const status of [401, 403]) test(`topology refetch fails closed after a ${s
 
 test("transient topology refetch retains the cached graph with warning and Retry", async ({ page }) => {
   const state = await installApi(page, liveSnapshot());
-  await openAuthenticated(page, "/agent");
+  await openAuthenticated(page, "/agent?view=services");
   const relationship = page.getByRole("listitem", { name: "checkout-service-with-a-long-production-name depends on catalog" });
   await expect(relationship).toBeVisible();
 
@@ -637,7 +637,7 @@ test("transient topology refetch retains the cached graph with warning and Retry
 test("initial restricted and not-configured topology states remain honest", async ({ page }) => {
   const state = await installApi(page, liveSnapshot());
   state.topologyStatus = 403;
-  await openAuthenticated(page, "/agent");
+  await openAuthenticated(page, "/agent?view=services");
   await expect(page.getByRole("alert")).toHaveText("Service topology is unavailable for this session.");
   await expect(page.getByRole("button", { name: "Retry" })).toHaveCount(0);
   await expect(page.getByText("private topology policy")).toHaveCount(0);
@@ -652,7 +652,7 @@ test("initial restricted and not-configured topology states remain honest", asyn
 test("Enterprise evidence is removed and announced when entitlement disappears", async ({ page }) => {
   const state = await installApi(page, enterpriseSnapshot());
   await page.setViewportSize({ width: 1280, height: 900 });
-  await openAuthenticated(page, "/agent");
+  await openAuthenticated(page, "/agent?view=services");
   const dataMode = page.getByLabel("Show data");
   await expect(dataMode.getByRole("option", { name: "Latency P99" })).toHaveCount(1);
   await expect(dataMode.getByRole("option", { name: "Regression" })).toHaveCount(1);
@@ -718,7 +718,7 @@ test("Enterprise evidence is removed and announced when entitlement disappears",
 test("stale and missing evidence stays explicitly unavailable in both themes", async ({ page }) => {
   await installApi(page, staleSnapshot());
   await page.setViewportSize({ width: 1280, height: 900 });
-  await openAuthenticated(page, "/agent");
+  await openAuthenticated(page, "/agent?view=services");
   await page.getByRole("button", { name: tileName("checkout-service-with-a-long-production-name") }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog.getByText("Stale").first()).toBeVisible();
@@ -740,9 +740,10 @@ test("stale and missing evidence stays explicitly unavailable in both themes", a
 
 test("overview shows one tab panel at a time at desktop and phone widths", async ({ page }) => {
   await installApi(page, liveSnapshot());
-  await openAuthenticated(page, "/agent?view=activity");
+  await openAuthenticated(page, "/agent");
   const tabs = page.getByRole("tablist", { name: "Overview views" });
   await expect(tabs).toBeVisible();
+  await expect(tabs.getByRole("tab")).toHaveText(["Activity", "Services", "Learning"]);
   await expect(tabs.getByRole("tab", { name: "Activity", exact: true })).toHaveAttribute("aria-selected", "true");
   await expect(page.getByRole("heading", { name: "Agent Activity", exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Agent Activity", exact: true }).locator("svg")).toBeVisible();
@@ -755,12 +756,16 @@ test("overview shows one tab panel at a time at desktop and phone widths", async
 
   await tabs.getByRole("tab", { name: "Activity", exact: true }).focus();
   await page.keyboard.press("ArrowRight");
+  await expect(page).toHaveURL(/view=services/);
+  await expect(page.getByRole("heading", { name: "Service Heatmap", exact: true })).toBeVisible();
+  await page.keyboard.press("ArrowRight");
   await expect(page).toHaveURL(/view=learning/);
   await expect(tabs.getByRole("tab", { name: "Learning", exact: true })).toBeFocused();
   await expect(page.getByRole("heading", { name: "Learning", exact: true }).locator("svg")).toBeVisible();
   await expect(page.getByRole("heading", { name: "Agent Activity", exact: true })).toHaveCount(0);
   await page.screenshot({ path: path.join(screenshotDir, "learning-desktop.png"), fullPage: true });
   await tabs.getByRole("tab", { name: "Activity", exact: true }).click();
+  await expect(page).not.toHaveURL(/view=/);
 
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(tabs).toBeVisible();
