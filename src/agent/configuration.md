@@ -64,6 +64,7 @@ agent:
 | `AGENT_AI_MODEL` | `agent.ai.model` |
 | `AGENT_AI_PROVIDER` | `agent.ai.provider` |
 | `AGENT_AI_BASE_URL` | `agent.ai.base_url` |
+| `AGENT_AI_REASONING_EFFORT` | `agent.ai.reasoning_effort` |
 
 ## Miner
 
@@ -242,7 +243,7 @@ temperature at `1` and reject any explicit value.
 | `max_calls_per_hour` | int | `60` | Cap on detect AI calls. Past the cap, incidents are still raised with the templated summary. |
 | `cache_ttl` | duration | `1h` | The same pattern firing again within this time reuses the last AI finding. |
 | `temperature` | float | `0.2` | Randomness control. Set `-1` to omit the field for beta-limited / reasoning models that reject explicit temperature values. |
-| `reasoning_effort` | string | `""` | OpenAI `reasoning_effort` (`none`, `low`, `medium`, `high`, ...), sent when set; empty sends none. `gpt-6` models take an explicit `temperature` only with `none`, and `gpt-6-luna` takes tools in Chat Completions (the analyze agent) only with `none`; at any other effort `temperature` is left out for `gpt-6` models. Other providers ignore it. Env: `AGENT_AI_REASONING_EFFORT`. |
+| `reasoning_effort` | string | `""` | OpenAI `reasoning_effort`: `none`, `low`, `medium`, `high`, `xhigh` or `max`, sent when set. The value is lowercased at load and any other value fails the load. Empty sends no `reasoning_effort`, except that `gpt-6-luna` (and its dated snapshots) on OpenAI's own API gets `none`: it takes tools in Chat Completions (the analyze and chat agents) only with `none`, so with any other effort on `gpt-6-luna` those two agents do not start and a config error is logged. `gpt-6-luna` gets an explicit `temperature` only with `none`. A `base_url` endpoint gets `reasoning_effort` only when it is set. Other providers ignore it. Env: `AGENT_AI_REASONING_EFFORT`; an empty env value clears it. |
 | `analyze.model` | string | inherits `model` | Optional stronger model just for analyze. |
 
 For a custom server, configure its API base including any required prefix:
