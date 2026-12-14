@@ -200,12 +200,12 @@ func NewChatModel(ctx context.Context, cfg config.AgentAIConfig, opts Options) (
 		timeout:     timeout,
 		maxTokens:   maxCompletionTokens,
 		temperature: resolveTemperature(cfg.Temperature, 0.2),
-		// OpenAI only; empty sends no reasoning_effort.
-		reasoningEffort: strings.TrimSpace(cfg.ReasoningEffort),
 		// Force JSON-mode so ParseFinding can decode the reply with the
 		// same tolerance it had under the raw HTTP client.
 		jsonMode:    true,
 		egressGuard: opts.EgressGuard,
+		// OpenAI only (see openAIReasoningEffort).
+		reasoningEffort: openAIReasoningEffort(cfg),
 	})
 }
 
@@ -238,6 +238,13 @@ func NewToolCallingChatModel(ctx context.Context, cfg config.AgentAIConfig, opts
 	if err != nil {
 		return nil, err
 	}
+	reasoningEffort := openAIReasoningEffort(cfg)
+	if resolveProvider(provider) == DefaultProvider && isGPT6LunaModel(cfg.Model) && reasoningEffort != "" && reasoningEffort != "none" {
+		// OpenAI's model page says Chat Completions supports function calling
+		// on gpt-6-luna only with reasoning_effort "none": any other effort
+		// would fail every tool call, so fail here with a config error.
+		return nil, toolCallingReasoningEffortConfigError(cfg.Model, reasoningEffort)
+	}
 	return newProviderChatModel(ctx, provider, chatModelRequest{
 		apiKey:      cfg.APIKey,
 		model:       cfg.Model,
@@ -247,11 +254,26 @@ func NewToolCallingChatModel(ctx context.Context, cfg config.AgentAIConfig, opts
 		timeout:     timeout,
 		maxTokens:   maxCompletionTokens,
 		temperature: resolveTemperature(cfg.Temperature, 0.2),
-		// OpenAI only; empty sends no reasoning_effort.
-		reasoningEffort: strings.TrimSpace(cfg.ReasoningEffort),
-		jsonMode:        false,
-		egressGuard:     opts.EgressGuard,
+		jsonMode:    false,
+		egressGuard: opts.EgressGuard,
+		// OpenAI only (see openAIReasoningEffort).
+		reasoningEffort: reasoningEffort,
 	})
+}
+
+// openAIReasoningEffort is the reasoning_effort the OpenAI builder sends: the
+// configured value, or "none" for gpt-6-luna on OpenAI's own API (no base_url)
+// when none is configured, so the analyze and chat agents' tool calls work
+// with the chart's default model. A base_url endpoint gets only a configured
+// value. Other providers ignore it.
+func openAIReasoningEffort(cfg config.AgentAIConfig) string {
+	if cfg.ReasoningEffort != "" {
+		return cfg.ReasoningEffort
+	}
+	if strings.TrimSpace(cfg.BaseURL) == "" && resolveProvider(cfg.Provider) == DefaultProvider && isGPT6LunaModel(cfg.Model) {
+		return "none"
+	}
+	return ""
 }
 
 func configuredChatEndpoint(cfg config.AgentAIConfig, opts Options) (string, string, error) {

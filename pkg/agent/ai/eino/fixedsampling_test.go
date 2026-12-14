@@ -2,6 +2,8 @@ package eino_test
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"sync"
 	"testing"
 
@@ -38,6 +40,19 @@ func assertNoFixedSamplingFields(t *testing.T, body map[string]any) {
 // egress-capture server and returns the decoded outbound request body.
 func runOpenAIEgress(t *testing.T, cfg config.AgentAIConfig, toolCalling bool) map[string]any {
 	t.Helper()
+	return runEgress(t, cfg, toolCalling, false)
+}
+
+// runBaseURLEgress is runOpenAIEgress with the capture server configured as
+// agent.ai.base_url, the custom-endpoint path, instead of the test-only
+// Options.BaseURL seam that stands in for OpenAI's own API.
+func runBaseURLEgress(t *testing.T, cfg config.AgentAIConfig, toolCalling bool) map[string]any {
+	t.Helper()
+	return runEgress(t, cfg, toolCalling, true)
+}
+
+func runEgress(t *testing.T, cfg config.AgentAIConfig, toolCalling, viaBaseURL bool) map[string]any {
+	t.Helper()
 	var (
 		mu       sync.Mutex
 		seenAuth string
@@ -46,10 +61,15 @@ func runOpenAIEgress(t *testing.T, cfg config.AgentAIConfig, toolCalling bool) m
 	srv := newOpenAICompatServer(t, fixedSamplingFinding, &seenAuth, &seenBody, &mu)
 	defer srv.Close()
 
+	opts := einowrap.Options{BaseURL: srv.URL}
+	if viaBaseURL {
+		cfg.BaseURL = srv.URL
+		opts = einowrap.Options{}
+	}
 	ctx := context.Background()
 	msgs := []*schema.Message{schema.SystemMessage("system"), schema.UserMessage("user")}
 	if toolCalling {
-		cm, err := einowrap.NewToolCallingChatModel(ctx, cfg, einowrap.Options{BaseURL: srv.URL})
+		cm, err := einowrap.NewToolCallingChatModel(ctx, cfg, opts)
 		if err != nil {
 			t.Fatalf("NewToolCallingChatModel: %v", err)
 		}
@@ -57,7 +77,7 @@ func runOpenAIEgress(t *testing.T, cfg config.AgentAIConfig, toolCalling bool) m
 			t.Fatalf("Generate: %v", err)
 		}
 	} else {
-		cm, err := einowrap.NewChatModel(ctx, cfg, einowrap.Options{BaseURL: srv.URL})
+		cm, err := einowrap.NewChatModel(ctx, cfg, opts)
 		if err != nil {
 			t.Fatalf("NewChatModel: %v", err)
 		}
@@ -157,52 +177,114 @@ func TestChatModel_NonOpenAIProviderUnaffected(t *testing.T) {
 	}
 }
 
-// TestChatModel_OpenAI_GPT6NoneEffortKeepsTemperature covers the chart's
-// default: gpt-6-luna with reasoning_effort "none" sends that effort and the
-// configured temperature, on the base and the tool-calling paths (the
-// analyze agent's tools need "none" on Chat Completions).
-func TestChatModel_OpenAI_GPT6NoneEffortKeepsTemperature(t *testing.T) {
-	for _, toolCalling := range []bool{false, true} {
-		cfg := config.AgentAIConfig{
-			Provider:        "openai",
-			APIKey:          "k",
-			Model:           "gpt-6-luna",
-			Temperature:     0.2,
-			ReasoningEffort: "none",
-			MaxTokens:       256,
-		}
-		body := runOpenAIEgress(t, cfg, toolCalling)
-		if got := body["reasoning_effort"]; got != "none" {
-			t.Errorf("toolCalling=%v: reasoning_effort = %v, want \"none\"", toolCalling, got)
-		}
-		temp, ok := body["temperature"]
-		if !ok {
-			t.Fatalf("toolCalling=%v: gpt-6 with effort none must send temperature, body keys: %v", toolCalling, body)
-		}
-		if f, _ := temp.(float64); f < 0.19 || f > 0.21 {
-			t.Errorf("toolCalling=%v: temperature = %v, want ~0.2", toolCalling, temp)
-		}
-		if _, ok := body["max_tokens"]; ok {
-			t.Errorf("toolCalling=%v: body must not carry max_tokens, got %v", toolCalling, body["max_tokens"])
+// assertTemperature fails unless the outbound body carries the chart's
+// temperature (0.2).
+func assertTemperature(t *testing.T, body map[string]any) {
+	t.Helper()
+	temp, ok := body["temperature"]
+	if !ok {
+		t.Fatalf("body must carry temperature, body keys: %v", body)
+	}
+	if f, _ := temp.(float64); f < 0.19 || f > 0.21 {
+		t.Errorf("temperature = %v, want ~0.2", temp)
+	}
+}
+
+// TestChatModel_OpenAI_GPT6LunaSendsNoneEffort covers the chart's default
+// model: gpt-6-luna on OpenAI's API sends reasoning_effort "none" when none is
+// configured (and when "none" is configured), with the configured temperature
+// and no max_tokens, on the base and the tool-calling paths. The analyze and
+// chat agents' tools need "none" on Chat Completions.
+func TestChatModel_OpenAI_GPT6LunaSendsNoneEffort(t *testing.T) {
+	for _, effort := range []string{"", "none"} {
+		for _, toolCalling := range []bool{false, true} {
+			cfg := config.AgentAIConfig{
+				Provider:        "openai",
+				APIKey:          "k",
+				Model:           "gpt-6-luna",
+				Temperature:     0.2,
+				ReasoningEffort: effort,
+				MaxTokens:       256,
+			}
+			body := runOpenAIEgress(t, cfg, toolCalling)
+			if got := body["reasoning_effort"]; got != "none" {
+				t.Errorf("effort=%q toolCalling=%v: reasoning_effort = %v, want \"none\"", effort, toolCalling, got)
+			}
+			assertTemperature(t, body)
+			if _, ok := body["max_tokens"]; ok {
+				t.Errorf("effort=%q toolCalling=%v: body must not carry max_tokens, got %v", effort, toolCalling, body["max_tokens"])
+			}
 		}
 	}
 }
 
-// TestChatModel_OpenAI_GPT6DefaultEffortOmitsTemperature: with no
-// reasoning_effort configured, a gpt-6 model runs at its default effort, which
-// rejects an explicit temperature, so none is sent, and no effort either.
-func TestChatModel_OpenAI_GPT6DefaultEffortOmitsTemperature(t *testing.T) {
+// TestChatModel_OpenAI_GPT6LunaOtherEffortOmitsTemperature: on the base
+// (detect) path gpt-6-luna may run at another configured effort; that effort is
+// sent and temperature is left out.
+func TestChatModel_OpenAI_GPT6LunaOtherEffortOmitsTemperature(t *testing.T) {
 	cfg := config.AgentAIConfig{
-		Provider:    "openai",
-		APIKey:      "k",
-		Model:       "gpt-6-luna",
-		Temperature: 0.2,
-		MaxTokens:   256,
+		Provider:        "openai",
+		APIKey:          "k",
+		Model:           "gpt-6-luna",
+		Temperature:     0.2,
+		ReasoningEffort: "medium",
+		MaxTokens:       256,
 	}
 	body := runOpenAIEgress(t, cfg, false)
 	assertNoFixedSamplingFields(t, body)
-	if _, ok := body["reasoning_effort"]; ok {
-		t.Errorf("no configured effort must send no reasoning_effort, got %v", body["reasoning_effort"])
+	if got := body["reasoning_effort"]; got != "medium" {
+		t.Errorf("reasoning_effort = %v, want \"medium\"", got)
+	}
+}
+
+// TestChatModel_OpenAI_OtherGPT6Unchanged: the gpt-6-luna rules do not reach
+// other gpt-6 models, which send the configured temperature and no
+// reasoning_effort unless one is configured.
+func TestChatModel_OpenAI_OtherGPT6Unchanged(t *testing.T) {
+	for _, modelID := range []string{"gpt-6.1-terra", "gpt-6.2-sol"} {
+		for _, toolCalling := range []bool{false, true} {
+			cfg := config.AgentAIConfig{
+				Provider:    "openai",
+				APIKey:      "k",
+				Model:       modelID,
+				Temperature: 0.2,
+				MaxTokens:   256,
+			}
+			body := runOpenAIEgress(t, cfg, toolCalling)
+			assertTemperature(t, body)
+			if _, ok := body["reasoning_effort"]; ok {
+				t.Errorf("%s toolCalling=%v: no configured effort must send no reasoning_effort, got %v", modelID, toolCalling, body["reasoning_effort"])
+			}
+		}
+	}
+}
+
+// TestToolCallingChatModel_GPT6LunaRejectsOtherEffort: gpt-6-luna takes function
+// tools in Chat Completions only with reasoning_effort "none", so the
+// tool-calling path fails with a config error for any other effort, on OpenAI's
+// API and on a base_url endpoint, while the base (detect) path still builds.
+func TestToolCallingChatModel_GPT6LunaRejectsOtherEffort(t *testing.T) {
+	ctx := context.Background()
+	for _, effort := range []string{"low", "medium", "high", "xhigh", "max"} {
+		for _, baseURL := range []string{"", "https://models.example/v1"} {
+			cfg := config.AgentAIConfig{
+				Provider:        "openai",
+				BaseURL:         baseURL,
+				APIKey:          "k",
+				Model:           "gpt-6-luna",
+				ReasoningEffort: effort,
+			}
+			_, err := einowrap.NewToolCallingChatModel(ctx, cfg, einowrap.Options{BaseURL: "http://unused.invalid"})
+			var configErr *einowrap.ConfigError
+			if !errors.As(err, &configErr) {
+				t.Errorf("effort=%q base_url=%q: NewToolCallingChatModel error = %v, want a *ConfigError", effort, baseURL, err)
+			} else if !strings.Contains(configErr.Error(), "reasoning_effort") {
+				t.Errorf("effort=%q base_url=%q: config error %q does not name reasoning_effort", effort, baseURL, configErr.Error())
+			}
+			if _, err := einowrap.NewChatModel(ctx, cfg, einowrap.Options{BaseURL: "http://unused.invalid"}); err != nil {
+				t.Errorf("effort=%q base_url=%q: the base path must still build, got %v", effort, baseURL, err)
+			}
+		}
 	}
 }
 
@@ -220,5 +302,42 @@ func TestChatModel_OpenAI_EmptyEffortSendsNoReasoningEffort(t *testing.T) {
 	body := runOpenAIEgress(t, cfg, false)
 	if _, ok := body["reasoning_effort"]; ok {
 		t.Errorf("empty effort must send no reasoning_effort, got %v", body["reasoning_effort"])
+	}
+}
+
+// TestChatModel_BaseURLSendsNoReasoningEffortUnlessConfigured: a base_url
+// endpoint (Azure OpenAI, OpenRouter, LiteLLM, vLLM, Ollama /v1) gets no
+// reasoning_effort unless one is configured, for any model id including
+// gpt-6-luna, on the base and the tool-calling paths; a configured effort is
+// sent as it is.
+func TestChatModel_BaseURLSendsNoReasoningEffortUnlessConfigured(t *testing.T) {
+	for _, modelID := range []string{"custom-model", "gpt-6-luna"} {
+		for _, toolCalling := range []bool{false, true} {
+			cfg := config.AgentAIConfig{
+				Provider:    "openai",
+				APIKey:      "k",
+				Model:       modelID,
+				Temperature: 0.2,
+				MaxTokens:   256,
+			}
+			body := runBaseURLEgress(t, cfg, toolCalling)
+			if _, ok := body["reasoning_effort"]; ok {
+				t.Errorf("%s toolCalling=%v: base_url with no configured effort must send no reasoning_effort, got %v", modelID, toolCalling, body["reasoning_effort"])
+			}
+		}
+	}
+	for _, toolCalling := range []bool{false, true} {
+		cfg := config.AgentAIConfig{
+			Provider:        "openai",
+			APIKey:          "k",
+			Model:           "custom-model",
+			Temperature:     0.2,
+			ReasoningEffort: "low",
+			MaxTokens:       256,
+		}
+		body := runBaseURLEgress(t, cfg, toolCalling)
+		if got := body["reasoning_effort"]; got != "low" {
+			t.Errorf("toolCalling=%v: base_url with a configured effort: reasoning_effort = %v, want \"low\"", toolCalling, got)
+		}
 	}
 }
