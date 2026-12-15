@@ -12,14 +12,18 @@ export function GroupsMap({
   view,
   onOpenGroup,
   onFocus,
-  dimmed,
+  disabled,
   summary,
+  fitKey,
+  settled,
 }: {
   view: KubernetesTopologyView;
   onOpenGroup: (group: string) => void;
   onFocus: (ref: string) => void;
-  dimmed?: Set<string>;
+  disabled?: Set<string>;
   summary?: ReactNode;
+  fitKey?: string;
+  settled?: boolean;
 }) {
   const action = useCallback(
     (c: KubernetesTopologyCard) => {
@@ -33,5 +37,5 @@ export function GroupsMap({
     [onOpenGroup, onFocus],
   );
   const name = `kubernetes-${view.namespace ?? "namespace"}${view.group ? `-${view.group.replace(/^~/, "")}` : ""}`;
-  return <TopologyMap view={view} label={view.group ? `App ${view.group} map` : `Namespace ${view.namespace ?? ""} map`} fileName={name} action={action} dimmed={dimmed} toolbarStart={summary} />;
+  return <TopologyMap view={view} label={view.group ? `App ${view.group} map` : `Namespace ${view.namespace ?? ""} map`} fileName={name} action={action} disabled={disabled} toolbarStart={summary} fitKey={fitKey} settled={settled} />;
 }

@@ -13,6 +13,7 @@ const FAMILY: Record<KubernetesTopologyLinkType, Exclude<LineFamily, "unread">> 
   exposes: "traffic",
   manages: "owns",
   scales: "owns",
+  owns: "owns",
   configures: "config",
   uses: "config",
 };
@@ -40,9 +41,9 @@ export function kubernetesLineStyle(edge: MapEdge & { crowded?: boolean }): Line
   return edge.crowded ? { ...style, thin: true, tone: "muted" } : style;
 }
 
+/** The line key's entries. Owns lines (a workload and what it runs) are thin and need no key. */
 export const KUBERNETES_LEGEND: LegendKey[] = [
   { id: "traffic", label: "Traffic" },
-  { id: "owns", label: "Owns", thin: true },
   { id: "config", label: "Config", dash: "6 4" },
   { id: "unread", label: "Not read", dash: "3 4", muted: true },
   { id: "unread-card", label: "Not read", box: true },

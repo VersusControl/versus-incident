@@ -1041,7 +1041,7 @@ func safeIndexedSummary(summary map[string]any) (map[string]string, bool) {
 		"disruption_status": true, "disruption_reason": true, "disruption_transition_at": true,
 		"job_failed_status": true, "job_failed_reason": true, "job_failed_transition_at": true,
 		"available_status": true, "available_transition_at": true, "update_revision": true, "current_revision": true, "revision": true,
-		"desired_number_scheduled": true, "number_ready": true, "failed": true, "count": true, "firstTimestamp": true, "lastTimestamp": true,
+		"desired_number_scheduled": true, "number_ready": true, "succeeded": true, "completions": true, "failed": true, "count": true, "firstTimestamp": true, "lastTimestamp": true,
 		"node_pressure":          true,
 		"break_evidence_partial": true,
 		"references_partial":     true,

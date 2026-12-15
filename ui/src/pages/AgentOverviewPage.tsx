@@ -1,45 +1,61 @@
+import { useId, useRef, type KeyboardEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { Activity, ArrowUpRight, Layers, Radio } from "lucide-react";
 import { api, ApiError } from "@/lib/api";
 import { fmtAbs, fmtRel } from "@/lib/format";
-import { useIsMobileViewport } from "@/lib/hooks";
 import { TopBar } from "@/components/TopBar";
+import { Pill } from "@/components/Pill";
+import { EmptyValue } from "@/components/feedback";
 import { RetryableError } from "@/components/RetryableError";
 import { ServiceHealthSection } from "@/components/ServiceHealthSection";
 import "./AgentOverviewPage.css";
 
 const views = [
-  { id: "services", label: "Services", icon: Radio },
   { id: "activity", label: "Activity", icon: Activity },
+  { id: "services", label: "Services", icon: Radio },
   { id: "learning", label: "Learning", icon: Layers },
 ] as const;
+type ViewID = typeof views[number]["id"];
+const defaultView: ViewID = views[0].id;
 
 export function AgentOverviewPage() {
   const [params, setParams] = useSearchParams();
-  const isMobile = useIsMobileViewport();
-  const view = views.some((item) => item.id === params.get("view")) ? params.get("view")! : "services";
+  const view: ViewID = views.find((item) => item.id === params.get("view"))?.id ?? defaultView;
+  const baseID = useId();
+  const tabs = useRef<Array<HTMLButtonElement | null>>([]);
+  const select = (id: ViewID) => setParams((previous) => {
+    const next = new URLSearchParams(previous);
+    if (id === defaultView) next.delete("view"); else next.set("view", id);
+    return next;
+  }, { replace: true });
+  // Arrow keys, Home and End move between tabs and show the tab they land on.
+  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    const current = views.findIndex((item) => item.id === view);
+    const target = { ArrowRight: current + 1, ArrowLeft: current - 1, Home: 0, End: views.length - 1 }[event.key];
+    if (target === undefined) return;
+    event.preventDefault();
+    const index = (target + views.length) % views.length;
+    select(views[index].id);
+    tabs.current[index]?.focus();
+  };
 
   return <>
     <TopBar title="Agent Overview" />
     <main className="agent-overview flex-1 overflow-auto">
-      {isMobile && <div className="agent-overview-navigation">
-        <nav className="agent-overview-tabs" aria-label="Overview views">
-          {views.map(({ id, label, icon: Icon }) => <button key={id} type="button" aria-current={view === id ? "page" : undefined}
-            onClick={() => setParams((previous) => { const next = new URLSearchParams(previous); if (id === "services") next.delete("view"); else next.set("view", id); return next; })}>
+      <div className="agent-overview-navigation">
+        <div role="tablist" aria-label="Overview views" className="agent-overview-tabs" onKeyDown={onKeyDown}>
+          {views.map(({ id, label, icon: Icon }, index) => <button key={id} ref={(element) => { tabs.current[index] = element; }} type="button" role="tab"
+            id={`${baseID}-tab-${id}`} aria-selected={view === id} aria-controls={`${baseID}-panel`} tabIndex={view === id ? 0 : -1} onClick={() => select(id)}>
             <Icon size={15} aria-hidden />{label}
           </button>)}
-        </nav>
-      </div>}
-      {isMobile ? <div className="agent-overview-content">
-        {view === "services" && <ServiceHealthSection key="services" />}
+        </div>
+      </div>
+      <div role="tabpanel" id={`${baseID}-panel`} aria-labelledby={`${baseID}-tab-${view}`} className="agent-overview-content">
         {view === "activity" && <AgentActivity key="activity" />}
+        {view === "services" && <ServiceHealthSection key="services" />}
         {view === "learning" && <AgentLearning key="learning" />}
-      </div> : <div className="agent-overview-sections">
-        <AgentActivity key="activity" />
-        <AgentLearning key="learning" />
-        <ServiceHealthSection key="services" />
-      </div>}
+      </div>
     </main>
   </>;
 }
@@ -78,13 +94,21 @@ function AgentActivity() {
       {shadow.isPending ? <p className="overview-empty">Loading events</p> : shadow.isError ?
         <RetryableError error={shadow.error} onRetry={() => shadow.refetch()} retrying={shadow.isFetching} context="Couldn't load preview events" /> :
         !shadow.data?.length ? <p className="overview-empty">No preview events</p> :
-        <ul className="overview-event-list">{shadow.data.slice(0, 6).map((event) => <li key={`${event.pattern_id}-${event.first_seen}`}>
-          <span className="overview-event-dot" aria-hidden />
-          <div className="min-w-0"><Link to={`/agent/decisions/shadow/${encodeURIComponent(event.pattern_id)}`} className="block text-sm text-ink-100 [overflow-wrap:anywhere]">{event.sample_message || "Log event"}</Link><span className="text-xs text-ink-300">{decisionLabel(event.verdict)}</span></div>
-          <time className="shrink-0 text-xs text-ink-400" title={fmtAbs(event.last_seen)}>{fmtRel(event.last_seen)}</time>
-        </li>)}</ul>}
+        <div className="overflow-x-auto"><table className="ddt overview-preview-table">
+          <thead><tr><th>Message</th><th className="w-28">Type</th><th className="w-40">Service</th><th className="w-28 text-right">Last seen</th></tr></thead>
+          <tbody>{shadow.data.slice(0, 6).map((event) => <tr key={`${event.pattern_id}-${event.first_seen}`}>
+            <td className="w-full max-w-0"><Link to={`/agent/decisions/shadow/${encodeURIComponent(event.pattern_id)}`} className="block truncate text-ink-100 hover:text-link" title={event.sample_message || undefined}>{event.sample_message || "Log event"}</Link></td>
+            <td data-label="Type" className="whitespace-nowrap"><Pill tone={verdictTone(event.verdict)}>{decisionLabel(event.verdict)}</Pill></td>
+            <td data-label="Service">{event.service && event.service !== "_unknown" ? <span className="block max-w-40 truncate" title={event.service}>{event.service}</span> : <EmptyValue label="Unknown" />}</td>
+            <td data-label="Last seen" className="whitespace-nowrap text-right text-ink-300"><time dateTime={event.last_seen} title={fmtAbs(event.last_seen)}>{fmtRel(event.last_seen)}</time></td>
+          </tr>)}</tbody>
+        </table></div>}
     </section>
   </section>;
+}
+
+function verdictTone(value: string): "bad" | "warn" | "good" | "default" {
+  return value === "spike" ? "bad" : value === "unknown" ? "warn" : value === "known" || value === "known_pattern" ? "good" : "default";
 }
 
 function decisionLabel(value: string) {

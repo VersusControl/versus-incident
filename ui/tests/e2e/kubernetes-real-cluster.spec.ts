@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
-import { env, openApp } from "./helpers";
+import { env, openApp, workloadRowName } from "./helpers";
 import { HARNESS_DIR_MISSING, captureDir, capturePath, harnessDir, harnessPath } from "./support/capture";
 import type { AgentApproval, ChatSession, ChatSessionSummary, KubernetesChangesPage } from "../../src/lib/api";
 
@@ -872,7 +872,7 @@ test.describe("Kubernetes on the harness kind cluster", () => {
         await page.getByRole("tab", { name: "Workloads", exact: true }).click();
         await page.getByLabel("Workload namespace").fill(namespace!);
         await page.getByLabel("Resource name", { exact: true }).fill(workload.name);
-        await page.getByRole("button", { name: `Select ${workload.kind} ${namespace}/${workload.name}`, exact: true }).click();
+        await page.getByRole("button", { name: workloadRowName(workload.kind, namespace!, workload.name) }).click();
         const detail = page.getByRole("dialog", { name: "Details panel" });
         await expect(detail.getByRole("heading", { name: `${workload.kind} ${namespace}/${workload.name}`, exact: true })).toBeVisible();
         await detail.getByRole("tab", { name: "Logs", exact: true }).click();
@@ -1128,7 +1128,7 @@ test.describe("Kubernetes on the harness kind cluster", () => {
         .click();
       await page.getByLabel("Workload namespace").fill(namespace!);
       await page.getByLabel("Resource name", { exact: true }).fill(workload.name);
-      const selectBtn = page.getByRole("button", { name: `Select ${workload.kind} ${namespace}/${workload.name}`, exact: true });
+      const selectBtn = page.getByRole("button", { name: workloadRowName(workload.kind, namespace!, workload.name) });
       await expect
         .poll(
           async () => {
@@ -1447,7 +1447,7 @@ test.describe("Kubernetes on the harness kind cluster", () => {
       .click();
     await page.getByLabel("Workload namespace").fill(namespace!);
     await page.getByLabel("Resource name", { exact: true }).fill(samplePodName);
-    const podBtn = page.getByRole("button", { name: `Select Pod ${namespace}/${samplePodName}`, exact: true });
+    const podBtn = page.getByRole("button", { name: workloadRowName("Pod", namespace!, samplePodName) });
     await expect(podBtn).toBeVisible({ timeout: 30_000 });
     await podBtn.click();
 
@@ -1669,7 +1669,7 @@ test.describe("Kubernetes on the harness kind cluster", () => {
     await page.getByRole("tab", { name: "Workloads", exact: true }).click();
     await page.getByLabel("Workload namespace").fill(namespace!);
     await page.getByLabel("Resource name", { exact: true }).fill("deploy-multi");
-    await page.getByRole("button", { name: `Select Deployment ${namespace}/deploy-multi`, exact: true }).click();
+    await page.getByRole("button", { name: workloadRowName("Deployment", namespace!, "deploy-multi") }).click();
 
     const detail = page.getByRole("dialog", { name: "Details panel" });
     await detail.getByRole("tab", { name: "Logs", exact: true }).click();
@@ -1734,7 +1734,7 @@ test.describe("Kubernetes on the harness kind cluster", () => {
     await page.getByLabel("Workload namespace").fill("shop");
     await page.getByLabel("Resource name").fill("qa-web");
     const workloads = page.getByRole("region", { name: "Workloads" });
-    const row = workloads.getByRole("button", { name: "Select Deployment shop/qa-web", exact: true });
+    const row = workloads.getByRole("button", { name: workloadRowName("Deployment", "shop", "qa-web") });
     await expect(row).toBeVisible({ timeout: 60_000 });
     await row.click();
     const detail = page.getByRole("dialog", { name: "Details panel" });
@@ -2631,7 +2631,7 @@ test.describe("Read-only external cluster acceptance", () => {
           setReactInput(document.querySelector<HTMLInputElement>(`input[aria-label="Resource name"]`), target.name);
         }, targetKind);
 
-        const firstRowButton = workloadsRegion.getByRole("listitem").first().locator(`button[aria-label^="Select "]`);
+        const firstRowButton = workloadsRegion.getByRole("listitem").first().locator("button.kubernetes-list-row--workload");
         await expect(firstRowButton).toBeVisible({ timeout: 30_000 });
         await firstRowButton.click();
         const detail = page.getByRole("dialog", { name: "Details panel" });
@@ -3966,7 +3966,7 @@ test.describe("Read-only external cluster acceptance", () => {
             expect(issues).toBe(0);
             expect(crashes).toBe(0);
             await expect(timeline.getByText("Root not found in this namespace.", { exact: true })).toBeVisible();
-            await expect(journal.getByText("No captured observations on this page.", { exact: true })).toBeVisible();
+            await expect(journal.getByText("No captured observations in the loaded range.", { exact: true })).toBeVisible();
           }
           rootWindows.push({ width, shape: windowShape, statuses, issues, changes, crashes, renderedChanges: await changeMarkers.count(), renderedCrashes: await crashRows.count() });
           await capture(`root-${windowShape}`, width);

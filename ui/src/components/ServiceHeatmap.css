@@ -69,6 +69,7 @@
 .topology-relationship { display: grid; grid-template-columns: 160px 56px 160px; align-items: center; gap: 8px; }
 .topology-node {
   --node-tone: var(--ink-400);
+  --node-text: var(--ink-300);
   display: flex;
   width: 160px;
   min-height: 68px;
@@ -81,13 +82,14 @@
   text-align: left;
   background: color-mix(in srgb, rgb(var(--node-tone)) 7%, rgb(var(--surface)));
 }
-.topology-node[data-impact="nominal"] { --node-tone: var(--sev-ok); }
-.topology-node[data-impact="pressure"], .topology-node[data-impact="creeping"] { --node-tone: var(--sev-warn); }
-.topology-node[data-impact="critical"], .topology-node[data-impact="degraded"] { --node-tone: var(--sev-critical); }
+/* --node-text is the readable tone of --node-tone on the node's tint. */
+.topology-node[data-impact="nominal"] { --node-tone: var(--sev-ok); --node-text: var(--sev-ok-text); }
+.topology-node[data-impact="pressure"], .topology-node[data-impact="creeping"] { --node-tone: var(--sev-warn); --node-text: var(--sev-warn-text); }
+.topology-node[data-impact="critical"], .topology-node[data-impact="degraded"] { --node-tone: var(--sev-critical); --node-text: var(--sev-critical-text); }
 .topology-node:hover { background: color-mix(in srgb, rgb(var(--node-tone)) 13%, rgb(var(--surface))); }
 .topology-node:focus-visible { outline: 2px solid rgb(var(--accent)); outline-offset: 3px; }
 .topology-node-name { overflow-wrap: anywhere; font-size: 12px; font-weight: 600; line-height: 1.25; color: rgb(var(--ink-100)); }
-.topology-node-status { display: inline-flex; align-items: center; gap: 5px; font-size: 10px; line-height: 1.2; color: rgb(var(--node-tone)); }
+.topology-node-status { display: inline-flex; align-items: center; gap: 5px; font-size: 10px; line-height: 1.2; color: rgb(var(--node-text)); }
 .topology-edge { display: flex; min-width: 0; flex-direction: column; align-items: center; gap: 3px; color: rgb(var(--ink-400)); }
 .topology-edge span { max-width: 56px; overflow-wrap: anywhere; text-align: center; font-size: 9px; line-height: 1.1; }
 @media (max-width: 560px) {

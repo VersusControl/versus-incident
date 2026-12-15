@@ -82,7 +82,7 @@ func TestPinnedOOMCauseSurvivesSecondRoundedStatusAndRestartDrift(t *testing.T) 
 				query.OccurrenceID, query.Center = manifest.ID, end
 				drift := pod
 				drift.Containers = []kubeindex.ContainerState{{Name: "app", RestartCount: 6, TerminatedReason: "Error", ExitCode: 1, TerminatedAt: end.Add(30 * time.Second)}}
-				manifest.Pods = supplementLinkedPods(manifest.Pods, nil, []kubeindex.Record{drift})
+				manifest.Pods = supplementLinkedPods(manifest.Pods, nil, []kubeindex.Record{drift}, nil)
 				if err := service.changeStore().CommitBreakLogs([]breaklogs.Snapshot{item}, nil, "", "", time.Now().UTC(), manifest); err != nil {
 					t.Fatal(err)
 				}
@@ -213,12 +213,22 @@ func TestNewRestartsCannotExtendCapturedContainerLifetime(t *testing.T) {
 	now := time.Now().UTC()
 	known := breaklogs.ManifestPod{Name: "api-0", UID: "pod", CreatedAt: now.Add(-time.Hour), LastSeen: now.Add(-5 * time.Minute), Containers: []breaklogs.ManifestContainer{{Name: "app", Restarts: 1, StartedAt: now.Add(-10 * time.Minute), TerminationAt: now.Add(-11 * time.Minute)}}}
 	live := kubeindex.Record{Name: "api-0", UID: "pod", CreatedAt: known.CreatedAt, Containers: []kubeindex.ContainerState{{Name: "app", RestartCount: 3, StartedAt: now.Add(-time.Minute), TerminatedAt: now.Add(-2 * time.Minute)}}}
-	pods := supplementLinkedPods([]breaklogs.ManifestPod{known}, nil, []kubeindex.Record{live})
+	pods := supplementLinkedPods([]breaklogs.ManifestPod{known}, nil, []kubeindex.Record{live}, nil)
 	if _, _, ok := breaklogs.ResolveLinkedLine(pods, breaklogs.LinkedLine{At: now.Add(-3 * time.Minute), Pod: "api-0", Container: "app"}); ok {
 		t.Fatal("unknown intervening restart assigned to captured current slot")
 	}
 	if _, _, ok := breaklogs.ResolveLinkedLine(pods, breaklogs.LinkedLine{At: now.Add(-6 * time.Minute), Pod: "api-0", Container: "app"}); !ok {
 		t.Fatal("verified captured lifetime lost")
+	}
+	// Once status reports the start of the last terminated container, only that
+	// lifetime opens; the restart before it stays unknown.
+	live.Containers[0].PreviousStartedAt = now.Add(-150 * time.Second)
+	pods = supplementLinkedPods([]breaklogs.ManifestPod{known}, nil, []kubeindex.Record{live}, nil)
+	if _, _, ok := breaklogs.ResolveLinkedLine(pods, breaklogs.LinkedLine{At: now.Add(-3 * time.Minute), Pod: "api-0", Container: "app"}); ok {
+		t.Fatal("unknown intervening restart accepted beside a reported lifetime")
+	}
+	if _, container, ok := breaklogs.ResolveLinkedLine(pods, breaklogs.LinkedLine{At: now.Add(-140 * time.Second), Pod: "api-0", Container: "app"}); !ok || !container.TerminationAt.Equal(live.Containers[0].TerminatedAt) {
+		t.Fatal("reported lifetime refused or misattributed", container)
 	}
 }
 

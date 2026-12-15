@@ -36,6 +36,12 @@ function persistedRootPage(value = issue, sync: KubernetesIssuePage["sync"] = { 
 function rootIssueResponses(page: KubernetesIssuePage) {
   return async (options: Parameters<typeof api.kubernetesIssues>[0]) => options?.context === "persisted" ? persistedRootPage(page.items[0] ?? issue, page.sync) : page;
 }
+/** The value cell next to a crash observation label. */
+function crashFact(scope: HTMLElement, label: string): HTMLElement {
+  const term = within(scope).getAllByRole("term").find((item) => item.textContent === label);
+  if (!term?.nextElementSibling) throw new Error(`no crash fact labelled ${label}`);
+  return term.nextElementSibling as HTMLElement;
+}
 function Location() { const location = useLocation(); return <output aria-label="Location">{location.pathname}{location.search}</output>; }
 function ClickedBreak({ value }: { value: KubernetesIssue }) {
   const location = useLocation();
@@ -359,6 +365,16 @@ describe("Logs at break", () => {
     }
   });
 
+  it.each([false, true])("shows the restart gap tip with linked_cannot_fill=%s", async (linkedCannotFill) => {
+    vi.spyOn(api, "kubernetesBreakLogs").mockResolvedValue({ ...page, coverage: { ...page.coverage, state: "partial", tip: true, reason: "restarted_since", linked_cannot_fill: linkedCannotFill, gaps: page.coverage.gaps.map((gap) => ({ ...gap, reason: "restarted_since", linked_cannot_fill: linkedCannotFill })) } });
+    mount(scenario()); await screen.findByText("timeout <value>");
+    fireEvent.click(screen.getByRole("button", { name: "Log coverage tip" }));
+    const tip = screen.getByRole("region", { name: "Log coverage tip" });
+    expect(Boolean(within(tip).queryByText(/The container restarted more than once/))).toBe(!linkedCannotFill);
+    expect(Boolean(within(tip).queryByText("This gap includes restarts Kubernetes didn't report, so a linked log source can't fill it."))).toBe(linkedCannotFill);
+    expect(Boolean(within(tip).queryByRole("link", { name: "Link a source in Agent tab" }))).toBe(!linkedCannotFill);
+  });
+
   it("lists each log gap once in Sources, merging equal, overlapping and touching gaps", async () => {
     vi.spyOn(api, "kubernetesBreakLogs").mockResolvedValue({ ...page, coverage: { ...page.coverage, gaps: [
       { from: "2026-10-14T12:01:00Z", to: "2026-10-14T12:03:00Z" },
@@ -654,7 +670,7 @@ describe("Break timeline", () => {
   it("counts server termination totals rather than status rows and preserves safe time and signal provenance", async () => {
     vi.spyOn(api, "kubernetesCrashes").mockResolvedValue({ ...journalPage, crash_count: 73, items: [observation, { ...observation, id: "status", type: "status", waiting_reason: "CrashLoopBackOff", time_source: "observed_at", ancestry_partial: true }] });
     const { container } = mount(<JournalScenario />);
-    await screen.findByText("CrashLoopBackOff", { exact: true });
+    await screen.findByText("CrashLoopBackOff", { exact: true, selector: "summary [data-crash-summary-row] > span" });
     const journal = screen.getByRole("region", { name: "Captured crash evidence" });
     expect(container.querySelectorAll('[data-marker="crash"]')).toHaveLength(1);
     expect(journal.textContent).toContain("not proof of SIGKILL");
@@ -677,6 +693,77 @@ describe("Break timeline", () => {
     expect(container.querySelectorAll('[data-marker="crash"]')).toHaveLength(terminations);
   });
 
+  it("draws an observation's Pod path as one cut-off run with an ellipsis and the whole path in its title", async () => {
+    const long = { ...observation, id: "long", namespace: "break-visual", pod: "nightly-db-maintenance-debug-shell-with-a-very-long-generated-name-7f9c2" };
+    vi.spyOn(api, "kubernetesCrashes").mockResolvedValue({ ...journalPage, items: [long] });
+    mount(<JournalScenario />);
+    const journal = screen.getByRole("region", { name: "Captured crash evidence" });
+    const path = await waitFor(() => {
+      const el = within(journal).getByRole("list", { name: "Crash observations" }).querySelector("summary [title^='break-visual/']") as HTMLElement | null;
+      expect(el).toBeTruthy();
+      return el as HTMLElement;
+    });
+    const whole = `break-visual/${long.pod}`;
+    expect(path.getAttribute("title")).toBe(whole);
+    // One text node in a block box: the browser paints "…" only at the end of a single run.
+    expect(path.childNodes).toHaveLength(1);
+    expect(path.textContent).toBe(whole);
+    expect(path.className.split(" ")).toEqual(expect.arrayContaining(["block", "truncate", "min-w-0"]));
+    // Every box from the summary down lets the path shrink: a clipping grid cell, a grid row of its own, and a summary that is a plain block, not the grid container.
+    const clip = path.parentElement as HTMLElement;
+    expect(clip.className.split(" ")).toEqual(expect.arrayContaining(["min-w-0", "max-w-full", "overflow-hidden"]));
+    const row = clip.parentElement as HTMLElement;
+    expect(row.tagName).toBe("SPAN");
+    expect(row.className.split(" ")).toEqual(expect.arrayContaining(["grid", "min-w-0"]));
+    const summary = row.parentElement as HTMLElement;
+    expect(summary.tagName).toBe("SUMMARY");
+    expect(summary.className.split(" ")).toEqual(expect.arrayContaining(["block", "min-w-0"]));
+    expect(summary.className.split(" ")).not.toContain("flex");
+    expect(summary.className.split(" ")).not.toContain("grid");
+  });
+
+  it("lays every observation summary out in the same columns, with the observed time in its own one-line cell", async () => {
+    const status: KubernetesCrashEvent = { ...observation, id: "status", type: "status", waiting_reason: undefined, time_source: "observed_at", pod: "checkout-with-a-much-longer-generated-pod-name-7f9c2", observed_at: "2026-10-14T12:07:00Z" };
+    const init: KubernetesCrashEvent = { ...observation, id: "init", init: true, container: "setup", reason: "CrashLoopBackOff", observed_at: "2026-10-14T12:08:00Z" };
+    vi.spyOn(api, "kubernetesCrashes").mockResolvedValue({ ...journalPage, items: [observation, status, init] });
+    mount(<JournalScenario />);
+    const journal = screen.getByRole("region", { name: "Captured crash evidence" });
+    await waitFor(() => expect(within(within(journal).getByRole("list", { name: "Crash observations" })).getAllByRole("listitem")).toHaveLength(3));
+    const rows = Array.from(journal.querySelectorAll<HTMLElement>("summary [data-crash-summary-row]"));
+    expect(rows).toHaveLength(3);
+    // One column template for every row, so the reason, pod, container and time line up down the list.
+    const templates = new Set(rows.map((row) => row.className));
+    expect(templates.size).toBe(1);
+    expect(rows[0].className).toContain("sm:grid-cols-[0.75rem_11rem_minmax(0,3fr)_minmax(0,2fr)_14rem]");
+    for (const row of rows) {
+      const cells = Array.from(row.querySelectorAll<HTMLElement>(":scope > [data-crash-cell]")).map((cell) => cell.dataset.crashCell);
+      expect(cells).toEqual(["reason", "pod", "container", "observed"]);
+      const reason = row.querySelector<HTMLElement>(':scope > [data-crash-cell="reason"]')!;
+      expect(reason.className.split(" ")).toEqual(expect.arrayContaining(["truncate", "col-start-2", "row-start-1"]));
+      expect(reason.title).toBe(reason.textContent);
+      const pod = row.querySelector<HTMLElement>("[data-crash-pod]")!;
+      expect(pod.title).toBe(pod.textContent);
+      const container = row.querySelector<HTMLElement>(':scope > [data-crash-cell="container"]')!;
+      expect(container.className).toContain("truncate");
+      const time = row.querySelector<HTMLElement>(':scope > [data-crash-cell="observed"]')!;
+      expect(time.className.split(" ")).toEqual(expect.arrayContaining(["whitespace-nowrap", "tabular-nums", "text-right", "sm:col-start-5"]));
+      expect(time.querySelectorAll("time")).toHaveLength(1);
+      expect(time.textContent).toMatch(/^Observed /);
+    }
+    expect(rows.map((row) => row.querySelector('[data-crash-cell="reason"]')!.textContent)).toEqual(["CrashLoopBackOff", "Status observation", "Error"]);
+    expect(rows[0].querySelector('[data-crash-cell="container"]')!.getAttribute("title")).toBe("Init container setup");
+  });
+
+  it("lists observations in the order the crash hook gives them, without re-sorting", () => {
+    // The hook owns the order (newest observed first, server order for ties); the list must not reorder it.
+    const at = (id: string, observed_at: string): KubernetesCrashEvent => ({ ...observation, id, pod: `pod-${id}`, observed_at });
+    const items = [at("a", "2026-10-14T12:03:00Z"), at("b", "2026-10-14T12:14:00Z"), at("c", "2026-10-14T12:05:00Z")];
+    const journal = { data: { ...coveredJournalPage, items }, isPending: false, isError: false, refetch: vi.fn() } as unknown as ReturnType<typeof useKubernetesCrashes>;
+    mount(<CrashJournal journal={journal} />);
+    const list = screen.getByRole("list", { name: "Crash observations" });
+    expect(Array.from(list.querySelectorAll("summary [data-crash-pod]")).map((cell) => cell.textContent)).toEqual(["shop/pod-a", "shop/pod-b", "shop/pod-c"]);
+  });
+
   it("keeps newly observed terminations with finishes 48 hours earlier visible without implying a chart marker", async () => {
     const oldTermination = { ...observation, id: "old-finish", pod: "old-finish-pod", at: "2026-10-12T12:06:00Z" };
     vi.spyOn(api, "kubernetesCrashes").mockResolvedValue({ ...journalPage, items: [oldTermination, observation] });
@@ -686,16 +773,60 @@ describe("Break timeline", () => {
     expect(within(journal).getByText(/^Window:/)).toBeTruthy();
     const summary = within(journal).getByText("Reported finish outside observed window").closest("summary")!;
     expect(summary.textContent).toContain("shop/old-finish-pod");
-    expect(summary.textContent).toContain("Observed:");
+    expect(summary.textContent).toContain("Observed");
     expect(summary.querySelector("time")?.dateTime).toBe(oldTermination.observed_at);
     expect(container.querySelectorAll('[data-marker="crash"]')).toHaveLength(1);
     expect(container.querySelector('[data-event-id="old-finish"]')).toBeNull();
     expect(container.querySelector('[data-event-id="journal-event"]')?.getAttribute("data-at")).toBe(observation.at);
     fireEvent.click(summary);
     const details = summary.closest("details")!;
-    expect(within(details).getByText(/^Event time:/).querySelector("time")?.dateTime).toBe(oldTermination.at);
-    expect(within(details).getByText(/^Event time:/).textContent).toContain("reported finish time");
-    expect(within(details).getByText(/^Observed:/, { selector: "p" }).querySelector("time")?.dateTime).toBe(oldTermination.observed_at);
+    expect(crashFact(details, "Event time").querySelector("time")?.dateTime).toBe(oldTermination.at);
+    expect(crashFact(details, "Event time").textContent).toContain("reported finish time");
+    expect(crashFact(details, "Observed").querySelector("time")?.dateTime).toBe(oldTermination.observed_at);
+  });
+
+  it("lists every crash observation fact as a label and value, with both warnings", async () => {
+    const outside: KubernetesCrashEvent = { ...observation, id: "outside-window", pod: "checkout-7d9f", init: true, container: "migrate", signal: 15, ancestry_partial: true, at: "2026-10-14T11:00:00Z" };
+    vi.spyOn(api, "kubernetesCrashes").mockResolvedValue({ ...coveredJournalPage, items: [outside] });
+    mount(<JournalScenario />);
+    const journal = screen.getByRole("region", { name: "Captured crash evidence" });
+    const summary = (await within(journal).findByText("Reported finish outside observed window")).closest("summary")!;
+    expect(summary.textContent).toContain("shop/checkout-7d9f");
+    expect(summary.textContent).toContain("Init migrate");
+    expect(within(summary).getByText("shop/checkout-7d9f").title).toBe("shop/checkout-7d9f");
+    expect(within(summary).getByText("Init migrate").title).toBe("Init container migrate");
+    fireEvent.click(summary);
+    const details = summary.closest("details")!;
+    expect(within(details).getByText("Capture-time ancestry is incomplete.")).toBeTruthy();
+    const facts = details.querySelector("dl")!;
+    expect(within(facts).getAllByRole("term").map((term) => term.textContent)).toEqual(["Cluster", "Namespace", "Deployment", "Pod", "Init container", "Reason", "Lifetime restarts", "Event time", "Observed", "Root UID", "Pod UID", "Observation ID"]);
+    const values: Record<string, string> = { Cluster: "east", Namespace: "shop", Deployment: "checkout", Pod: "checkout-7d9f", "Init container": "migrate", "Root UID": "checkout-uid", "Pod UID": "old-pod-uid", "Observation ID": "outside-window" };
+    for (const [label, value] of Object.entries(values)) {
+      expect(crashFact(facts, label).textContent).toBe(value);
+      expect(crashFact(facts, label).title).toBe(value);
+    }
+    expect(crashFact(facts, "Reason").textContent).toBe("Error, exit 137, signal 15, exit hint: 137 conventionally means 128 + 9; not proof of SIGKILL, previous termination");
+    expect(crashFact(facts, "Lifetime restarts").textContent).toBe("41");
+    expect(crashFact(facts, "Event time").querySelector("time")?.dateTime).toBe(outside.at);
+    expect(crashFact(facts, "Event time").textContent).toContain("reported finish time");
+    expect(crashFact(facts, "Observed").querySelector("time")?.dateTime).toBe(outside.observed_at);
+  });
+
+  it.each([
+    ["a Pod with no owner", { root_kind: "Pod", root_name: "standalone", root_uid: "standalone-uid", pod: "standalone", pod_uid: "standalone-uid" }, ["Cluster", "Namespace", "Pod", "Container"], false],
+    ["a partial ancestry rooted at a ReplicaSet", { root_kind: "ReplicaSet", root_name: "checkout-7d9f", root_uid: "rs-uid", ancestry_partial: true }, ["Cluster", "Namespace", "ReplicaSet", "Pod", "Container"], true],
+  ] as const)("names the workload path once for %s", async (_name, fields, path, partial) => {
+    vi.spyOn(api, "kubernetesCrashes").mockResolvedValue({ ...coveredJournalPage, items: [{ ...observation, ...fields }] });
+    mount(<JournalScenario />);
+    const journal = screen.getByRole("region", { name: "Captured crash evidence" });
+    const summary = (await within(journal).findByText(`shop/${fields.pod ?? observation.pod}`)).closest("summary")!;
+    fireEvent.click(summary);
+    const details = summary.closest("details")!;
+    const terms = within(details.querySelector("dl")!).getAllByRole("term").map((term) => term.textContent);
+    expect(terms.slice(0, path.length)).toEqual([...path]);
+    expect(terms.filter((term) => term === "Pod")).toHaveLength(1);
+    expect(within(details).queryByText("Capture-time ancestry is incomplete.") !== null).toBe(partial);
+    if (fields.root_kind === "ReplicaSet") expect(crashFact(details, "ReplicaSet").textContent).toBe("checkout-7d9f");
   });
 
   it("offers retry without aggregate fallback or stale journal rows on failure", async () => {
@@ -709,7 +840,7 @@ describe("Break timeline", () => {
     expect(lookup).toHaveBeenCalledTimes(2);
   });
 
-  it("says one lifetime restart in the singular in a crash observation", async () => {
+  it("shows a lifetime restart count of one in a crash observation", async () => {
     window.history.replaceState(null, "", `/agent/kubernetes?view=timeline&center=${issue.broke_at}&root_uid=checkout-uid&namespace=shop`);
     vi.spyOn(api, "kubernetesCrashes").mockResolvedValue({ ...journalPage, items: [{ ...observation, restart_count: 1 }] });
     vi.spyOn(api, "kubernetesIssues").mockImplementation(rootIssueResponses({ items: [], totals: {}, truncated: false, sync: journalPage.sync }));
@@ -719,8 +850,7 @@ describe("Break timeline", () => {
     await waitFor(() => expect(screen.getByRole("region", { name: "Captured crash evidence" }).textContent).toContain("checkout-old"));
     const journal = screen.getByRole("region", { name: "Captured crash evidence" });
     fireEvent.click(within(journal).getByRole("list", { name: "Crash observations" }).querySelector("summary")!);
-    expect(journal.textContent).toContain("1 lifetime restart");
-    expect(journal.textContent).not.toContain("1 lifetime restarts");
+    expect(crashFact(journal, "Lifetime restarts").textContent).toBe("1");
   });
 
   it("shows retained journal evidence without current issue or change data for a selected root", async () => {
@@ -945,7 +1075,7 @@ describe("Break timeline", () => {
     expect(new Set(markers.map((marker) => marker.dataset.eventId)).size).toBe(5);
     expect(markers.every((marker) => marker.dataset.at === termination.last)).toBe(true);
     expect(screen.getByText("Partial crash evidence")).toBeTruthy();
-    const opener = screen.getByRole("button", { name: /^4 events:/ });
+    const opener = screen.getByRole("button", { name: /^Error 1 pod, Error 1 pod, Error 1 pod, Init Error 1 pod, 4 events: / });
     opener.focus();
     await user.keyboard("{Enter}");
     const details = screen.getByRole("region", { name: "Timeline event details" });
@@ -1946,7 +2076,19 @@ describe("Break timeline", () => {
     expect(crashLabel.style.maxWidth).toContain("0.83333");
     expect(rollbackLabel.style.maxWidth).toContain("0.83333");
     expect(crashLabel.title).toContain("on 6 pods (last occurrence)");
+    expect(crashLabel.getAttribute("aria-label")).toContain(crashLabel.textContent!);
     expect(container.querySelector('[data-marker="crash"]')?.getAttribute("data-at")).toBe(issue.evidence!.terminations![0].last);
+  });
+
+  it("names a grouped crash label by the crash reasons it shows, then the events behind it", () => {
+    const terminations = [
+      { reason: "OOMKilled", exit_code: 137, count: 6, last: "2026-10-14T12:05:00Z" },
+      { reason: "Error", exit_code: 1, count: 2, last: "2026-10-14T12:05:30Z" },
+    ];
+    const { container } = render(<ResourceTimelineChart issue={{ ...issue, evidence: { ...issue.evidence!, terminations } }} changes={[]} since="2026-10-14T11:30:00Z" until="2026-10-14T12:30:00Z" onSelectChange={vi.fn()} />);
+    const crashLabel = container.querySelector<HTMLElement>(".resource-timeline-crash-label")!;
+    expect(crashLabel.textContent).toBe("OOMKilled 6 pods, Error 2 pods");
+    expect(crashLabel.getAttribute("aria-label")).toMatch(/^OOMKilled 6 pods, Error 2 pods, 2 events: /);
   });
 
   it("deduplicates IDs and retains a hundred crowded events in bounded details with long names", () => {
@@ -1954,7 +2096,9 @@ describe("Break timeline", () => {
     const { container } = render(<ResourceTimelineChart changes={[...events, events[0]]} since="2026-10-14T11:30:00Z" until="2026-10-14T12:30:00Z" onSelectChange={vi.fn()} />);
     expect(container.querySelectorAll("[data-resource]")).toHaveLength(1);
     expect(container.querySelectorAll("[data-marker]")).toHaveLength(100);
-    fireEvent.click(screen.getByRole("button", { name: /^100 events:/ }));
+    const crowded = screen.getByRole("button", { name: /, 100 events:/ });
+    expect(crowded.getAttribute("aria-label")!.startsWith(crowded.textContent!)).toBe(true);
+    fireEvent.click(crowded);
     expect(within(screen.getByRole("region", { name: "Timeline event details" })).getAllByRole("button", { name: "Open resource" })).toHaveLength(100);
     fireEvent.keyDown(screen.getByRole("region", { name: "Timeline event details" }), { key: "Escape" });
     expect(screen.queryByRole("region", { name: "Timeline event details" })).toBeNull();

@@ -118,6 +118,12 @@ func kubernetesIssueContent(a kubernetes.IssueAlert, publicHost string) map[stri
 	}
 	origin := u.Scheme + "://" + u.Host
 	timeline := url.Values{"cluster": {a.Cluster}, "view": {"timeline"}, "root_uid": {a.RootUID}, "namespace": {a.Namespace}, "center": {a.BrokeAt.UTC().Format(time.RFC3339)}}
+	if a.OccurrenceID != "" {
+		// The break time stays on the link for readers that predate the
+		// occurrence id; the id picks the alerted issue when another issue of
+		// the same workload broke in the same second.
+		timeline.Set("occurrence_id", a.OccurrenceID)
+	}
 	agent := url.Values{"provider": {"kubernetes"}, "cluster": {a.Cluster}, "resource_id": {a.ResourceID}, "name": {a.Workload}, "namespace": {a.Namespace}, "uid": {a.RootUID}, "include_changes": {"true"}, "issue": {a.Rule}}
 	timelineURL, agentURL := origin+"/agent/kubernetes?"+timeline.Encode(), origin+"/agent/chat?"+agent.Encode()
 	links := []map[string]string{{"id": "timeline", "label": "Open timeline", "url": timelineURL}, {"id": "agent", "label": "Investigate with DevOps Agent", "url": agentURL}}

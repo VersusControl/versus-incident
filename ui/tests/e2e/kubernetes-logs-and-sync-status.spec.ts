@@ -21,6 +21,8 @@
 // Run with E2E_UI_FIXTURES=1 so playwright.config.ts starts the dev server.
 import { expect, test, type Locator, type Page, type Route } from "@playwright/test";
 import { capturePath } from "./support/capture";
+import { workloadRowName } from "./helpers";
+import { AXE_MISSING, axeScript, seriousAxeFindings } from "./support/axe";
 
 type Viewport = { name: "desktop" | "mobile"; width: number; height: number };
 type Theme = "dark" | "light";
@@ -353,7 +355,7 @@ test.describe("Kubernetes Pod logs while describing, and the sync failure status
           const fixture: Fixture = { sync: "ready", observed: observedAt(), describeDelayMs: 4_500 };
           await installLogStream(page, mode);
           await open(page, viewport, theme, fixture, "/agent/kubernetes?view=resources");
-          const row = page.getByRole("button", { name: `Select Pod ${pod.namespace}/${pod.name}` });
+          const row = page.getByRole("button", { name: workloadRowName("Pod", pod.namespace, pod.name) });
           await row.click();
           const card = page.getByRole("region", { name: "Pod logs" }).or(page.locator('[aria-label="Pod logs"]')).first();
           await expect(card).toBeVisible();
@@ -659,5 +661,43 @@ test.describe("Kubernetes Pod logs while describing, and the sync failure status
         await page.goto("about:blank");
       }
     }
+  });
+
+  test("the Workloads list passes axe: header, selected kind count and row names", async ({ page }) => {
+    test.skip(axeScript() === "", AXE_MISSING);
+    test.setTimeout(240_000);
+    const rows = [
+      { resource_id: "apps~v1~deployments", kind: "Deployment", namespace: "shop", name: "checkout", uid: "deploy-checkout", conditions: [{ type: "Ready", status: "False", reason: "MinimumReplicasUnavailable" }] },
+      { resource_id: "apps~v1~deployments", kind: "Deployment", namespace: "shop", name: "catalog", uid: "deploy-catalog", conditions: [{ type: "Ready", status: "True" }] },
+      podRow,
+    ];
+    const findings: Record<string, unknown> = {};
+    for (const viewport of viewports) {
+      for (const theme of themes) {
+        await page.unrouteAll({ behavior: "ignoreErrors" });
+        const fixture: Fixture = { sync: "ready", observed: observedAt(), describeDelayMs: 0 };
+        await open(page, viewport, theme, fixture, "/agent/kubernetes?view=resources");
+        // Routes registered later answer first: this list replaces the one-Pod fixture.
+        await page.route((url) => url.pathname === "/api/admin/kubernetes/workloads", (route) => {
+          const kind = new URL(route.request().url()).searchParams.get("kind") ?? "";
+          const items = kind && kind !== "All" ? rows.filter((row) => row.kind === kind) : rows;
+          return route.fulfill({ json: { items, counts: { Deployment: 2, StatefulSet: 0, DaemonSet: 0, Job: 0, Pod: 1, CronJob: 0 }, observed_at: fixture.observed, truncated: false, total: items.length, limit: 20, sync: overview(fixture).sync } });
+        });
+        await page.reload();
+        const workloads = page.getByRole("region", { name: "Workloads" });
+        const row = workloads.getByRole("button", { name: workloadRowName("Deployment", "shop", "checkout") });
+        await expect(row).toBeVisible();
+        if (viewport.name === "desktop") {
+          await page.getByRole("tablist", { name: "Workload kind" }).getByRole("tab", { name: /^Deployment/ }).click();
+          await expect(workloads.getByRole("button", { name: workloadRowName("Pod", pod.namespace, pod.name) })).toHaveCount(0);
+        }
+        await row.hover();
+        const found = await seriousAxeFindings(page, 'section[aria-label="Workloads"]');
+        findings[`${viewport.name}-${theme}`] = found;
+        await settle(page); await page.screenshot({ path: capturePath("workloads-list", viewport.name, theme, "axe") });
+        await page.goto("about:blank");
+      }
+    }
+    expect(findings).toEqual({ "desktop-dark": [], "desktop-light": [], "mobile-dark": [], "mobile-light": [] });
   });
 });

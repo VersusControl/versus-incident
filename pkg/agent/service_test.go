@@ -511,6 +511,8 @@ func TestServiceMatcherBrowserParity(t *testing.T) {
 		`(?i)\b(?:service|svc|app|component)\s*=\s*"?([A-Za-z0-9._-]+)`,
 	}
 	paddedBracket := []string{`\[\s*([A-Za-z0-9._-]+)\s*\]`}
+	anyBracket := []string{`\[([^\] ]+)\]`}
+	bracketThenKey := []string{anyBracket[0], permissive[1]}
 	levelFirst := []string{
 		`^\s*\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?\s+([A-Za-z][A-Za-z0-9._-]*)`,
 		`(?i)\b(?:service|svc|app|component)\s*=\s*"?([A-Za-z0-9._-]+)`,
@@ -553,6 +555,38 @@ func TestServiceMatcherBrowserParity(t *testing.T) {
 		{"dotted host kept", permissive, "api.prod healthy", "api.prod"},
 		{"padded ip skipped", paddedBracket, "peer [ 10.0.0.1 ]", ""},
 		{"padded name with digit kept", paddedBracket, "worker [ api2 ]", "api2"},
+		{"bracketed duration in seconds", servicePatterns, "GET /orders 200 [0.011s]", ""},
+		{"duration bracket before the service", servicePatterns, "[0.008s] [payments] handled", "payments"},
+		{"milliseconds", anyBracket, "took [250ms]", ""},
+		{"nanoseconds", anyBracket, "took [120ns]", ""},
+		{"microseconds, ASCII u", anyBracket, "took [15us]", ""},
+		{"microseconds, micro sign", anyBracket, "took [15µs]", ""},
+		{"microseconds, Greek mu", anyBracket, "took [15μs]", ""},
+		{"minutes", anyBracket, "uptime [5m]", ""},
+		{"hours", anyBracket, "uptime [2h]", ""},
+		{"days", anyBracket, "uptime [3d]", ""},
+		{"compound duration", anyBracket, "uptime [1m30s]", ""},
+		{"compound duration with fraction", anyBracket, "uptime [1h2m3.5s]", ""},
+		{"bytes", anyBracket, "body [512B]", ""},
+		{"lower-case kilobytes", anyBracket, "body [10kb]", ""},
+		{"megabytes", anyBracket, "heap [256MB]", ""},
+		{"gigabytes", anyBracket, "disk [2GB]", ""},
+		{"terabytes", anyBracket, "disk [4TB]", ""},
+		{"kibibytes", anyBracket, "body [64KiB]", ""},
+		{"mebibytes", anyBracket, "heap [3MiB]", ""},
+		{"gibibytes, mixed case", anyBracket, "heap [1.5gib]", ""},
+		{"whole percentage skipped by the number check", anyBracket, "cpu [12%]", ""},
+		{"fractional percentage skipped by the number check", anyBracket, "loss [0.5%]", ""},
+		{"Kelvin sign is not a size unit", anyBracket, "body [10\u212Ab]", "10\u212Ab"},
+		{"measurement falls through to the key", bracketThenKey, "[0.011s] service=order-service", "order-service"},
+		{"name s3 kept", anyBracket, "[s3] put object", "s3"},
+		{"name k8s kept", anyBracket, "[k8s] watch", "k8s"},
+		{"name api-v2 kept", anyBracket, "[api-v2] ready", "api-v2"},
+		{"name 2fa kept", anyBracket, "[2fa] code sent", "2fa"},
+		{"name web-1 kept", anyBracket, "[web-1] ready", "web-1"},
+		{"name v2 kept", anyBracket, "[v2] ready", "v2"},
+		{"name log4j kept", anyBracket, "[log4j] config", "log4j"},
+		{"name 5g-core kept", anyBracket, "[5g-core] attach", "5g-core"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

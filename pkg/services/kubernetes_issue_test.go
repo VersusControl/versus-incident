@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -41,6 +42,22 @@ func TestKubernetesIssueContentAllowlistSeverityLinksAndRedaction(t *testing.T) 
 	encoded, _ := json.Marshal(c)
 	if strings.Contains(string(encoded), "secret-value") || strings.Contains(string(encoded), `"Logs"`) || strings.Contains(string(encoded), "description") || !strings.Contains(c["TimelineURL"].(string), "root_uid=root%26uid") {
 		t.Fatal(string(encoded))
+	}
+	if strings.Contains(c["TimelineURL"].(string), "occurrence_id") {
+		t.Fatal("an alert without a saved occurrence must link by break time only")
+	}
+	withOccurrence := a
+	withOccurrence.OccurrenceID = "occ-crash&loop"
+	linked, err := url.Parse(kubernetesIssueContent(withOccurrence, "https://versus.invalid")["TimelineURL"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q := linked.Query(); q.Get("occurrence_id") != "occ-crash&loop" || q.Get("center") != a.BrokeAt.UTC().Format(time.RFC3339) || q.Get("view") != "timeline" {
+		t.Fatalf("timeline link must carry the alerted occurrence and keep its break time: %s", linked)
+	}
+	links := kubernetesIssueContent(withOccurrence, "https://versus.invalid")["Links"].([]map[string]string)
+	if !strings.Contains(links[0]["url"], "occurrence_id=occ-crash%26loop") {
+		t.Fatalf("Open timeline action lost the occurrence: %v", links[0])
 	}
 	if _, ok := kubernetesIssueContent(a, "")["Links"]; ok {
 		t.Fatal("links without origin")

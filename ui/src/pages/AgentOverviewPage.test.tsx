@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { AgentOverviewPage } from "./AgentOverviewPage";
 import { ApiError, api, type AgentConfigView, type BaselineRow } from "@/lib/api";
 
@@ -42,41 +42,135 @@ beforeEach(() => {
 });
 
 describe("Agent Overview workspace", () => {
-  it("stacks every section on desktop with the whole heatmap last", async () => {
+  it.each([false, true])("orders the tabs Activity, Services, Learning and shows Activity by default (phone %s)", async (mobile) => {
+    setViewport(mobile);
+    render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <MemoryRouter initialEntries={["/agent"]}><AgentOverviewPage /></MemoryRouter>
+    </QueryClientProvider>);
+    const tablist = screen.getByRole("tablist", { name: "Overview views" });
+    const tabs = within(tablist).getAllByRole("tab");
+    expect(tabs.map((tab) => tab.textContent)).toEqual(["Activity", "Services", "Learning"]);
+    expect(tabs.map((tab) => tab.getAttribute("aria-selected"))).toEqual(["true", "false", "false"]);
+    const panel = screen.getByRole("tabpanel");
+    expect(panel.getAttribute("aria-labelledby")).toBe(tabs[0].id);
+    expect(tabs[0].getAttribute("aria-controls")).toBe(panel.id);
+    expect(await within(panel).findByRole("heading", { name: "Agent Activity" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Service Heatmap" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Learning" })).toBeNull();
+    expect(api.getServiceHealth).not.toHaveBeenCalled();
+  });
+
+  it.each([["services", "Services", "Service Heatmap"], ["activity", "Activity", "Agent Activity"], ["learning", "Learning", "Learning"], ["unknown", "Activity", "Agent Activity"]])(
+    "opens ?view=%s on the %s tab", async (view, name, heading) => {
+      renderPage(view);
+      expect(screen.getAllByRole("tab", { selected: true }).map((tab) => tab.textContent)).toEqual([name]);
+      expect(await within(screen.getByRole("tabpanel")).findByRole("heading", { name: heading, exact: true })).toBeTruthy();
+    });
+
+  it("does not start the queries of a tab that is not shown", async () => {
     renderPage();
     expect(await screen.findByRole("heading", { name: "Service Heatmap" })).toBeTruthy();
+    expect(api.getServiceHealth).toHaveBeenCalled();
+    // The top bar reads status for its own pulse; the Learning tab's status read is keyed "status".
+    const learningStatusReads = () => vi.mocked(api.status).mock.calls.filter(([context]) => (context as unknown as { queryKey?: unknown[] })?.queryKey?.[0] === "status");
+    for (const query of [api.detectStats, api.shadowStats, api.listShadow, api.listPatterns, api.listBaselines]) expect(query).not.toHaveBeenCalled();
+    expect(learningStatusReads()).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("tab", { name: "Activity" }));
     expect(await screen.findByRole("heading", { name: "Agent Activity" })).toBeTruthy();
-    expect(await screen.findByRole("heading", { name: "Learning" })).toBeTruthy();
-    expect(await screen.findByText("Log spike")).toBeTruthy();
-    expect(screen.queryByRole("navigation", { name: "Overview views" })).toBeNull();
-    expect(screen.queryByText("Learning and activity history")).toBeNull();
-    const sections = document.querySelectorAll(".agent-overview-sections > section");
-    expect(sections).toHaveLength(3);
-    for (const [index, title] of ["Agent Activity", "Learning", "Service Heatmap"].entries()) {
-      expect(within(sections[index] as HTMLElement).getByRole("heading", { name: title, exact: true })).toBeTruthy();
+    expect(api.detectStats).toHaveBeenCalled();
+    for (const query of [api.listPatterns, api.listBaselines]) expect(query).not.toHaveBeenCalled();
+    expect(learningStatusReads()).toHaveLength(0);
+    expect(screen.queryByRole("heading", { name: "Service Heatmap" })).toBeNull();
+  });
+
+  it("stops watching a tab's queries once another tab is shown, so a hidden tab never polls", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<QueryClientProvider client={client}><MemoryRouter initialEntries={["/agent?view=services"]}><AgentOverviewPage /></MemoryRouter></QueryClientProvider>);
+    // A query with no observer has no refetch interval running; one still observed by a hidden panel keeps polling.
+    const watchers = (key: string) => client.getQueryCache().find({ queryKey: [key], exact: true })?.getObserversCount() ?? 0;
+    expect(await screen.findByRole("heading", { name: "Service Heatmap" })).toBeTruthy();
+    expect(watchers("service-health")).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getByRole("tab", { name: "Activity" }));
+    expect(await screen.findByRole("heading", { name: "Agent Activity" })).toBeTruthy();
+    expect(watchers("service-health")).toBe(0);
+    expect(screen.queryByRole("heading", { name: "Service Heatmap", hidden: true })).toBeNull();
+    for (const key of ["detect-stats", "shadow-stats", "shadow"]) expect(watchers(key)).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getByRole("tab", { name: "Services" }));
+    expect(await screen.findByRole("heading", { name: "Service Heatmap" })).toBeTruthy();
+    expect(watchers("service-health")).toBeGreaterThan(0);
+    for (const key of ["detect-stats", "shadow-stats", "shadow"]) expect(watchers(key)).toBe(0);
+  });
+
+  it("moves between tabs with the arrow keys, Home and End", async () => {
+    renderPage("activity");
+    const tab = (name: string) => screen.getByRole("tab", { name });
+    expect(tab("Activity").getAttribute("aria-selected")).toBe("true");
+    expect(tab("Activity").tabIndex).toBe(0);
+    expect(tab("Services").tabIndex).toBe(-1);
+    const keys: Array<[string, string, string]> = [["ArrowRight", "Services", "Service Heatmap"], ["ArrowRight", "Learning", "Learning"], ["ArrowRight", "Activity", "Agent Activity"], ["ArrowLeft", "Learning", "Learning"], ["Home", "Activity", "Agent Activity"], ["End", "Learning", "Learning"], ["ArrowLeft", "Services", "Service Heatmap"]];
+    for (const [key, name, heading] of keys) {
+      fireEvent.keyDown(document.activeElement === document.body ? tab("Activity") : document.activeElement!, { key });
+      expect(tab(name).getAttribute("aria-selected")).toBe("true");
+      expect(document.activeElement).toBe(tab(name));
+      expect(tab(name).tabIndex).toBe(0);
+      expect(screen.getAllByRole("tab", { selected: true })).toHaveLength(1);
+      expect(await screen.findByRole("heading", { name: heading, exact: true })).toBeTruthy();
     }
+  });
+
+  it("keeps the default tab out of the URL and switches tabs without adding history entries, so Back leaves the page", async () => {
+    function Back() { const navigate = useNavigate(); return <button type="button" onClick={() => navigate(-1)}>Back</button>; }
+    function Where() { const location = useLocation(); return <output aria-label="Location">{location.pathname}{location.search}</output>; }
+    render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <MemoryRouter initialEntries={["/incidents", "/agent"]} initialIndex={1}><Back /><Where /><Routes>
+        <Route path="/agent" element={<AgentOverviewPage />} /><Route path="/incidents" element={<p>Incidents</p>} />
+      </Routes></MemoryRouter>
+    </QueryClientProvider>);
+    const location = () => screen.getByLabelText("Location").textContent;
+    fireEvent.click(screen.getByRole("tab", { name: "Activity" }));
+    expect(location()).toBe("/agent");
+    fireEvent.click(screen.getByRole("tab", { name: "Services" }));
+    expect(location()).toBe("/agent?view=services");
+    fireEvent.keyDown(screen.getByRole("tab", { name: "Services" }), { key: "ArrowRight" });
+    expect(location()).toBe("/agent?view=learning");
+    fireEvent.click(screen.getByRole("tab", { name: "Activity" }));
+    expect(location()).toBe("/agent");
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(screen.getByLabelText("Location").textContent).toBe("/incidents");
   });
 
   it("leads each section title with its own icon", async () => {
-    renderPage();
-    for (const name of ["Service Heatmap", "Agent Activity", "Learning"]) {
-      expect((await screen.findByRole("heading", { name })).querySelector("svg")).toBeTruthy();
+    for (const [view, name] of [["services", "Service Heatmap"], ["activity", "Agent Activity"], ["learning", "Learning"]]) {
+      const { unmount } = renderPage(view);
+      expect((await screen.findByRole("heading", { name, exact: true })).querySelector("svg")).toBeTruthy();
+      unmount();
     }
   });
 
-  it("uses tabs on mobile and loads only the selected section", async () => {
-    renderPage("services", true);
-    expect(await screen.findByRole("heading", { name: "Service Heatmap" })).toBeTruthy();
-    expect(screen.queryByRole("heading", { name: "Agent Activity" })).toBeNull();
-    expect(api.detectStats).not.toHaveBeenCalled();
-    expect(api.listPatterns).not.toHaveBeenCalled();
-
-    fireEvent.click(within(screen.getByRole("navigation", { name: "Overview views" })).getByRole("button", { name: "Activity" }));
-    expect(await screen.findByRole("heading", { name: "Agent Activity" })).toBeTruthy();
-    expect(await screen.findByText("Log spike")).toBeTruthy();
-    expect(screen.getByText("Recorded totals")).toBeTruthy();
-    expect(screen.queryByRole("heading", { name: "Service Heatmap" })).toBeNull();
-    expect(screen.queryByText("Disk in sync")).toBeNull();
+  it("lists the six latest preview events as table rows with their links", async () => {
+    vi.mocked(api.listShadow).mockResolvedValue(Array.from({ length: 8 }, (_, index) => ({
+      pattern_id: `pattern-${index}`, template: "t", source: "loki", service: index === 1 ? "_unknown" : `svc-${index}`, verdict: index === 2 ? "unknown" : "spike",
+      sample_message: `message ${index} ${"x".repeat(200)}`, count: 1, occurrences: 1, first_seen: `2026-09-0${index + 1}T00:00:00Z`, last_seen: "2026-09-10T11:58:00Z",
+    })));
+    renderPage("activity");
+    const region = await screen.findByRole("region", { name: "Recent preview events" });
+    const table = await within(region).findByRole("table");
+    expect(within(table).getAllByRole("columnheader").map((cell) => cell.textContent)).toEqual(["Message", "Type", "Service", "Last seen"]);
+    const rows = within(table).getAllByRole("row").slice(1);
+    expect(rows).toHaveLength(6);
+    const first = within(rows[0]).getByRole("link");
+    expect(first.getAttribute("href")).toBe("/agent/decisions/shadow/pattern-0");
+    expect(first.getAttribute("title")).toBe(`message 0 ${"x".repeat(200)}`);
+    expect(rows[0].textContent).toContain("Log spike");
+    expect(within(rows[0]).getByText("svc-0").title).toBe("svc-0");
+    expect(within(rows[0]).getByText("svc-0").className).toContain("truncate");
+    expect(rows[1].textContent).toContain("Unknown");
+    expect(rows[2].textContent).toContain("New behavior");
+    expect(rows[0].querySelector("time")?.getAttribute("dateTime")).toBe("2026-09-10T11:58:00Z");
+    expect(within(region).getByRole("link", { name: /View all/ }).getAttribute("href")).toBe("/agent/decisions?tab=shadow");
   });
 
   it("shows independent learning counts without comparing different signal units", async () => {
