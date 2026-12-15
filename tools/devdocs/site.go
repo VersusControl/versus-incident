@@ -176,7 +176,7 @@ func Overlay(cfg *Config, site Files, dev fs.FS, tag string) (*Report, error) {
 			if title == "" {
 				title = strings.TrimSuffix(path.Base(p.Path), ".md")
 			}
-			entries = append(entries, SidebarEntry{Group: p.Sidebar.Group, Title: title, Route: PageRoute(p.Path)})
+			entries = append(entries, SidebarEntry{Group: p.Sidebar.Group, Top: p.Sidebar.Top, Title: title, Route: PageRoute(p.Path)})
 		}
 	}
 

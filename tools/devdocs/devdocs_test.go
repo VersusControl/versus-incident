@@ -42,6 +42,8 @@ func TestParseConfigRejects(t *testing.T) {
 		"partial **":            `{"image":"ghcr.io/o/n","pages":[{"path":"a/**.md"}]}`,
 		"duplicate":             `{"image":"ghcr.io/o/n","pages":[{"path":"a.md"},{"path":"a.md"}]}`,
 		"sidebar without group": `{"image":"ghcr.io/o/n","pages":[{"path":"a.md","sidebar":{"title":"A"}}]}`,
+		"top with a group":      `{"image":"ghcr.io/o/n","pages":[{"path":"a.md","sidebar":{"group":"G","top":true}}]}`,
+		"top false, no group":   `{"image":"ghcr.io/o/n","pages":[{"path":"a.md","sidebar":{"top":false}}]}`,
 		"trailing data":         `{"image":"ghcr.io/o/n","pages":[{"path":"a.md"}]} {}`,
 	}
 	for name, data := range cases {
@@ -402,10 +404,10 @@ func TestListedOnDevFilesEntryUnderDevGroup(t *testing.T) {
 	if got != want {
 		t.Errorf("sidebar:\n%s\nwant:\n%s", got, want)
 	}
-	// A link outside any group keeps the configured group.
-	kept, _ = ListedOnDev(awsEntries[1:], "- [Intro](/introduction)\n- [Start here](/agent/aws/quickstart)\n")
-	if len(kept) != 1 || kept[0].Group != "AWS" || kept[0].Title != "Start here" {
-		t.Errorf("top-level link: %+v", kept)
+	// A link nested under a top-level link keeps the configured group.
+	kept, _ = ListedOnDev(awsEntries[1:], "- [Intro](/introduction)\n  - [Start here](/agent/aws/quickstart)\n")
+	if len(kept) != 1 || kept[0].Group != "AWS" || kept[0].Top || kept[0].Title != "Start here" {
+		t.Errorf("nested link: %+v", kept)
 	}
 }
 
@@ -806,5 +808,116 @@ func TestParseConfigLenient(t *testing.T) {
 	}
 	if _, _, err := ParseConfigLenient([]byte(`{"image":"ghcr.io/o/n","pages":[]}`)); err == nil {
 		t.Error("lenient parsing skipped validation")
+	}
+}
+
+// topMain is main's sidebar with top-level links before and after the spot
+// dev puts its top-level page in.
+const topMain = `- [Introduction](/introduction)
+- [Kubernetes Quickstart](/agent/kubernetes/quickstart)
+- [SRE Quickstart](/agent/quickstart)
+
+- Kubernetes Connectors
+  - [Kubernetes](/agent/connectors/kubernetes)
+`
+
+// topDev lists the AWS quickstart as a top-level link right after the
+// Kubernetes quickstart, and the AWS group pages inside "AWS".
+const topDev = `- [Introduction](/introduction)
+- [Kubernetes Quickstart](/agent/kubernetes/quickstart)
+- [AWS Quickstart](/agent/aws/quickstart)
+- [SRE Quickstart](/agent/quickstart)
+
+- Kubernetes Connectors
+  - [Kubernetes](/agent/connectors/kubernetes)
+
+- AWS
+  - [Overview](/agent/connectors/aws)
+`
+
+func TestTopLevelDevLinkLandsAfterDevPredecessor(t *testing.T) {
+	// The config files both pages under "AWS"; dev lists the quickstart at
+	// the top level.
+	entries := []SidebarEntry{
+		{Group: "AWS", Title: "Quickstart", Route: "/agent/aws/quickstart"},
+		{Group: "AWS", Title: "Overview", Route: "/agent/connectors/aws"},
+	}
+	kept, unlisted := ListedOnDev(entries, topDev)
+	if len(unlisted) != 0 || len(kept) != 2 || !kept[0].Top || kept[0].Title != "AWS Quickstart" || kept[1].Top || kept[1].Group != "AWS" {
+		t.Fatalf("kept %+v unlisted %v", kept, unlisted)
+	}
+	got, added := AddSidebarEntries(topMain, topDev, kept)
+	want := `- [Introduction](/introduction)
+- [Kubernetes Quickstart](/agent/kubernetes/quickstart)
+- [AWS Quickstart](/agent/aws/quickstart)
+- [SRE Quickstart](/agent/quickstart)
+
+- Kubernetes Connectors
+  - [Kubernetes](/agent/connectors/kubernetes)
+
+- AWS
+  - [Overview](/agent/connectors/aws)
+`
+	if got != want {
+		t.Errorf("sidebar:\n%s\nwant:\n%s", got, want)
+	}
+	if !reflect.DeepEqual(added, []string{"/agent/aws/quickstart", "/agent/connectors/aws"}) {
+		t.Errorf("added = %v", added)
+	}
+	if again, added2 := AddSidebarEntries(got, topDev, kept); again != got || len(added2) != 0 {
+		t.Errorf("second run changed the sidebar (added %v)", added2)
+	}
+}
+
+func TestTopLevelDevLinkBeforeDevSuccessorWhenPredecessorMissing(t *testing.T) {
+	// Main lacks the Kubernetes quickstart, so the link goes right before
+	// the SRE quickstart, which follows it on dev.
+	main := strings.Replace(topMain, "- [Kubernetes Quickstart](/agent/kubernetes/quickstart)\n", "- [Webhook](/webhook)\n  - [Send](/webhook/send)\n", 1)
+	entry := []SidebarEntry{{Top: true, Title: "AWS Quickstart", Route: "/agent/aws/quickstart"}}
+	got, _ := AddSidebarEntries(main, topDev, entry)
+	want := strings.Replace(main, "- [SRE Quickstart]", "- [AWS Quickstart](/agent/aws/quickstart)\n- [SRE Quickstart]", 1)
+	if got != want {
+		t.Errorf("sidebar:\n%s\nwant:\n%s", got, want)
+	}
+	// Without a dev sidebar the link goes after main's last top-level link.
+	got, _ = AddSidebarEntries(main, "", entry)
+	want = strings.Replace(main, "- [SRE Quickstart](/agent/quickstart)\n", "- [SRE Quickstart](/agent/quickstart)\n- [AWS Quickstart](/agent/aws/quickstart)\n", 1)
+	if got != want {
+		t.Errorf("no dev sidebar:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestTopLevelConfigEntry(t *testing.T) {
+	cfg, err := ParseConfig([]byte(`{"image":"ghcr.io/o/n","pages":[{"path":"a.md","sidebar":{"top":true,"title":"A"}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sb := cfg.Pages[0].Sidebar; !sb.Top || sb.Group != "" {
+		t.Errorf("sidebar = %+v", sb)
+	}
+	if _, unknown, _ := ParseConfigLenient([]byte(`{"image":"ghcr.io/o/n","pages":[{"path":"a.md","sidebar":{"top":true}}]}`)); len(unknown) != 0 {
+		t.Errorf("unknown = %v", unknown)
+	}
+}
+
+func TestTopLevelLinkWithEmptyTarget(t *testing.T) {
+	// Empty link targets at the top level of either sidebar name no route
+	// and must not stop the build.
+	empty := "- [Todo]()\n- [X](<>)\n"
+	entry := []SidebarEntry{{Group: "AWS", Title: "Quickstart", Route: "/agent/aws/quickstart"}}
+	dev := empty + topDev
+	kept, _ := ListedOnDev(entry, dev)
+	if len(kept) != 1 || !kept[0].Top {
+		t.Fatalf("kept %+v", kept)
+	}
+	got, _ := AddSidebarEntries(empty+topMain, dev, kept)
+	want := empty + strings.Replace(topMain, "- [SRE Quickstart]", "- [AWS Quickstart](/agent/aws/quickstart)\n- [SRE Quickstart]", 1)
+	if got != want {
+		t.Errorf("sidebar:\n%s\nwant:\n%s", got, want)
+	}
+	// A sidebar whose only top-level line has no target gets the link first.
+	got, _ = AddSidebarEntries("- [Todo]()\n", "", []SidebarEntry{{Top: true, Title: "A", Route: "/a"}})
+	if want := "- [A](/a)\n\n- [Todo]()\n"; got != want {
+		t.Errorf("only empty links:\n%s\nwant:\n%s", got, want)
 	}
 }
