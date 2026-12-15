@@ -79,6 +79,7 @@ import { StateBadge, ToolIcon } from "./AgentToolsPage";
 import { failureWarnings, timelineWarnings } from "./kubernetesWarningItems";
 import { criticalPillText, overviewCount, warningPillText } from "@/lib/kubernetesEvidence";
 import { busyButtonProps } from "@/lib/busyButton";
+import { ActiveFilterChips } from "@/components/FilterPanel";
 
 type KubernetesDrawerTab = ResourceDetailTab;
 
@@ -394,6 +395,9 @@ function KubernetesDashboard() {
     null,
   );
   const [workloadKind, setWorkloadKind] = useState("All");
+  // `Kind/name` of the workload whose Pods the list shows (the Topology's "+N more Pods"); empty for none. It needs a namespace.
+  const [workloadOwner, setWorkloadOwner] = useState("");
+  const owner = workloadNamespace !== "All" ? workloadOwner : "";
   const [usageHistory, setUsageHistory] = useState<{
     namespace: string;
     snapshots: UsageSnapshot[];
@@ -729,13 +733,15 @@ function KubernetesDashboard() {
     refetchInterval: usagePollingMilliseconds,
     refetchIntervalInBackground: false,
   });
-  const workloadPaging = useCursorPagination(`workloads:${workloadNamespace}:${name.trim()}:${workloadKind}`);
+  const workloadPaging = useCursorPagination(`workloads:${workloadNamespace}:${name.trim()}:${workloadKind}:${owner}`);
   const workloads = useQuery({
-    queryKey: ["kubernetes-workloads", workloadNamespace, name.trim(), workloadKind, workloadPaging.cursor],
+    // The owner joins the key only when set, so every other list keeps the key it always had.
+    queryKey: ["kubernetes-workloads", workloadNamespace, name.trim(), workloadKind, workloadPaging.cursor, ...(owner ? [owner] : [])],
     queryFn: ({ signal }) => api.kubernetesWorkloads({
       namespace: workloadNamespace === "All" ? undefined : workloadNamespace,
       kind: workloadKind === "All" ? undefined : workloadKind,
       q: name.trim() || undefined,
+      owner: owner || undefined,
       limit: 20,
       cursor: workloadPaging.cursor,
     }, signal),
@@ -921,6 +927,14 @@ function KubernetesDashboard() {
     });
     setPaletteOpen(false);
   };
+  // The Topology's "+N more Pods" card: the Workloads list with its own filters set to that workload's Pods.
+  const openWorkloads = (filter: { namespace?: string; kind: string; owner: string }) => {
+    setWorkloadNamespace(filter.namespace || "All");
+    setWorkloadKind(workloadKindOptions.includes(filter.kind) ? filter.kind : "All");
+    setWorkloadOwner(filter.owner);
+    setName("");
+    writeExplorerLocation({ view: "resources" });
+  };
   const closeResource = () => {
     setPreviousLogRequest(undefined);
     writeExplorerLocation({ resource: null });
@@ -945,7 +959,7 @@ function KubernetesDashboard() {
       ["forbidden", "unauthorized", "namespace_scope", "credential_unavailable"].includes(failure.class)
       && (!failure.resource_id || kubernetesQueryUsesKinds([failure.resource_id], undefined, new Set([kind])))));
   const workloadCounts = Object.fromEntries(Object.entries(workloads.data?.counts ?? {}).filter(([kind]) => !unknownWorkloadCounts.includes(kind)));
-  const workloadRecoveryExhausted = exhaustedReads.has(JSON.stringify(key("kubernetes-workloads", workloadNamespace, name.trim(), workloadKind, workloadPaging.cursor)));
+  const workloadRecoveryExhausted = exhaustedReads.has(JSON.stringify(key("kubernetes-workloads", workloadNamespace, name.trim(), workloadKind, workloadPaging.cursor, ...(owner ? [owner] : []))));
   const workloadWarming = !workloadRecoveryExhausted && (workloads.unpublished || kubernetesReadNeedsRecovery(workloads.data, workloads.error));
   const workloadCursorExpired = !workloadCursorReset && Boolean(workloadPaging.cursor && workloads.error instanceof ApiError && workloads.error.status === 400);
   const workloadTotal = workloadKindOptions.reduce((sum, kind) => sum + (workloadCounts[kind] ?? 0), 0);
@@ -1353,9 +1367,17 @@ function KubernetesDashboard() {
               </div>
               <label className="text-2xs text-ink-400">
                 <span className="sr-only">Workload namespace</span>
-                <NamespaceSelect label="Workload namespace" value={workloadNamespace === "All" ? "" : workloadNamespace} onChange={(namespace) => setWorkloadNamespace(namespace || "All")} />
+                <NamespaceSelect label="Workload namespace" value={workloadNamespace === "All" ? "" : workloadNamespace} onChange={(namespace) => {
+                  setWorkloadNamespace(namespace || "All");
+                  setWorkloadOwner("");
+                }} />
               </label>
             </div>
+            {owner && (
+              <div className="px-3 pt-3" data-workload-owner>
+                <ActiveFilterChips chips={[{ facetId: "owner", value: owner, label: `Owner: ${owner}` }]} onRemove={() => setWorkloadOwner("")} onClear={() => setWorkloadOwner("")} />
+              </div>
+            )}
             <KindTabs label="Workload kind" kinds={workloadKindOptions} counts={workloadsAccessDenied ? {} : workloadCounts} allKnown={!unknownWorkloadCounts.length} selected={workloadKind} onSelect={setWorkloadKind} />
             {workloadCursorExpired && <p role="status" className="px-4 py-2 text-xs text-sev-warning">This inventory page expired or its filters changed. Restart paging.<button type="button" className="ml-2 text-link" onClick={workloadPaging.resetPage}>Restart inventory paging</button></p>}
             {workloadCursorReset === "notice" && <ListChangedNotice onBack={workloadPaging.resetPage} />}
@@ -1385,7 +1407,7 @@ function KubernetesDashboard() {
                     className="max-h-[min(45vh,32rem)] divide-y divide-ink-700 overflow-y-auto"
                   >
                   {visibleResources.length > 0 && (
-                    <div className="kubernetes-workload-head kubernetes-workload-shell sticky top-0 z-10 border-b border-ink-700 bg-surface-raised text-2xs font-medium uppercase text-ink-400">
+                    <div className="kubernetes-workload-head kubernetes-workload-shell sticky top-0 z-10 border-b border-ink-700 bg-surface-raised text-2xs font-medium uppercase text-ink-300">
                     <div className="kubernetes-list-head px-4 py-2">
                       <span>Name</span>
                       <span>Namespace</span>
@@ -1412,7 +1434,7 @@ function KubernetesDashboard() {
                   </div>
                   {visibleResources.length === 0 && (
                     <EmptyState>
-                      {name.trim() ? "No matching workloads." : workloadNamespace !== "All" ? "No workloads in this namespace." : workloadKind !== "All" ? `No ${workloadKind} resources in this scope.` : "No workloads in this scope."}
+                      {name.trim() || owner ? "No matching workloads." : workloadNamespace !== "All" ? "No workloads in this namespace." : workloadKind !== "All" ? `No ${workloadKind} resources in this scope.` : "No workloads in this scope."}
                     </EmptyState>
                   )}
                   <CursorPagination state={workloadPaging} next={workloads.data?.next} total={workloads.data?.total} limit={workloads.data?.limit} count={workloads.data?.items.length} />
@@ -1487,7 +1509,7 @@ function KubernetesDashboard() {
         </SectionFrame>
         )}
         {!["overview", "resources", "nodes"].includes(view) && (clusterQueriesEnabled || topologyEarly && !syncPanelShown) && (
-          <KubernetesExplorerTabContent tab={view} onSelectResource={selectResource} clusterId={overview.data?.cluster_id} onPageWarnings={setIssuesPageWarnings} />
+          <KubernetesExplorerTabContent tab={view} onSelectResource={selectResource} clusterId={overview.data?.cluster_id} onPageWarnings={setIssuesPageWarnings} onOpenWorkloads={openWorkloads} />
         )}
         </div>
       </div>
@@ -1741,7 +1763,7 @@ function KindTabs({
               key={kind}
             >
               {kind}
-              {(kind === "All" ? allKnown && Object.keys(counts).length > 0 : counts[kind] !== undefined) && <span aria-hidden="true" className="ml-1 tabular-nums text-ink-400">{kind === "All" ? kinds.reduce((sum, item) => sum + (counts[item] ?? 0), 0) : counts[kind]}</span>}
+              {(kind === "All" ? allKnown && Object.keys(counts).length > 0 : counts[kind] !== undefined) && <span aria-hidden="true" className={`ml-1 tabular-nums ${active ? "text-ink-300" : "text-ink-400"}`}>{kind === "All" ? kinds.reduce((sum, item) => sum + (counts[item] ?? 0), 0) : counts[kind]}</span>}
             </button>
           );
         })}
@@ -2035,26 +2057,30 @@ function ResourceRow({
   );
   const unhealthy = condition?.status === "False";
   const status = workloadStatus(item);
+  const namespace = item.namespace || "cluster scope";
   return (
     <div role="listitem" className="kubernetes-workload-shell min-w-0 items-center">
       <button
         type="button"
         onClick={onSelect}
-        aria-label={`Select ${item.kind} ${item.namespace ? `${item.namespace}/` : ""}${item.name}`}
+        // The name repeats the visible cells in reading order, so speech input
+        // can say what the row shows. The spaces between cells keep their text
+        // apart in the button's text (grid ignores them for layout).
+        aria-label={`${item.name}, ${namespace}, ${item.kind}, ${status}`}
         className={`kubernetes-list-row kubernetes-list-row--workload w-full min-w-0 flex-1 px-4 py-3 text-left hover:bg-ink-800/60 ${selected ? "bg-ink-800" : ""}`}
       >
         <div className="min-w-0">
           <span className="block truncate text-sm font-medium text-ink-50">
             {item.name}
-          </span>
+          </span>{" "}
           <p className="kubernetes-list-inline-meta mt-1 truncate text-2xs text-ink-400">
-            {item.namespace || "cluster scope"}
+            {namespace}
           </p>
-        </div>
+        </div>{" "}
         <span className="kubernetes-list-namespace truncate text-xs text-ink-300">
-          {item.namespace || "cluster scope"}
-        </span>
-        <span className="pill w-fit">{item.kind}</span>
+          {namespace}
+        </span>{" "}
+        <span className="pill w-fit">{item.kind}</span>{" "}
         <span
           className={`kubernetes-list-status flex min-w-0 items-center gap-1.5 text-xs ${unhealthy ? "text-sev-warning" : "text-ink-300"}`}
         >

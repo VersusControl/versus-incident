@@ -193,6 +193,39 @@ export function revealViewport(box: Box, v: Viewport, size: { width: number; hei
   return { zoom: v.zoom, x, y };
 }
 
+/** A rectangle of the pane, in pane pixels. */
+export interface PaneRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/**
+ * Where the map goes when the details drawer opens over `covered`, so that
+ * no card sits under it: the whole map fitted into a part of the pane the
+ * drawer leaves free, at `floor` zoom or more (or the current zoom, if that
+ * is smaller). The part left of the drawer is tried first, as it always
+ * was; a drawer shorter than the pane also leaves the strip below it (and a
+ * phone's bottom sheet the strip above it), and the larger of those fits is
+ * taken when the left part would read too small. Null when no part fits the
+ * map at that zoom: the caller then brings only the chosen card clear.
+ */
+export function drawerViewport(layout: Pick<MapLayout, "width" | "height">, current: Viewport, size: { width: number; height: number }, covered: PaneRect, floor: number): Viewport | null {
+  const min = Math.min(current.zoom, floor);
+  const fitIn = (r: PaneRect): Viewport | null => {
+    // Too small a part for the padding round a map holds nothing readable.
+    if (r.w <= FIT_PAD.left + FIT_PAD.right || r.h <= FIT_PAD.top + FIT_PAD.bottom) return null;
+    const v = openingViewport(layout, { width: r.w, height: r.h });
+    return v.zoom >= min ? { zoom: v.zoom, x: v.x + r.x, y: v.y + r.y } : null;
+  };
+  const left = fitIn({ x: 0, y: 0, w: covered.x, h: size.height });
+  if (left) return left;
+  const bottom = covered.y + covered.h;
+  const others = [fitIn({ x: 0, y: bottom, w: size.width, h: size.height - bottom }), fitIn({ x: 0, y: 0, w: size.width, h: covered.y })].filter((v): v is Viewport => v !== null);
+  return others.reduce<Viewport | null>((best, v) => (best === null || v.zoom > best.zoom ? v : best), null);
+}
+
 /** The smallest zoom a map opens or fits at. */
 export const MIN_FIT_ZOOM = 0.01;
 
@@ -249,4 +282,16 @@ export function openingViewport(
 export function canvasHeight(layout: Pick<MapLayout, "width" | "height">, width: number, max: number, readable = 0): number {
   const zoom = width > 0 ? Math.min(1, Math.max(readable, (width - FIT_PAD.left - FIT_PAD.right) / Math.max(1, layout.width))) : 1;
   return Math.round(Math.min(max, Math.max(320, layout.height * zoom + FIT_PAD.top + FIT_PAD.bottom)));
+}
+
+/**
+ * React Flow's pan and scroll settings for a map's `wheel` mode and the
+ * pointer. "page": the wheel scrolls the page and drag pans. "pan": the
+ * wheel and two-finger scroll pan, the map keeps the wheel from the page,
+ * and drag pans only for a coarse pointer (a touch screen has no wheel).
+ * Pinch, or Ctrl + wheel, zooms in both.
+ */
+export function panProps(wheel: "page" | "pan", coarse: boolean): { panOnScroll: boolean; preventScrolling: boolean; panOnDrag: boolean; zoomOnScroll: boolean; zoomOnPinch: boolean } {
+  if (wheel === "page") return { panOnScroll: false, preventScrolling: false, panOnDrag: true, zoomOnScroll: false, zoomOnPinch: true };
+  return { panOnScroll: true, preventScrolling: true, panOnDrag: coarse, zoomOnScroll: false, zoomOnPinch: true };
 }

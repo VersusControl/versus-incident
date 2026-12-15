@@ -673,6 +673,25 @@ describe("KubernetesPage", () => {
 		expect(screen.queryByRole("button", { name: "replacement" })).toBeNull();
 	});
 
+	it("names a workload row by the cells it shows and keeps the header and selected count readable", async () => {
+		vi.mocked(api.kubernetesWorkloads).mockResolvedValue({ items: [
+			{ resource_id: "apps~v1~deployments", kind: "Deployment", namespace: "default", name: "checkout", uid: "checkout-uid", conditions: [{ type: "Ready", status: "False", reason: "MinimumReplicasUnavailable" }] },
+			{ resource_id: "rbac.authorization.k8s.io~v1~clusterroles", kind: "ClusterRole", namespace: "", name: "viewer", uid: "viewer-uid" },
+		], counts: { Deployment: 1, ClusterRole: 1 }, truncated: false });
+		renderWorkloads();
+		const workloads = await screen.findByRole("region", { name: "Workloads" });
+		const row = (await within(workloads).findByText("checkout")).closest("button") as HTMLElement;
+		expect(row.getAttribute("aria-label")).toBe("checkout, default, Deployment, MinimumReplicasUnavailable");
+		const scoped = within(workloads).getByText("viewer").closest("button") as HTMLElement;
+		expect(scoped.getAttribute("aria-label")).toMatch(/^viewer, cluster scope, ClusterRole, /);
+		// The faint ink tone is under 4.5:1 on the raised header and on the selected tab fill.
+		expect((workloads.querySelector(".kubernetes-workload-head") as HTMLElement).className).toContain("text-ink-300");
+		const kinds = screen.getByRole("tablist", { name: "Workload kind" });
+		fireEvent.click(within(kinds).getByRole("tab", { name: /^Deployment/ }));
+		await waitFor(() => expect(within(kinds).getByRole("tab", { selected: true }).querySelector("span[aria-hidden]")?.textContent).toBe("1"));
+		expect(within(kinds).getByRole("tab", { selected: true }).querySelector("span[aria-hidden]")?.className).toContain("text-ink-300");
+	});
+
 	it("measures list rows against the card so the open drawer cannot hide their columns", async () => {
 		vi.mocked(api.kubernetesWorkloads).mockResolvedValue({ items: [{ resource_id: "apps~v1~deployments", kind: "Deployment", namespace: "default", name: "checkout", uid: "checkout-uid" }], truncated: false });
 		vi.mocked(api.kubernetesNodes).mockResolvedValue({ items: [{ resource_id: "core~v1~nodes", kind: "Node", name: "node-a", conditions: [{ type: "Ready", status: "True" }] }], truncated: false });
@@ -1709,7 +1728,7 @@ describe("KubernetesPage", () => {
 			emit({ event: options.previous ? "error" : "end", code: "previous_unavailable", text: "", container: "app" });
 		});
 		renderWorkloads();
-		fireEvent.click(await screen.findByRole("button", { name: "Select Pod default/api" }));
+		fireEvent.click(await screen.findByRole("button", { name: /^api, default, Pod, / }));
 		fireEvent.click(screen.getByRole("tab", { name: "Logs" }));
 		fireEvent.click(await screen.findByLabelText("Previous container logs"));
 		expect(await screen.findByText(/Previous container logs are unavailable because no previous container instance exists\./)).toBeTruthy();
@@ -1796,7 +1815,7 @@ describe("KubernetesPage", () => {
 		vi.mocked(api.kubernetesDescribe).mockResolvedValue({ resource: { resource_id: "apps~v1~deployments", kind: "Deployment", namespace: "default", name: "checkout", summary: { ready: 2, data: "secret-canary", nested: { token: "secret-canary", safe: "projected" } } } });
 		vi.mocked(api.kubernetesDiagnose).mockResolvedValue({ workload: { resource_id: "apps~v1~deployments", kind: "Deployment", namespace: "default", name: "checkout", ready: 2, desired: 3, truncated: false }, warning_events: [], changes: [{ id: "change-diagnosis", cluster: "production", kind: "Deployment", namespace: "default", name: "checkout", uid: "uid-checkout", type: "image_changed", at: "2026-10-05T12:00:00Z" }], neighborhood: { nodes: [{ id: "uid-checkout", kind: "Deployment", namespace: "default", name: "checkout", group: "default" }, { id: "uid-service", kind: "Service", namespace: "default", name: "checkout", group: "default" }], edges: [{ from: "uid-service", to: "uid-checkout", type: "exposes" }], omitted: {}, sync: { state: "ready", age_s: 0, partial: false } }, truncated: false, sync: { state: "direct", age_s: 0, partial: false } });
 		renderWorkloads();
-		fireEvent.click(await screen.findByRole("button", { name: "Select Deployment default/checkout" }));
+		fireEvent.click(await screen.findByRole("button", { name: /^checkout, default, Deployment, / }));
 		expect(screen.getByRole("tab", { name: "Logs" })).toBeTruthy();
 		expect(screen.queryByRole("tab", { name: "Actions" })).toBeNull();
 		expect(api.kubernetesWorkloadLogs).not.toHaveBeenCalled();
@@ -1936,7 +1955,7 @@ describe("KubernetesPage", () => {
 	it("opens shared chat with the selected Kubernetes resource attached", async () => {
 		vi.mocked(api.kubernetesWorkloads).mockResolvedValue({ items: [{ resource_id: "apps~v1~deployments", kind: "Deployment", namespace: "default", name: "checkout", uid: "checkout-uid" }], truncated: false });
 		renderWorkloads();
-		fireEvent.click(await screen.findByRole("button", { name: "Select Deployment default/checkout" }));
+		fireEvent.click(await screen.findByRole("button", { name: /^checkout, default, Deployment, / }));
 		fireEvent.click(screen.getByRole("button", { name: "Investigate" }));
 		const location = await screen.findByLabelText("Current location");
 		const search = new URLSearchParams(location.textContent?.split("?")[1]);
@@ -1953,7 +1972,7 @@ describe("KubernetesPage", () => {
 		vi.mocked(api.kubernetesWorkloads).mockResolvedValue({ items: Array.from({ length: 20 }, (_, index) => ({ resource_id: "apps~v1~deployments", kind: "Deployment", namespace: "default", name: `service-${index + 1}` })), truncated: false });
 		renderWorkloads();
 		const inventory = await screen.findByRole("region", { name: "Workloads" });
-		expect(await within(inventory).findAllByRole("button", { name: /Select Deployment/ })).toHaveLength(20);
+		expect(await within(inventory).findAllByRole("button", { name: /, Deployment, / })).toHaveLength(20);
 		expect(api.kubernetesWorkloads).toHaveBeenCalledWith(expect.objectContaining({ limit: 20 }), expect.any(AbortSignal));
 	});
 
@@ -2155,7 +2174,7 @@ describe("KubernetesPage", () => {
 		vi.mocked(api.kubernetesWorkloads).mockResolvedValue({ items: [{ resource_id: "apps~v1~deployments", kind: "Deployment", namespace: "payments", name: "checkout" }], truncated: false });
 		vi.mocked(api.kubernetesDescribe).mockResolvedValue({ resource: { resource_id: "apps~v1~deployments", kind: "Deployment", namespace: "payments", name: "checkout" }, events: [{ resource_id: "core~v1~events", kind: "Event", namespace: "payments", name: "mount-warning", summary: { reason: "FailedMount", message: "Unable to attach the projected volume.", count: 4, lastTimestamp: "2026-08-30T12:00:00Z" } }] });
 		renderWorkloads();
-		fireEvent.click(await screen.findByRole("button", { name: "Select Deployment payments/checkout" }));
+		fireEvent.click(await screen.findByRole("button", { name: /^checkout, payments, Deployment, / }));
 		const drawer = await screen.findByRole("dialog", { name: "Details panel" });
 		fireEvent.click(within(drawer).getByRole("tab", { name: "Events" }));
 		expect(await within(drawer).findByRole("region", { name: "Object-scoped events" })).toBeTruthy();
@@ -2170,7 +2189,7 @@ describe("KubernetesPage", () => {
 		vi.mocked(api.kubernetesWorkload).mockResolvedValue({ resource_id: "apps~v1~deployments", kind: "Deployment", namespace: "default", name: "checkout", desired: 1, ready: 1, update_strategy: "RollingUpdate", containers: [{ name: "app", limits: { cpu: "750m", memory: "768Mi" } }, { name: "sidecar", limits: { cpu: "250m", memory: "256Mi" } }], usage: [{ kind: "Pod", namespace: "default", name: "checkout-abc", cpu: "1/2", memory: "1073741824", timestamp: "2026-08-30T12:00:00Z" }], pods: [{ name: "checkout-abc", phase: "Running", node: "node-a", restart_count: 2 }], truncated: false });
 		renderWorkloads();
 		await screen.findByText("checkout");
-		fireEvent.click(screen.getByRole("button", { name: "Select Deployment default/checkout" }));
+		fireEvent.click(screen.getByRole("button", { name: /^checkout, default, Deployment, / }));
 		const metrics = await screen.findByRole("region", { name: "Live workload metrics" });
 		expect(await within(metrics).findByLabelText("500 mCPU")).toBeTruthy();
 		expect(within(metrics).getByText("1.00 GiB", { selector: "p" })).toBeTruthy();
@@ -2187,7 +2206,7 @@ describe("KubernetesPage", () => {
 		vi.mocked(api.kubernetesWorkload).mockResolvedValue({ resource_id: "apps~v1~deployments", kind: "Deployment", namespace: "default", name: "checkout", containers: [{ name: "app", limits: { cpu: "1" } }, { name: "sidecar" }], usage: [{ kind: "Pod", namespace: "default", name: "checkout-abc", cpu: "250m", memory: "256Mi" }], truncated: false });
 		renderWorkloads();
 		await screen.findByText("checkout");
-		fireEvent.click(screen.getByRole("button", { name: "Select Deployment default/checkout" }));
+		fireEvent.click(screen.getByRole("button", { name: /^checkout, default, Deployment, / }));
 		const metrics = await screen.findByRole("region", { name: "Live workload metrics" });
 		expect(await within(metrics).findByLabelText("250 mCPU")).toBeTruthy();
 		// A Deployment's containers are its Pod template; admission may still add a limit, so it stays unknown.
@@ -2202,7 +2221,7 @@ describe("KubernetesPage", () => {
 		vi.mocked(api.kubernetesWorkload).mockResolvedValue({ resource_id: "apps~v1~deployments", kind: "Deployment", namespace: "default", name: "checkout", truncated: false });
 		renderWorkloads();
 		await screen.findByText("checkout");
-		fireEvent.click(screen.getByRole("button", { name: "Select Deployment default/checkout" }));
+		fireEvent.click(screen.getByRole("button", { name: /^checkout, default, Deployment, / }));
 		expect(await screen.findByText("Metrics unavailable. Waiting for a live sample.")).toBeTruthy();
 	});
 
@@ -2221,7 +2240,7 @@ describe("KubernetesPage", () => {
 			.mockResolvedValue({ observed_at: "2026-08-30T12:01:15Z", availability: "available", fresh: true, pods: [{ kind: "Pod", namespace: "default", name: "checkout-abc", cpu: "750m", memory: "768Mi" }], truncated: false });
 		renderWorkloads();
 		await vi.waitFor(() => expect(screen.getByText("checkout")).toBeTruthy());
-		fireEvent.click(screen.getByRole("button", { name: "Select Deployment default/checkout" }));
+		fireEvent.click(screen.getByRole("button", { name: /^checkout, default, Deployment, / }));
 		await vi.waitFor(() => expect(api.kubernetesWorkload).toHaveBeenCalledTimes(1));
 		await vi.waitFor(() => expect(screen.getByText("since opened")).toBeTruthy());
 		expect(screen.queryByText(/polling every 15 seconds/)).toBeNull();
@@ -2253,7 +2272,7 @@ describe("KubernetesPage", () => {
 		const gappedPath = cpuChart.querySelector('[data-series="cpu"]')?.getAttribute("d") ?? "";
 		expect(gappedPath).toMatch(/L .*M /);
 		fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
-		fireEvent.click(screen.getByRole("button", { name: "Select Deployment default/checkout" }));
+		fireEvent.click(screen.getByRole("button", { name: /^checkout, default, Deployment, / }));
 		expect(screen.getByRole("img", { name: /Workload CPU and memory collected since/ })).toBeTruthy();
 	});
 
@@ -2268,7 +2287,7 @@ describe("KubernetesPage", () => {
 			.mockResolvedValue({ observed_at: "2026-08-30T12:00:15Z", availability: "available", fresh: true, pods: [{ kind: "Pod", namespace: "default", name: "checkout-a", cpu: "200m", memory: "256Mi" }, { kind: "Pod", namespace: "default", name: "checkout-b", cpu: "300m", memory: "384Mi" }], truncated: false });
 		renderWorkloads();
 		await vi.waitFor(() => expect(screen.getByText("checkout")).toBeTruthy());
-		fireEvent.click(screen.getByRole("button", { name: "Select Deployment default/checkout" }));
+		fireEvent.click(screen.getByRole("button", { name: /^checkout, default, Deployment, / }));
 		await vi.waitFor(() => expect(screen.getByText("since opened")).toBeTruthy());
 		await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
 		await vi.waitFor(() => expect(api.kubernetesUsage).toHaveBeenCalledTimes(2));
@@ -2285,7 +2304,7 @@ describe("KubernetesPage", () => {
 			.mockResolvedValue({ observed_at: "2026-08-30T12:00:01Z", availability: "available", fresh: true, pods: [{ kind: "Pod", namespace: "default", name: "api", cpu: "200m", memory: "256Mi" }], truncated: false });
 		renderWorkloads();
 		await vi.waitFor(() => expect(screen.getByText("api")).toBeTruthy());
-		fireEvent.click(screen.getByRole("button", { name: "Select Pod default/api" }));
+		fireEvent.click(screen.getByRole("button", { name: /^api, default, Pod, / }));
 		await vi.waitFor(() => expect(screen.getByText("since opened")).toBeTruthy());
 		await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
 		await vi.waitFor(() => expect(screen.getByRole("img", { name: /Workload CPU and memory collected since/ })).toBeTruthy());
@@ -2475,7 +2494,7 @@ describe("KubernetesPage", () => {
 	it.each([["logs", "Logs"], ["events", "Events"], ["yaml", "YAML"], ["related", "Related"], ["timeline", "Timeline"]])("closes the drawer from the %s tab in one URL write and Back reopens it there", async (tab, label) => {
 		vi.mocked(api.kubernetesWorkloads).mockResolvedValue({ items: [{ resource_id: "apps~v1~deployments", kind: "Deployment", namespace: "default", name: "checkout", uid: "checkout-uid" }], truncated: false });
 		renderWorkloads();
-		await browserClick(await screen.findByRole("button", { name: "Select Deployment default/checkout" }));
+		await browserClick(await screen.findByRole("button", { name: /^checkout, default, Deployment, / }));
 		const drawer = await screen.findByRole("dialog", { name: "Details panel" });
 		await browserClick(within(within(drawer).getByRole("tablist", { name: "Resource detail views" })).getByRole("tab", { name: label }));
 		await waitFor(() => expect(new URLSearchParams(window.location.search).get("tab")).toBe(tab));

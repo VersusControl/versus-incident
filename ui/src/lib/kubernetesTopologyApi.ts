@@ -1,8 +1,8 @@
 import { ApiError, AUTH_EXPIRED_EVENT, kubernetesClusterPath, type KubernetesSync } from "./api";
 
 // The Kubernetes Topology map's reads: one level at a time (namespaces, the
-// apps in one namespace, or one resource and what is up to three hops from
-// it). An answer holds every card of its view, up to a bound; past the bound
+// apps in one namespace, or one resource with what it links to directly and
+// the chain of what it owns). An answer holds every card of its view, up to a bound; past the bound
 // it holds the most relevant cards (broken first) and says how many there
 // are. The page filters kinds itself, so a kind toggle never asks again. The
 // server's contract is the comment at the top of
@@ -11,7 +11,7 @@ import { ApiError, AUTH_EXPIRED_EVENT, kubernetesClusterPath, type KubernetesSyn
 export type KubernetesTopologyLevel = "namespaces" | "groups" | "focus";
 
 /** How two resources are linked, as the inventory graph names it. */
-export type KubernetesTopologyLinkType = "routes-to" | "exposes" | "manages" | "scales" | "configures" | "uses";
+export type KubernetesTopologyLinkType = "routes-to" | "exposes" | "manages" | "scales" | "configures" | "uses" | "owns";
 
 /** How an app key was chosen: a label, the top owner, a related workload, the namespace's unattached group, or the resource itself. */
 export type KubernetesAppKeySource = "part-of" | "name" | "app" | "k8s-app" | "owner" | "related" | "unattached" | "self";
@@ -19,10 +19,20 @@ export type KubernetesAppKeySource = "part-of" | "name" | "app" | "k8s-app" | "o
 /** The app key that gathers a namespace's unused ConfigMaps, Secrets and claims. */
 export const UNATTACHED_GROUP = "~unattached";
 
-export type KubernetesTopologyCardType = "namespace" | "group" | "resource" | "not_read";
+/**
+ * What a card stands for. The last three are Focus only: configuration the
+ * cluster injects or many workloads share (`shared_config`), a Deployment's
+ * old ReplicaSets with no replicas (`older_revisions`), and the Pods or Jobs
+ * past the chain's bound (`more`).
+ */
+export type KubernetesTopologyCardType = "namespace" | "group" | "resource" | "not_read" | "shared_config" | "older_revisions" | "more";
 
 export interface KubernetesTopologyCard {
-  /** Stable across answers: `ns:<ns>`, `app:<ns>/<key>`, `res:<Kind>/<ns>/<name>` or `notread:<ns>/<Kind>`. */
+  /**
+   * Stable across answers: `ns:<ns>`, `app:<ns>/<key>`, `res:<Kind>/<ns>/<name>`,
+   * `notread:<ns>/<Kind>`, `shared:<ns>`, `older:<Kind>/<ns>/<name>` or
+   * `more:<Kind>/<ns>/<name>/<Pod|Job>` (the last two name the workload they hang under).
+   */
   id: string;
   type: KubernetesTopologyCardType;
   /** The resource's kind, or the kind not read; empty on namespace and group cards. */
@@ -40,14 +50,30 @@ export interface KubernetesTopologyCard {
   broken: number;
   /** Resources inside a namespace or group card, by kind. */
   counts?: Record<string, number>;
+  /** On a namespace or group card: by kind, the cards the next level draws (`counts` without what folds into a workload). */
+  unit_counts?: Record<string, number>;
   /** ReplicaSets, Pods and Jobs folded into a workload card. */
   collapsed?: { count: number; kinds: Record<string, number>; health: string };
   /** A resource in another namespace that a route or an ExternalName Service links to or from. */
   external?: boolean;
   /** Why a not-read card's kind was not read. */
   reason?: string;
-  /** Distance from the focus resource; 0 for the focus card. Focus level only. */
-  hop?: number;
+  /**
+   * Ready and desired replicas of a Deployment, StatefulSet, ReplicaSet or
+   * DaemonSet card; on a Job, succeeded and completions, with its failed Pods.
+   * A value the cluster does not report is 0.
+   */
+  replicas?: { ready: number; desired: number; failed?: number };
+  /** A Pod's state: its first container's waiting reason, else its reason, else its phase. */
+  status?: string;
+  /** A Pod's restarts. */
+  restarts?: number;
+  /** On a chain card at Focus: the id of the card it hangs under. */
+  parent?: string;
+  /** The resources an `older_revisions`, `more` or `shared_config` card stands for. */
+  count?: number;
+  /** The ConfigMaps and Secrets a `shared_config` card holds, sorted by ref. */
+  members?: Array<{ kind: string; name: string; ref: string }>;
 }
 
 export interface KubernetesTopologyEdge {
@@ -60,6 +86,12 @@ export interface KubernetesTopologyEdge {
   count?: number;
   /** One end is a kind that was not read. */
   not_read?: boolean;
+  /**
+   * On an `owns` line from a workload straight to a Pod: the ReplicaSet or
+   * Job card it skips. Drawn only when that card is not; otherwise the two
+   * lines through it are.
+   */
+  via?: string;
 }
 
 export interface KubernetesTopologyView {
@@ -67,7 +99,6 @@ export interface KubernetesTopologyView {
   namespace?: string;
   group?: string;
   ref?: string;
-  hops?: number;
   /** Sorted by id. */
   cards: KubernetesTopologyCard[];
   edges: KubernetesTopologyEdge[];
@@ -96,7 +127,6 @@ export interface KubernetesTopologyQuery {
   group?: string;
   /** `Kind/ns/name`. */
   ref?: string;
-  hops?: 1 | 2 | 3;
 }
 
 export interface KubernetesTopologySearchHit {
@@ -162,7 +192,6 @@ export function kubernetesTopologySearch(q: KubernetesTopologyQuery): string {
   if (q.namespace && q.level !== "namespaces") params.set("namespace", q.namespace);
   if (q.group && q.level === "groups") params.set("group", q.group);
   if (q.ref && q.level === "focus") params.set("ref", q.ref);
-  if (q.hops && q.level === "focus") params.set("hops", String(q.hops));
   return params.toString();
 }
 

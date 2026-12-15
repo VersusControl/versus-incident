@@ -18,6 +18,8 @@ import { capturePath, harnessResultsDir } from "./support/capture";
 //   E2E_TOPOLOGY_KUBECONFIG, E2E_TOPOLOGY_KUBE_CONTEXT  kubectl access to the rich cluster (deleted-focus case)
 //   E2E_TOPOLOGY_CROWDED_NAMESPACE  a namespace of the rich cluster with more than 300 apps
 //   E2E_AXE_SCRIPT                path to axe.min.js
+//   E2E_TOPOLOGY_SHAPES_CLUSTER   a cluster on E2E_TOPOLOGY_RICH_BASE_URL (or E2E_BASE_URL) seeded with
+//                                 fakekube's workload shapes (fakekube -shapes)
 
 const scaleClusters = (process.env.E2E_TOPOLOGY_SCALE_CLUSTERS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 const richBase = (process.env.E2E_TOPOLOGY_RICH_BASE_URL ?? "").trim();
@@ -134,35 +136,28 @@ test.describe("Kubernetes topology levels", () => {
         await page.locator(`[data-card="res:${richFocus}"]`).click();
         await expect.poll(() => levelOf(page)).toBe("focus");
         await waitDrawn(page);
-        const hopsSeen: Record<string, number> = {};
-        for (const h of ["1", "2", "3"]) {
-          await page.getByRole("group", { name: "Hops" }).getByRole("button", { name: h, exact: true }).click();
-          await expect(page.getByRole("group", { name: "Hops" }).getByRole("button", { name: h, exact: true })).toHaveAttribute("aria-pressed", "true");
-          await waitDrawn(page);
-          hopsSeen[h] = await page.locator("[data-card]").count();
-          if (h === "1") {
-            await shot(page, viewport.width, theme, "focus-map-1-hop");
-            if (process.env.E2E_TOPOLOGY_DOCS === "1" && !phone) {
-              // Documentation views on the 1-hop map, where every card fits the pane.
-              const found = page.getByRole("listbox", { name: "Resources found" }).getByRole("option");
-              await page.getByRole("combobox", { name: "Find a resource" }).fill(name.slice(0, 5));
-              await expect(found.filter({ hasText: name }).first()).toBeVisible({ timeout: 15_000 });
-              await expect(found.filter({ hasText: /^\W*$/ })).toHaveCount(0);
-              await shot(page, viewport.width, theme, "docs-search");
-              await page.getByRole("combobox", { name: "Find a resource" }).fill("");
-              await page.keyboard.press("Escape");
-              await expect(found).toHaveCount(0);
-              await page.locator(`[data-card="res:${richFocus}"]`).click();
-              await expect(page.locator("[data-drawer-panel]")).toBeVisible();
-              await page.waitForTimeout(400); // testlint:allow the reveal pans with a short animation
-              await shot(page, viewport.width, theme, "docs-drawer");
-              await page.keyboard.press("Escape");
-              await expect(page.locator("[data-drawer-panel]")).toHaveCount(0);
-            }
-          }
+        // The focus map draws direct links and the chain of what the resource owns; there is no hops switch.
+        await expect(page.getByRole("group", { name: "Hops" })).toHaveCount(0);
+        const cardsSeen = await page.locator("[data-card]").count();
+        await shot(page, viewport.width, theme, "focus-map");
+        if (process.env.E2E_TOPOLOGY_DOCS === "1" && !phone) {
+          // Documentation views on the focus map.
+          const found = page.getByRole("listbox", { name: "Resources found" }).getByRole("option");
+          await page.getByRole("combobox", { name: "Find a resource" }).fill(name.slice(0, 5));
+          await expect(found.filter({ hasText: name }).first()).toBeVisible({ timeout: 15_000 });
+          await expect(found.filter({ hasText: /^\W*$/ })).toHaveCount(0);
+          await shot(page, viewport.width, theme, "docs-search");
+          await page.getByRole("combobox", { name: "Find a resource" }).fill("");
+          await page.keyboard.press("Escape");
+          await expect(found).toHaveCount(0);
+          await page.locator(`[data-card="res:${richFocus}"]`).click();
+          await expect(page.locator("[data-drawer-panel]")).toBeVisible();
+          await page.waitForTimeout(400); // testlint:allow the reveal pans with a short animation
+          await shot(page, viewport.width, theme, "docs-drawer");
+          await page.keyboard.press("Escape");
+          await expect(page.locator("[data-drawer-panel]")).toHaveCount(0);
         }
-        report.focus = { hopsSeen, geometry: await mapGeometry(page), axe: await axe(page, 'section[aria-label="Kubernetes topology"]'), legend: await page.locator("[data-legend] [data-key]").allTextContents() };
-        await shot(page, viewport.width, theme, "focus-map-3-hops");
+        report.focus = { cardsSeen, geometry: await mapGeometry(page), axe: await axe(page, 'section[aria-label="Kubernetes topology"]'), legend: await page.locator("[data-legend] [data-key]").allTextContents() };
 
         // The details drawer: a right-hand panel on a wide screen, a bottom sheet on a phone.
         const viewportBefore = await page.locator(".react-flow__viewport").evaluate((el) => (el as HTMLElement).style.transform);
@@ -306,11 +301,11 @@ test.describe("Kubernetes topology addresses", () => {
     const history: Array<{ step: string; url: string; level: string | null }> = [];
     const note = async (step: string) => history.push({ step, url: new URL(page.url()).search, level: await topology(page).getAttribute("data-topology-level", { timeout: 3000 }).catch(() => "<no topology on screen>") });
     try {
-      for (const [params, level] of [[{ level: "groups", namespace: richNamespace }, "groups"], [{ level: "focus", ref: richFocus, hops: "2" }, "focus"], [{}, "namespaces"]] as const) {
+      for (const [params, level] of [[{ level: "groups", namespace: richNamespace }, "groups"], [{ level: "focus", ref: richFocus }, "focus"], [{}, "namespaces"]] as const) {
         await page.goto(topologyUrl(richCluster, params));
         await waitDrawn(page);
         expect(await levelOf(page)).toBe(level);
-        if (level === "focus") await expect(page.getByRole("group", { name: "Hops" }).getByRole("button", { name: "2", exact: true })).toHaveAttribute("aria-pressed", "true");
+        if (level === "focus") await expect(page.getByRole("group", { name: "Hops" })).toHaveCount(0);
       }
       await page.goto(`/agent/kubernetes?cluster=${encodeURIComponent(richCluster)}`);
       await page.getByRole("tab", { name: "Topology" }).click();
@@ -337,6 +332,87 @@ test.describe("Kubernetes topology addresses", () => {
     const byStep = Object.fromEntries(history.map((h) => [h.step, h]));
     expect(byStep.back.url, "Back returns to the previous level").toBe(byStep.namespace.url);
     expect(byStep.forward.url, "Forward returns to the next level").toBe(byStep.next.url);
+  });
+});
+
+// ------------------------------------------------------------------ workload shapes (fakekube -shapes)
+const shapesCluster = (process.env.E2E_TOPOLOGY_SHAPES_CLUSTER ?? "").trim();
+const shapesBase = richBase || (process.env.E2E_BASE_URL ?? "").trim();
+test.describe("Kubernetes topology workload shapes", () => {
+  test.skip(!shapesCluster || !shapesBase, "E2E_TOPOLOGY_SHAPES_CLUSTER not set");
+  const open = async (browser: Browser, params: Record<string, string> = {}) => {
+    const context = await browser.newContext({ baseURL: shapesBase, viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2, colorScheme: "dark" });
+    await themed(context, "dark");
+    const page = await context.newPage();
+    await page.goto("/agent/kubernetes");
+    await signInWithGatewaySecret(page);
+    await page.goto(topologyUrl(shapesCluster, params));
+    await waitDrawn(page);
+    return { context, page };
+  };
+  const filters = (page: Page) => page.getByRole("complementary", { name: "Topology filters" });
+  const card = (page: Page, id: string) => page.locator(`[data-card="${id}"]`);
+
+  test("a namespace that holds only a DaemonSet opens only while DaemonSet is shown", async ({ browser }) => {
+    test.setTimeout(120_000);
+    const { context, page } = await open(browser);
+    try {
+      const agents = card(page, "ns:node-agents");
+      await expect(agents).toHaveAttribute("aria-disabled", "true");
+      expect(await agents.evaluate((el) => el.tagName)).not.toBe("BUTTON");
+      await agents.click({ force: true });
+      expect(await levelOf(page)).toBe("namespaces");
+      await shot(page, 1440, "dark", "shapes-daemonset-namespace-disabled");
+      await filters(page).getByRole("button", { name: "DaemonSet", exact: true }).click();
+      await expect(agents).not.toHaveAttribute("aria-disabled", "true");
+      await agents.click();
+      await expect.poll(() => levelOf(page)).toBe("groups");
+      await waitDrawn(page);
+      await page.locator('[data-card^="app:node-agents/"]').first().click();
+      await waitDrawn(page);
+      await expect(card(page, "res:DaemonSet/node-agents/log-shipper")).toContainText("3/3 ready");
+    } finally {
+      await context.close();
+    }
+  });
+
+  test("a 500-Pod Deployment draws 30 Pods, broken first, and opens the rest in Workloads", async ({ browser }) => {
+    test.setTimeout(120_000);
+    const { context, page } = await open(browser, { level: "focus", ref: "Deployment/bulk/bulk-worker" });
+    try {
+      await expect(page.locator('[data-card^="res:Pod/"]')).toHaveCount(30);
+      for (let i = 480; i < 492; i++) await expect(card(page, `res:Pod/bulk/bulk-worker-6c4f9d7b8-w${i}`)).toHaveCount(1);
+      await expect(card(page, "res:Deployment/bulk/bulk-worker")).toContainText("488/500 ready");
+      await shot(page, 1440, "dark", "shapes-500-pods-focus");
+      await page.getByRole("button", { name: "+470 more Pods, open in Workloads" }).click();
+      await expect(page.getByText("Owner: Deployment/bulk-worker")).toBeVisible({ timeout: 20_000 });
+      await expect(page.getByText(/checkout|web-/).first()).toHaveCount(0);
+      await expect(page.getByText(/bulk-worker-6c4f9d7b8-w\d{3}/).first()).toBeVisible({ timeout: 20_000 });
+      await shot(page, 1440, "dark", "shapes-500-pods-workloads");
+    } finally {
+      await context.close();
+    }
+  });
+
+  test("a Deployment's chain follows the ReplicaSet filter and folds shared config", async ({ browser }) => {
+    test.setTimeout(120_000);
+    const { context, page } = await open(browser, { level: "focus", ref: "Deployment/storefront/web" });
+    try {
+      await expect(page.locator('[data-card^="res:Pod/storefront/web-"]')).toHaveCount(3);
+      await expect(page.locator('[data-card^="res:ReplicaSet/"]')).toHaveCount(0);
+      // ConfigMap is off by default, so the shared config card is too; shown, it folds all three.
+      await expect(card(page, "shared:storefront")).toHaveCount(0);
+      await filters(page).getByRole("button", { name: "ConfigMap", exact: true }).click();
+      await expect(card(page, "shared:storefront")).toContainText("Shared config (3)");
+      await expect(page.locator('[data-card^="res:ConfigMap/"]')).toHaveCount(0);
+      await filters(page).getByRole("button", { name: "ReplicaSet", exact: true }).click();
+      await expect(page.locator('[data-card^="res:ReplicaSet/storefront/web-"]')).toHaveCount(1);
+      await expect(card(page, "older:Deployment/storefront/web")).toContainText("9 older revisions");
+      await expect(page.locator('[data-card^="res:Pod/storefront/web-"]')).toHaveCount(3);
+      await shot(page, 1440, "dark", "shapes-replicaset-chain");
+    } finally {
+      await context.close();
+    }
   });
 });
 
@@ -455,7 +531,7 @@ test.describe("Kubernetes topology on large clusters", () => {
     await page.locator("[data-mini-map]").scrollIntoViewIfNeeded();
     await page.locator("[data-mini-map]").locator("xpath=ancestor::section[1]").screenshot({ path: capturePath(surface, 1440, "dark", "overview-mini-map"), animations: "disabled" });
     phase = "topology";
-    await page.locator("[data-mini-map]").getByRole("button", { name: "Open the topology map" }).click();
+    await page.locator("[data-mini-map]").getByRole("button", { name: "Open the map", exact: true }).click();
     await waitDrawn(page);
     await page.waitForTimeout(2000); // testlint:allow live streams keep the network busy; a short settle lets late chunks arrive
     const overview = chunks.filter((c) => c.phase === "overview");

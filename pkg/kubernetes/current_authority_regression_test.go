@@ -1053,3 +1053,204 @@ func TestRestoreCallerIsNotServedWhenResetDiscardsItsProof(t *testing.T) {
 		})
 	}
 }
+
+// seedSharedShopConfig adds five shop Deployments that each read the
+// injected kube-root-ca.crt ConfigMap and the shared-token Secret, so a focus
+// on one of them folds both into the shared-config card.
+func (harness *restartFixture) seedSharedShopConfig() {
+	harness.t.Helper()
+	harness.mutate(`{"operation":"upsert","resource":"configmaps","namespace":"shop","name":"kube-root-ca.crt","object":{"kind":"ConfigMap","metadata":{"uid":"shop-root-ca"}}}`)
+	harness.mutate(`{"operation":"upsert","resource":"secrets","namespace":"shop","name":"shared-token","object":{"kind":"Secret","type":"Opaque","metadata":{"uid":"shop-shared-token"}}}`)
+	for user := 1; user <= topologySharedConfigUsers; user++ {
+		harness.mutate(fmt.Sprintf(`{"operation":"upsert","resource":"deployments","namespace":"shop","name":"user-%d","object":{"kind":"Deployment","metadata":{"uid":"shop-user-%d"},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"user-%d"}},"template":{"spec":{"containers":[{"name":"app","image":"example.invalid/user:v1","envFrom":[{"configMapRef":{"name":"kube-root-ca.crt"}},{"secretRef":{"name":"shared-token"}}]}]}}},"status":{"replicas":1,"readyReplicas":1,"availableReplicas":1,"updatedReplicas":1,"observedGeneration":1}}}`, user, user, user))
+	}
+}
+
+// sharedConfigMembers returns the members of the focus map's shared-config
+// card, by kind.
+func sharedConfigMembers(answer Topology) map[string][]string {
+	members := map[string][]string{}
+	for _, card := range answer.Cards {
+		if card.Type != TopologyCardSharedConfig {
+			continue
+		}
+		for _, member := range card.Members {
+			members[member.Kind] = append(members[member.Kind], member.Name)
+		}
+	}
+	return members
+}
+
+// refuseAfterListed starts a process, waits until it has listed every kind in
+// kinds, then makes the cluster answer every list of those kinds (every read,
+// item reads included, when everyRead is set) with 403 and
+// waits until the worker has asked the cluster for each of them again and
+// published what it was told. listed, when set, checks the process before the
+// refusal. It returns the running process.
+func refuseAfterListed(t *testing.T, harness *restartFixture, everyRead bool, listed func(*Service), kinds ...string) *Service {
+	t.Helper()
+	service, _ := harness.boot("default", nil, 600)
+	eventually(t, "the kinds listed before the refusal", func() bool {
+		generation, ok := publishedGeneration(harness.provider, service.ActiveScope())
+		for _, kind := range kinds {
+			ok = ok && generation.View.Kinds[kind].State == "ready" && generation.View.Kinds[kind].Error == ""
+		}
+		return ok
+	})
+	if listed != nil {
+		listed(service)
+	}
+	plural := map[string]bool{}
+	for _, kind := range kinds {
+		id := indexedResourceIDs[kind]
+		plural["/"+id[strings.LastIndex(id, "~")+1:]] = true
+	}
+	var refused atomic.Int32
+	deny := func(w http.ResponseWriter, r *http.Request) {
+		for suffix := range plural {
+			if strings.HasSuffix(r.URL.Path, suffix) || everyRead && strings.Contains(r.URL.Path, suffix+"/") {
+				refused.Add(1)
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+		}
+		harness.fixture.ServeHTTP(w, r)
+	}
+	refusedAt := time.Now().UTC()
+	harness.fail.Store(&deny)
+	eventually(t, "the worker to ask the cluster for the refused kinds again", func() bool {
+		if refused.Load() == 0 {
+			return false
+		}
+		// Either the worker published its new attempt at each kind, or the
+		// refusal failed its whole cycle.
+		service.changes.mu.Lock()
+		cache := service.changes.inventories[service.indexScope()]
+		service.changes.mu.Unlock()
+		cache.mu.RLock()
+		cycleDenied := cache.failed && cache.failedClass == "forbidden"
+		cache.mu.RUnlock()
+		if cycleDenied {
+			return true
+		}
+		generation, ok := publishedGeneration(harness.provider, service.ActiveScope())
+		for _, kind := range kinds {
+			ok = ok && generation.View.Kinds[kind].LastAttemptAt.After(refusedAt)
+		}
+		return ok
+	})
+	return service
+}
+
+// A ConfigMap or Secret list the cluster refuses after it was listed is
+// reflected by the next cycle that reads it: the resources list, the focus
+// map's shared-config card and every other topology card stop showing the
+// records listed before. A read answers the denial, or the topology draws the
+// refused kind as not read. The owner filter of the workloads list, which
+// reads no configuration, keeps answering.
+func TestRefusedConfigListsStopEveryReadAfterTheNextCycle(t *testing.T) {
+	t.Parallel()
+	focus := TopologyQuery{Level: TopologyLevelFocus, Ref: "Deployment/shop/user-1"}
+	for _, test := range []struct {
+		kind, member string
+		everyRead    bool
+	}{
+		{"ConfigMap", "kube-root-ca.crt", false},
+		{"ConfigMap", "kube-root-ca.crt", true},
+		{"Secret", "shared-token", false},
+		{"Secret", "shared-token", true},
+	} {
+		name := test.kind + "/lists"
+		if test.everyRead {
+			name = test.kind + "/every-read"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			harness := newRestartFixture(t)
+			harness.seedSharedShopConfig()
+			kind := test.kind
+			service := refuseAfterListed(t, harness, test.everyRead, func(service *Service) {
+				// Every kind the focus map draws may publish a cycle after the
+				// refused one, so the card is awaited, not read once.
+				eventually(t, "the shared-config card to list the "+kind+" before the refusal", func() bool {
+					answer, err := service.Topology(t.Context(), focus)
+					return err == nil && slices.Contains(sharedConfigMembers(answer)[kind], test.member)
+				})
+			}, kind)
+			ctx := t.Context()
+			for _, namespace := range []string{"", "shop"} {
+				page, err := service.CachedResources(ctx, ListOptions{ResourceID: indexedResourceIDs[kind], Namespace: namespace})
+				if len(page.Items) > 0 {
+					t.Fatalf("the refused %s list (namespace %q) still serves %d records", kind, namespace, len(page.Items))
+				}
+				if err != nil && !errors.Is(err, ErrForbidden) {
+					t.Fatalf("the refused %s list (namespace %q) failed with %v, not the denial", kind, namespace, err)
+				}
+				if err == nil && !slices.ContainsFunc(page.Partial, func(item PartialFailure) bool { return item.Class == "forbidden" }) {
+					t.Fatalf("the refused %s list (namespace %q) answered empty without naming the denial: %+v", kind, namespace, page.Partial)
+				}
+			}
+			for _, query := range []TopologyQuery{{Level: TopologyLevelGroups, Namespace: "shop"}, focus} {
+				answer, err := service.Topology(ctx, query)
+				if errors.Is(err, ErrForbidden) {
+					continue
+				}
+				if err != nil {
+					t.Fatalf("topology %+v: %v", query, err)
+				}
+				notRead := false
+				for _, card := range answer.Cards {
+					if card.Type == TopologyCardNotRead {
+						notRead = notRead || card.ID == "notread:shop/"+kind
+						continue
+					}
+					if card.Kind == kind {
+						t.Fatalf("topology %+v still draws the refused %s %s", query, card.Kind, card.Name)
+					}
+					for _, member := range card.Members {
+						if member.Kind == kind {
+							t.Fatalf("topology %+v still lists the refused %s %s on card %s", query, member.Kind, member.Name, card.ID)
+						}
+					}
+				}
+				if !slices.Contains(answer.NotReadKinds, kind) {
+					t.Fatalf("topology %+v does not name the refused %s: %v", query, kind, answer.NotReadKinds)
+				}
+				if query.Level == TopologyLevelFocus && !notRead {
+					t.Fatalf("the focus map does not draw the refused %s its Deployment uses as not read", kind)
+				}
+			}
+			owned, err := service.Workloads(ctx, WorkloadListOptions{Namespace: "shop", Owner: "Deployment/checkout"})
+			if err != nil && !errors.Is(err, ErrForbidden) || err == nil && len(owned.Items) == 0 {
+				t.Fatalf("the owner filter stopped answering when only %s was refused: %d rows, %v", kind, len(owned.Items), err)
+			}
+		})
+	}
+}
+
+// The owner filter of the workloads list walks a Pod up through its
+// ReplicaSet. When the cluster refuses ReplicaSets after they were listed, the
+// answer says the chain could not be read instead of reading as a workload
+// that owns nothing.
+func TestOwnerFilterReportsARefusedReplicaSetChain(t *testing.T) {
+	t.Parallel()
+	owner := WorkloadListOptions{Namespace: "shop", Owner: "Deployment/checkout"}
+	service := refuseAfterListed(t, newRestartFixture(t), false, func(service *Service) {
+		eventually(t, "the owner filter to find the checkout Pods before the refusal", func() bool {
+			page, err := service.Workloads(t.Context(), owner)
+			return err == nil && len(page.Items) > 0 && len(page.Partial) == 0
+		})
+	}, "ReplicaSet")
+	page, err := service.Workloads(t.Context(), owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(page.Partial, func(item PartialFailure) bool {
+		return item.ResourceID == indexedResourceIDs["ReplicaSet"] && item.Class == "forbidden"
+	}) {
+		t.Fatalf("the owner filter answered %d rows with no word of the refused ReplicaSets: %+v", len(page.Items), page.Partial)
+	}
+	if count, counted := page.Counts["Pod"]; counted {
+		t.Fatalf("the owner filter counted %d Pods through ReplicaSets it could not read", count)
+	}
+}

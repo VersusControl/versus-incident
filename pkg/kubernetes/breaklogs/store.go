@@ -61,6 +61,9 @@ type Gap struct {
 	PodUID     string    `json:"pod_uid,omitempty"`
 	Container  string    `json:"container,omitempty"`
 	Reason     string    `json:"reason,omitempty"`
+	// LinkedCannotFill marks a restarted_since gap that no linked log source
+	// can fill. It is computed on every read and never stored.
+	LinkedCannotFill bool `json:"linked_cannot_fill,omitempty"`
 }
 
 type State struct {

@@ -4,7 +4,7 @@ import { ArrowUpRight, CheckCircle2, ChevronDown, CircleHelp, LayoutGrid, List, 
 import type { ServiceHealthAvailability, ServiceHealthService, ServiceHealthSignalEvidence, ServiceHealthSnapshot } from "@/lib/api";
 import { fmtAbs } from "@/lib/format";
 import { PeekField, PeekPanel } from "@/components/PeekPanel";
-import { healthDataLabel, healthMeasureLabel, healthReasonLabel } from "@/lib/serviceHealthPresentation";
+import { healthDataLabel, healthMeasureLabel, healthReasonLabel, serviceDisplayName } from "@/lib/serviceHealthPresentation";
 import "./ServiceHeatmap.css";
 
 type EvidenceMode = "combined" | "logs" | "incidents" | "latency" | "request_error_ratio" | "throughput" | "regression";
@@ -19,7 +19,8 @@ const MODE_LABELS: Record<EvidenceMode, string> = {
   regression: "Regression",
 };
 
-const impactOrder = ["degraded", "critical", "pressure", "creeping", "unknown", "nominal"];
+// Services that need attention lead, then Normal, then services with no health reading.
+const impactOrder = ["degraded", "critical", "pressure", "creeping", "nominal", "unknown"];
 const impactLabels: Record<string, string> = {
   degraded: "Degraded", critical: "Critical", pressure: "Warning",
   creeping: "Worsening", unknown: "Unknown", nominal: "Normal",
@@ -45,9 +46,10 @@ function logValue(service: ServiceHealthService, value: number) {
 }
 
 function impactClass(service: ServiceHealthService) {
-  if (["critical", "degraded"].includes(service.severity)) return "border-l-sev-critical text-sev-critical";
-  if (affected(service)) return "border-l-sev-warn text-sev-warn";
-  if (service.severity === "nominal") return "border-l-sev-ok text-sev-ok";
+  // Text tones, not the fill tones: the label sits on its tile's tint.
+  if (["critical", "degraded"].includes(service.severity)) return "border-l-sev-critical text-sev-critical-text";
+  if (affected(service)) return "border-l-sev-warn text-sev-warning-text";
+  if (service.severity === "nominal") return "border-l-sev-ok text-sev-ok-text";
   return "border-l-ink-400 text-ink-300";
 }
 
@@ -341,7 +343,7 @@ function evidenceSummary(service: ServiceHealthService, snapshot: ServiceHealthS
 function EvidenceValues({ service, snapshot, mode }: { service: ServiceHealthService; snapshot: ServiceHealthSnapshot; mode: EvidenceMode }) {
   return <dl className="grid grid-cols-2 gap-3 text-left">
     {evidenceSummary(service, snapshot, mode).map(([label, value]) => <div key={label} className="min-w-0">
-      <dt className="text-2xs text-ink-400">{label}</dt>
+      <dt className="text-2xs text-ink-200">{label}</dt>
       <dd className="mt-1 break-words text-sm font-semibold tabular-nums text-ink-100">{value}</dd>
     </div>)}
   </dl>;
@@ -407,7 +409,7 @@ export function ServiceHealthExplorer({
   const ordered = [...snapshot.services].sort((left, right) =>
     impactOrder.indexOf(left.severity) - impactOrder.indexOf(right.severity) || left.service.localeCompare(right.service));
   const visible = ordered.filter((service) => {
-    const matches = `${service.service} ${service.domain}`.toLowerCase().includes(search.trim().toLowerCase());
+    const matches = `${service.service} ${serviceDisplayName(service.service)} ${service.domain}`.toLowerCase().includes(search.trim().toLowerCase());
     return matches && (filter === "all" || (filter === "attention" ? affected(service) :
       filter === "regressing" ? service.assessment?.regressing === true :
       filter === "unknown" ? service.severity === "unknown" || Object.values(service.availability).some((item) => item.state === "stale") : service.severity === filter));
@@ -461,11 +463,11 @@ export function ServiceHealthExplorer({
       {[...groups].map(([domain, services]) => <section key={domain} aria-label={domain}>
         <div className="heatmap-group-header flex flex-wrap items-baseline gap-2"><h3 className="break-words text-xs font-semibold text-ink-200 [overflow-wrap:anywhere]">{domain}</h3><span className="text-2xs text-ink-400">{services.length}</span></div>
         <div className={view === "grid" ? "heatmap-grid" : "heatmap-list"}>
-          {services.map((service) => <button key={service.service} type="button" aria-label={`Inspect ${service.service}`} data-impact={service.severity} onClick={() => setSelected(service.service)}
+          {services.map((service) => <button key={service.service} type="button" data-impact={service.severity} onClick={() => setSelected(service.service)}
             className={`heatmap-service ${view === "list" ? "heatmap-service-row" : ""}`}>
             <div className="min-w-0"><div className="mb-2 flex items-center justify-between gap-2"><Impact service={service} /><ArrowUpRight size={14} className="shrink-0 text-ink-400" aria-hidden /></div>
-              <h4 className="break-words text-sm font-semibold text-ink-50 [overflow-wrap:anywhere]">{service.service}</h4>
-              {(mode === "combined" || mode === "logs") && service.availability.logs?.state !== "ready" && <p className="mt-1 text-2xs text-ink-300">{coverageLabel(service)}</p>}
+              <h4 className="break-words text-sm font-semibold text-ink-50 [overflow-wrap:anywhere]">{serviceDisplayName(service.service)}</h4>
+              {(mode === "combined" || mode === "logs") && service.availability.logs?.state !== "ready" && <p className="mt-1 text-2xs text-ink-200">{coverageLabel(service)}</p>}
             </div>
             <EvidenceValues service={service} snapshot={snapshot} mode={mode} />
           </button>)}
@@ -473,7 +475,7 @@ export function ServiceHealthExplorer({
       </section>)}
     </div>
 
-    <PeekPanel open={Boolean(inspecting)} onClose={close} title={inspecting?.service ?? "Service details"} ariaLabel={inspecting?.service ?? "Service details"} size="wide" expandable footer={inspecting && <Link className="btn btn-primary" to={`/agent/services/${encodeURIComponent(inspecting.service)}`}>Open service <ArrowUpRight size={14} aria-hidden /></Link>}>
+    <PeekPanel open={Boolean(inspecting)} onClose={close} title={inspecting ? serviceDisplayName(inspecting.service) : "Service details"} ariaLabel={inspecting ? serviceDisplayName(inspecting.service) : "Service details"} size="wide" expandable footer={inspecting && <Link className="btn btn-primary" to={`/agent/services/${encodeURIComponent(inspecting.service)}`}>Open service <ArrowUpRight size={14} aria-hidden /></Link>}>
       {inspecting && <ServiceHealthDetail service={inspecting} snapshot={snapshot} />}
     </PeekPanel>
   </>;

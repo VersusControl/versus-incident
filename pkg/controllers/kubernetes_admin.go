@@ -699,7 +699,7 @@ func (controller *KubernetesAdminController) describe(ctx *fiber.Ctx) error {
 }
 func (controller *KubernetesAdminController) workloads(ctx *fiber.Ctx) error {
 	value, err := requestKubernetesService(ctx).Workloads(ctx.UserContext(), kubernetes.WorkloadListOptions{
-		Namespace: ctx.Query("namespace"), Kind: ctx.Query("kind"), Query: ctx.Query("q"),
+		Namespace: ctx.Query("namespace"), Kind: ctx.Query("kind"), Query: ctx.Query("q"), Owner: ctx.Query("owner"),
 		Limit: queryInt(ctx, "limit"), Cursor: ctx.Query("cursor"),
 	})
 	return writeKubernetes(ctx, value, err)

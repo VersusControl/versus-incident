@@ -20,6 +20,15 @@ const httpMethodRe = /^(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|CONNECT)$/i;
 const abbrevLoggerRe = /^(?:[A-Za-z]\.){2,}/;
 const reservedContextRe = /^(?:Nest|main)$/i;
 const hasLetterRe = /[A-Za-z]/;
+// A whole number-with-unit token: a duration (Go units, compound allowed) or a
+// size in any ASCII case.
+const NUM = "(?:\\d+(?:\\.\\d+)?|\\.\\d+)";
+const measurementRe = new RegExp(
+  "^[-+]?(?:" +
+    `(?:${NUM}(?:ns|us|\u00b5s|\u03bcs|ms|s|m|h|d))+` + "|" +
+    `${NUM}(?:[kmgtKMGT][iI]?)?[bB]` +
+    ")$",
+);
 const threadNameRe = new RegExp(
   "^(?:" +
     "(?:[a-z]+-)*\\d+-exec-\\d+" + "|" +
@@ -43,7 +52,7 @@ export function stripANSI(s: string): string {
   return s.includes(ESC) ? s.replace(ansiEscapeRe, "") : s;
 }
 
-export type SkipReason = "level" | "method" | "number" | "thread" | "logger" | "reserved";
+export type SkipReason = "level" | "method" | "number" | "unit" | "thread" | "logger" | "reserved";
 
 // skipReason returns why the agent refuses a capture as a service name, in
 // the same order Extract checks, or null when the capture is accepted.
@@ -51,6 +60,7 @@ export function skipReason(capture: string): SkipReason | null {
   if (logLevelRe.test(capture)) return "level";
   if (httpMethodRe.test(capture)) return "method";
   if (!hasLetterRe.test(capture)) return "number";
+  if (measurementRe.test(capture)) return "unit";
   if (threadNameRe.test(capture)) return "thread";
   if (abbrevLoggerRe.test(capture)) return "logger";
   if (reservedContextRe.test(capture)) return "reserved";

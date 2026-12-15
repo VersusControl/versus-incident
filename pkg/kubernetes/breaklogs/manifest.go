@@ -58,6 +58,67 @@ type ManifestContainer struct {
 	PreviousStartedAt   time.Time `json:"previous_started_at,omitempty,omitzero"`
 	CurrentTermination  bool      `json:"current_termination,omitempty"`
 	CurrentEndedAt      time.Time `json:"current_ended_at,omitempty,omitzero"`
+	// Lifetimes are later terminated incarnations whose start and end a newer
+	// Pod status reported. A read adds them; capture never stores them.
+	Lifetimes []Lifetime `json:"lifetimes,omitempty"`
+}
+
+// Lifetime is one terminated container incarnation after the pinned one,
+// bounded by the startedAt and finishedAt Kubernetes reported for it.
+type Lifetime struct {
+	Restarts  int32     `json:"restarts"`
+	StartedAt time.Time `json:"started_at"`
+	EndedAt   time.Time `json:"ended_at"`
+	Reason    string    `json:"reason,omitempty"`
+	ExitCode  int32     `json:"exit_code,omitempty"`
+}
+
+// ReportedLifetimes returns the incarnations after the pinned one whose start
+// and end a Pod status reported, from live status or stored Pod history of the
+// same Pod UID. A restart with no reported start stays unknown, and two
+// reports that disagree about the same time are both dropped.
+func ReportedLifetimes(pinned ManifestContainer, reports []ManifestContainer) []Lifetime {
+	after := pinned.TerminationAt
+	strict := false
+	if after.IsZero() {
+		after, strict = pinned.StartedAt, true
+	}
+	found := []Lifetime{}
+	for _, report := range reports {
+		if report.Name != pinned.Name || report.Init != pinned.Init {
+			continue
+		}
+		start, end := report.PreviousStartedAt, report.TerminationAt
+		if report.CurrentTermination {
+			start = report.StartedAt
+		}
+		later := report.Restarts > pinned.Restarts || report.CurrentTermination && !pinned.CurrentTermination && report.Restarts >= pinned.Restarts
+		if !later || start.IsZero() || end.IsZero() || end.Before(start) || start.Before(after) || strict && !start.After(after) {
+			continue
+		}
+		lifetime := Lifetime{Restarts: report.Restarts, StartedAt: start, EndedAt: end, Reason: report.TerminationReason, ExitCode: report.TerminationExitCode}
+		duplicate := false
+		for _, known := range found {
+			duplicate = duplicate || known.StartedAt.Equal(start) && known.EndedAt.Equal(end)
+		}
+		if !duplicate {
+			found = append(found, lifetime)
+		}
+	}
+	kept := []Lifetime{}
+	for i, lifetime := range found {
+		conflict := false
+		for j, other := range found {
+			// Adjacent restarts may share their boundary second; only a real
+			// overlap means the reports disagree.
+			conflict = conflict || i != j && lifetime.StartedAt.Before(other.EndedAt) && other.StartedAt.Before(lifetime.EndedAt)
+		}
+		if !conflict {
+			kept = append(kept, lifetime)
+		}
+	}
+	sort.Slice(kept, func(i, j int) bool { return kept[i].StartedAt.Before(kept[j].StartedAt) })
+	return kept
 }
 
 func ManifestIdentity(root string, at time.Time) string {
@@ -368,46 +429,127 @@ func TerminationEnd(at time.Time) time.Time {
 }
 
 // ResolveLinkedLine refuses overlapping same-name UIDs and unobserved restarts.
+// A line is accepted only inside one of the AttributableWindows of a Pod with
+// the line's name.
 func ResolveLinkedLine(pods []ManifestPod, line LinkedLine) (ManifestPod, ManifestContainer, bool) {
-	var selected *ManifestPod
 	for i := range pods {
-		pod := &pods[i]
-		if pod.Name != line.Pod || pod.CreatedAt.IsZero() || line.At.Before(pod.CreatedAt) || !pod.DeletedAt.IsZero() && line.At.After(pod.DeletedAt) {
+		if pods[i].Name != line.Pod {
 			continue
 		}
-		if selected != nil && selected.UID != pod.UID {
-			return ManifestPod{}, ManifestContainer{}, false
-		}
-		selected = pod
-	}
-	if selected == nil {
-		return ManifestPod{}, ManifestContainer{}, false
-	}
-	for _, container := range selected.Containers {
-		if container.Name != line.Container {
-			continue
-		}
-		if !container.TerminationAt.IsZero() && !line.At.After(TerminationEnd(container.TerminationAt)) {
-			start := container.PreviousStartedAt
-			if container.CurrentTermination {
-				start = container.StartedAt
-			}
-			if start.IsZero() && container.Restarts <= 1 {
-				start = selected.CreatedAt
-			}
-			if start.IsZero() || line.At.Before(start) {
-				return ManifestPod{}, ManifestContainer{}, false
-			}
-		} else {
-			start := container.StartedAt
-			if start.IsZero() && container.Restarts == 0 {
-				start = selected.CreatedAt
-			}
-			if container.CurrentTermination || start.IsZero() || line.At.Before(start) || !container.CurrentEndedAt.IsZero() && line.At.After(container.CurrentEndedAt) {
-				return ManifestPod{}, ManifestContainer{}, false
+		for _, window := range AttributableWindows(pods, pods[i], line.Container) {
+			if window.Holds(line.At) {
+				return pods[i], window.Incarnation, true
 			}
 		}
-		return *selected, container, true
 	}
 	return ManifestPod{}, ManifestContainer{}, false
+}
+
+// AttributableWindows is the single eligibility rule for linked lines of one
+// Pod UID and container, used by line resolution and by the coverage "cannot
+// fill" answer. It takes the LinkedWindows of the Pod's first container with
+// that name, keeps only the time the Pod existed (created, and not yet
+// deleted), and removes every time another UID with the same Pod name also
+// existed: a name shared by two live UIDs is never proof of either.
+func AttributableWindows(pods []ManifestPod, pod ManifestPod, container string) []LinkedWindow {
+	if pod.CreatedAt.IsZero() {
+		return nil
+	}
+	var windows []LinkedWindow
+	for _, candidate := range pod.Containers {
+		if candidate.Name == container {
+			windows = LinkedWindows(pod, candidate)
+			break
+		}
+	}
+	kept := []LinkedWindow{}
+	for _, window := range windows {
+		window.From = maxTimestamp(window.From, pod.CreatedAt)
+		if !pod.DeletedAt.IsZero() && (window.To.IsZero() || window.To.After(pod.DeletedAt)) {
+			window.To = pod.DeletedAt
+		}
+		if window.To.IsZero() || !window.To.Before(window.From) {
+			kept = append(kept, window)
+		}
+	}
+	for _, other := range pods {
+		if other.Name != pod.Name || other.UID == pod.UID || other.CreatedAt.IsZero() {
+			continue
+		}
+		next := []LinkedWindow{}
+		for _, window := range kept {
+			// The part before the other UID was created.
+			if window.From.Before(other.CreatedAt) {
+				before := window
+				if before.To.IsZero() || !before.To.Before(other.CreatedAt) {
+					before.To = other.CreatedAt.Add(-time.Nanosecond)
+				}
+				next = append(next, before)
+			}
+			// The part after the other UID was deleted.
+			if !other.DeletedAt.IsZero() && (window.To.IsZero() || window.To.After(other.DeletedAt)) {
+				after := window
+				after.From = maxTimestamp(after.From, other.DeletedAt.Add(time.Nanosecond))
+				next = append(next, after)
+			}
+		}
+		kept = next
+	}
+	return kept
+}
+
+// LinkedWindow is one interval in which a linked log line can belong to a
+// container incarnation, and the incarnation it is attributed to. A zero To
+// leaves the running incarnation open until a later status ends it.
+type LinkedWindow struct {
+	From, To    time.Time
+	Incarnation ManifestContainer
+}
+
+// Holds reports whether a line at the given time lies inside the window.
+func (window LinkedWindow) Holds(at time.Time) bool {
+	return !at.Before(window.From) && (window.To.IsZero() || !at.After(window.To))
+}
+
+// Overlaps reports whether the window shares time with [from, to]. Touching
+// at a single bound is not overlap: a gap starting where a lifetime ends holds
+// none of its lines.
+func (window LinkedWindow) Overlaps(from, to time.Time) bool {
+	return window.From.Before(to) && (window.To.IsZero() || window.To.After(from))
+}
+
+// LinkedWindows is the single rule for which lifetimes can hold linked lines
+// of a container: the pinned incarnation's previous container, its current
+// one up to the restart that ended it, then the later lifetimes Kubernetes
+// reported. Line resolution and the coverage "cannot fill" answer both use it.
+func LinkedWindows(pod ManifestPod, container ManifestContainer) []LinkedWindow {
+	windows := []LinkedWindow{}
+	if !container.TerminationAt.IsZero() {
+		start := container.PreviousStartedAt
+		if container.CurrentTermination {
+			start = container.StartedAt
+		}
+		if start.IsZero() && container.Restarts <= 1 {
+			start = pod.CreatedAt
+		}
+		if !start.IsZero() {
+			windows = append(windows, LinkedWindow{From: start, To: TerminationEnd(container.TerminationAt), Incarnation: container})
+		}
+	}
+	start := container.StartedAt
+	if start.IsZero() && container.Restarts == 0 {
+		start = pod.CreatedAt
+	}
+	if !container.CurrentTermination && !start.IsZero() {
+		if !container.TerminationAt.IsZero() {
+			start = maxTimestamp(start, TerminationEnd(container.TerminationAt).Add(time.Nanosecond))
+		}
+		if container.CurrentEndedAt.IsZero() || !container.CurrentEndedAt.Before(start) {
+			windows = append(windows, LinkedWindow{From: start, To: container.CurrentEndedAt, Incarnation: container})
+		}
+	}
+	for _, lifetime := range container.Lifetimes {
+		windows = append(windows, LinkedWindow{From: lifetime.StartedAt.Truncate(time.Second), To: TerminationEnd(lifetime.EndedAt), Incarnation: ManifestContainer{Name: container.Name, Init: container.Init, Restarts: lifetime.Restarts, PreviousStartedAt: lifetime.StartedAt, TerminationAt: lifetime.EndedAt, TerminationReason: lifetime.Reason, TerminationExitCode: lifetime.ExitCode}})
+	}
+	return windows
 }
