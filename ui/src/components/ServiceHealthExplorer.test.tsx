@@ -82,6 +82,23 @@ describe("ServiceHealthExplorer", () => {
     expect(screen.getByRole("status").textContent).toContain("No services match");
   });
 
+  it("orders services needing attention first, then Normal before Unknown, by name within a state, in grid and list", () => {
+    show([
+      service("zeta-unknown"), service("alpha-unknown"),
+      service("zeta-normal", { severity: "nominal" }), service("alpha-normal", { severity: "nominal" }),
+      service("worsening", { severity: "creeping" }), service("warning", { severity: "pressure" }),
+      service("critical", { severity: "critical" }), service("degraded", { severity: "degraded" }),
+    ]);
+    const expected = ["degraded", "critical", "warning", "worsening", "alpha-normal", "zeta-normal", "alpha-unknown", "zeta-unknown"];
+    const order = () => {
+      const tiles = screen.getAllByRole("button", { name: tileName("\\S+") });
+      return expected.map((name) => tiles.indexOf(screen.getByRole("button", { name: tileName(name) })));
+    };
+    expect(order()).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+    fireEvent.click(screen.getByRole("button", { name: "List view" }));
+    expect(order()).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+  });
+
   it("labels estimates and stale observations without changing impact with evidence mode", () => {
     const stale = service("checkout", { severity: "pressure", availability: { logs: { state: "stale" } } });
     stale.logs = { ...stale.logs, matched_logs: 18, estimated: true, latest_observation: "2026-09-10T11:59:00Z" };

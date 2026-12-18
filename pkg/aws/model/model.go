@@ -331,8 +331,11 @@ const (
 	// a network ACL's entries, in the form EncodePortRules writes.
 	AttrIngress = "ingress"
 	AttrEntries = "entries"
-	// AttrDefault is "yes" on a VPC's main route table and on its default
-	// network ACL: the one that covers every subnet with no other.
+	// AttrDefault is "yes" on what AWS made as the default of its kind:
+	// a VPC's main route table, its default network ACL (the one that
+	// covers every subnet with no other) and its "default" security group;
+	// the Region's default VPC and its default subnets; and the internet
+	// gateway attached to the default VPC.
 	AttrDefault = "default"
 	// AttrIGWRoute is "yes" on a route table whose IPv4 default route
 	// (0.0.0.0/0) goes to an internet gateway and is active, "partial"
@@ -731,6 +734,10 @@ const (
 	// GapNotOnPlan means the account's support plan does not offer the
 	// service (AWS Health on Basic support).
 	GapNotOnPlan GapReason = "not_on_plan"
+	// GapOptionalOff means the read is optional data whose setting is off:
+	// Versus did not ask AWS, and nothing was refused. It is still a gap,
+	// so what needs the data reads as not assessed.
+	GapOptionalOff GapReason = "optional_data_off"
 	// GapCapped means a per-cycle fan-out cap stopped the read: Seen were
 	// read and the rest were not. With Total unknown the count reads as
 	// "more than Seen".
@@ -1092,6 +1099,31 @@ func TagAllowed(allowlist map[string]bool, key string) bool {
 // resource is stored and readers call it again on every read, so narrowing
 // the allowlist hides values stored while it was wider.
 func RedactName(resource *Resource, allowlist map[string]bool) {
+	redactNameAndApp(resource, allowlist)
+	if len(resource.Tags) > 0 {
+		resource.Tags = RedactTags(resource.Tags, allowlist)
+	}
+}
+
+// Redacted is resource as RedactName leaves it, made without changing the
+// resource or anything it shares: the copy keeps the resource's own tag
+// map, relations and attributes when no tag value needs hiding, and gets a
+// new tag map otherwise. Readers that share one stored resource use it and
+// never write to what it returns.
+func Redacted(resource Resource, allowlist map[string]bool) Resource {
+	redactNameAndApp(&resource, allowlist)
+	for key, value := range resource.Tags {
+		if value != RedactedValue && !TagAllowed(allowlist, key) {
+			resource.Tags = RedactTags(resource.Tags, allowlist)
+			break
+		}
+	}
+	return resource
+}
+
+// redactNameAndApp hides a name taken from a Name tag and an application
+// taken from a tag, unless their keys are allowlisted.
+func redactNameAndApp(resource *Resource, allowlist map[string]bool) {
 	if !TagAllowed(allowlist, NameTagKey) {
 		value, tagged := resource.Tags[NameTagKey]
 		if tagged && (NameFromTag(resource.Type) || (value != "" && resource.Name == value)) {
@@ -1100,9 +1132,6 @@ func RedactName(resource *Resource, allowlist map[string]bool) {
 	}
 	if resource.AppSource == AppSourceTags && (resource.AppTag == "" || !TagAllowed(allowlist, resource.AppTag)) {
 		resource.App, resource.AppSource = "", ""
-	}
-	if len(resource.Tags) > 0 {
-		resource.Tags = RedactTags(resource.Tags, allowlist)
 	}
 }
 

@@ -193,8 +193,10 @@ describe("AWS settings page", () => {
     expect(screen.getByText("Secrets, env vars and user data")).toBeTruthy();
     expect(screen.getByText("Log lines and request bodies")).toBeTruthy();
     expect(screen.getByLabelText("Tag value allowlist").textContent).toContain("cost-center");
-    expect(screen.getByText("AI model: claude · sonnet-4")).toBeTruthy();
+    expect(screen.getByText("AI model: claude, sonnet-4")).toBeTruthy();
     expect(screen.getByText(/^Leak check: passing/)).toBeTruthy();
+    // No dot separates parts of a line anywhere on the page.
+    expect(document.body.textContent).not.toMatch(/[·•∙]/);
   });
 
   it("explains how to turn a disabled connector on instead of showing an empty page", async () => {

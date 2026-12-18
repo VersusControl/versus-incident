@@ -32,6 +32,7 @@ import {
 } from "@/lib/awsEstate";
 import { AwsOff, AwsPage, NoAccounts, PageError, ScopeBar } from "../shared/AwsPage";
 import { useAwsAccounts } from "../shared/useAwsAccounts";
+import { useHeldRegions } from "../shared/useHeldRegions";
 import { SummaryCard, SummaryNumber } from "../shared/SummaryCard";
 import { RegionList, RegionWords } from "../issues/parts";
 
@@ -58,7 +59,7 @@ function NoteLines({ notes, names, total }: { notes: CoverageNote[]; names: Name
       {notes.map((n, i) => (
         <p key={`${n.source}:${n.kept_from}:${i}`} className="mt-0.5 text-xs italic text-ink-300" data-note={n.because}>
           <RegionWords text={n.note} />
-          {n.accounts.length > 0 && <span className="not-italic"> · {accountListText(n.accounts.map(names), total)}</span>}
+          {n.accounts.length > 0 && <span className="ml-3 not-italic">{accountListText(n.accounts.map(names), total)}</span>}
         </p>
       ))}
     </>
@@ -292,7 +293,7 @@ function FoldedRegions({ regions }: { regions: string[] }) {
 
 /**
  * Where an Off in AWS service is off and on, by Region: "Off in 16 of 18
- * Regions · on in ap-southeast-1, ap-southeast-5". A long on list folds to
+ * Regions, on in ap-southeast-1, ap-southeast-5". A long on list folds to
  * its first few with a button to show the rest.
  */
 function OffRegionsLine({ row }: { row: CoverageRow }) {
@@ -303,7 +304,7 @@ function OffRegionsLine({ row }: { row: CoverageRow }) {
       {where.lead}
       {where.onIn.length > 0 && (
         <>
-          {" · on in "}
+          {", on in "}
           <FoldedRegions regions={where.onIn} />
         </>
       )}
@@ -570,6 +571,8 @@ export function AwsCoveragePage() {
     setParams(next, { replace: true });
   };
   const view = coverage.data;
+  // The selector lists the Regions with resources or a gap, not every Region Settings reads.
+  const { regions, known: regionsKnown } = useHeldRegions(view?.regions, region, { buckets: false });
   let body: React.ReactNode;
   if (coverage.isPending) body = <SkCard lines={6} />;
   else if (coverage.isError) body = <PageError error={coverage.error} onRetry={() => void coverage.refetch()} retrying={coverage.isFetching} what="Coverage" />;
@@ -580,7 +583,8 @@ export function AwsCoveragePage() {
     <AwsPage title="Coverage" crumbs={[{ label: "Overview", to: "/aws/overview" }, { label: "Coverage" }]}>
       <ScopeBar
         accounts={known.accounts.map((a) => ({ id: a.account_id, name: a.display_name || a.account_id }))}
-        regions={view?.regions ?? known.regions}
+        regions={regions}
+        regionsKnown={regionsKnown}
         account={account}
         region={region}
         onAccount={(v) => set("account", v)}

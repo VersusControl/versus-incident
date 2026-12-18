@@ -1257,3 +1257,102 @@ func TestNoAccountScopeKeepsEveryView(t *testing.T) {
 		}
 	}
 }
+
+// The scope bar offers a region only when its cost in the period is not
+// zero, whatever the query filters, plus the region the query selects; a
+// caller limited to some accounts is offered only their regions.
+func TestScopeRegionsHoldCost(t *testing.T) {
+	src, cfg := natStory()
+	cfg.AccountScope = scopeFromContext
+	day := src.status.LastCompleteDay
+	south, north := "ap-south-1", "eu-north-1"
+	paid := line(day, acctProd, "compute.vm", "BoxUsage", "Usage", "", usd(5), 0)
+	paid.Region = north
+	credit := paid
+	credit.RecordType, credit.NetAmortizedMicros = "Credit", -usd(5)
+	other := line(day, acctData, "compute.vm", "BoxUsage", "Usage", "", usd(3), 0)
+	other.Region = south
+	src.lines = append(src.lines, paid, credit, other)
+	svc := NewService(src, newMemStore(), cfg)
+	ctx := t.Context()
+	regions := func(ctx context.Context, q Query) []string {
+		t.Helper()
+		summary, err := svc.Summary(ctx, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return summary.ScopeOptions.Regions
+	}
+	all := regions(ctx, october)
+	if !slices.Contains(all, south) || slices.Contains(all, north) {
+		t.Fatalf("regions = %v; want %s with its cost, never %s whose cost nets to zero", all, south, north)
+	}
+	if got := regions(ctx, Query{Period: "2026-10", Accounts: []string{acctProd}}); !slices.Equal(got, all) {
+		t.Errorf("an account filter = %v; want the same %v", got, all)
+	}
+	if got := regions(ctx, Query{Period: "2026-10", Regions: []string{north}}); !slices.Contains(got, north) {
+		t.Errorf("%s selected = %v; want it echoed", north, got)
+	}
+	if got := regions(withAccounts(ctx, acctProd), october); slices.Contains(got, south) {
+		t.Errorf("a caller limited to %s = %v; want no region of another account", acctProd, got)
+	}
+}
+
+// The scope bar leaves out a region whose net cost prints as "$0.00": under
+// half a cent either way. Amounts are micro-units of the billing currency
+// and every currency prints with two decimals, so the cut is the same in
+// any currency. A region with a small real cost stays, a selected region
+// is echoed, and the period total still counts the tiny amounts.
+func TestScopeRegionsSkipCostThatRoundsToZero(t *testing.T) {
+	src, cfg := natStory()
+	day := src.status.LastCompleteDay
+	at := func(region string, cost Micros) CostLine {
+		l := line(day, acctProd, "compute.vm", "BoxUsage", "Usage", "", cost, 0)
+		l.Region = region
+		return l
+	}
+	svc := NewService(src, newMemStore(), cfg)
+	before, err := svc.Summary(t.Context(), october)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tiny := []CostLine{
+		at(UnknownRegion, 2),      // +$0.000002
+		at("eu-south-2", -3_000),  // -$0.003
+		at("ap-east-1", 5_000),    // $0.005 prints as $0.01
+		at("sa-east-1", 90_000),   // $0.09
+		at("me-central-1", 4_999), // just under half a cent
+		at("af-south-1", -5_000),  // -$0.005 prints as −$0.01
+	}
+	var added Micros
+	for _, l := range tiny {
+		added += l.NetAmortizedMicros
+	}
+	src.lines = append(src.lines, tiny...)
+	svc = NewService(src, newMemStore(), cfg)
+	summary, err := svc.Summary(t.Context(), october)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := summary.ScopeOptions.Regions
+	for _, r := range []string{UnknownRegion, "eu-south-2", "me-central-1"} {
+		if slices.Contains(got, r) {
+			t.Errorf("regions = %v; want no %s, whose cost prints as $0.00", got, r)
+		}
+	}
+	for _, r := range []string{"ap-east-1", "sa-east-1", "af-south-1"} {
+		if !slices.Contains(got, r) {
+			t.Errorf("regions = %v; want %s, whose cost prints as at least a cent", got, r)
+		}
+	}
+	if summary.Total != before.Total+added {
+		t.Errorf("total = %d; want %d, the tiny amounts still counted", summary.Total, before.Total+added)
+	}
+	selected, err := svc.Summary(t.Context(), Query{Period: "2026-10", Regions: []string{UnknownRegion}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(selected.ScopeOptions.Regions, UnknownRegion) {
+		t.Errorf("%s selected = %v; want it echoed", UnknownRegion, selected.ScopeOptions.Regions)
+	}
+}

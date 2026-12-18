@@ -11,6 +11,7 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/aws/catalog"
 	"github.com/VersusControl/versus-incident/pkg/aws/model"
 	"github.com/VersusControl/versus-incident/pkg/aws/snapshot"
+	"github.com/VersusControl/versus-incident/pkg/core"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 	"github.com/VersusControl/versus-incident/pkg/tenancy"
 )
@@ -139,8 +140,10 @@ func TestListSummaryAndReportCountsMatch(t *testing.T) {
 }
 
 // Not assessed is read at read time from the views and rules: a rule whose
-// input is not read or off in AWS is not assessed there; one read in full
-// is not listed.
+// input is not read is not assessed there, and one off in AWS in every
+// Region is not assessed for the account (a Region where it is off has
+// nothing to read, so it is not listed on its own); one read in full is
+// not listed.
 func TestNotAssessedNow(t *testing.T) {
 	source := newFakeSource(testAccount, "123400000005")
 	source.read(testAccount, "s3", "eu-west-1", ReadOffInAWS)
@@ -148,10 +151,18 @@ func TestNotAssessedNow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 1 || got[0].Account != testAccount || len(got[0].NotAssessed) != 2 {
-		t.Fatalf("not assessed = %+v; want the account-wide and the eu-west-1 entries of one account", got)
+	if len(got) != 1 || got[0].Account != testAccount || len(got[0].NotAssessed) != 1 {
+		t.Fatalf("not assessed = %+v; want the account-wide entry of one account", got)
 	}
-	if regional := got[0].NotAssessed[1]; regional.Region != "eu-west-1" || regional.Missing[0] != "the S3 buckets (off in AWS) in eu-west-1" || regional.Fix != "" {
+	if whole := got[0].NotAssessed[0]; whole.Region != "" || whole.Missing[0] != "the S3 buckets (off in AWS)" || whole.Fix != "" {
+		t.Fatalf("account-wide entry = %+v", whole)
+	}
+	source.read(testAccount, "s3", "eu-west-1", ReadNotRead)
+	got, err = NotAssessedNow(context.Background(), source, publicBucketRules(), nil)
+	if err != nil || len(got) != 1 || len(got[0].NotAssessed) != 2 {
+		t.Fatalf("not assessed = %+v, %v; want the account-wide and the eu-west-1 entries", got, err)
+	}
+	if regional := got[0].NotAssessed[1]; regional.Region != "eu-west-1" || regional.Missing[0] != "the S3 buckets in eu-west-1" || regional.Fix != "" {
 		t.Fatalf("regional entry = %+v", regional)
 	}
 	only, err := NotAssessedNow(context.Background(), source, publicBucketRules(), []string{"123400000005"})
@@ -206,5 +217,70 @@ func TestNotAssessedRowsNameTheInputAndTheFix(t *testing.T) {
 	encoded, err := json.Marshal(quota)
 	if err != nil || strings.Contains(string(encoded), `"fix"`) {
 		t.Fatalf("a row with no fix encodes %s; want no fix field", encoded)
+	}
+}
+
+// The page's Region choices are the Regions holding an issue, in any
+// state, of the connected accounts the caller may read: the filters never
+// narrow them, the selected Region is echoed, an issue with no Region adds
+// none, and an account outside the caller's scope adds none.
+func TestPageRegionChoicesHoldIssues(t *testing.T) {
+	for _, backend := range flowBackends(t) {
+		t.Run(backend.name, func(t *testing.T) { pageRegionChoices(t, backend.provider, newScope("regions")) })
+	}
+}
+
+func pageRegionChoices(t *testing.T, provider storage.Provider, scope tenancy.OrgScope) {
+	store, _ := storage.AWSIssuesOf(provider)
+	other := "999900000001"
+	write := func(index int, account, region string, state State) {
+		t.Helper()
+		issue := queueIssue(index, SeverityHigh, state)
+		issue.Account, issue.Region = account, region
+		if state == StateResolved {
+			issue.ResolvedAt = start
+		}
+		change, err := writeOf(Change{Issue: issue, Events: []Event{{IssueID: issue.ID, At: start, Kind: EventOpened, Actor: EvaluatorActor}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.WriteAWSIssues(context.Background(), scope, storage.AWSIssueBatch{AccountID: account, Writes: []storage.AWSIssueWrite{change}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(1, testAccount, "eu-west-1", StateOpen)
+	write(2, testAccount, "eu-central-1", StateResolved)
+	write(3, testAccount, "", StateOpen)
+	write(4, testAccount, model.GlobalRegion, StateOpen)
+	write(5, other, "ap-south-1", StateOpen)
+	connected := func(context.Context) (map[string]bool, bool) {
+		return map[string]bool{testAccount: true, other: true}, true
+	}
+	actions, err := NewActions(provider, scope, nil, WithConnectedSet(connected))
+	if err != nil {
+		t.Fatal(err)
+	}
+	every := []string{"ap-south-1", "eu-central-1", "eu-west-1", model.GlobalRegion}
+	for _, c := range []struct {
+		name   string
+		ctx    context.Context
+		filter Filter
+		want   []string
+	}{
+		{"no filter", context.Background(), Filter{}, every},
+		{"filters that keep nothing", context.Background(), Filter{Severity: "low", Account: other, State: "rejected", Query: "nothing"}, every},
+		{"a Region with no issue selected", context.Background(), Filter{Region: "us-east-1"},
+			[]string{"ap-south-1", "eu-central-1", "eu-west-1", model.GlobalRegion, "us-east-1"}},
+		{"a caller limited to one account", core.WithCallerAuthorization(context.Background(),
+			core.CallerAuthorization{Authenticated: true, Accounts: &core.AccountScope{IDs: []string{testAccount}}}), Filter{},
+			[]string{"eu-central-1", "eu-west-1", model.GlobalRegion}},
+	} {
+		page, err := actions.Page(c.ctx, c.filter, CoverageRead{}, Paging{})
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if !slices.Equal(page.Regions, c.want) {
+			t.Errorf("%s: regions = %v; want %v", c.name, page.Regions, c.want)
+		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -172,42 +173,99 @@ func TestEveryOutageCarriesAsOf(t *testing.T) {
 	}
 }
 
-// A region_not_enabled reason a poll wrote is a real gap: the answer and
-// its account are incomplete and the total is a lower bound. Only a region
-// Settings recorded as not enabled is "not a gap", and even then a failed
-// read it had before keeps its real reason.
-func TestPollDerivedRegionNotEnabledIsARealGap(t *testing.T) {
+// A CloudTrail refusal as a Region not enabled is a real gap while
+// another read in that Region failed otherwise: AWS gives that refusal in
+// Regions that are on too, so the answer and its account are incomplete
+// and the total is a lower bound. Once every read attempted there was
+// refused that way, the Region is off and nothing of it is a gap. The
+// change list and the change reads behind suspects and rules agree at each
+// step. A region Settings recorded as not enabled has nothing to read: no
+// read of it, failed or not, is a gap.
+func TestPollDerivedRegionNotEnabledFollowsRegionsOff(t *testing.T) {
 	fixture := newFeedFixture(t, scopeOf("eu-west-1"))
 	now := fixture.clock.Now()
+	lambda := model.Unit{Account: account, Region: "eu-west-1", Service: "lambda"}
+	if err := fixture.store.RecordFailure(lambda, "denied"); err != nil {
+		t.Fatal(err)
+	}
 	fixture.pollSettled(account, model.GlobalRegion)
 	fixture.poll(account, "eu-west-1", ChangePoll{ErrorCode: "region_disabled",
 		Gaps: []ChangeGapLabel{{From: now.Add(-24 * time.Hour), To: now, Reason: ChangeGapReasonForCode("region_disabled")}}})
 	fixture.clock.Advance(2 * time.Minute)
+	// regionGap reports whether the change list and the change reads each
+	// have a gap in eu-west-1, failing when they disagree.
+	regionGap := func(step string) bool {
+		t.Helper()
+		answer := fixture.answer(FeedRequest{Window: time.Hour})
+		listed := len(gapsOf(answer, "eu-west-1")) > 0
+		result, err := fixture.store.Changes(context.Background(), Query{Account: account}, fixture.clock.Now().Add(-time.Hour), fixture.clock.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		read := slices.ContainsFunc(result.Gaps, func(gap ChangeGap) bool { return gap.Region == "eu-west-1" })
+		if listed != read {
+			t.Fatalf("%s: change list gap %v, change reads gap %v (%+v)", step, listed, read, result.Gaps)
+		}
+		return listed
+	}
 	answer := fixture.answer(FeedRequest{Window: time.Hour})
 	if answer.Complete || !answer.Summary.TotalIsLowerBound || answer.Accounts[0].Complete {
-		t.Fatalf("poll-derived not enabled = complete %v, lower %v, accounts %+v", answer.Complete, answer.Summary.TotalIsLowerBound, answer.Accounts)
+		t.Fatalf("refusal beside a denied read = complete %v, lower %v, accounts %+v", answer.Complete, answer.Summary.TotalIsLowerBound, answer.Accounts)
 	}
 	for _, bucket := range answer.Buckets {
 		if bucket.State == BucketComplete || bucket.State == BucketArriving {
 			t.Fatalf("a bucket over an unread region reads as read: %+v", bucket)
 		}
 	}
+	if !regionGap("refusal beside a denied read") {
+		t.Fatal("a CloudTrail refusal beside a denied read is no gap")
+	}
 	if ChangeGapReasonForCode("not_available_in_region") != GapCollectorDown {
 		t.Fatal("a host that does not resolve reads as a disabled region")
 	}
 
-	// Settings now records the region as off: its opt-in refusals are the
-	// confirmed state, not a gap; a read that failed for another reason
-	// stays a real gap.
-	fixture.scope[0].Regions, fixture.scope[0].NotEnabled = nil, []string{"eu-west-1"}
-	if confirmed := fixture.answer(FeedRequest{Window: time.Hour}); !confirmed.Complete {
-		t.Fatalf("opt-in refusals of a region confirmed off are still gaps: %+v", confirmed.Gaps)
+	// Every read attempted in the Region is now refused as not enabled.
+	if err := fixture.store.RecordFailure(lambda, "region_disabled"); err != nil {
+		t.Fatal(err)
 	}
+	if regionGap("every read refused") {
+		t.Fatal("a Region every read found off is a gap")
+	}
+	off := fixture.answer(FeedRequest{Window: time.Hour})
+	if !off.Complete {
+		t.Fatalf("a Region every read found off makes the answer incomplete: %+v", off.Gaps)
+	}
+	for _, entry := range off.Regions {
+		if entry.Region == "eu-west-1" {
+			t.Fatalf("a Region every read found off is offered: %+v", off.Regions)
+		}
+	}
+
+	// Settings now records the region as off: it has nothing to read, so
+	// neither its opt-in refusals nor a read that failed for another reason
+	// is a gap, and it is no Region of the answer.
+	fixture.scope[0].Regions, fixture.scope[0].NotEnabled = nil, []string{"eu-west-1"}
+	confirmedOff := func(name string) {
+		t.Helper()
+		confirmed := fixture.answer(FeedRequest{Window: time.Hour})
+		if !confirmed.Complete {
+			t.Fatalf("%s: a region confirmed off makes the answer incomplete: %+v", name, confirmed.Gaps)
+		}
+		for _, gap := range confirmed.Gaps {
+			if gap.Region == "eu-west-1" {
+				t.Fatalf("%s: a region confirmed off is a gap: %+v", name, gap)
+			}
+		}
+		for _, entry := range confirmed.Regions {
+			if entry.Region == "eu-west-1" {
+				t.Fatalf("%s: a region confirmed off is offered: %+v", name, confirmed.Regions)
+			}
+		}
+	}
+	confirmedOff("opt-in refusals")
 	fixture.poll(account, "eu-west-1", ChangePoll{ErrorCode: "throttled",
 		Gaps: []ChangeGapLabel{{From: now.Add(-30 * time.Minute), To: now, Reason: GapChangesThrottled}}})
-	if throttled := fixture.answer(FeedRequest{Window: time.Hour}); throttled.Complete {
-		t.Fatalf("a throttled read of a region confirmed off reads complete: %+v", throttled.Gaps)
-	}
+	confirmedOff("a throttled read")
 	clean := newFeedFixture(t, []ScopeAccount{{Account: account, Regions: nil, NotEnabled: []string{"eu-west-1"}}})
 	clean.pollSettled(account, model.GlobalRegion)
 	if answer := clean.answer(FeedRequest{Window: time.Hour}); !answer.Complete {

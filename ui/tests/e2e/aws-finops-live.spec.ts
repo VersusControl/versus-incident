@@ -521,23 +521,49 @@ for (const viewport of VIEWPORTS) {
           await expect(main.getByRole("combobox", { name: "Accounts" })).toHaveCount(0);
         }
 
-        // Lost access keeps the stored cost, marked stale, with the
-        // cause behind an ⓘ and "AWS settings ›" on the same line.
+        // Warning notes never sit as lines on the page: they are behind the
+        // one top-bar icon, each with its link.
+        await expect(main.locator("[data-gap]")).toHaveCount(0);
+        const warnIcon = page.locator("[data-page-warnings]");
+        const warnCount = await warnIcon.count();
+        const warnPanel = page.locator("[data-page-warnings-panel]");
+        const openWarnings = async () => {
+          await warnIcon.click();
+          await expect(warnPanel).toBeVisible();
+          return warnPanel;
+        };
+        const closeWarnings = async () => {
+          if ((await warnPanel.count()) === 0) return;
+          await page.keyboard.press("Escape");
+          await expect(warnPanel).toHaveCount(0);
+          // Focus goes back to the icon; drop it so later captures show no ring.
+          await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+        };
+        if (warnCount > 0) {
+          const panel = await openWarnings();
+          const items = await panel.locator("li").evaluateAll((els) => els.map((e) => ((e.getAttribute("data-gap") ?? e.getAttribute("data-warning") ?? "") + ": " + (e.querySelector("p")?.textContent ?? "")).trim()));
+          test.info().annotations.push({ type: "page-warnings", description: items.join(" | ") });
+          if (/[·•∙]/.test(await panel.innerText())) findings.push("warning panel uses a dot separator");
+          await shot(page, "aws-finops", viewport, theme, "warnings-open", false);
+          await closeWarnings();
+        } else {
+          test.info().annotations.push({ type: "page-warnings", description: "none" });
+        }
+
+        // Lost access keeps the stored cost, marked stale, with the cause
+        // and "AWS settings ›" behind the warning icon.
         await expect(main.getByText(/No account ready/)).toHaveCount(0);
-        const staleGap = main.locator('[data-gap="stale-access"]');
         if (s.sync?.stale) {
           test.info().annotations.push({ type: "stale", description: `reason ${s.sync.stale_reason}; since ${s.sync.stale_detail?.since ?? "-"}` });
           if (["credentials_invalid", "no_server_identity", "account_disconnected", "denied", "disconnected"].includes(s.sync.stale_reason ?? "")) {
+            const staleGap = (await openWarnings()).locator('[data-gap="stale-access"]');
             await expect(staleGap).toBeVisible();
             await expect(staleGap.getByText(/^Stale since /)).toBeVisible();
             await expect(staleGap.getByRole("link", { name: "AWS settings ›" })).toHaveAttribute("href", "/aws/settings");
-            const tip = staleGap.getByRole("button", { name: "About stale cost" });
-            await tip.click();
-            const noteText = await page.locator('[role="note"]').first().innerText();
-            test.info().annotations.push({ type: "stale-note", description: noteText });
-            if (!/credentials|identity|disconnected|denied/i.test(noteText)) findings.push(`Stale ⓘ does not name the cause: "${noteText}"`);
-            await shot(page, "aws-finops", viewport, theme, "stale-note-open", false);
-            await page.keyboard.press("Escape");
+            const noteText = await staleGap.innerText();
+            test.info().annotations.push({ type: "stale-note", description: noteText.replace(/\n/g, " | ") });
+            if (!/credentials|identity|disconnected|denied/i.test(noteText)) findings.push(`Stale warning does not name the cause: "${noteText}"`);
+            await closeWarnings();
             const freshBtn = page.getByRole("button", { name: /^Stale since/ });
             await freshBtn.first().click();
             const freshNote = await page.locator('[role="note"]').first().innerText();
@@ -546,8 +572,6 @@ for (const viewport of VIEWPORTS) {
             await shot(page, "aws-finops", viewport, theme, "stale-freshness-open", false);
             await freshBtn.first().click();
           }
-        } else {
-          await expect(staleGap).toHaveCount(0);
         }
 
         // What moved the cost.
@@ -573,7 +597,10 @@ for (const viewport of VIEWPORTS) {
           const owner = table.getByRole("columnheader", { name: "Owner" });
           if (!s.sync?.team_tag?.active) {
             await expect(owner).toHaveCount(0);
-            await expect(bridgeCard.getByText(/Owner not shown|All cost has/)).toBeVisible();
+            await expect(bridgeCard.getByText(/Owner not shown|All cost has/)).toHaveCount(0);
+            const ownerWarning = (await openWarnings()).locator('[data-gap="owner"]');
+            await expect(ownerWarning.getByText(/Owner not shown|All cost has/)).toBeVisible();
+            await closeWarnings();
           }
           // Owner column is never a column of Unallocated.
           if ((await owner.count()) > 0) {
@@ -582,8 +609,10 @@ for (const viewport of VIEWPORTS) {
           }
         }
         if (b.available && b.resource_note) {
-          await expect(bridgeCard.getByText("Resources not named").first()).toBeVisible();
-          await expect(bridgeCard.getByRole("button", { name: "About resource data" })).toBeVisible();
+          await expect(bridgeCard.getByRole("button", { name: "About resource data" })).toHaveCount(0);
+          const resourceWarning = (await openWarnings()).locator('[data-gap="resources-not-named"]');
+          await expect(resourceWarning.getByText(b.resource_note)).toBeVisible();
+          await closeWarnings();
           test.info().annotations.push({ type: "resources-not-named", description: "shown (real data)" });
         } else {
           test.info().annotations.push({ type: "resources-not-named", description: "not triggered by this account" });
@@ -636,6 +665,24 @@ for (const viewport of VIEWPORTS) {
           await expect(savingsCard.getByText(/^Up to \$[\d,]+ a month, before other savings$/)).toBeVisible();
         }
         if (sv.total.count > 0) await expect(savingsCard.getByText(/\/mo$/).first()).toBeVisible();
+
+        // Spend by service and Savings found are list tables of one family:
+        // no progress bar, fixed columns, checks not run off the card.
+        const spendCard = main.locator("[data-spend-by-service]");
+        await expect(spendCard.getByRole("columnheader")).toHaveText(["Service", "Cost", "Share"]);
+        await expect(spendCard.locator("svg rect")).toHaveCount(0);
+        if (openItems.length > 0) {
+          await expect(savingsCard.getByRole("columnheader")).toHaveText(["Saving", "Up to $/mo", "Effort", "Risk", "Source", "Actions"].filter((h) => viewport.name !== "mobile" || h !== "Source"));
+        }
+        if (/not run|Not checked:/.test(savingsText)) findings.push("Savings found still shows a checks-not-run line");
+        if ((sv.gaps ?? []).length > 0) {
+          const gapsWarning = (await openWarnings()).locator('[data-warning="savings-gaps"]');
+          await expect(gapsWarning.getByRole("list", { name: "Savings checks not run" }).getByRole("listitem")).toHaveCount((sv.gaps ?? []).length);
+          await closeWarnings();
+        }
+        for (const [name, loc] of [["Spend by service", spendCard], ["Savings found", savingsCard]] as const) {
+          if (/[·•∙]/.test(await loc.innerText())) findings.push(`${name} uses a dot separator`);
+        }
         test.info().annotations.push({ type: "savings", description: savingsState });
         for (const f of savingTitleFindings(sv, "savings")) findings.push(f);
         for (const [re, why] of SAVING_TITLE_LEAKS) if (re.test(savingsText)) findings.push(`savings card shows ${why}`);

@@ -20,6 +20,7 @@ import { AwsChangesPage } from "./AwsChangesPage";
 import { SAVE_DEBOUNCE_MS } from "./useServiceFilter";
 import { coverageView } from "../shared/estateFixtures";
 import { SUSPECT, changesStates, usualCompare, usualView } from "./changesFixtures";
+import { openPageWarnings } from "@/test-utils/pageWarnings";
 
 // The Changes page's service filter: the saved choice (RDS and IAM by
 // default), a shared link's `service=` that wins without saving, the panel's
@@ -43,7 +44,12 @@ vi.mock("@/lib/api", async (importActual) => {
 });
 
 vi.mock("@/components/TopBar", () => ({
-  TopBar: ({ title }: { title: string }) => <header>{title}</header>,
+  TopBar: ({ title, titleAside }: { title: string; titleAside?: React.ReactNode }) => (
+    <header>
+      {title}
+      {titleAside}
+    </header>
+  ),
 }));
 
 const SERVICES: ChangesService[] = [
@@ -411,8 +417,7 @@ describe("Changes service filter — what it never narrows", () => {
     const denied = changesStates()["02-cloudtrail-denied"];
     const read = async () => {
       await summary();
-      const text = document.querySelector("[data-warning-text]")?.textContent;
-      fireEvent.click(document.querySelector("[data-warning-line] button[aria-haspopup='dialog']") as HTMLElement);
+      const text = openPageWarnings()?.querySelector("[data-warning-text]")?.textContent;
       const pop = document.querySelector("[data-warning-popover]")?.textContent;
       cleanup();
       return { text, pop };

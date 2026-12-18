@@ -27,6 +27,11 @@ const (
 	EnvLoadSize = "FAKEAWS_LOAD_SIZE"
 	// DefaultLoadSize is the load-5k resource count.
 	DefaultLoadSize = 5000
+	// EnvLoadOverridesFile (opt-in) names a file of "<account> <size>"
+	// lines, read on every request: load-5k serves that account the given
+	// size instead, so a run can change one account's inventory while the
+	// server under test is up (a new generation for that account only).
+	EnvLoadOverridesFile = "FAKEAWS_LOAD_OVERRIDES_FILE"
 )
 
 // World identifiers tests can assert on.
@@ -103,6 +108,9 @@ func (s *Server) worldFor(request awsRequest) world {
 	load := 0
 	if request.scenario == ScenarioLoad5k {
 		load = s.LoadSize()
+		if size, ok := loadOverride(request.account.ID); ok {
+			load = size
+		}
 	}
 	if request.scenario == ScenarioSizingLarge {
 		load = SizingLoadPerRegion
@@ -129,6 +137,28 @@ func (s *Server) AddLateEvent(id, name, source string, at time.Time) {
 	defer s.mu.Unlock()
 	s.lateEvents = append(s.lateEvents, trailEvent{id: id, exactID: true, name: name, source: source, at: at.UTC().Truncate(time.Second),
 		document: map[string]any{"userIdentity": map[string]any{"type": "IAMUser", "arn": "arn:aws:iam::111122223333:user/late"}}})
+}
+
+// loadOverride is the load-5k size EnvLoadOverridesFile gives account.
+func loadOverride(account string) (int, bool) {
+	path := os.Getenv(EnvLoadOverridesFile)
+	if path == "" || account == "" {
+		return 0, false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 || fields[0] != account {
+			continue
+		}
+		if size, err := strconv.Atoi(fields[1]); err == nil && size >= 0 {
+			return size, true
+		}
+	}
+	return 0, false
 }
 
 // SetLoadSize changes how many extra resources load-5k serves.

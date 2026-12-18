@@ -12,8 +12,11 @@ const focusable = 'a[href], button:not([disabled]), input:not([disabled]), selec
  * With `bridgeFocus`, Tab from the open trigger moves into the panel and Tab
  * past its last control moves on to whatever follows the trigger, so a control
  * inside the portal is reachable from the keyboard in reading order.
+ *
+ * `align` lines the panel up with the trigger's right edge ("end", for a
+ * trigger on the right of a bar) or its left edge ("start", beside a title).
  */
-export function useAnchoredPopover({ width = 320, bridgeFocus = false }: { width?: number; bridgeFocus?: boolean } = {}) {
+export function useAnchoredPopover({ width = 320, bridgeFocus = false, align = "end" }: { width?: number; bridgeFocus?: boolean; align?: "start" | "end" } = {}) {
   const [open, setOpen] = useState(false);
   const [position, setPosition] = useState({ left: 8, top: 8, maxHeight: 240 });
   const trigger = useRef<HTMLButtonElement>(null);
@@ -30,7 +33,7 @@ export function useAnchoredPopover({ width = 320, bridgeFocus = false }: { width
       const below = Math.max(floor, anchor.bottom + 8);
       const top = below + height <= window.innerHeight - 8 ? below : Math.max(floor, anchor.top - height - 8);
       setPosition({
-        left: Math.max(8, Math.min(anchor.right - width, window.innerWidth - width - 8)),
+        left: Math.max(8, Math.min(align === "start" ? anchor.left : anchor.right - width, window.innerWidth - width - 8)),
         top,
         maxHeight: Math.max(40, window.innerHeight - top - 8),
       });
@@ -42,7 +45,7 @@ export function useAnchoredPopover({ width = 320, bridgeFocus = false }: { width
       window.removeEventListener("resize", place);
       window.removeEventListener("scroll", place, true);
     };
-  }, [open, width]);
+  }, [open, width, align]);
   useEffect(() => {
     if (!open) return;
     const outside = (event: PointerEvent) => {

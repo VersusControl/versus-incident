@@ -128,7 +128,8 @@ export function FinOpsTiles({
   else if (notFinal && !quiet) costSecondary = <span className="font-medium text-sev-warn">Not final</span>;
   else if (sync?.stale) costSecondary = (sync.stale_detail?.days ?? []).length > 0 ? "Not loaded" : `Data to ${fmtDay(sync.last_complete_day)}`;
   else if (shortDays) costSecondary = `${period?.complete_days} days`;
-  else if (partial.length) costSecondary = "Partial";
+  // On screen a partial day sits behind the page's warning icon; print keeps the word.
+  else if (partial.length && quiet) costSecondary = "Partial";
   // The active team or region filter rests on proportional split cells.
   const estimatedSplit = (sync?.estimated ?? []).length > 0;
   const partialAmount = (summary.sparkline ?? []).filter((d) => d.partial).reduce((s, d) => s + d.amount_micros, 0);

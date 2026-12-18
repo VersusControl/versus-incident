@@ -299,6 +299,9 @@ func collectVPC(ctx context.Context, c *call) (result, error) {
 		return out, err
 	}
 	inVPC := c.inVPC
+	// The default VPCs of the Region, so the internet gateway attached to
+	// one is marked as part of the network AWS created.
+	defaultVPCs := map[string]bool{}
 
 	var token *string
 	for {
@@ -310,6 +313,10 @@ func collectVPC(ctx context.Context, c *call) (result, error) {
 			id := deref(vpc.VpcId)
 			resource := c.newResource(c.ec2ARN("vpc", id), "vpc", c.nameTag(vpc.Tags, id), string(vpc.State))
 			resource.Attributes = map[string]string{model.AttrID: id}
+			if derefBool(vpc.IsDefault) {
+				resource.Attributes[model.AttrDefault] = "yes"
+				defaultVPCs[id] = true
+			}
 			// A VPC another account shares in through RAM is listed here
 			// too; it counts against its owner's quota, not this one's.
 			if owner := deref(vpc.OwnerId); owner != "" && owner != c.unit.Account {
@@ -333,6 +340,9 @@ func collectVPC(ctx context.Context, c *call) (result, error) {
 			id := deref(subnet.SubnetId)
 			resource := c.newResource(c.ec2ARN("subnet", id), "subnet", c.nameTag(subnet.Tags, id), string(subnet.State))
 			resource.Attributes = map[string]string{model.AttrID: id, model.AttrZone: deref(subnet.AvailabilityZone)}
+			if derefBool(subnet.DefaultForAz) {
+				resource.Attributes[model.AttrDefault] = "yes"
+			}
 			inVPC(&resource, deref(subnet.VpcId))
 			c.applyTags(&resource, ec2Tags(subnet.Tags))
 			out.resources = append(out.resources, resource)
@@ -369,6 +379,9 @@ func collectVPC(ctx context.Context, c *call) (result, error) {
 			for _, attachment := range gateway.Attachments {
 				if vpc := deref(attachment.VpcId); vpc != "" {
 					resource.Relations = append(resource.Relations, model.Relation{Type: model.RelationAttachedTo, Target: c.ec2ARN("vpc", vpc)})
+					if defaultVPCs[vpc] {
+						resource.Attributes[model.AttrDefault] = "yes"
+					}
 				}
 			}
 			c.applyTags(&resource, ec2Tags(gateway.Tags))
@@ -541,6 +554,11 @@ func (c *call) securityGroup(group ec2types.SecurityGroup) (model.Resource, []mo
 	id := deref(group.GroupId)
 	resource := c.newResource(c.ec2ARN("security-group", id), "security-group", deref(group.GroupName), "")
 	resource.Attributes = map[string]string{model.AttrID: id, model.AttrIngress: model.EncodePortRules(ingressRules(group.IpPermissions, c.unit.Account))}
+	// Every VPC has one group named "default" that AWS made with it and
+	// that cannot be renamed; no other group may take that name.
+	if deref(group.GroupName) == "default" {
+		resource.Attributes[model.AttrDefault] = "yes"
+	}
 	c.inVPC(&resource, deref(group.VpcId))
 	c.applyTags(&resource, ec2Tags(group.Tags))
 	var flags []model.SecurityFlag

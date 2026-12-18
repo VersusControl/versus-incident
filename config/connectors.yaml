@@ -44,6 +44,10 @@
 #     optional_data:
 #       cost_explorer: false   # FinOps cost is read only when this is true
 #       credential_report: false   # generate the IAM credential report; needs iam:GenerateCredentialReport (optional policy)
+#     collect:
+#       # false: a Region holding only the default VPC network AWS creates
+#       # everywhere is left out of the Region selectors; true counts it.
+#       count_default_resources: false
 #     finops:
 #       team_tag_key: team
 #       max_paid_requests_per_day: 20   # paid Cost Explorer requests per day, $0.01 each

@@ -481,6 +481,12 @@ func TestFrozenReportHidesARNResourceIDsOnEveryRead(t *testing.T) {
 		t.Fatal("the story must freeze a rightsize item")
 	}
 	stored.CopySummary += " See " + arn + "."
+	// A row label and its short label name the resource the same way.
+	if len(stored.Bridge.Rows) == 0 {
+		t.Fatal("the story must freeze a bridge row")
+	}
+	stored.Bridge.Rows[0].Label += " through " + arn
+	stored.Bridge.Rows[0].ShortLabel += " " + arn
 	st.reports["2026-10"] = stored
 	storedJSON, _ := json.Marshal(stored)
 
@@ -503,6 +509,10 @@ func TestFrozenReportHidesARNResourceIDsOnEveryRead(t *testing.T) {
 				!strings.HasPrefix(it.Line, "Resize "+redactedResourceID+" to m6i.medium") {
 				t.Fatalf("Name allowlisted %v: item %q %q %q", allowlisted, it.ResourceIDs, it.Title, it.Line)
 			}
+		}
+		if row := got.Bridge.Rows[0]; !strings.HasSuffix(row.Label, " through "+redactedResourceID) ||
+			!strings.HasSuffix(row.ShortLabel, " "+redactedResourceID) {
+			t.Fatalf("Name allowlisted %v: row labels %q %q", allowlisted, row.Label, row.ShortLabel)
 		}
 		if !strings.HasSuffix(got.CopySummary, " See "+redactedResourceID+".") {
 			t.Fatalf("Name allowlisted %v: copy summary %q", allowlisted, got.CopySummary)

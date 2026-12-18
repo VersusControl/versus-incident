@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"regexp"
 	"slices"
 	"sort"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/aws/snapshot"
+	"github.com/VersusControl/versus-incident/pkg/core"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 )
 
@@ -40,10 +42,22 @@ type Filter struct {
 	// Query keeps the issues whose title, owner or account name holds it,
 	// ignoring case. The summary is counted without it.
 	Query string `json:"q,omitempty"`
+	// Owner keeps the issues on one resource, by its exact ARN: those it
+	// owns and the EKS insights on it, as the per-resource counts tally
+	// them.
+	Owner string `json:"owner,omitempty"`
+	// OwnerGiven says the request named an owner, so an empty Owner is
+	// refused rather than read as no owner filter.
+	OwnerGiven bool `json:"-"`
 }
 
 // ErrInvalidFilter is a filter value that is not one the store knows.
 var ErrInvalidFilter = errors.New("issues: invalid filter")
+
+// ErrInvalidOwner is an owner filter the store does not take: empty
+// after the parameter was given, over storage.MaxAWSIssueOwnerBytes, or
+// holding a character no stored owner holds. It is an ErrInvalidFilter.
+var ErrInvalidOwner = fmt.Errorf("%w: owner", ErrInvalidFilter)
 
 // CoverageRead is the coverage read the summary and the report show: how
 // many accounts were read, and every source that was not.
@@ -81,6 +95,12 @@ type Page struct {
 	Total         int                   `json:"total"`
 	RejectedCount int                   `json:"rejected_count"`
 	NextCursor    *string               `json:"next_cursor"`
+	// Regions are the Region picker's choices: the Regions holding at
+	// least one issue, in any state, of the accounts the caller may read,
+	// whatever the filters, and the Region the filter selects. An issue
+	// with no Region is in none; "global" is listed when it holds one.
+	// Sorted, never null.
+	Regions []string `json:"regions"`
 }
 
 // Issues list paging: a page holds DefaultPageLimit issues unless the
@@ -118,7 +138,7 @@ func EncodeCursor(filter Filter, issue Issue) string {
 func filterPrint(filter Filter) string {
 	filter.Query = strings.ToLower(strings.TrimSpace(filter.Query))
 	sum := sha256.Sum256([]byte(strings.Join([]string{filter.Kind, filter.Severity, filter.Account, filter.State, filter.Group, filter.Region,
-		filter.Tier, filter.Query}, "\x00")))
+		filter.Tier, filter.Query, filter.Owner}, "\x00")))
 	return hex.EncodeToString(sum[:8])
 }
 
@@ -184,8 +204,15 @@ func filterQuery(filter Filter) (storage.AWSIssueQuery, error) {
 	if filter.Region != "" && !regionPattern.MatchString(filter.Region) {
 		return storage.AWSIssueQuery{}, ErrInvalidFilter
 	}
-	return storage.AWSIssueQuery{Kind: filter.Kind, Severity: filter.Severity, AccountID: filter.Account, GroupID: filter.Group, Region: filter.Region,
-		Tier: filter.Tier, Search: strings.TrimSpace(filter.Query)}, nil
+	query := storage.AWSIssueQuery{Kind: filter.Kind, Severity: filter.Severity, AccountID: filter.Account, GroupID: filter.Group, Region: filter.Region,
+		Tier: filter.Tier, Search: strings.TrimSpace(filter.Query)}
+	if filter.Owner != "" || filter.OwnerGiven {
+		query.Owners = []string{filter.Owner}
+		if !storage.ValidAWSIssueQuery(storage.AWSIssueQuery{Owners: query.Owners}) {
+			return storage.AWSIssueQuery{}, ErrInvalidOwner
+		}
+	}
+	return query, nil
 }
 
 // regionPattern is an AWS Region name, or the global pseudo-Region.
@@ -237,6 +264,50 @@ func ValidFilter(filter Filter) error {
 		return ErrInvalidFilter
 	}
 	return nil
+}
+
+// regionChoices are the Regions holding at least one issue the page can
+// list, in any state, of the connected accounts the caller may read,
+// counted in the store with no filter, and the selected Region.
+func (a *Actions) regionChoices(ctx context.Context, selected string) ([]string, error) {
+	query, err := a.readQuery(ctx, Filter{})
+	if err != nil {
+		return nil, err
+	}
+	if allowed := core.CallerAccountScope(ctx); allowed != nil {
+		if query.Accounts == nil {
+			query.Accounts = append([]string{}, allowed.IDs...)
+		} else {
+			kept := []string{}
+			for _, account := range query.Accounts {
+				if slices.Contains(allowed.IDs, account) {
+					kept = append(kept, account)
+				}
+			}
+			query.Accounts = kept
+		}
+	}
+	query.ByRegion = true
+	counts, err := a.counts(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	out := []string{}
+	add := func(region string) {
+		if region != "" && !seen[region] {
+			seen[region] = true
+			out = append(out, region)
+		}
+	}
+	for _, count := range counts {
+		if count.Count > 0 {
+			add(count.Region)
+		}
+	}
+	add(selected)
+	sort.Strings(out)
+	return out, nil
 }
 
 // listedStates are the states a state filter lists: the open ones when it
@@ -386,7 +457,11 @@ func (a *Actions) Page(ctx context.Context, filter Filter, coverage CoverageRead
 	if err != nil {
 		return Page{}, err
 	}
-	page := Page{Summary: summary, Warning: coverage.Warning(), Items: items, Total: total, RejectedCount: summary.RejectedCount}
+	regions, err := a.regionChoices(ctx, filter.Region)
+	if err != nil {
+		return Page{}, err
+	}
+	page := Page{Summary: summary, Warning: coverage.Warning(), Items: items, Total: total, RejectedCount: summary.RejectedCount, Regions: regions}
 	if len(items) > limit {
 		page.Items = items[:limit]
 		next := EncodeCursor(filter, page.Items[limit-1])

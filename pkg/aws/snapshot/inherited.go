@@ -3,6 +3,7 @@ package snapshot
 import (
 	"context"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/storage"
@@ -27,6 +28,50 @@ func WithConnectedAccounts(read ConnectedAccountsFunc) Option {
 // rows. A nil connected set keeps every row.
 type inheritedFilter struct {
 	connected map[string]bool
+	// views are the account views this read built, shared by its steps;
+	// nil outside a ReadContext.
+	views *requestViews
+	// allowlist is the live tag-value allowlist as this read found it,
+	// read once in ReadContext so every step keys and redacts by the same
+	// answer; allowlistRead says it was read.
+	allowlist     map[string]bool
+	allowlistRead bool
+}
+
+// requestViews holds the account views one read built, so every step of
+// a page (the coverage, the resources, the notes) reads an account's rows
+// at most once and sees one generation of it.
+type requestViews struct {
+	mu    sync.Mutex
+	views map[string]accountView
+}
+
+func requestViewKey(account string, asOf time.Time) string {
+	return account + "|" + asOf.UTC().Format(time.RFC3339Nano)
+}
+
+// get answers the view this read built for account at asOf. The view is
+// shared: callers copy it.
+func (views *requestViews) get(account string, asOf time.Time) (accountView, bool) {
+	if views == nil {
+		return accountView{}, false
+	}
+	views.mu.Lock()
+	defer views.mu.Unlock()
+	view, ok := views.views[requestViewKey(account, asOf)]
+	return view, ok
+}
+
+// put keeps the first view this read built for account at asOf.
+func (views *requestViews) put(account string, asOf time.Time, view accountView) {
+	if views == nil {
+		return
+	}
+	views.mu.Lock()
+	defer views.mu.Unlock()
+	if _, ok := views.views[requestViewKey(account, asOf)]; !ok {
+		views.views[requestViewKey(account, asOf)] = view
+	}
 }
 
 // inheritedFilterKey carries one read's filter in its context.
@@ -37,6 +82,12 @@ type inheritedFilterKey struct{ store *Store }
 // returns so every step of the read uses the same one.
 func (store *Store) withInherited(ctx context.Context) (context.Context, inheritedFilter) {
 	filter := store.inherited(ctx)
+	if filter.views == nil {
+		filter.views = &requestViews{views: map[string]accountView{}}
+	}
+	if !filter.allowlistRead {
+		filter.allowlist, filter.allowlistRead = store.readAllowlist(), true
+	}
 	return context.WithValue(ctx, inheritedFilterKey{store}, filter), filter
 }
 

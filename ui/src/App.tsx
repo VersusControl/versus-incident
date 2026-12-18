@@ -73,6 +73,10 @@ const AwsTopologyPage = lazyPage(
   () => import("./pages/aws/topology/AwsTopologyPage"),
   "AwsTopologyPage",
 );
+const AwsResourcesPage = lazyPage(
+  () => import("./pages/aws/resources/AwsResourcesPage"),
+  "AwsResourcesPage",
+);
 const AwsCoveragePage = lazyPage(
   () => import("./pages/aws/coverage/AwsCoveragePage"),
   "AwsCoveragePage",
@@ -182,6 +186,7 @@ export default function App() {
           <Route path="/aws/issues" element={<AwsIssuesPage />} />
           <Route path="/aws/issues/:id" element={<AwsIssuePage />} />
           <Route path="/aws/topology" element={<AwsTopologyPage />} />
+          <Route path="/aws/resources" element={<AwsResourcesPage />} />
           <Route path="/aws/coverage" element={<AwsCoveragePage />} />
           {AWS_REDIRECTS.map(([from, to]) => (
             <Route key={from} path={from} element={<Navigate to={to} replace />} />

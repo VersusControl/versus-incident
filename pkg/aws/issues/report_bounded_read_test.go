@@ -216,7 +216,8 @@ func seedEstate(t *testing.T, store storage.AWSIssueStore, scope tenancy.OrgScop
 // an issue both hold is the organization's own, listed and counted once,
 // and an account no longer connected is listed and counted nowhere. The
 // total costs one count query besides the summary's, only when a search
-// is set, however many issues the page holds.
+// is set, and the Region choices one more, however many issues the page
+// holds.
 func TestPageTotalIsWhatItsPagesList(t *testing.T) {
 	const other, gone = "123400000005", "123400000006"
 	for _, backend := range flowBackends(t) {
@@ -295,9 +296,11 @@ func TestPageTotalIsWhatItsPagesList(t *testing.T) {
 					if err != nil {
 						t.Fatalf("page %+v: %v", filter, err)
 					}
-					want := 1
+					// One count for the summary and total, one for the
+					// Region choices, and one more for a search.
+					want := 2
 					if filter.Query != "" {
-						want = 2
+						want = 3
 					}
 					if calls != want {
 						t.Fatalf("page %+v made %d count queries; want %d", filter, calls, want)

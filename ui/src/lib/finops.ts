@@ -750,11 +750,6 @@ export function periodOptions(lastComplete: string | undefined): Array<{ value: 
   return opts;
 }
 
-/** Region key as shown: "global" is a value of its own ("Global"). */
-export function regionName(key: string): string {
-  return key === "global" ? "Global" : key === "unknown" ? "Unknown region" : key;
-}
-
 export const COMPARE_OPTIONS = [
   { value: "prev_period", label: "Previous period" },
   { value: "same_period_last_year", label: "Same period last year" },

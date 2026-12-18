@@ -35,6 +35,7 @@ import {
   type TopologyQuery,
   type TopologyView,
 } from "@/lib/awsEstate";
+import { RESOURCES_PATH, type ResourceListView } from "@/lib/awsResources";
 
 // LearnExclusionsWire is the raw enterprise learn-exclusion policy shape ON THE
 // WIRE. It differs from the UI's LearnExclusions in ONE field name: the
@@ -4386,6 +4387,10 @@ export interface FinOpsBridgeRow {
   why?: FinOpsWhy;
   lines?: number;
   sentence?: string;
+  /** The label without the resource it names; keeps a "(from <date>)" part. Absent on reports frozen before it existed. */
+  short_label?: string;
+  /** "This row: …" when the row's figure differs from its increase's; not part of `sentence`. Absent on older reports, whose sentence ends with it. */
+  row_note?: string;
   expected?: FinOpsExpected;
 }
 
@@ -4869,6 +4874,8 @@ const awsEstateApi = {
     request<TopologyView>(`/api/admin/aws/topology${topologyQueryString(q)}`),
   awsCoverage: (q: { account?: string; region?: string } = {}) =>
     request<CoverageView>(`/api/admin/aws/coverage${scopeQueryString(q)}`),
+  /** One page of the resource list; `query` is built by `resourcesApiQuery`. */
+  awsResources: (query: string) => request<ResourceListView>(`${RESOURCES_PATH}?${query}`),
   awsCollectionCost: () => request<CollectionCostView>("/api/admin/aws/settings/cost"),
   awsGroupCorrections: (accountId?: string) =>
     request<GroupCorrectionsView>(
@@ -5010,6 +5017,8 @@ export interface AwsIssuesPage {
   rejected_count?: number;
   not_assessed?: AwsIssueNotAssessed[];
   next_cursor?: string | null;
+  /** The Regions with at least one issue, whatever the filters. */
+  regions?: string[];
   /**
    * How many issues the whole filter holds (tab, severity, State, accounts,
    * Regions and search), counted in the same read as the page.
@@ -5044,6 +5053,8 @@ export interface AwsIssuesQuery {
   tier?: string;
   /** Search over title, owner ARN and account name, at most 128 characters. Not applied to the summary. */
   q?: string;
+  /** Exactly one resource's issues: its whole ARN. */
+  owner?: string;
   limit?: number;
   cursor?: string;
 }
@@ -5093,7 +5104,7 @@ export const AWS_ISSUES_BULK_MAX = 200;
 
 export function awsIssuesQueryString(q: AwsIssuesQuery): string {
   const p = new URLSearchParams();
-  for (const k of ["kind", "severity", "account", "region", "state", "group", "tier", "q", "cursor"] as const) {
+  for (const k of ["kind", "severity", "account", "region", "state", "group", "tier", "q", "owner", "cursor"] as const) {
     const v = q[k];
     if (v) p.set(k, v);
   }

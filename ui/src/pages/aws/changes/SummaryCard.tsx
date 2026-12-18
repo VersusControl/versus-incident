@@ -3,7 +3,6 @@ import clsx from "clsx";
 import { AlertTriangle, Copy, Lock } from "lucide-react";
 import { useToast } from "@/components/toastContext";
 import { copyText } from "@/lib/clipboard";
-import { CALLS_PER_DAY_SETTING } from "@/lib/awsEstate";
 import { scrollRailMask, useScrollRail } from "@/lib/useScrollRail";
 import {
   accountName,
@@ -20,7 +19,6 @@ import {
   missingStretches,
   noChangesText,
   nothingRead,
-  notEnabledRegions,
   permissionFix,
   searchedText,
   serviceFilterLabel,
@@ -33,12 +31,11 @@ import {
   type ChangesWindow,
   type ChangesWindowOption,
 } from "@/lib/awsChanges";
-import { Popover } from "./Popover";
-import { SummaryCard, SummaryNumber, WarningLine } from "../shared/SummaryCard";
+import { SummaryCard, SummaryNumber } from "../shared/SummaryCard";
 
 // The Changes summary card: the shared card's row of plain numbers, the
-// likely cause, the top actors and, only when data in the window is
-// missing, one warning line whose popover lists every gap.
+// likely cause and the top actors. When data in the window is missing, the
+// page says so behind the warnings icon in its top bar (see changesWarning).
 
 /**
  * 1h, 24h and 7d. 7d opens when the edition's `limits` serve it; otherwise
@@ -190,11 +187,10 @@ function SyncNotes({ view }: { view: ChangesView }) {
   );
 }
 
-/** Everything behind the warning line: each gap, the Regions not enabled, skipped rows. */
-function WarningDetails({ view }: { view: ChangesView }) {
+/** Everything behind the missing-data warning: each gap and skipped rows. */
+export function WarningDetails({ view, rowReconnect = true }: { view: ChangesView; /** A Reconnect › on each disconnected account's row; off when the warning already offers one. */ rowReconnect?: boolean }) {
   const toast = useToast();
   const stretches = missingStretches(view);
-  const notEnabled = notEnabledRegions(view);
   const dropped = droppedText(view.sync.dropped);
   return (
     <div className="space-y-2">
@@ -212,7 +208,7 @@ function WarningDetails({ view }: { view: ChangesView }) {
                 {g.missing_permission ? `, missing ${g.missing_permission}` : ""}
                 {g.detail ? ` (${g.detail})` : ""}
               </span>
-              {(g.reason === "cloudtrail_denied" && g.missing_permission) || g.reason === "account_disconnected" ? (
+              {(g.reason === "cloudtrail_denied" && g.missing_permission) || (rowReconnect && g.reason === "account_disconnected") ? (
                 <span className="col-span-2 flex gap-3 text-2xs">
                   {g.reason === "cloudtrail_denied" && g.missing_permission && (
                     <button
@@ -227,7 +223,7 @@ function WarningDetails({ view }: { view: ChangesView }) {
                       Copy fix
                     </button>
                   )}
-                  {g.reason === "account_disconnected" && (
+                  {rowReconnect && g.reason === "account_disconnected" && (
                     <Link to="/aws/settings" className="text-link hover:underline">
                       Reconnect ›
                     </Link>
@@ -243,16 +239,6 @@ function WarningDetails({ view }: { view: ChangesView }) {
         <p className="text-2xs text-ink-300" data-too-busy-limit>
           Too many events: {TOO_BUSY_LIMIT}
         </p>
-      )}
-      {notEnabled.length > 0 && (
-        <ul className={clsx("space-y-1", stretches.length > 0 && "border-t border-ink-500/40 pt-2")}>
-          {notEnabled.map((r) => (
-            <li key={r} className="flex justify-between gap-3" data-not-enabled-region={r}>
-              <span>{r}</span>
-              <span className="text-2xs text-ink-300">not enabled</span>
-            </li>
-          ))}
-        </ul>
       )}
       {(dropped || view.summary.truncated) && (
         <ul className="space-y-1 border-t border-ink-500/40 pt-2 text-2xs text-ink-200">
@@ -299,8 +285,8 @@ export function ChangesSummaryCard({
   const rail = useScrollRail<HTMLDivElement>("");
   const warning = warningLine(view, window, custom);
   // Nothing read yet, or the answer on screen is for another span: a number
-  // would claim a count, so every number shows a dash. The warning line says
-  // why when nothing was read.
+  // would claim a count, so every number shows a dash. The page's warnings
+  // say why when nothing was read.
   const blank = nothingRead(view) || stale;
   const n = (v: number) => (blank ? "—" : fmtCount(v));
   const noChanges = !warning && !blank && s.total === 0;
@@ -364,47 +350,6 @@ export function ChangesSummaryCard({
       {!stale && <LikelyCauseRow view={view} onShow={onShow} onShowOutside={onShowOutside} />}
       {!blank && <TopActors view={view} />}
       <SyncNotes view={view} />
-      {warning && (
-        <WarningLine>
-          {warning.reading ? (
-            <p className="inline-flex items-center gap-2" data-warning-text>
-              <AlertTriangle size={14} aria-hidden="true" className="shrink-0 text-sev-warn" />
-              {warning.text}
-            </p>
-          ) : (
-            <Popover
-              label="Missing data"
-              width={420}
-              triggerClassName="inline-flex items-start gap-2 rounded text-left hover:underline"
-              panelAttrs={{ "data-warning-popover": "" }}
-              trigger={
-                <>
-                  <AlertTriangle size={14} aria-hidden="true" className="mt-0.5 shrink-0 text-sev-warn" />
-                  <span data-warning-text>{warning.text}</span>
-                </>
-              }
-            >
-              <WarningDetails view={view} />
-            </Popover>
-          )}
-          {warning.reconnect && (
-            <Link to="/aws/settings" className="font-semibold text-link hover:underline" data-reconnect>
-              Reconnect ›
-            </Link>
-          )}
-          {warning.raiseCalls && (
-            <Link to={CALLS_PER_DAY_SETTING} className="text-link hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent" data-raise-calls>
-              Raise calls per day ›
-            </Link>
-          )}
-          {/* Every warning line opens the coverage view, as on the other AWS pages. */}
-          {!warning.reading && (
-            <Link to="/aws/coverage" className="ml-4 text-link hover:underline" data-details>
-              Details ›
-            </Link>
-          )}
-        </WarningLine>
-      )}
     </SummaryCard>
   );
 }

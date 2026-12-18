@@ -207,9 +207,13 @@ type WhyView struct {
 
 // BridgeRow is one driver row.
 type BridgeRow struct {
-	ID           string `json:"id"`
-	Cause        string `json:"cause"`
-	Label        string `json:"label"`
+	ID    string `json:"id"`
+	Cause string `json:"cause"`
+	Label string `json:"label"`
+	// ShortLabel is Label without the resource it names: the one-line label
+	// of a waterfall row. A new resource keeps its "(from <date>)".
+	// Reports frozen before it existed leave it empty.
+	ShortLabel   string `json:"short_label,omitempty"`
 	Amount       Micros `json:"amount_micros"`
 	Account      string `json:"account,omitempty"`
 	AccountName  string `json:"account_name,omitempty"`
@@ -228,11 +232,19 @@ type BridgeRow struct {
 	Status     string `json:"status,omitempty"` // increase status when linked
 	// AccountKind is connected | cost_only | payer (bill-level rows such as
 	// an unused Savings Plan, support, credits or tax).
-	AccountKind string    `json:"account_kind,omitempty"`
-	Why         *WhyView  `json:"why,omitempty"`
-	Lines       int       `json:"lines,omitempty"`
-	Sentence    string    `json:"sentence,omitempty"` // report: why and what to do
-	Expected    *Expected `json:"expected,omitempty"`
+	AccountKind string   `json:"account_kind,omitempty"`
+	Why         *WhyView `json:"why,omitempty"`
+	Lines       int      `json:"lines,omitempty"`
+	Sentence    string   `json:"sentence,omitempty"` // report: why and what to do
+	// RowNote follows Sentence when the row's own figure is not the one the
+	// sentence states ("This row: $90 against September, from a higher unit
+	// price."); empty otherwise. Reports frozen before it existed carry the
+	// note at the end of Sentence instead.
+	RowNote  string    `json:"row_note,omitempty"`
+	Expected *Expected `json:"expected,omitempty"`
+	// besideIncrease marks a row that went down on a line an increase
+	// explains: the report gives it its own sentence.
+	besideIncrease bool
 }
 
 // ColumnRule says whether an optional column shows and, if not, why.

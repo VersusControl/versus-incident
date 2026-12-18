@@ -146,7 +146,7 @@ function draft(overrides: Record<string, unknown> = {}): Record<string, unknown>
 }
 
 // The 24-service catalog, in grid order. The settled state matches the design:
-// 19 readable · 3 not used · 1 denied · 1 not on plan.
+// 19 readable, 3 not used, 1 denied, 1 not on plan.
 const PARTIAL_SERVICES = [
   { service: "ec2", status: "readable" },
   { service: "lambda", status: "readable" },
@@ -678,8 +678,8 @@ for (const viewport of VIEWPORTS) {
         grid.getByRole("listitem", { name: "ElastiCache: Denied" }).locator("svg").first(),
       ).toHaveAttribute("aria-hidden", "true");
 
-      // Settled: 19 readable · 3 not used · 1 denied · 1 not on plan.
-      await expect(panel).toContainText("19 readable · 3 not used · 1 denied · 1 not on this support plan", {
+      // Settled: 19 readable, 3 not used, 1 denied, 1 not on plan.
+      await expect(panel).toContainText("19 readable, 3 not used, 1 denied, 1 not on this support plan", {
         timeout: 15_000,
       });
       await expect(panel).toContainText("ElastiCache: Denied");
@@ -765,7 +765,7 @@ for (const viewport of VIEWPORTS) {
       await expect(kbPanel).toContainText("Role assumed in 212 ms");
       // Wait for the probes to settle before tabbing to the enabled footer action.
       await expect(kbPanel).toContainText(
-        "19 readable · 3 not used · 1 denied · 1 not on this support plan",
+        "19 readable, 3 not used, 1 denied, 1 not on this support plan",
         { timeout: 15_000 },
       );
       await kbPanel.getByRole("button", { name: "Check access" }).focus();
@@ -916,7 +916,7 @@ test("AWS settings worst cases (desktop, dark)", async ({ browser }) => {
     await expect(ecs).toContainText("AWS throttled, retrying");
     await expect(ecs).not.toContainText("Denied");
     await expect(panel.getByRole("listitem", { name: /ECS: Denied/ })).toHaveCount(0);
-    await expect(panel).toContainText("18 readable · 3 not used · 1 denied · 1 not on this support plan · 1 not checked");
+    await expect(panel).toContainText("18 readable, 3 not used, 1 denied, 1 not on this support plan, 1 not checked");
     const gridText = await panel.getByRole("list", { name: "Service access" }).innerText();
     expect(gridText, "a throttled probe must not render a zero").not.toMatch(/\b0\b/);
     await capture(page, viewport, theme, "worst-throttled");

@@ -141,7 +141,7 @@ describe("AWS issue page", () => {
     page();
     await screen.findByRole("heading", { name: "Cluster API for prod-eks is open to the internet" });
     expect(api.awsIssue).toHaveBeenCalledWith("iss-1");
-    expect(document.querySelector("[data-issue-head]")?.textContent).toContain("111122223333 · eu-west-1 · cluster prod-eks · existed when first read");
+    expect([...document.querySelectorAll("[data-where] > span")].map((e) => e.textContent)).toEqual(["111122223333", "eu-west-1", "cluster prod-eks", "existed when first read"]);
     const evidence = [...document.querySelectorAll("[data-evidence]")].map((e) => [e.getAttribute("data-evidence"), e.textContent]);
     expect(evidence.map(([s]) => s)).toEqual(["proven", "assumed", "not_read"]);
     expect(evidence[1][1]).toContain("Assumed");
@@ -346,8 +346,11 @@ describe("AWS issue page", () => {
     await screen.findByRole("heading", { name: "Cluster API for prod-eks is open to the internet" });
     expect(document.querySelector("img")).toBeNull();
     expect(document.querySelector("[data-rejection]")?.textContent).toBe(
-      "Rejected by bob@example.com on 2026-11-24: <img src=x onerror=alert(1)> on purpose · review on 2027-01-15",
+      "Rejected by bob@example.com on 2026-11-24: <img src=x onerror=alert(1)> on purpose Review on 2027-01-15",
     );
+    // The review date is its own part, set apart by space: no dot anywhere on the page.
+    expect(document.querySelector("[data-review-on]")?.textContent).toBe("Review on 2027-01-15");
+    expect(document.body.textContent).not.toMatch(/[·•∙]/);
     expect(document.querySelector('[data-event="rejected"]')?.textContent).toContain("Rejected by bob@example.com, 2026-11-24");
   });
 
@@ -375,7 +378,7 @@ describe("AWS issue page", () => {
     vi.mocked(api.awsIssue).mockResolvedValue(issueDetail({ where: "the account", account_name: "prod" }));
     page();
     await screen.findByRole("heading", { name: "Cluster API for prod-eks is open to the internet" });
-    expect(document.querySelector("[data-issue-head]")?.textContent).toContain("prod · eu-west-1 · the account · existed when first read");
+    expect([...document.querySelectorAll("[data-where] > span")].map((e) => e.textContent)).toEqual(["prod", "eu-west-1", "the account", "existed when first read"]);
   });
 
   it("draws the target-health strip from the evidence and keeps each target out of the evidence list", async () => {

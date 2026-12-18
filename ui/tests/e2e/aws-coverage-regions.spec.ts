@@ -1,5 +1,5 @@
 // AWS Coverage: the per-Region line on each Off in AWS row ("Off in 16 of 18
-// Regions · on in ap-southeast-1, ap-southeast-5", "+N more" / "Show fewer"),
+// Regions, on in ap-southeast-1, ap-southeast-5", "+N more" / "Show fewer"),
 // the folded "Slower reads" section grouped by account, Region names that
 // never break at a hyphen (Coverage and the Issues page's Not assessed list),
 // and the issue page naming CloudTrail and EKS upgrade insights evidence.
@@ -273,7 +273,7 @@ const offRows = COVERAGE?.off_in_aws ?? [];
 function expectedLead(row: Row): string {
   const n = row.regions ?? 0;
   const on = row.on_in ?? [];
-  return on.length === 0 ? `Off in all ${n} Regions` : `Off in ${n - on.length} of ${n} Regions · on in `;
+  return on.length === 0 ? `Off in all ${n} Regions` : `Off in ${n - on.length} of ${n} Regions, on in `;
 }
 
 for (const viewport of VIEWPORTS) {
@@ -401,7 +401,7 @@ for (const viewport of VIEWPORTS) {
       expect(coverageCalls.some((c) => c.includes(`account=${account.account_id}`))).toBe(true);
       expect(slowedLines.length).toBeLessThanOrEqual(4);
       expect(slowedLines).toContain("eu-west-3: quiet, read every 24 h, change poll every 20 min");
-      expect(regionLines).toContain("Off in 16 of 18 Regions · on in ap-southeast-1, ap-southeast-5");
+      expect(regionLines).toContain("Off in 16 of 18 Regions, on in ap-southeast-1, ap-southeast-5");
       expect(state.overflow).toBe(false);
       expect(state.broken).toEqual([]);
       expect(state.clipped).toEqual([]);

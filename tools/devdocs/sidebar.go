@@ -8,9 +8,11 @@ import (
 	"strings"
 )
 
-// SidebarEntry is one link to add.
+// SidebarEntry is one link to add, inside Group or, when Top is set, at the
+// top level outside any group.
 type SidebarEntry struct {
 	Group string
+	Top   bool
 	Title string
 	Route string // docsify route, such as /agent/aws/quickstart
 }
@@ -56,13 +58,17 @@ func SidebarHas(sidebar, route string) bool {
 
 // ListedOnDev keeps the entries whose route dev's sidebar links to, so the
 // site's sidebar lists only what dev's sidebar lists. A kept entry is filed
-// under the top-level group dev's sidebar lists it in (a link outside any
-// group keeps the configured group) and takes dev's link text. Text or a
-// group name that is not plain (see plainText) is not used; the entry keeps
-// its configured group or title instead. It returns the routes of the
-// entries left out; those pages are still published.
+// under the top-level group dev's sidebar lists it in, or at the top level
+// when dev lists it as a top-level link, and takes dev's link text. A link
+// nested under a top-level link keeps the configured place. Text or a group
+// name that is not plain (see plainText) is not used; the entry keeps its
+// configured group or title instead. It returns the routes of the entries
+// left out; those pages are still published.
 func ListedOnDev(entries []SidebarEntry, devSidebar string) (kept []SidebarEntry, unlisted []string) {
-	type devLink struct{ group, title string }
+	type devLink struct {
+		group, title string
+		top          bool
+	}
 	lines := sidebarLines(devSidebar)
 	groupOf := make([]string, len(lines))
 	for _, g := range topGroups(lines) {
@@ -81,7 +87,7 @@ func ListedOnDev(entries []SidebarEntry, devSidebar string) (kept []SidebarEntry
 		for _, m := range sidebarLink.FindAllStringSubmatch(line, -1) {
 			r := normalRoute(m[1])
 			if _, seen := links[r]; !seen {
-				links[r] = devLink{group: groupOf[i], title: texts[r]}
+				links[r] = devLink{group: groupOf[i], title: texts[r], top: isTopLink(line)}
 			}
 		}
 	}
@@ -91,8 +97,11 @@ func ListedOnDev(entries []SidebarEntry, devSidebar string) (kept []SidebarEntry
 			unlisted = append(unlisted, e.Route)
 			continue
 		}
-		if plainText(l.group) {
-			e.Group = l.group
+		switch {
+		case l.top:
+			e.Group, e.Top = "", true
+		case plainText(l.group):
+			e.Group, e.Top = l.group, false
 		}
 		if plainText(l.title) {
 			e.Title = l.title
@@ -109,20 +118,28 @@ func plainText(s string) bool {
 }
 
 // AddSidebarEntries adds each entry whose route the sidebar lacks. An entry
-// joins the end of its top-level group ("- Group" with no link). A group the
+// joins the end of its top-level group ("- Group" with no link); a Top entry
+// becomes a top-level link placed from its neighbours on dev (see
+// placeTopLink). A group the
 // sidebar does not have yet is placed where dev's sidebar has it (see
 // placeNewGroup), or at the end when dev gives no place. Entries of one group
-// are added in the order dev's sidebar lists them. Only group names and
-// routes are read from dev; no line of dev's sidebar is copied. It returns
-// the routes it added.
+// are added in the order dev's sidebar lists them, and so are top-level
+// links. Only group names and routes are read from dev; no line of dev's
+// sidebar is copied. It returns the routes it added.
 func AddSidebarEntries(sidebar, devSidebar string, entries []SidebarEntry) (string, []string) {
 	var added []string
-	devGroups := topGroups(sidebarLines(devSidebar))
+	devLines := sidebarLines(devSidebar)
+	devGroups := topGroups(devLines)
+	devTop := topLinkRoutes(devLines)
 	for _, e := range orderLikeDev(entries, devSidebar) {
 		if SidebarHas(sidebar, e.Route) {
 			continue
 		}
-		sidebar = addEntry(sidebar, devGroups, e)
+		if e.Top {
+			sidebar = addTopLink(sidebar, devTop, e)
+		} else {
+			sidebar = addEntry(sidebar, devGroups, e)
+		}
 		added = append(added, e.Route)
 	}
 	return sidebar, added
@@ -160,6 +177,110 @@ func topGroups(lines []string) []sidebarGroup {
 		i = g.last
 	}
 	return out
+}
+
+// topLink is a top-level link of a sidebar: a "- [Text](route)" line with no
+// indent, followed by its indented lines.
+type topLink struct {
+	route string
+	head  int // index of the "- [Text](route)" line
+	last  int // index of its last indented line, or head
+}
+
+// topLinkLine is an unindented list item that starts with a whole link.
+var topLinkLine = regexp.MustCompile(`^- \[[^\]\r\n]*\]\(`)
+
+func isTopLink(line string) bool {
+	return topLinkLine.MatchString(line)
+}
+
+// topLinks lists the top-level links in the order they appear.
+func topLinks(lines []string) []topLink {
+	var out []topLink
+	for i := 0; i < len(lines); i++ {
+		if !isTopLink(lines[i]) {
+			continue
+		}
+		m := sidebarLink.FindStringSubmatch(lines[i])
+		if m == nil {
+			// An empty target such as "[Todo]()" names no route.
+			continue
+		}
+		l := topLink{route: normalRoute(m[1]), head: i, last: i}
+		for j := i + 1; j < len(lines) && isIndented(lines[j]); j++ {
+			l.last = j
+		}
+		out = append(out, l)
+		i = l.last
+	}
+	return out
+}
+
+func topLinkRoutes(lines []string) []string {
+	var out []string
+	for _, l := range topLinks(lines) {
+		out = append(out, l.route)
+	}
+	return out
+}
+
+func findTopLink(links []topLink, route string) (topLink, bool) {
+	for _, l := range links {
+		if l.route == route {
+			return l, true
+		}
+	}
+	return topLink{}, false
+}
+
+// placeTopLink finds where a top-level link the sidebar lacks goes, from its
+// neighbours among dev's top-level links. The nearest dev neighbour the
+// sidebar has wins, the one before it first at each distance: the link goes
+// right after a top-level link that precedes it on dev (and that link's
+// indented lines), or right before one that follows it. ok is false when
+// dev's sidebar does not give a place.
+func placeTopLink(links []topLink, devTop []string, route string) (at int, ok bool) {
+	k := -1
+	for i, r := range devTop {
+		if r == route {
+			k = i
+			break
+		}
+	}
+	if k < 0 {
+		return 0, false
+	}
+	for d := 1; d < len(devTop); d++ {
+		if i := k - d; i >= 0 {
+			if l, found := findTopLink(links, devTop[i]); found {
+				return l.last + 1, true
+			}
+		}
+		if i := k + d; i < len(devTop) {
+			if l, found := findTopLink(links, devTop[i]); found {
+				return l.head, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// addTopLink adds e as a top-level link where dev places it, else after the
+// sidebar's last top-level link, else first.
+func addTopLink(sidebar string, devTop []string, e SidebarEntry) string {
+	item := fmt.Sprintf("- [%s](%s)", e.Title, e.Route)
+	lines := sidebarLines(sidebar)
+	links := topLinks(lines)
+	if at, ok := placeTopLink(links, devTop, normalRoute(e.Route)); ok {
+		return joinLines(insertLines(lines, at, item))
+	}
+	if len(links) > 0 {
+		return joinLines(insertLines(lines, links[len(links)-1].last+1, item))
+	}
+	if len(lines) == 1 && lines[0] == "" {
+		return item + "\n"
+	}
+	return joinLines(insertLines(lines, 0, item, ""))
 }
 
 func findGroup(groups []sidebarGroup, name string) (sidebarGroup, bool) {
@@ -207,9 +328,10 @@ func placeNewGroup(groups, devGroups []sidebarGroup, name string) (at int, befor
 	return 0, false, false
 }
 
-// orderLikeDev sorts the entries of each group into the order dev's sidebar
-// lists their routes, keeping every group's entries in the same slots.
-// Entries dev's sidebar does not list keep their order after the listed ones.
+// orderLikeDev sorts the entries of each group, and the top-level entries,
+// into the order dev's sidebar lists their routes, keeping every group's
+// entries in the same slots. Entries dev's sidebar does not list keep their
+// order after the listed ones.
 func orderLikeDev(entries []SidebarEntry, devSidebar string) []SidebarEntry {
 	lines := sidebarLines(devSidebar)
 	pos := map[string]map[string]int{}
@@ -227,13 +349,30 @@ func orderLikeDev(entries []SidebarEntry, devSidebar string) []SidebarEntry {
 		}
 		pos[g.name] = routes
 	}
-	out := append([]SidebarEntry(nil), entries...)
-	slots := map[string][]int{}
-	for i, e := range out {
-		slots[e.Group] = append(slots[e.Group], i)
+	top := map[string]int{}
+	for _, r := range topLinkRoutes(lines) {
+		if !hasKey(top, r) {
+			top[r] = len(top)
+		}
 	}
-	for group, idx := range slots {
-		routes := pos[group]
+	type slot struct {
+		top   bool
+		group string
+	}
+	out := append([]SidebarEntry(nil), entries...)
+	slots := map[slot][]int{}
+	for i, e := range out {
+		k := slot{top: e.Top}
+		if !e.Top {
+			k.group = e.Group
+		}
+		slots[k] = append(slots[k], i)
+	}
+	for k, idx := range slots {
+		routes := pos[k.group]
+		if k.top {
+			routes = top
+		}
 		rank := func(e SidebarEntry) int {
 			if p, ok := routes[normalRoute(e.Route)]; ok {
 				return p

@@ -108,9 +108,10 @@ func TestEstateIdentityAndLeftoverFindings(t *testing.T) {
 	}
 }
 
-// The hub's reader may not generate the credential report and none
-// exists: the credential rules are not assessed there and name the
-// permission to add, while the role rules read in full.
+// The hub has no credential report and the optional data setting that
+// lets Versus generate one is off (the default): the credential rules are
+// not assessed there and name the setting as the fix, with no permission
+// to add since nothing was denied, while the role rules read in full.
 func TestEstateHubCredentialReportNotAssessed(t *testing.T) {
 	store, _ := readEstate(t, false, 2)
 	view, err := estateSource(store).View(context.Background(), fakeaws.EstateHub)
@@ -119,8 +120,9 @@ func TestEstateHubCredentialReportNotAssessed(t *testing.T) {
 	}
 	for _, rule := range []issues.Rule{oldKeyInUse{}, rootUse{}, consoleWithoutMFA{}} {
 		assessed := issues.AssessWhere(rule, view, "")
-		if assessed.Assessment != issues.AssessNotAssessed || strings.Join(assessed.Add, ",") != "iam:GenerateCredentialReport" {
-			t.Errorf("%s in the hub: %s, add %v; want not assessed, add iam:GenerateCredentialReport", rule.ID(), assessed.Assessment, assessed.Add)
+		if assessed.Assessment != issues.AssessNotAssessed || len(assessed.Add) != 0 || !strings.HasPrefix(assessed.Fix, "turn on optional data credential report") {
+			t.Errorf("%s in the hub: %s, add %v, fix %q; want not assessed, nothing to add, the optional setting as the fix",
+				rule.ID(), assessed.Assessment, assessed.Add, assessed.Fix)
 		}
 	}
 	for _, rule := range []issues.Rule{unknownAccountTrust{}, ciTrustUnpinned{}} {

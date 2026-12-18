@@ -193,10 +193,16 @@ type edgeKey struct {
 // Build assembles the graph from stored resources, the accounts in Settings
 // and the user's account labels. It reads nothing else and calls nothing.
 func Build(resources []model.Resource, accounts []Account, labels []Label) Graph {
+	// Sized once from the reads, so a large estate's build does not grow
+	// and copy its tables again and again.
+	relations := 0
+	for index := range resources {
+		relations += len(resources[index].Relations)
+	}
 	b := &builder{
-		nodes: map[string]*Node{}, byDNS: map[string]string{}, byRole: map[string]string{},
+		nodes: make(map[string]*Node, len(resources)), byDNS: map[string]string{}, byRole: map[string]string{},
 		accounts: map[string]Account{}, labels: map[string]Label{}, orgOf: map[string]string{}, orgMgmt: map[string]string{},
-		edges: map[edgeKey]*Edge{},
+		edges: make(map[edgeKey]*Edge, relations), edgeOrder: make([]edgeKey, 0, relations),
 	}
 	for _, account := range accounts {
 		b.accounts[account.ID] = account

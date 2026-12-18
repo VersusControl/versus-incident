@@ -61,7 +61,7 @@ var requiredTableColumns = []struct {
 	{"aws_changes", []string{"error_code", "template", "session_class", "via", "recorded_at"}},
 	{"aws_change_counts", []string{"kind", "event_name", "minute", "events", "actor_key"}},
 	{"aws_change_gaps", []string{"gap_from", "gap_to", "reason", "detail"}},
-	{"aws_change_pairs", []string{"connected_at", "history_from", "last_poll_at", "late_arrivals", "dropped", "not_changes", "clock_skew_ms", "read_every_ms", "read_run"}},
+	{"aws_change_pairs", []string{"connected_at", "history_from", "last_poll_at", "late_arrivals", "dropped", "not_changes", "clock_skew_ms", "read_every_ms", "read_run", "poll_every_ms"}},
 }
 
 // assertTableSchema fails closed when the database lacks a column the code

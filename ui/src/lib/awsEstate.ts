@@ -4,16 +4,17 @@
 // read in full is never shown as exact, and data that was not read is never
 // shown as zero or as fine.
 
+import type { ResourceTypeCount } from "./awsResources";
+
 // ---------- Shared ----------
 
 /**
- * Old AWS bookmarks and their new homes: Map is Topology, Resources is its
- * list view, Applications its Groups level, Security a filter on Issues.
+ * Old AWS bookmarks and their new homes: Map is Topology, Applications its
+ * Groups level, Security a filter on Issues.
  */
 export const AWS_REDIRECTS: ReadonlyArray<readonly [string, string]> = [
   ["/aws", "/aws/overview"],
   ["/aws/map", "/aws/topology"],
-  ["/aws/resources", "/aws/topology?view=list"],
   ["/aws/applications", "/aws/topology?level=groups"],
   ["/aws/security", "/aws/issues"],
 ];
@@ -173,7 +174,7 @@ export interface OverviewView {
   enabled: boolean;
   as_of?: string;
   organization?: OverviewOrganization;
-  /** The Regions the scope reads; the Regions picker counts these. */
+  /** The Regions holding at least one resource in scope; the Regions picker lists these. */
   regions?: string[];
   summary: OverviewSummary;
   warning: CoverageWarning | null;
@@ -181,6 +182,8 @@ export interface OverviewView {
   accounts: OverviewAccount[];
   other_accounts: OverviewOtherAccounts;
   people_changes: OverviewPeopleChange[];
+  /** Resources by type, the most first, summing to `summary.resources`; null when no account was read. */
+  resource_types?: ResourceTypeCount[] | null;
 }
 
 export const SEVERITY_LABEL: Record<IssueSeverity, string> = {
@@ -371,7 +374,7 @@ export interface TopologyView {
   /** The scope the counts are over. */
   accounts?: string[];
   region?: string;
-  /** The Regions the scope reads. */
+  /** The Regions holding at least one resource in scope. */
   regions?: string[];
   group?: string;
   ref?: string;
@@ -581,14 +584,13 @@ export interface AccountCounts {
 }
 
 /**
- * An account's count with its state. Every count of a partly read account is
- * a lower bound ("900+", "3+"), whatever its own capped flag says, so the
- * Overview table, the map card, its dot and the list view agree.
+ * An account's count with its state. A count is a lower bound ("900+") only
+ * when its own capped flag says so; a partly read account keeps its exact
+ * counts and shows why it is partial in the page warning instead.
  */
 export function accountCount(a: AccountCounts, field: "resources" | "open_issues" | "act_now" | "worth_a_look"): { n: number | null; state: ReadState } {
   const v = a[field] ?? null;
-  const state = readState(v, a[`${field}_capped`]);
-  return { n: v, state: state === "read" && a.read === "partial" ? "capped" : state };
+  return { n: v, state: readState(v, a[`${field}_capped`]) };
 }
 
 // ---------- Coverage ----------
@@ -669,8 +671,9 @@ export interface CoverageNote {
 
 export interface CoverageView {
   enabled: boolean;
-  /** Each account's read state, and the Regions the scope reads. */
+  /** Each account's read state. */
   accounts?: Array<{ account: string; read: AccountRead; reason?: string }>;
+  /** The Regions with resources or a gap, and the asked Region. */
   regions?: string[];
   summary: CoverageSummary;
   not_read: CoverageRow[];
@@ -1479,6 +1482,8 @@ const GAP_REASON_WORDS: Record<string, string> = {
   not_enabled: "off in AWS",
   capped: "over the call budget",
   not_available_in_region: "not offered",
+  // Not refused: the read is off until optional data is turned on.
+  optional_data_off: "needs optional data on in Settings",
 };
 
 /**
@@ -1524,4 +1529,100 @@ export function notReadBadge(reason: string | undefined): string {
   if (known) return known;
   if (/^[a-z0-9_.:-]+$/i.test(reason)) return "Not read (see Settings)";
   return `Not read: ${reason}`;
+}
+
+/** The pseudo-Region the server files global resources and changes under (IAM, Route 53, CloudFront). */
+export const GLOBAL_REGION = "global";
+
+/** The bucket the server files costs under when AWS names no Region. */
+export const UNKNOWN_REGION = "unknown";
+
+/** "global" and "unknown": buckets a picker offers that are not Regions. */
+export function isRegionBucket(r: string): boolean {
+  return r === GLOBAL_REGION || r === UNKNOWN_REGION;
+}
+
+/**
+ * The Regions a picker offers, from any number of sources: each once, in
+ * order, with "global" then "unknown" last. Both stay choices (they filter to
+ * IAM and other global resources, or to costs with no Region) but are not
+ * Regions.
+ */
+export function pickerRegions(...lists: ReadonlyArray<readonly (string | null | undefined)[]>): string[] {
+  const all = [...new Set(lists.flat().filter((r): r is string => Boolean(r)))];
+  const rank = (r: string) => (r === GLOBAL_REGION ? 1 : r === UNKNOWN_REGION ? 2 : 0);
+  return all.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+}
+
+// Each Region's names, held once: the short place a picker option shows after
+// the code ("ap-southeast-1" and "Singapore"), and AWS's long name
+// ("Asia Pacific (Singapore)"). A code not here shows on its own.
+const REGION_NAMES: Record<string, { place: string; name: string }> = {
+  "us-east-1": { place: "N. Virginia", name: "US East (N. Virginia)" },
+  "us-east-2": { place: "Ohio", name: "US East (Ohio)" },
+  "us-west-1": { place: "N. California", name: "US West (N. California)" },
+  "us-west-2": { place: "Oregon", name: "US West (Oregon)" },
+  "us-gov-east-1": { place: "GovCloud US-East", name: "AWS GovCloud (US-East)" },
+  "us-gov-west-1": { place: "GovCloud US-West", name: "AWS GovCloud (US-West)" },
+  "ca-central-1": { place: "Canada Central", name: "Canada (Central)" },
+  "ca-west-1": { place: "Calgary", name: "Canada West (Calgary)" },
+  "mx-central-1": { place: "Mexico", name: "Mexico (Central)" },
+  "sa-east-1": { place: "São Paulo", name: "South America (São Paulo)" },
+  "af-south-1": { place: "Cape Town", name: "Africa (Cape Town)" },
+  "eu-west-1": { place: "Ireland", name: "Europe (Ireland)" },
+  "eu-west-2": { place: "London", name: "Europe (London)" },
+  "eu-west-3": { place: "Paris", name: "Europe (Paris)" },
+  "eu-central-1": { place: "Frankfurt", name: "Europe (Frankfurt)" },
+  "eu-central-2": { place: "Zurich", name: "Europe (Zurich)" },
+  "eu-south-1": { place: "Milan", name: "Europe (Milan)" },
+  "eu-south-2": { place: "Spain", name: "Europe (Spain)" },
+  "eu-north-1": { place: "Stockholm", name: "Europe (Stockholm)" },
+  "il-central-1": { place: "Tel Aviv", name: "Israel (Tel Aviv)" },
+  "me-south-1": { place: "Bahrain", name: "Middle East (Bahrain)" },
+  "me-central-1": { place: "UAE", name: "Middle East (UAE)" },
+  "ap-south-1": { place: "Mumbai", name: "Asia Pacific (Mumbai)" },
+  "ap-south-2": { place: "Hyderabad", name: "Asia Pacific (Hyderabad)" },
+  "ap-east-1": { place: "Hong Kong", name: "Asia Pacific (Hong Kong)" },
+  "ap-east-2": { place: "Taipei", name: "Asia Pacific (Taipei)" },
+  "ap-southeast-1": { place: "Singapore", name: "Asia Pacific (Singapore)" },
+  "ap-southeast-2": { place: "Sydney", name: "Asia Pacific (Sydney)" },
+  "ap-southeast-3": { place: "Jakarta", name: "Asia Pacific (Jakarta)" },
+  "ap-southeast-4": { place: "Melbourne", name: "Asia Pacific (Melbourne)" },
+  "ap-southeast-5": { place: "Malaysia", name: "Asia Pacific (Malaysia)" },
+  "ap-southeast-6": { place: "New Zealand", name: "Asia Pacific (New Zealand)" },
+  "ap-southeast-7": { place: "Thailand", name: "Asia Pacific (Thailand)" },
+  "ap-northeast-1": { place: "Tokyo", name: "Asia Pacific (Tokyo)" },
+  "ap-northeast-2": { place: "Seoul", name: "Asia Pacific (Seoul)" },
+  "ap-northeast-3": { place: "Osaka", name: "Asia Pacific (Osaka)" },
+  "cn-north-1": { place: "Beijing", name: "China (Beijing)" },
+  "cn-northwest-1": { place: "Ningxia", name: "China (Ningxia)" },
+};
+
+/** AWS's long name for a Region ("Asia Pacific (Singapore)"), or the code when it is not known. */
+export function regionName(code: string): string {
+  return REGION_NAMES[code]?.name ?? code;
+}
+
+/**
+ * One Regions picker option: the code, with the place as a muted second part
+ * (`detail`). "global" reads "Global" and "unknown" "Unknown region". No read
+ * state and no separator: the picker lays the two parts out with a space.
+ */
+export function regionOption(code: string): { value: string; label: string; detail?: string } {
+  if (code === GLOBAL_REGION) return { value: code, label: "Global" };
+  if (code === UNKNOWN_REGION) return { value: code, label: "Unknown region" };
+  const place = REGION_NAMES[code]?.place;
+  return place ? { value: code, label: code, detail: place } : { value: code, label: code };
+}
+
+/** The option as plain text, for an accessible name or a static label: "ap-southeast-1 Singapore". */
+export function regionOptionText(code: string): string {
+  const o = regionOption(code);
+  return o.detail ? `${o.label} ${o.detail}` : o.label;
+}
+
+/** The Regions picker's "all" label: "3 regions". "global" and "unknown" are not Regions and are never counted. */
+export function regionsLabel(regions: readonly string[]): string {
+  const n = new Set(regions.filter((r) => r && !isRegionBucket(r))).size;
+  return `${fmtNumber(n)} ${n === 1 ? "region" : "regions"}`;
 }

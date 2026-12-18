@@ -67,6 +67,18 @@ export function overviewView(over: Partial<OverviewView> = {}): OverviewView {
       change("ch-2", "2026-11-26T11:15:00Z", "Limited trust of role github-deploy to repository northwind/checkout", ["github-deploy"], PLATFORM, "platform", "identity", "bob@example.com"),
       change("ch-3", "2026-11-26T10:02:00Z", "Deleted user old-contractor", ["old-contractor"], PROD, "prod", "identity", "Admin (SSO)"),
     ],
+    // Sums to summary.resources.
+    resource_types: [
+      { type: "ec2:instance", label: "EC2 instance", count: 640 },
+      { type: "security-group", label: "Security group", count: 580 },
+      { type: "iam:role", label: "IAM role", count: 470 },
+      { type: "s3:bucket", label: "S3 bucket", count: 310 },
+      { type: "ebs:volume", label: "EBS volume", count: 300 },
+      { type: "lambda:function", label: "Lambda function", count: 230 },
+      { type: "rds:instance", label: "RDS instance", count: 200 },
+      { type: "ecs:service", label: "ECS service", count: 180 },
+      { type: "kms:key", label: "KMS key", count: 90 },
+    ],
     ...over,
   };
 }

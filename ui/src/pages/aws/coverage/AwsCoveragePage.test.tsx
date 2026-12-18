@@ -59,6 +59,42 @@ describe("AWS Coverage", () => {
     expect(document.querySelector("[data-warning-line]")).toBeNull();
   });
 
+  it("lists the server's Regions, not Settings' Regions, and keeps a selected Region listed", async () => {
+    Element.prototype.scrollIntoView = vi.fn();
+    vi.mocked(api.awsCoverage).mockResolvedValue({ ...coverageView(), regions: ["ap-south-1", "eu-central-1"] });
+    renderAwsPage(<AwsCoveragePage />, "/aws/coverage?region=sa-east-1");
+    await screen.findByText("Function URL auth");
+    // The closed picker shows the option's label; its name reads naturally.
+    const picker = screen.getByRole("button", { name: "Regions: sa-east-1 São Paulo" });
+    expect(picker.textContent).toBe("sa-east-1 São Paulo");
+    fireEvent.click(picker);
+    const list = await screen.findByRole("listbox");
+    // The list is named for what it holds; the value is the button's to say.
+    expect(list.getAttribute("aria-label")).toBe("Regions");
+    expect(within(list).getAllByRole("option").map((o) => o.textContent)).toEqual(["3 regions", "ap-south-1 Mumbai", "eu-central-1 Frankfurt", "sa-east-1 São Paulo"]);
+    expect(list.textContent).not.toMatch(/[·•∙]| — |complete|partly unknown/);
+  });
+
+  it("never offers global or unknown, which coverage cannot be read for, even if the server lists them", async () => {
+    Element.prototype.scrollIntoView = vi.fn();
+    vi.mocked(api.awsCoverage).mockResolvedValue({ ...coverageView(), regions: ["ap-south-1", "global", "unknown"] });
+    renderAwsPage(<AwsCoveragePage />, "/aws/coverage");
+    await screen.findByText("Function URL auth");
+    fireEvent.click(screen.getByRole("button", { name: /^Regions: / }));
+    const list = await screen.findByRole("listbox");
+    expect(within(list).getAllByRole("option").map((o) => o.textContent)).toEqual(["1 region", "ap-south-1 Mumbai"]);
+    expect(list.textContent).not.toMatch(/[·•∙]| — |complete|partly unknown/);
+  });
+
+  it("labels the Region picker All, not 0 regions, before the first answer", async () => {
+    vi.mocked(api.awsCoverage).mockReturnValue(new Promise(() => {}));
+    renderAwsPage(<AwsCoveragePage />, "/aws/coverage");
+    await waitFor(() => expect(api.awsCoverage).toHaveBeenCalled());
+    const picker = screen.getByRole("button", { name: /^Regions: / });
+    expect(picker.textContent).toContain("All");
+    expect(picker.textContent).not.toContain("0 regions");
+  });
+
   it("counts a denial across four accounts as one row, with how much was read", async () => {
     vi.mocked(api.awsCoverage).mockResolvedValue(coverageView());
     page();
@@ -388,7 +424,10 @@ describe("AWS Coverage", () => {
       await screen.findByText("Function URL auth");
       const row = document.querySelector('[data-row="lambda"]') as HTMLElement;
       const line = row.querySelector('[data-note="changes_not_read"]') as HTMLElement;
-      expect(line.textContent).toBe("Judgement kept from 2026-11-22 08:00 UTC: <b>changes</b> not read. · prod and data");
+      // The accounts sit apart from the sentence with a gap, never after a dot.
+      expect(line.textContent).toBe("Judgement kept from 2026-11-22 08:00 UTC: <b>changes</b> not read.prod and data");
+      expect((line.lastElementChild as HTMLElement).textContent).toBe("prod and data");
+      expect((line.lastElementChild as HTMLElement).className).toContain("ml-3");
       expect(line.querySelector("b")).toBeNull();
       quiet(line);
       expect(document.querySelectorAll("[data-note]")).toHaveLength(1);
@@ -404,7 +443,8 @@ describe("AWS Coverage", () => {
       expect(notes.querySelector("h2 svg")).toBeNull();
       const item = notes.querySelector('[data-loose-note="rds-events"]') as HTMLElement;
       expect(item.textContent).toContain("Database events");
-      expect(item.textContent).toContain("Judgement kept from 2026-11-22 08:00 UTC: database inventory not current. · network");
+      expect(item.textContent).toContain("Judgement kept from 2026-11-22 08:00 UTC: database inventory not current.network");
+      expect(document.body.textContent).not.toMatch(/[·•∙]/);
       quiet(item.querySelector("[data-note]") as HTMLElement);
       // It comes last on the page.
       const sections = [...document.querySelectorAll("[data-section]")];
@@ -468,7 +508,8 @@ describe("AWS Coverage", () => {
     it("counts the Regions it is off in and names those it is on in, never off for the whole account", async () => {
       const row = await show(offRow({ off_in: REGIONS.filter((r) => !ON.includes(r)), on_in: ON, regions: 18 }));
       const line = row.querySelector("[data-regions]") as HTMLElement;
-      expect(line.textContent).toBe("Off in 16 of 18 Regions · on in ap-southeast-1, ap-southeast-5");
+      expect(line.textContent).toBe("Off in 16 of 18 Regions, on in ap-southeast-1, ap-southeast-5");
+      expect(document.body.textContent).not.toMatch(/[·•∙]/);
       expect(line.textContent).not.toMatch(/Off in all/);
       // Each Region name stays whole on a narrow screen.
       const names = [...line.querySelectorAll("[data-region]")];
@@ -481,7 +522,7 @@ describe("AWS Coverage", () => {
       const on = REGIONS.slice(0, 15);
       const row = await show(offRow({ off_in: REGIONS.slice(15), on_in: on, regions: 18 }));
       const line = row.querySelector("[data-regions]") as HTMLElement;
-      expect(line.textContent).toBe("Off in 3 of 18 Regions · on in ap-northeast-1, ap-northeast-2, ap-northeast-3 +12 more");
+      expect(line.textContent).toBe("Off in 3 of 18 Regions, on in ap-northeast-1, ap-northeast-2, ap-northeast-3 +12 more");
       const toggle = within(line).getByRole("button", { name: "+12 more" });
       expect(toggle.getAttribute("aria-expanded")).toBe("false");
       fireEvent.click(toggle);

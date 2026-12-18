@@ -337,13 +337,8 @@ export function changesStates(): Record<string, ChangesStateFixture> {
         ...usual,
         regions: [
           { region: "eu-west-1", state: "selected", complete: true },
-          { region: "ap-east-1", state: "not_enabled", complete: false },
-          { region: "me-central-1", state: "not_enabled", complete: false },
         ],
-        gaps: [
-          { account: PROD, region: "ap-east-1", from: at(-24 * H), to: NOW, reason: "region_not_enabled" },
-          { account: PROD, region: "me-central-1", from: at(-24 * H), to: NOW, reason: "region_not_enabled" },
-        ],
+        gaps: [],
       },
       compare,
     },
@@ -476,7 +471,6 @@ export function amendmentStates(): Record<string, ChangesStateFixture> {
         regions: [
           { region: "eu-west-1", state: "selected", complete: true },
           { region: "us-east-1", state: "selected", complete: false },
-          { region: "ap-east-1", state: "not_enabled", complete: false },
           { region: "global", state: "global", complete: true },
         ],
         gaps: [{ account: PROD, region: "us-east-1", from: utc(2, 10), to: utc(3, 40), reason: "throttled" }],

@@ -6,6 +6,7 @@ import { AwsOverviewPage } from "./AwsOverviewPage";
 import { renderAwsPage } from "../shared/renderAwsPage";
 import { DATA, NETWORK, overviewView, PLATFORM, PROD } from "../shared/estateFixtures";
 import { awsAccount, awsSettings } from "../awsFixtures";
+import { openPageWarnings } from "@/test-utils/pageWarnings";
 
 vi.mock("@/lib/api", async (importActual) => {
   const actual = await importActual<typeof import("@/lib/api")>();
@@ -13,10 +14,13 @@ vi.mock("@/lib/api", async (importActual) => {
 });
 
 vi.mock("@/components/TopBar", () => ({
-  TopBar: ({ title, subtitle }: { title: string; subtitle?: string }) => (
-    <h1>
-      {title} {subtitle}
-    </h1>
+  TopBar: ({ title, subtitle, titleAside }: { title: string; subtitle?: string; titleAside?: React.ReactNode }) => (
+    <>
+      <h1>
+        {title} {subtitle}
+      </h1>
+      {titleAside}
+    </>
   ),
 }));
 
@@ -30,6 +34,11 @@ afterEach(() => {
 });
 
 const page = (path = "/aws/overview") => renderAwsPage(<AwsOverviewPage />, path, "/aws/overview");
+
+// The text of each separate part in a row's detail line.
+function metaParts(row: HTMLElement): string[] {
+  return Array.from(row.querySelectorAll("[data-meta] > *")).map((el) => el.textContent ?? "");
+}
 
 function number(k: string): HTMLElement {
   const el = document.querySelector(`[data-number="${k}"]`);
@@ -54,13 +63,14 @@ describe("AWS Overview", () => {
     expect(main.textContent?.match(/\b3 act now\b/i)).toBeNull();
   });
 
-  it("puts the one warning line in the summary card, with Details opening coverage", async () => {
+  it("puts the one warning behind the top-bar icon, with Details opening coverage", async () => {
     vi.mocked(api.awsOverview).mockResolvedValue(overviewView());
     page();
     await screen.findByText("Needs attention");
-    const lines = document.querySelectorAll("[data-warning-line]");
+    expect(document.querySelector("[data-summary-card] [data-warning-line]")).toBeNull();
+    expect(screen.getByRole("button", { name: "1 warning" })).toBeTruthy();
+    const lines = (openPageWarnings() as HTMLElement).querySelectorAll("[data-warning-line]");
     expect(lines).toHaveLength(1);
-    expect(lines[0].closest("[data-summary-card]")).not.toBeNull();
     expect(lines[0].textContent).toContain("Data not complete: 3 sources not read");
     expect(within(lines[0] as HTMLElement).getByRole("link", { name: "Details ›" }).getAttribute("href")).toBe("/aws/coverage");
   });
@@ -70,21 +80,22 @@ describe("AWS Overview", () => {
     page();
     await screen.findByText("Needs attention");
     expect(document.querySelector("[data-warning-line]")).toBeNull();
+    expect(document.querySelector("[data-page-warnings]")).toBeNull();
   });
 
-  it("lists at most five issues and three changes by people", async () => {
+  it("lists at most five issues and four changes by people", async () => {
     const base = overviewView();
     vi.mocked(api.awsOverview).mockResolvedValue(
       overviewView({
         needs_attention: [...base.needs_attention, { ...base.needs_attention[0], id: "iss-6" }],
-        people_changes: [...base.people_changes, { ...base.people_changes[0], id: "ch-4" }],
+        people_changes: [...base.people_changes, { ...base.people_changes[0], id: "ch-4" }, { ...base.people_changes[0], id: "ch-5" }],
       }),
     );
     page();
     await screen.findByText("Needs attention");
     expect(document.querySelectorAll("[data-issue]")).toHaveLength(5);
-    expect(document.querySelectorAll("[data-change]")).toHaveLength(3);
-    expect(screen.getByText("sg-checkout").tagName).toBe("STRONG");
+    expect(document.querySelectorAll("[data-change]")).toHaveLength(4);
+    expect(screen.getAllByText("sg-checkout")[0].tagName).toBe("STRONG");
     // The issue start shows only when it is known.
     expect(document.querySelector('[data-issue="iss-2"]')?.textContent).not.toContain("since");
     expect(document.querySelector('[data-issue="iss-3"]')?.textContent).toContain("since");
@@ -132,16 +143,22 @@ describe("AWS Overview", () => {
     expect(number("resources").textContent).not.toMatch(/more than|not all read/);
   });
 
-  it("reads a partly read account's resources as N+", async () => {
+  it("adds + to a partly read account's resources only when the server capped them", async () => {
     const base = overviewView();
     vi.mocked(api.awsOverview).mockResolvedValue(
-      overviewView({ accounts: base.accounts.map((a) => (a.id === PROD ? { ...a, read: "partial" } : a)) }),
+      overviewView({
+        accounts: base.accounts.map((a) =>
+          a.id === PROD ? { ...a, read: "partial", resources_capped: false } : a.id === DATA ? { ...a, read: "partial", resources_capped: true } : a,
+        ),
+      }),
     );
     page();
     await screen.findByText("Needs attention");
-    const cell = document.querySelector(`[data-account="${PROD}"] [data-resources]`) as HTMLElement;
-    expect(cell.querySelector('[aria-hidden="true"]')?.textContent).toBe("1,200+");
-    expect(cell.querySelector("[data-count-label]")?.getAttribute("title")).toBe("at least 1,200");
+    const exact = document.querySelector(`[data-account="${PROD}"] [data-resources]`) as HTMLElement;
+    expect(exact.textContent).toBe("1,200");
+    const capped = document.querySelector(`[data-account="${DATA}"] [data-resources]`) as HTMLElement;
+    expect(capped.querySelector('[aria-hidden="true"]')?.textContent).toMatch(/^[\d,]+\+$/);
+    expect(capped.querySelector("[data-count-label]")?.getAttribute("title")).toMatch(/^at least /);
   });
 
   it("shows a dash, not zero, on every count the server did not read", async () => {
@@ -225,12 +242,28 @@ describe("AWS Overview", () => {
     expect(document.querySelector("[data-other-accounts]")?.textContent).toContain("Other accounts: 12 (5 unknown)");
   });
 
+  it("lays out the issue and change detail lines as separate parts with no dot separator", async () => {
+    vi.mocked(api.awsOverview).mockResolvedValue(overviewView());
+    page();
+    await screen.findByText("Needs attention");
+    const issue = document.querySelector('[data-issue="iss-1"]') as HTMLElement;
+    const change = document.querySelector("[data-change]") as HTMLElement;
+    for (const row of [issue, change]) {
+      const line = row.querySelector("[data-meta]") as HTMLElement;
+      expect(line.textContent).not.toMatch(/[·•∙]/);
+      expect(row.textContent).not.toMatch(/[·•∙]| \. /);
+      expect(line.children.length).toBeGreaterThan(1);
+      for (const part of Array.from(line.children)) expect(part.textContent?.trim()).not.toBe("");
+    }
+    expect(metaParts(change)).toHaveLength(3);
+  });
+
   it("names accounts in the issue rows by their account name", async () => {
     vi.mocked(api.awsOverview).mockResolvedValue(overviewView());
     page();
     await screen.findByText("Needs attention");
     const row = document.querySelector('[data-issue="iss-3"]') as HTMLElement;
-    expect(row.textContent).toContain("prod · eu-west-1");
+    expect(metaParts(row).slice(0, 2)).toEqual(["prod", "eu-west-1"]);
     expect(row.textContent).not.toContain(PROD);
     expect(document.querySelector(`[data-account="${NETWORK}"]`)?.textContent).toContain("Hub");
   });
@@ -268,28 +301,79 @@ describe("AWS Overview scope and places", () => {
     expect(api.awsOverview).toHaveBeenCalledWith({ account: PROD, region: "eu-west-1" });
   });
 
+  it("lists the Regions holding resources, not Settings' Regions, and keeps a selected Region listed", async () => {
+    vi.mocked(api.awsOverview).mockResolvedValue({ ...overviewView(), regions: ["ap-south-1"] });
+    page("/aws/overview?region=eu-central-1");
+    await screen.findByText("Needs attention");
+    fireEvent.click(screen.getByRole("button", { name: /^Regions: / }));
+    const list = await screen.findByRole("listbox");
+    expect(within(list).getAllByRole("option").map((o) => o.textContent)).toEqual(["2 regions", "ap-south-1 Mumbai", "eu-central-1 Frankfurt"]);
+    expect(list.textContent).not.toMatch(/[·•∙]| — |complete|partly unknown/);
+  });
+
+  it("never offers global or unknown, which the Overview cannot be read for, even if the server lists them", async () => {
+    vi.mocked(api.awsOverview).mockResolvedValue({ ...overviewView(), regions: ["ap-south-1", "global", "unknown"] });
+    page();
+    await screen.findByText("Needs attention");
+    fireEvent.click(screen.getByRole("button", { name: /^Regions: / }));
+    const list = await screen.findByRole("listbox");
+    expect(within(list).getAllByRole("option").map((o) => o.textContent)).toEqual(["1 region", "ap-south-1 Mumbai"]);
+    expect(list.textContent).not.toMatch(/[·•∙]| — |complete|partly unknown/);
+  });
+
+  it("labels the Region picker All, not 0 regions, before the first answer", async () => {
+    vi.mocked(api.awsOverview).mockReturnValue(new Promise(() => {}));
+    page();
+    await waitFor(() => expect(api.awsOverview).toHaveBeenCalled());
+    const picker = screen.getByRole("button", { name: /^Regions: / });
+    expect(picker.textContent).toContain("All");
+    expect(picker.textContent).not.toContain("0 regions");
+  });
+
+  it("labels the Region picker All, not 0 regions, when the Overview fails to load", async () => {
+    vi.mocked(api.awsOverview).mockRejectedValue(new ApiError(500, "boom"));
+    page();
+    await screen.findByText(/Couldn't load AWS Overview/);
+    const picker = screen.getByRole("button", { name: /^Regions: / });
+    expect(picker.textContent).toContain("All");
+    expect(picker.textContent).not.toContain("0 regions");
+  });
+
   it("narrows to one account from the Accounts picker", async () => {
-    vi.mocked(api.awsOverview).mockResolvedValue(overviewView());
+    vi.mocked(api.awsOverview).mockResolvedValue({ ...overviewView(), regions: ["eu-west-1"] });
     page();
     await screen.findByText("Needs attention");
     expect(api.awsOverview).toHaveBeenCalledWith({ account: undefined, region: undefined });
-    await waitFor(() => expect(screen.getByRole("button", { name: "Accounts" }).textContent).toContain("All 2"));
-    fireEvent.click(screen.getByRole("button", { name: "Accounts" }));
-    fireEvent.mouseDown(await screen.findByRole("option", { name: /^prod/ }));
+    await waitFor(() => expect(screen.getByRole("button", { name: /^Accounts: / }).textContent).toContain("All 2"));
+    fireEvent.click(screen.getByRole("button", { name: /^Accounts: / }));
+    // Each option is the account's name with its ID as a muted second part: no parentheses, no separator.
+    const accountList = screen.getByRole("listbox");
+    expect(accountList.textContent).not.toMatch(/[·•∙()]| — /);
+    const prod = await screen.findByRole("option", { name: `prod ${PROD}` });
+    expect(prod.querySelector("[data-option-detail]")?.textContent).toBe(PROD);
+    fireEvent.mouseDown(prod);
     await waitFor(() => expect(api.awsOverview).toHaveBeenLastCalledWith({ account: PROD, region: undefined }));
-    fireEvent.click(screen.getByRole("button", { name: "Regions" }));
-    fireEvent.mouseDown(await screen.findByRole("option", { name: "eu-west-1" }));
+    const accountButton = screen.getByRole("button", { name: `Accounts: prod ${PROD}` });
+    expect(accountButton.textContent).toBe(`prod ${PROD}`);
+    fireEvent.click(screen.getByRole("button", { name: /^Regions: / }));
+    fireEvent.mouseDown(await screen.findByRole("option", { name: "eu-west-1 Ireland" }));
     await waitFor(() => expect(api.awsOverview).toHaveBeenLastCalledWith({ account: PROD, region: "eu-west-1" }));
   });
 
-  it("shows the issue's place line and the account's role detail", async () => {
+  it("shows the issue's place line and the account's role as a short chip", async () => {
     vi.mocked(api.awsOverview).mockResolvedValue(overviewView());
     page();
     await screen.findByText("Needs attention");
-    expect(document.querySelector('[data-issue="iss-1"]')?.textContent).toContain("platform · cluster ci-eks · since");
-    expect(document.querySelector('[data-issue="iss-4"]')?.textContent).toContain("data · $1,840 a month");
-    expect(document.querySelector(`[data-account="${NETWORK}"]`)?.textContent).toContain("Hub, transit gateway");
-    expect(document.querySelector(`[data-account="${PLATFORM}"]`)?.textContent).toContain("Spoke");
+    const iss1 = metaParts(document.querySelector('[data-issue="iss-1"]') as HTMLElement);
+    expect(iss1.slice(0, 2)).toEqual(["platform", "cluster ci-eks"]);
+    expect(iss1[iss1.length - 1]).toMatch(/^since /);
+    expect(metaParts(document.querySelector('[data-issue="iss-4"]') as HTMLElement)).toEqual(["data", "$1,840 a month"]);
+    const hub = document.querySelector(`[data-account="${NETWORK}"] [data-role-chip]`) as HTMLElement;
+    expect(hub.textContent).toBe("Hub");
+    // The long transit text stays out of the row; the chip's tooltip keeps it.
+    expect(document.querySelector(`[data-account="${NETWORK}"]`)?.textContent).not.toContain("transit gateway");
+    expect(hub.getAttribute("title")).toBe("Hub, transit gateway");
+    expect(document.querySelector(`[data-account="${PLATFORM}"] [data-role-chip]`)?.textContent).toBe("Spoke");
   });
 
   it("searches resources over the scope", async () => {
@@ -301,6 +385,24 @@ describe("AWS Overview scope and places", () => {
     fireEvent.submit(screen.getByRole("search"));
     expect(await screen.findByText("No resource matches")).toBeTruthy();
     expect(api.awsTopologySearch).toHaveBeenCalledWith({ q: "checkout", account: PROD, region: undefined });
+  });
+
+  it("lays out a search result's detail line as separate parts with no dot separator", async () => {
+    vi.mocked(api.awsOverview).mockResolvedValue(overviewView());
+    vi.mocked(api.awsTopologySearch).mockResolvedValue({
+      enabled: true,
+      capped: false,
+      items: [{ ref: "r1", name: "checkout-web", type: "s3:bucket", service: "s3", account: PROD, region: "eu-west-1" }],
+    });
+    page();
+    await screen.findByText("Needs attention");
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search resources" }), { target: { value: "checkout" } });
+    fireEvent.submit(screen.getByRole("search"));
+    const option = await screen.findByRole("option", { name: /checkout-web/ });
+    expect(option.textContent).not.toMatch(/[·•∙]| \. /);
+    const parts = metaParts(option);
+    expect(parts).toHaveLength(3);
+    expect(parts.slice(1)).toEqual(["prod", "eu-west-1"]);
   });
 });
 
@@ -376,12 +478,12 @@ describe("AWS Overview counts over accounts not all read", () => {
     expect(act.querySelector("dd")?.textContent).toBe("0");
   });
 
-  it("reads a partly read account's open issues as N+, named in full, never an exact count", async () => {
+  it("keeps a partly read account's open issues exact unless the server capped them", async () => {
     const base = overviewView();
     vi.mocked(api.awsOverview).mockResolvedValue(
       overviewView({
         accounts: base.accounts.map((a) =>
-          a.id === PROD ? { ...a, read: "partial", open_issues: 4 } : a.id === DATA ? { ...a, read: "partial", not_read_reason: "first_read_in_progress", open_issues: 0 } : a,
+          a.id === PROD ? { ...a, read: "partial", open_issues: 4, open_issues_capped: true } : a.id === DATA ? { ...a, read: "partial", not_read_reason: "first_read_in_progress", open_issues: 0 } : a,
         ),
       }),
     );
@@ -391,9 +493,9 @@ describe("AWS Overview counts over accounts not all read", () => {
     expect(prod.querySelector('[aria-hidden="true"]')?.textContent).toBe("4+");
     expect(prod.querySelector(".sr-only")?.textContent).toBe("at least 4");
     expect(screen.getByRole("link", { name: "at least 4" }).getAttribute("href")).toBe(`/aws/issues?account=${PROD}`);
-    // An account in its first read never shows an exact 0.
+    // Partial for another reason, its uncapped count stays exact.
     const data = document.querySelector(`[data-account="${DATA}"] [data-issues]`) as HTMLElement;
-    expect(data.querySelector('[aria-hidden="true"]')?.textContent).toBe("0+");
+    expect(data.textContent).not.toContain("+");
     // A fully read account keeps its exact count.
     expect(document.querySelector(`[data-account="${NETWORK}"] [data-issues]`)?.textContent).toBe("1");
   });
@@ -411,10 +513,10 @@ describe("AWS Overview counts over accounts not all read", () => {
     expect(screen.getByRole("link", { name: "76%, from accounts not all read" }).getAttribute("href")).toBe("/aws/topology?level=groups");
   });
 
-  it("shows an account in its first read with lower-bound counts and the reason", async () => {
+  it("shows an account in its first read with its capped counts and the reason", async () => {
     const base = overviewView();
     vi.mocked(api.awsOverview).mockResolvedValue(
-      overviewView({ accounts: base.accounts.map((a) => (a.id === DATA ? { ...a, read: "partial", not_read_reason: "first_read_in_progress" } : a)) }),
+      overviewView({ accounts: base.accounts.map((a) => (a.id === DATA ? { ...a, read: "partial", not_read_reason: "first_read_in_progress", resources_capped: true } : a)) }),
     );
     page();
     await screen.findByText("Needs attention");
@@ -427,7 +529,7 @@ describe("AWS Overview counts over accounts not all read", () => {
     vi.mocked(api.awsOverview).mockResolvedValue(overviewView({ regions: ["eu-west-1", "us-east-1", "ap-south-1"] }));
     page();
     await screen.findByText("Needs attention");
-    expect(screen.getByRole("button", { name: "Regions" }).textContent).toContain("3 regions");
+    expect(screen.getByRole("button", { name: /^Regions: / }).textContent).toContain("3 regions");
   });
 });
 
@@ -453,8 +555,8 @@ describe("AWS Overview at phone width", () => {
     expect(document.querySelector('[data-account="123400000005"]')?.textContent).toContain("Read role could not be assumed");
   });
 
-  it("draws a partly read account's resources as one short figure with no words under it", async () => {
-    vi.mocked(api.awsOverview).mockResolvedValue(overviewView({ accounts: overviewView().accounts.map((a) => ({ ...a, read: "partial" })) }));
+  it("draws a capped account's resources as one short figure with no words under it", async () => {
+    vi.mocked(api.awsOverview).mockResolvedValue(overviewView({ accounts: overviewView().accounts.map((a) => ({ ...a, read: "partial", resources_capped: true })) }));
     page();
     await screen.findByText("Needs attention");
     const cell = document.querySelector(`[data-account="${PROD}"] [data-resources]`) as HTMLElement;
@@ -464,3 +566,90 @@ describe("AWS Overview at phone width", () => {
   });
 });
 
+
+describe("AWS Overview Resources card and layout", () => {
+  function card(): HTMLElement {
+    const el = document.querySelector('[data-section="resources"]');
+    if (!el) throw new Error("no Resources card");
+    return el as HTMLElement;
+  }
+
+  it("lists the top six types with plain counts, then + N more types", async () => {
+    vi.mocked(api.awsOverview).mockResolvedValue(overviewView());
+    page();
+    await screen.findByText("Needs attention");
+    const rows = Array.from(card().querySelectorAll("[data-resource-type]")) as HTMLElement[];
+    expect(rows.map((r) => r.getAttribute("data-resource-type"))).toEqual(["ec2:instance", "security-group", "iam:role", "s3:bucket", "ebs:volume", "lambda:function"]);
+    expect(rows[0].textContent).toBe("EC2 instance640");
+    expect(card().querySelector("[data-more-types]")?.textContent).toContain("+ 3 more types");
+    // A plain list: no bars.
+    expect(card().querySelector('[role="progressbar"], [data-bar]')).toBeNull();
+  });
+
+  it("links All resources and the rest to the Resources page with the current scope", async () => {
+    vi.mocked(api.awsOverview).mockResolvedValue(overviewView());
+    page(`/aws/overview?account=${PROD}&region=eu-west-1`);
+    await screen.findByText("Needs attention");
+    const want = `/aws/resources?account=${PROD}&region=eu-west-1`;
+    expect(within(card()).getByRole("link", { name: "All resources ›" }).getAttribute("href")).toBe(want);
+    expect(card().querySelector("[data-more-types]")?.getAttribute("href")).toBe(want);
+  });
+
+  it("draws no numbers when no account was read", async () => {
+    vi.mocked(api.awsOverview).mockResolvedValue(overviewView({ resource_types: null }));
+    page();
+    await screen.findByText("Needs attention");
+    expect(card().querySelector("[data-resource-type]")).toBeNull();
+    expect(card().querySelector("[data-not-read]")).not.toBeNull();
+    expect(card().textContent).not.toMatch(/\d/);
+  });
+
+  it("marks a partial count with + and one warning behind the top-bar icon", async () => {
+    vi.mocked(api.awsOverview).mockResolvedValue(overviewView({ summary: { ...overviewView().summary, resources_capped: true } }));
+    page();
+    await screen.findByText("Needs attention");
+    const first = card().querySelector("[data-resource-type]") as HTMLElement;
+    expect(first.querySelector('[aria-hidden="true"]')?.textContent).toBe("640+");
+    expect(first.querySelector("[data-count-label]")?.getAttribute("data-count-label")).toBe("at least 640");
+    expect(card().querySelectorAll("[data-partial]")).toHaveLength(0);
+    const partial = (openPageWarnings() as HTMLElement).querySelectorAll("[data-partial]");
+    expect(partial).toHaveLength(1);
+    expect(partial[0].textContent).toBe("Resource counts: accounts not all read");
+  });
+
+  it("sums, shown rows and the rest together, to the summary's Resources figure", async () => {
+    vi.mocked(api.awsOverview).mockResolvedValue(overviewView());
+    page();
+    await screen.findByText("Needs attention");
+    const num = (t: string | null | undefined) => Number((t ?? "").replace(/[^0-9]/g, ""));
+    const shown = Array.from(card().querySelectorAll("[data-resource-type] td:last-child")).reduce((n, td) => n + num(td.textContent), 0);
+    const rest = num(card().querySelector("[data-more-types]")?.getAttribute("data-rest-resources"));
+    expect(shown + rest).toBe(num(number("resources").textContent));
+    expect(card().querySelector("[data-more-types]")?.getAttribute("title")).toBe("470 resources in 3 more types");
+  });
+
+  it("lays out Needs attention beside Resources, then Accounts beside Changes by people, in equal-height rows", async () => {
+    vi.mocked(api.awsOverview).mockResolvedValue(overviewView());
+    page();
+    await screen.findByText("Needs attention");
+    const rows = Array.from(document.querySelectorAll("[data-overview-row]")) as HTMLElement[];
+    expect(rows.map((r) => Array.from(r.children).map((c) => c.getAttribute("data-section")))).toEqual([
+      ["needs-attention", "resources"],
+      ["accounts", "people-changes"],
+    ]);
+    for (const r of rows) {
+      expect(r.className).toContain("grid");
+      expect(r.className).toContain("items-stretch");
+    }
+    // The summary card comes first, unchanged.
+    const summary = document.querySelector("[data-summary-card]") as HTMLElement;
+    expect(summary.compareDocumentPosition(rows[0]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("uses no dot separator anywhere on the page", async () => {
+    vi.mocked(api.awsOverview).mockResolvedValue(overviewView());
+    page();
+    await screen.findByText("Needs attention");
+    expect(document.body.textContent).not.toMatch(/[·•∙]/);
+  });
+});

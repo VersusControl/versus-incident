@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  GLOBAL_REGION,
+  accountCount,
+  pickerRegions,
+  regionOption,
+  regionOptionText,
+  regionsLabel,
   cappedLine,
   countText,
   countWords,
@@ -15,6 +21,15 @@ import {
 } from "./awsEstate";
 
 describe("AWS estate wording", () => {
+  it("adds + to an account count only when its own capped flag is set, not because the account is partial", () => {
+    const partial = { read: "partial" as const, resources: 887, open_issues: 23 };
+    const shown = (c: ReturnType<typeof accountCount>) => countText(c.n, c.state);
+    expect(shown(accountCount({ ...partial, resources_capped: false }, "resources"))).toBe("887");
+    expect(shown(accountCount({ ...partial, resources_capped: true }, "resources"))).toBe("887+");
+    expect(accountCount({ ...partial, open_issues_capped: false }, "open_issues")).toEqual({ n: 23, state: "read" });
+    expect(accountCount({ ...partial, open_issues_capped: true }, "open_issues")).toEqual({ n: 23, state: "capped" });
+  });
+
   it("never prints a capped or unread count as exact", () => {
     expect(countWords(3000, "read")).toEqual({ value: "3,000", state: "read" });
     expect(countText(3000, "capped")).toBe("3,000+");
@@ -82,6 +97,9 @@ describe("AWS estate wording", () => {
     const row = { source: "lambda", operation: "ListFunctionUrlConfigs", outcome: "not_read" as const, reason: "denied", accounts: ["a", "b"], seen: 28, total: 35 };
     expect(notReadLine(row, ["network", "prod"], 2)).toBe("28 of 35 read, denied in all 2 accounts");
     expect(notReadLine(row, ["network", "prod"], 4)).toBe("28 of 35 read, denied in network and prod");
+    // The credential report off because optional data is off reads as a setting to turn on, not a refusal.
+    const off = { source: "iam", operation: "GenerateCredentialReport", outcome: "not_read" as const, reason: "optional_data_off", accounts: ["a", "b"] };
+    expect(notReadLine(off, ["network", "prod"], 2)).toBe("needs optional data on in Settings in all 2 accounts");
     expect(notGapsText({ services_not_offered: 7, regions_not_enabled: 0 })).toEqual({ text: "7 services not offered", parts: 1 });
     // Not set has three states: unknown is said, a known zero is left out, a count is shown.
     expect(notGapsText({ not_set: null, services_not_offered: 0, regions_not_enabled: 0 })).toEqual({ text: "Not set: unknown", parts: 1 });
@@ -118,5 +136,36 @@ describe("slower read intervals", () => {
     expect(fmtEvery(86400)).toBe("24 h");
     expect(fmtEvery(5400)).toBe("1 h 30 min");
     expect(fmtEvery(45)).toBe("45 s");
+  });
+});
+
+describe("Regions picker", () => {
+  it("counts Regions without global, the same from every page's sources", () => {
+    // Overview, Issues and Topology pass the configured Regions; Resources adds its facet values, global among them.
+    const configured = ["us-east-1", "eu-west-1", "eu-south-2"];
+    const resources = pickerRegions(configured, ["eu-west-1", GLOBAL_REGION, "us-east-1"]);
+    expect(regionsLabel(configured)).toBe("3 regions");
+    expect(regionsLabel(resources)).toBe("3 regions");
+    expect(regionsLabel(["eu-west-1"])).toBe("1 region");
+    expect(regionsLabel([GLOBAL_REGION])).toBe("0 regions");
+    expect(regionsLabel(["us-east-1", "unknown", GLOBAL_REGION, "eu-west-1"])).toBe("2 regions");
+  });
+
+  it("lists each Region once, sorted, with global last", () => {
+    expect(pickerRegions(["us-east-1", GLOBAL_REGION], ["eu-west-1", "us-east-1", "", null])).toEqual(["eu-west-1", "us-east-1", GLOBAL_REGION]);
+    expect(pickerRegions(["unknown", GLOBAL_REGION, "us-east-1"])).toEqual(["us-east-1", GLOBAL_REGION, "unknown"]);
+  });
+
+  it("labels an option with the Region code and its place, no separator and no read state", () => {
+    expect(regionOption("ap-southeast-1")).toEqual({ value: "ap-southeast-1", label: "ap-southeast-1", detail: "Singapore" });
+    expect(regionOption("ap-southeast-5")).toEqual({ value: "ap-southeast-5", label: "ap-southeast-5", detail: "Malaysia" });
+    expect(regionOptionText("ap-southeast-1")).toBe("ap-southeast-1 Singapore");
+    // A code with no known place shows the code alone.
+    expect(regionOption("xx-nowhere-9")).toEqual({ value: "xx-nowhere-9", label: "xx-nowhere-9" });
+    expect(regionOption(GLOBAL_REGION)).toEqual({ value: GLOBAL_REGION, label: "Global" });
+    expect(regionOption("unknown")).toEqual({ value: "unknown", label: "Unknown region" });
+    for (const code of ["us-east-1", "eu-west-1", "ap-southeast-1", "sa-east-1", "me-central-1", "ca-central-1", GLOBAL_REGION]) {
+      expect(regionOptionText(code)).not.toMatch(/[·•∙()]| - | — |complete|unknown/);
+    }
   });
 });

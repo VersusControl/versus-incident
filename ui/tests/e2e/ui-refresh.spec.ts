@@ -356,7 +356,7 @@ test("detect outcomes are panel-only and clearable on desktop and mobile", async
 
 test.describe("Agent overview — heatmap scroll containment", () => {
   test("scrolling the heatmap never scrolls the app frame", async ({ page }) => {
-    await openApp(page, "/agent");
+    await openApp(page, "/agent?view=services");
     const canvas = page.locator(".heatmap-canvas").first();
     const present = await canvas.waitFor({ timeout: 20_000 }).then(() => true, () => false);
     const tiles = canvas.locator("button, a");
@@ -570,7 +570,7 @@ test.describe("Docs quickstart captures", () => {
       test.skip(DOCS_QUICKSTART !== "sre-learning", "needs the sre-agent stack with one active checkout-api incident");
       test.setTimeout(180_000);
       await docsTheme(page, theme);
-      await openApp(page, "/agent");
+      await openApp(page, "/agent?view=services");
       const canvas = page.locator(".heatmap-canvas").first();
       await expect(canvas).toBeVisible({ timeout: 30_000 });
       await expect(page.getByTestId("service-health-preview")).toHaveCount(0);

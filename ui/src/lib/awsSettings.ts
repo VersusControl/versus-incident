@@ -6,7 +6,7 @@
 // did not answer is "not checked" — never "denied", never zero.
 
 import { fmtClockOrDay } from "@/lib/awsChanges";
-import { countText, fmtNumber } from "@/lib/awsEstate";
+import { countText, fmtNumber, regionName } from "@/lib/awsEstate";
 import { awsErrorText } from "@/lib/api";
 import type {
   AwsAccountSync,
@@ -160,29 +160,9 @@ export function serviceStatusText(
 
 // ---------- Regions ----------
 
-// Human names for the regions the harness is expected to meet. Anything else
-// keeps its code rather than pretending to know the geography.
-export const REGION_LABELS: Record<string, string> = {
-  "us-east-1": "US East (N. Virginia)",
-  "us-east-2": "US East (Ohio)",
-  "us-west-1": "US West (N. California)",
-  "us-west-2": "US West (Oregon)",
-  "ca-central-1": "Canada (Central)",
-  "sa-east-1": "South America (São Paulo)",
-  "eu-west-1": "Europe (Ireland)",
-  "eu-west-2": "Europe (London)",
-  "eu-west-3": "Europe (Paris)",
-  "eu-central-1": "Europe (Frankfurt)",
-  "eu-north-1": "Europe (Stockholm)",
-  "ap-south-1": "Asia Pacific (Mumbai)",
-  "ap-southeast-1": "Asia Pacific (Singapore)",
-  "ap-southeast-2": "Asia Pacific (Sydney)",
-  "ap-northeast-1": "Asia Pacific (Tokyo)",
-  "ap-northeast-2": "Asia Pacific (Seoul)",
-};
-
+/** A Region's long name for the Connect panel ("US East (N. Virginia)"); an unknown code keeps its code. */
 export function regionLabel(code: string): string {
-  return REGION_LABELS[code] ?? code;
+  return regionName(code);
 }
 
 // ---------- Optional data ----------
@@ -257,13 +237,13 @@ export function privacyLabel(code: string): string {
   return PRIVACY_LABELS[code] ?? code;
 }
 
-/** "AI model: claude · sonnet-4" or the off state, never a blank line. */
+/** "AI model: claude, sonnet-4" or the off state, never a blank line. */
 export function aiModelLine(privacy: AwsSettings["privacy"]): string {
   if (!privacy.ai.enabled) return "AI is off — nothing is sent";
   const provider = privacy.ai.provider.trim();
   const model = privacy.ai.model.trim();
   if (!provider && !model) return "AI is on";
-  return `AI model: ${[provider, model].filter(Boolean).join(" · ")}`;
+  return `AI model: ${[provider, model].filter(Boolean).join(", ")}`;
 }
 
 /** "Leak check: passing, last run 14:15, 0 leaks in 24 h". */
@@ -567,6 +547,7 @@ const GAP_WORDS: Record<string, string> = {
   not_enabled: "Not enabled",
   not_on_plan: SERVICE_STATUS_LABELS.not_on_plan,
   capped: "Not all read",
+  optional_data_off: "Optional data off",
   [NOT_IN_REGION_CODE]: NOT_IN_REGION_WORDS,
 };
 
@@ -597,8 +578,9 @@ export function gapWords(gap: string | AwsGap): string {
 
 // Gaps that leave data unread: a synced service carrying one is never
 // shown as a green Ready. A service with no endpoint in a Region, or a
-// Region not enabled, has nothing to read there, so it stays Ready.
-const UNREAD_GAPS = new Set(["capped", "not_checked", "throttled", "denied", "not_on_plan"]);
+// Region not enabled, has nothing to read there, so it stays Ready. Optional
+// data left off is unread too, until it is turned on.
+const UNREAD_GAPS = new Set(["capped", "not_checked", "throttled", "denied", "not_on_plan", "optional_data_off"]);
 
 function gapReason(gap: string | AwsGap): string {
   return typeof gap === "string" ? gap : gap.reason;
@@ -859,7 +841,7 @@ export function draftIsRunning(services: AwsDraftService[] = []): boolean {
   return deriveDraftCounts(services).pending > 0;
 }
 
-/** "19 readable · 3 not used · 1 denied · 1 not on this support plan" (pending omitted). */
+/** "19 readable, 3 not used, 1 denied, 1 not on this support plan" (pending omitted). */
 export function legendWords(counts: AwsGridCounts): string {
   const parts = [
     `${counts.readable} readable`,
@@ -869,7 +851,7 @@ export function legendWords(counts: AwsGridCounts): string {
   if (counts.not_on_plan > 0) parts.push(`${counts.not_on_plan} not on this support plan`);
   if (counts.not_checked > 0) parts.push(`${counts.not_checked} not checked`);
   if (counts.pending > 0) parts.push(`${counts.pending} checking`);
-  return parts.join(" · ");
+  return parts.join(", ");
 }
 
 /** Denied services in catalog order, each with its fix sentence. */

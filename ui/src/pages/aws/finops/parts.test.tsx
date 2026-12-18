@@ -114,22 +114,36 @@ describe("spend by service, what is inside", () => {
     };
   }
 
-  it("shows a cut inside line in full on tap", async () => {
-    vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockReturnValue(300);
-    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(120);
+  it("is a table of service, cost and share with no progress bar, the inside line a muted sans second line", () => {
     const line = "instances $667, data transfer $12, storage $9.50";
     render(
       <SpendByService
         showInside
         currency="USD"
-        rows={[row("compute.vm", "Virtual machines", 690, [["instances", "instances", 667], ["data transfer", "data transfer", 12], ["storage", "storage", 9.5]])]}
+        rows={[
+          { ...row("other", "Other", 900, []), share_bp: 1000 },
+          { ...row("compute.vm", "Virtual machines", 690, [["instances", "instances", 667], ["data transfer", "data transfer", 12], ["storage", "storage", 9.5]]), share_bp: 4900 },
+          { ...row("db", "Databases", 1200, []), share_bp: 1300 },
+        ]}
       />,
     );
-    const cut = screen.getByRole("button", { name: line });
-    expect(cut.className).toContain("truncate");
-    await userEvent.click(cut);
-    expect(cut.getAttribute("aria-expanded")).toBe("true");
-    expect(cut.className).toContain("whitespace-normal");
+    const card = screen.getByRole("region", { name: "Spend by service" });
+    const table = within(card).getByRole("table");
+    expect(within(table).getAllByRole("columnheader").map((h) => h.textContent)).toEqual(["Service", "Cost", "Share"]);
+    // No bar: there is no 100% to measure a service against.
+    expect(card.querySelector("svg rect, [role='img'], [role='progressbar']")).toBeNull();
+    // Highest cost first, Other last.
+    const rows = within(table).getAllByRole("row").slice(1);
+    expect(rows.map((r) => r.getAttribute("data-service-row"))).toEqual(["db", "compute.vm", "other"]);
+    const inside = within(card).getByText(line);
+    expect(inside.className).toContain("truncate");
+    expect(inside.className).not.toContain("font-mono");
+    expect(inside.closest("td")!.getAttribute("title")).toBe(`Virtual machines\n${line}`);
+    const cost = rows[1].querySelectorAll("td")[1];
+    expect(cost.className).toContain("text-right");
+    expect(cost.className).toContain("tabular-nums");
+    expect(rows[1].querySelectorAll("td")[2].textContent).toBe("49%");
+    expect(card.textContent).not.toMatch(/[·•∙]/);
   });
 
   it("drops groups that round to $0.00 and a line that only says Other", () => {

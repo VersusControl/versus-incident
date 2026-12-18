@@ -230,14 +230,16 @@ func (op *sqlChangePoll) upsertPair(poll AWSChangePoll, late, dropped int64) err
 	if set {
 		every, run = poll.Reading.Every.Milliseconds(), poll.Reading.Run
 	}
-	_, err := op.tx.ExecContext(op.ctx, op.t.q(`INSERT INTO aws_change_pairs (org_id, account, region, connected_at, history_from, last_poll_at, late_arrivals, dropped, not_changes, clock_skew_ms, read_every_ms, read_run)
- VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (org_id, account, region) DO UPDATE SET
+	_, err := op.tx.ExecContext(op.ctx, op.t.q(`INSERT INTO aws_change_pairs (org_id, account, region, connected_at, history_from, last_poll_at, late_arrivals, dropped, not_changes, clock_skew_ms, read_every_ms, read_run, poll_every_ms)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (org_id, account, region) DO UPDATE SET
  history_from = CASE WHEN excluded.history_from < aws_change_pairs.history_from THEN excluded.history_from ELSE aws_change_pairs.history_from END,
  last_poll_at = excluded.last_poll_at, late_arrivals = aws_change_pairs.late_arrivals + excluded.late_arrivals,
  dropped = aws_change_pairs.dropped + excluded.dropped, not_changes = aws_change_pairs.not_changes + excluded.not_changes, clock_skew_ms = excluded.clock_skew_ms,
  read_every_ms = CASE WHEN ? THEN excluded.read_every_ms ELSE aws_change_pairs.read_every_ms END,
- read_run = CASE WHEN ? THEN excluded.read_run ELSE aws_change_pairs.read_run END`),
-		op.org, op.account, op.region, op.t.at(poll.At), op.t.at(history), op.t.at(poll.At), late, dropped, poll.NotChanges, poll.ClockSkew.Milliseconds(), every, run, set, set)
+ read_run = CASE WHEN ? THEN excluded.read_run ELSE aws_change_pairs.read_run END,
+ poll_every_ms = CASE WHEN excluded.poll_every_ms > 0 THEN excluded.poll_every_ms ELSE aws_change_pairs.poll_every_ms END`),
+		op.org, op.account, op.region, op.t.at(poll.At), op.t.at(history), op.t.at(poll.At), late, dropped, poll.NotChanges, poll.ClockSkew.Milliseconds(), every, run,
+		poll.PollEvery.Milliseconds(), set, set)
 	return err
 }
 
@@ -443,6 +445,11 @@ func (t *sqlTables) AWSChangeFeed(ctx context.Context, scope tenancy.OrgScope, q
 			return AWSChangeFeed{}, err
 		}
 	}
+	if query.RegionCounts {
+		if feed.RegionCounts, err = t.feedRegionCounts(ctx, tx, scope, query); err != nil {
+			return AWSChangeFeed{}, err
+		}
+	}
 	if !query.Since.IsZero() {
 		before := query
 		before.Since, before.Until = time.Time{}, query.Since
@@ -512,6 +519,30 @@ func (t *sqlTables) feedServiceCounts(ctx context.Context, q tablesQuerier, scop
 	return out, nil
 }
 
+// feedRegionCounts counts the changes, failed ones included, per account
+// and Region with none of the page's filters.
+func (t *sqlTables) feedRegionCounts(ctx context.Context, q tablesQuerier, scope tenancy.OrgScope, query AWSChangeFeedQuery) ([]AWSChangeRegionCount, error) {
+	where := t.rowWhere(scope, regionCountQuery(query))
+	rows, err := q.QueryContext(ctx, t.q(`SELECT c.account, c.region, COUNT(*) FROM aws_changes c WHERE `+where.String()+` GROUP BY c.account, c.region`), where.args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]AWSChangeRegionCount, 0)
+	for rows.Next() {
+		var item AWSChangeRegionCount
+		if err := rows.Scan(&item.Account, &item.Region, &item.Events); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sortRegionCounts(out)
+	return out, nil
+}
+
 func (t *sqlTables) feedGapReasons(ctx context.Context, q tablesQuerier, scope tenancy.OrgScope, query AWSChangeFeedQuery) ([]AWSChangeGapReason, error) {
 	var where sqlWhere
 	condition, args := readOrgs(scope.Read, "g2")
@@ -557,7 +588,7 @@ func (t *sqlTables) feedPairs(ctx context.Context, q tablesQuerier, scope tenanc
 	where.equal("p.account", query.Account)
 	where.equal("p.region", query.Region)
 	rank, rankArgs := orgRank(scope.Read, "p.org_id")
-	rows, err := q.QueryContext(ctx, t.q(`SELECT p.org_id, p.account, p.region, p.connected_at, p.history_from, p.last_poll_at, p.late_arrivals, p.dropped, p.not_changes, p.clock_skew_ms, p.read_every_ms, p.read_run
+	rows, err := q.QueryContext(ctx, t.q(`SELECT p.org_id, p.account, p.region, p.connected_at, p.history_from, p.last_poll_at, p.late_arrivals, p.dropped, p.not_changes, p.clock_skew_ms, p.read_every_ms, p.read_run, p.poll_every_ms
  FROM aws_change_pairs p WHERE `+where.String()+` ORDER BY p.account, p.region, `+rank), append(where.args, rankArgs...)...)
 	if err != nil {
 		return nil, err
@@ -567,13 +598,14 @@ func (t *sqlTables) feedPairs(ctx context.Context, q tablesQuerier, scope tenanc
 	for rows.Next() {
 		var pair AWSChangePairState
 		var connected, history, polled tableTimeValue
-		var skew, every int64
+		var skew, every, pollEvery int64
 		if err := rows.Scan(&pair.Org, &pair.Account, &pair.Region, &connected, &history, &polled, &pair.LateArrivals, &pair.Dropped, &pair.NotChanges, &skew,
-			&every, &pair.Reading.Run); err != nil {
+			&every, &pair.Reading.Run, &pollEvery); err != nil {
 			return nil, err
 		}
 		pair.ConnectedAt, pair.HistoryFrom, pair.LastPollAt, pair.ClockSkew = connected.Time, history.Time, polled.Time, time.Duration(skew)*time.Millisecond
 		pair.Reading.Every = time.Duration(every) * time.Millisecond
+		pair.PollEvery = time.Duration(pollEvery) * time.Millisecond
 		out = append(out, pair)
 	}
 	if err := rows.Err(); err != nil {

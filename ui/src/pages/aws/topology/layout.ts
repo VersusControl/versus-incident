@@ -87,21 +87,21 @@ interface Bundle {
 }
 
 /**
- * A link's words on the map: the kind, then its count after a dot ("In
- * subnet · 3"); a count the read capped reads as a lower bound ("Security
- * group · 2+" for "more than 1"). A link read by several calls keeps each
+ * A link's words on the map: the kind, then its count ("In subnet 3"); a
+ * count the read capped reads as a lower bound ("Security group 2+" for
+ * "more than 1"). A link read by several calls keeps each
  * call's count ("KMS key 2, ECR repository 1").
  */
 export function mapWords(l: TopologyLink, style: "summary" | "detail", fromType = ""): string {
   if (Object.values(l.sources ?? {}).filter((n) => n > 0).length > 1) return linkLabel(l, style, fromType);
   const base = linkLabel({ ...l, count: 1, count_capped: false }, style, fromType);
-  if (l.count_capped) return `${base} · ${fmtNumber(l.count + 1)}+`;
-  return l.count > 1 ? `${base} · ${fmtNumber(l.count)}` : base;
+  if (l.count_capped) return `${base} ${fmtNumber(l.count + 1)}+`;
+  return l.count > 1 ? `${base} ${fmtNumber(l.count)}` : base;
 }
 
 /**
  * Links joining the same two cards become one line that names its kinds, so
- * lines never stack: "Resource share · Transit gateway", or "5 kinds of link"
+ * lines never stack: "Resource share, Transit gateway", or "5 kinds of link"
  * with every kind in the hover title, and the number of links as its count.
  */
 export function bundleLinks(links: TopologyLink[], present: Set<string>, style: "summary" | "detail", typeOf: (id: string) => string = () => ""): Bundle[] {

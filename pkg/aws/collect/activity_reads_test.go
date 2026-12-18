@@ -11,6 +11,7 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/aws/issues"
 	"github.com/VersusControl/versus-incident/pkg/aws/model"
 	"github.com/VersusControl/versus-incident/pkg/aws/snapshot"
+	"github.com/VersusControl/versus-incident/pkg/awsauth"
 	"github.com/VersusControl/versus-incident/tests/fakeaws"
 )
 
@@ -332,6 +333,106 @@ func TestSeenOnSurvivesUnreadStatus(t *testing.T) {
 	status := exposureResources(t, h, productionAccount)[model.ARN("aws", serviceSecurityHub, testRegion, productionAccount, "status")]
 	if status.State != findingsOptionalOff || status.Attributes[model.AttrSeenOn] != "yes" {
 		t.Fatalf("security hub status after optional data off = %+v; want optional off, still seen on", status)
+	}
+}
+
+// Security Hub with its optional data off asks AWS nothing, so its commit
+// never makes its Region read: a facet count there stays unknown. Its
+// status record still serves, it names no gap, and the issue rules read it
+// as before. With the optional data on, the same unit reads the Region.
+func TestSecurityHubOptionalOffReadsNoRegion(t *testing.T) {
+	ctx := context.Background()
+	expected := []snapshot.ScopeAccount{{Account: productionAccount, Regions: []string{testRegion}}}
+	for _, c := range []struct {
+		name     string
+		optional bool
+		read     bool
+	}{
+		{"optional data off", false, false},
+		{"optional data on", true, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t, fakeaws.ScenarioBadDeploy, WithOptions(func() Options { return Options{SecurityHub: c.optional} }))
+			syncOnly(t, h, testRegion, serviceSecurityHub, KindInventory)
+			status := syncStatus(t, h, serviceSecurityHub)
+			if status.Sync.State != model.SyncOK || !status.HasData || len(status.Sync.Gaps) != 0 {
+				t.Fatalf("security hub unit = %+v; want committed with no gap", status)
+			}
+			coverage, err := h.store.RegionCoverage(ctx, expected)
+			if err != nil {
+				t.Fatal(err)
+			}
+			states := coverage[testRegion]
+			if len(states) != 1 || (states[0].Read != snapshot.AccountNotRead) != c.read {
+				t.Fatalf("%s coverage = %+v; want read %v", testRegion, states, c.read)
+			}
+			if c.read {
+				return
+			}
+			if states[0].InventoryComplete {
+				t.Errorf("%s coverage = %+v; want inventory not complete", testRegion, states)
+			}
+			hub := exposureResources(t, h, productionAccount)[model.ARN("aws", serviceSecurityHub, testRegion, productionAccount, "status")]
+			if hub.State != findingsOptionalOff {
+				t.Errorf("security hub status = %+v; want optional off", hub)
+			}
+			view, err := issues.NewSnapshotSource(h.store).View(ctx, productionAccount)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if read := view.ReadIn(serviceSecurityHub, testRegion); read != issues.ReadOK {
+				t.Errorf("security hub read %s for the issue rules; want ok", read)
+			}
+		})
+	}
+}
+
+// Security Hub gathering its findings in another Region reads its status
+// once a day. Within the day the unit commits its stored status and asks AWS
+// nothing, so that commit is no read of its Region: a Region read before and
+// since turned off is off, not read through the stored status.
+func TestSecurityHubStoredStatusReadsNoRegion(t *testing.T) {
+	ctx := context.Background()
+	clock := &fakeClock{now: time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)}
+	h := harnessAt(t, fakeaws.ScenarioEstateHubSpoke, clock, WithOptions(func() Options { return Options{SecurityHub: true} }))
+	account, home := fakeaws.EstateData, fakeaws.EstateHomeRegion
+	hub := model.Unit{Account: account, Region: home, Service: serviceSecurityHub}
+	run := func() UnitReport {
+		t.Helper()
+		report, err := h.collector.sync(ctx, target(account, home, fakeaws.EstateAggregationRegion), []Kind{KindInventory},
+			map[string]bool{hub.Key(): true})
+		if err != nil || len(report.Units) != 1 {
+			t.Fatalf("security hub run = %+v, %v", report, err)
+		}
+		return report.Units[0]
+	}
+	expected := []snapshot.ScopeAccount{{Account: account, Regions: []string{home}}}
+	if report := run(); report.Calls != 1 || report.Outcome != OutcomeCommitted {
+		t.Fatalf("security hub first run = %+v; want the aggregator list only", report)
+	}
+	coverage, err := h.store.RegionCoverage(ctx, expected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if states := coverage[home]; len(states) != 1 || states[0].Read == snapshot.AccountNotRead {
+		t.Fatalf("%s after the status read = %+v; want read", home, states)
+	}
+
+	// The Region is turned off; the hub's status is still fresh.
+	if err := h.store.RecordFailure(model.Unit{Account: account, Region: home, Service: serviceKMS}, awsauth.ErrRegionDisabled.Error()); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(time.Hour)
+	if report := run(); report.Calls != 0 || report.Outcome != OutcomeCommitted {
+		t.Fatalf("security hub within the day = %+v; want the stored status committed, no call", report)
+	}
+	if coverage, err = h.store.RegionCoverage(ctx, expected); err != nil {
+		t.Fatal(err)
+	}
+	// The stored status is no read of the Region, so the Region is off:
+	// it has nothing to read and is left out, never a not read Region.
+	if states, listed := coverage[home]; listed {
+		t.Fatalf("%s after the stored status = %+v; want left out, the Region is off", home, states)
 	}
 }
 

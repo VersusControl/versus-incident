@@ -508,6 +508,7 @@ data:
         health_check_interval: {{ $aws.healthCheckInterval | default "5m" | quote }}
         collect:
           enable: {{ dig "enable" true $awsCollect }}
+          count_default_resources: {{ dig "countDefaultResources" false $awsCollect }}
           intervals:
             inventory: {{ $awsIntervals.inventory | default "6h" | quote }}
             {{- if $awsIntervals.health }}

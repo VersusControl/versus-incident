@@ -46,7 +46,9 @@ describe("Item 2 — top-bar AI/webhook split + no sidebar count", () => {
     expect(topbar.includes("formatOriginCounts")).toBe(true);
     expect(topbar.includes("originCounts")).toBe(true);
     // The single lumped count is replaced by the formatted split in the Link.
-    expect(topbar.includes("{formatOriginCounts(originCounts)}")).toBe(true);
+    // Each feed is its own element, set apart by the badge's gap: no dot between them.
+    expect(topbar.includes("formatOriginCounts(originCounts)?.map(")).toBe(true);
+    expect(/[·•∙]/.test(topbar)).toBe(false);
     // Pages that already name the window in their subtitle can hide the
     // duplicate right-side label; every other page keeps it by default.
     expect(topbar.includes("showCountWindow = true")).toBe(true);

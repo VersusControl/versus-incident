@@ -50,6 +50,7 @@ import {
   utc,
   type ChangesStateFixture,
 } from "./changesFixtures";
+import { openPageWarnings, pageWarningsButton } from "@/test-utils/pageWarnings";
 
 // Every worst-case page of the Changes screen (07e-01 … 07e-17) renders from
 // a fixture built in code, plus the completeness, keyset paging and layout
@@ -73,11 +74,12 @@ vi.mock("@/lib/api", async (importActual) => {
 });
 
 vi.mock("@/components/TopBar", () => ({
-  TopBar: ({ title, subtitle, actions }: { title: string; subtitle?: string; actions?: React.ReactNode }) => (
+  TopBar: ({ title, subtitle, actions, titleAside }: { title: string; subtitle?: string; actions?: React.ReactNode; titleAside?: React.ReactNode }) => (
     <header>
       <span>
         {title} {subtitle}
       </span>
+      {titleAside}
       {actions}
     </header>
   ),
@@ -126,14 +128,14 @@ function num(k: string): string | null {
   return document.querySelector(`[data-number="${k}"] dd`)?.textContent ?? null;
 }
 
+/** The warning's text, read from the top-bar warnings panel; null when the page has no warning. */
 function warningText(): string | null {
-  return document.querySelector("[data-warning-text]")?.textContent ?? null;
+  return openPageWarnings()?.querySelector("[data-warning-text]")?.textContent ?? null;
 }
 
-/** Opens the warning line's popover and returns its panel. */
+/** Opens the top-bar warnings and returns the missing-data details under the warning. */
 function openWarning(): HTMLElement {
-  const trigger = document.querySelector("[data-warning-line] button[aria-haspopup='dialog']") as HTMLElement;
-  fireEvent.click(trigger);
+  openPageWarnings();
   return document.querySelector("[data-warning-popover]") as HTMLElement;
 }
 
@@ -251,7 +253,7 @@ describe("Changes page — worst cases (07e)", () => {
     renderPage();
     await summary();
     expect(warningText()).toBe("Reading the last 24 h…");
-    expect(document.querySelector("[data-warning-line] button[aria-haspopup='dialog']")).toBeNull();
+    expect(document.querySelector("[data-warning-popover]")).toBeNull();
     expect(document.querySelector("[data-no-changes]")).toBeNull();
     expect(screen.queryByText(/No changes/)).toBeNull();
   });
@@ -415,15 +417,16 @@ describe("Changes page — worst cases (07e)", () => {
     }
   });
 
-  it("12 single Region: the Regions dropdown names the one read Region and the not-enabled ones as such", async () => {
+  it("12 single Region: the Regions dropdown names the one read Region", async () => {
     serveState("12-single-region");
     renderPage();
     await summary();
-    const button = screen.getByRole("button", { name: "Regions" });
+    const button = screen.getByRole("button", { name: /^Regions: / });
     expect(button.textContent).toBe("1 region");
     fireEvent.click(button);
     const options = screen.getAllByRole("option").map((o) => o.textContent);
-    expect(options).toEqual(["1 region", "eu-west-1 — complete", "ap-east-1 — not enabled", "me-central-1 — not enabled"]);
+    expect(options).toEqual(["1 region", "eu-west-1 Ireland"]);
+    expect(options.join(" ")).not.toMatch(/[·•∙]| — |\(|\)|complete|partly unknown/);
     expect(document.querySelector("[data-not-enabled]")).toBeNull();
   });
 
@@ -566,7 +569,7 @@ describe("Changes page — worst cases (07e)", () => {
     expect(document.body.textContent).not.toContain("alice@example.com");
   });
 
-  it("17 multi-account: account chip on every row and completeness per account in the filter", async () => {
+  it("17 multi-account: account chip on every row; the filter names each account and its ID, its read state stays behind the warning icon", async () => {
     serveState("17-multi-account");
     renderPage();
     await summary();
@@ -574,9 +577,12 @@ describe("Changes page — worst cases (07e)", () => {
     expect(warningText()).toBe(`Data not complete from ${fmtClock(utc(2, 10))} to ${fmtClock(utc(3, 40))}: AWS throttled Staging in eu-west-1.`);
     const rows = document.querySelectorAll("[data-item]");
     rows.forEach((r) => expect(r.querySelector("[data-account-chip]")).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: "Accounts" }));
-    expect(screen.getByRole("option", { name: /Staging \(559210038466\) — gap/ })).toBeTruthy();
-    expect(screen.getByRole("option", { name: /Prod \(204811974821\) — complete/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /^Accounts: / }));
+    expect(screen.getByRole("option", { name: "Staging 559210038466" })).toBeTruthy();
+    const prod = screen.getByRole("option", { name: "Prod 204811974821" });
+    expect(prod.querySelector("[data-option-detail]")?.textContent).toBe("204811974821");
+    const list = screen.getByRole("listbox", { name: "Accounts" });
+    expect(list.textContent).not.toMatch(/[·•∙()]| — |complete|partly unknown|as of|gap|throttled/);
   });
 });
 
@@ -799,22 +805,23 @@ describe("Changes page — suspect, Regions, top actors and the exact span", () 
     await waitFor(() => expect(document.querySelector("[data-suspect]")?.getAttribute("data-shown")).toBe("true"));
   });
 
-  it("regions[]: no per-Region status line; each Region's state sits in its dropdown option, global and not-enabled last", async () => {
+  it("regions[]: no per-Region status line; each option names the Region and its place, no read state, global last", async () => {
     serveAmend("regions-in-scope");
     renderPage();
     await summary();
     expect(document.querySelector("[data-regions]")).toBeNull();
     expect(document.querySelector("[data-region-row]")).toBeNull();
-    const button = screen.getByRole("button", { name: "Regions" });
-    expect(button.textContent).toBe("3 regions");
+    const button = screen.getByRole("button", { name: /^Regions: / });
+    // Global is a choice, not a Region: the count matches the other AWS pages.
+    expect(button.textContent).toBe("2 regions");
     fireEvent.click(button);
     expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual([
-      "3 regions",
-      "eu-west-1 — complete",
-      "us-east-1 — partly unknown",
-      "Global (IAM, …) — complete",
-      "ap-east-1 — not enabled",
+      "2 regions",
+      "eu-west-1 Ireland",
+      "us-east-1 N. Virginia",
+      "Global",
     ]);
+    expect(screen.getByRole("listbox").textContent).not.toMatch(/[·•∙]| — |\(|\)|complete|partly unknown/);
   });
 
   it("top_actors shows the top five on their own line; last_change_before sits with No changes", async () => {
@@ -1034,22 +1041,26 @@ describe("Changes page — browser-pass repairs", () => {
     expect(document.querySelector('[data-band="throttled"]')?.getAttribute("title")).toContain(`Prod eu-west-1: CloudTrail throttled the collector ${from}–${to}`);
     expect(openWarning().querySelector('[data-stretch="throttled"]')?.textContent).toContain(`${from}–now`);
     fireEvent.keyDown(document, { key: "Escape" });
-    fireEvent.click(screen.getByRole("button", { name: "Accounts" }));
-    expect(screen.getByRole("option", { name: "Prod (204811974821) — CloudTrail throttled the collector" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /^Accounts: / }));
+    expect(screen.getByRole("option", { name: "Prod 204811974821" })).toBeTruthy();
+    const list = screen.getByRole("listbox", { name: "Accounts" });
+    expect(list.textContent).not.toMatch(/[·•∙()]| — |complete|partly unknown|as of|gap|throttled/);
   });
 
   it("the hatch never sets the text colour", () => {
     expect(HATCH).not.toMatch(/\btext-/);
   });
 
-  it("the Accounts filter is wide enough to read each account's state in full", async () => {
+  it("the Accounts filter is wide enough to read each account and its ID in full", async () => {
     serveState("17-multi-account");
     renderPage();
     await summary();
-    const button = screen.getByRole("button", { name: "Accounts" });
+    const button = screen.getByRole("button", { name: /^Accounts: / });
     expect(button.parentElement?.className).toContain("w-[26rem]");
     fireEvent.click(button);
-    expect(screen.getByRole("option", { name: /Staging \(559210038466\) — gap/ }).textContent).toMatch(/— gap .+–.+$/);
+    expect(screen.getByRole("option", { name: "Staging 559210038466" }).textContent).toBe("Staging 559210038466");
+    const list = screen.getByRole("listbox", { name: "Accounts" });
+    expect(list.textContent).not.toMatch(/[·•∙()]| — |complete|partly unknown|as of|gap|throttled/);
   });
 
   it("unsettled cells show the counts the list shows, and the likely-cause cell outlines inside the tail", async () => {
@@ -1350,12 +1361,13 @@ describe("Changes page — second browser pass", () => {
     expect(warningText()).toBe(`Data not complete after ${fmtClock(utc(9, 20))}: Staging was disconnected at ${fmtClock(utc(9, 25))}.`);
     const pop = openWarning();
     expect(pop.textContent).not.toContain("could not assume the reader role");
-    expect(within(pop).getByRole("link", { name: "Reconnect ›" }).getAttribute("href")).toBe("/aws/settings");
+    // One Reconnect for the warning, beside its Details, not a second on the gap row.
+    expect(within(pop.closest("[data-warning-line]") as HTMLElement).getByRole("link", { name: "Reconnect ›" }).getAttribute("href")).toBe("/aws/settings");
     expect(document.querySelector('[data-item="in-coverage"] [data-as-of-chip]')).toBeNull();
     expect(document.querySelector('[data-item="past-coverage"] [data-as-of-chip]')?.textContent).toBe(`Staging, as of ${fmtClock(utc(9, 20))}`);
   });
 
-  it("Reconnect sits in the summary card's warning line, never inside the sideways-scrolling grid", async () => {
+  it("Reconnect sits in the top-bar warning, never inside the sideways-scrolling grid", async () => {
     serve(
       usualView({
         complete: false,
@@ -1366,6 +1378,7 @@ describe("Changes page — second browser pass", () => {
     renderPage();
     await summary();
     const scroll = document.querySelector("[data-grid-scroll]") as HTMLElement;
+    openPageWarnings();
     const links = [...document.querySelectorAll("[data-reconnect]")];
     expect(links).toHaveLength(1);
     expect(scroll.contains(links[0])).toBe(false);
@@ -1378,7 +1391,7 @@ describe("Changes page — second browser pass", () => {
     serveState("17-multi-account");
     renderPage();
     await summary();
-    const button = screen.getByRole("button", { name: "Accounts" });
+    const button = screen.getByRole("button", { name: /^Accounts: / });
     const control = button.parentElement as HTMLElement;
     expect(control.className).toContain("max-w-full");
     expect(control.className).toContain("min-w-0");
@@ -1386,7 +1399,7 @@ describe("Changes page — second browser pass", () => {
     expect(control.className).not.toMatch(/(^|\s)w-\[26rem\]/);
     expect(document.querySelector("[data-accounts-filter]")?.className).toContain("max-w-full");
     fireEvent.click(button);
-    const option = screen.getByRole("option", { name: /Staging \(559210038466\)/ });
+    const option = screen.getByRole("option", { name: "Staging 559210038466" });
     expect(option.querySelector("span")?.className).toContain("break-words");
     expect(option.querySelector("span")?.className).not.toContain("truncate");
   });
@@ -1401,23 +1414,43 @@ describe("Changes page — second browser pass", () => {
     await waitFor(() => expect(document.querySelector('[data-item="routine-one"]')?.textContent).toContain("1 routine update: Routine"));
   });
 
-  it("rows name their Region only when the scope reads more than one", async () => {
-    const twoRegions = usualView({
-      regions: [
-        { region: "eu-west-1", state: "selected", complete: true },
-        { region: "us-east-1", state: "selected", complete: true },
-        { region: "global", state: "global", complete: true },
-      ],
-    });
-    serve(twoRegions);
+  it("rows name their Region only when the listed changes span more than one", async () => {
+    const usRow = item({ id: "ev-us", time: utc(11, 0), region: "us-east-1", summary: "Updated orders-api" });
+    serve(usualView({ items: [...usualItems(), usRow] }));
     renderPage();
     await summary();
     expect(document.querySelector(`[data-item="${SUSPECT.id}"] [data-region-chip]`)?.textContent).toBe(SUSPECT.region);
+    expect(document.querySelector('[data-item="ev-us"] [data-region-chip]')?.textContent).toBe("us-east-1");
     cleanup();
-    serve(usualView());
+    // Two Regions read, but every listed change is in one: no chips.
+    serve(
+      usualView({
+        regions: [
+          { region: "eu-west-1", state: "selected", complete: true },
+          { region: "us-east-1", state: "selected", complete: true },
+        ],
+      }),
+    );
     renderPage();
     await summary();
     expect(document.querySelector("[data-region-chip]")).toBeNull();
+  });
+
+  it("names the Region on each row when changes in one Region sit beside global ones", async () => {
+    const iamRow = item({ id: "ev-iam", time: utc(11, 0), region: "global", service: "iam", summary: "Attached policy to role deployer" });
+    serve(
+      usualView({
+        items: [...usualItems(), iamRow],
+        regions: [
+          { region: "eu-west-1", state: "selected", complete: true },
+          { region: "global", state: "global", complete: true },
+        ],
+      }),
+    );
+    renderPage();
+    await summary();
+    expect(document.querySelector('[data-item="ev-iam"] [data-region-chip]')?.textContent).toBe("global");
+    expect(document.querySelector(`[data-item="${SUSPECT.id}"] [data-region-chip]`)?.textContent).toBe(SUSPECT.region);
   });
 
   it("the warning names each account once, merging its gaps across Regions, and counts the other causes", () => {
@@ -1458,6 +1491,7 @@ describe("Changes page — second browser pass", () => {
     serve(view);
     renderPage();
     await summary();
+    openPageWarnings();
     const links = [...document.querySelectorAll("[data-raise-calls]")];
     expect(links).toHaveLength(1);
     const link = screen.getByRole("link", { name: "Raise calls per day ›" });
@@ -1481,6 +1515,7 @@ describe("Changes page — second browser pass", () => {
     serve(view);
     renderPage();
     await summary();
+    openPageWarnings();
     expect(document.querySelector("[data-warning-line]")).not.toBeNull();
     expect(document.querySelector("[data-raise-calls]")).toBeNull();
   });
@@ -1509,7 +1544,7 @@ describe("Changes page — second browser pass", () => {
         },
       }),
     ).map((a) => a.label);
-    expect(lookAlike).toEqual(["a…@example.com · Prod", "a…@example.com · Staging"]);
+    expect(lookAlike).toEqual(["a…@example.com, Prod", "a…@example.com, Staging"]);
   });
 });
 
@@ -1650,7 +1685,7 @@ describe("Changes page — layout redesign", () => {
     expect(document.querySelector("[data-suspect]")?.getAttribute("data-shown")).toBe("true");
   });
 
-  it("warning line: plain sentences with no separator dot, the first cause and a count of the rest; its popover lists gaps, not-enabled Regions and dropped rows", async () => {
+  it("warning line: plain sentences with no separator dot, the first cause and a count of the rest; its popover lists gaps and dropped rows, never a not-enabled Region", async () => {
     serve(
       usualView({
         complete: false,
@@ -1674,13 +1709,14 @@ describe("Changes page — layout redesign", () => {
     expect(text).toBe(`Data not complete after ${fmtClock(utc(9, 20))}: Staging was disconnected at ${fmtClock(utc(9, 25))}, and 2 more.`);
     expect(document.querySelector("[data-warning-line]")?.textContent).not.toContain("·");
     const pop = openWarning();
-    expect(pop.getAttribute("role")).toBe("dialog");
+    expect(pop.closest("[data-page-warnings-panel]")?.getAttribute("role")).toBe("region");
     expect(pop.querySelectorAll("[data-stretch]")).toHaveLength(3);
-    expect(pop.querySelector('[data-not-enabled-region="af-south-1"]')?.textContent).toBe("af-south-1not enabled");
+    expect(pop.textContent).not.toContain("af-south-1");
+    expect(pop.textContent).not.toContain("not enabled");
     expect(pop.querySelector("[data-dropped]")?.textContent).toBe("2 malformed events skipped");
     fireEvent.keyDown(document, { key: "Escape" });
     expect(document.querySelector("[data-warning-popover]")).toBeNull();
-    expect(document.activeElement).toBe(document.querySelector("[data-warning-line] button"));
+    expect(document.activeElement).toBe(pageWarningsButton());
   });
 
   it("No changes shows only when there is no warning line", async () => {
@@ -1805,7 +1841,7 @@ describe("Changes page — scope pickers, card counts and warning causes", () =>
     renderPage();
     await summary();
     const pick = async (name: string, steps: number) => {
-      const button = screen.getByRole("button", { name });
+      const button = screen.getByRole("button", { name: new RegExp(`^${name}: `) });
       fireEvent.keyDown(button, { key: "Enter" });
       const list = await screen.findByRole("listbox", { name });
       fireEvent.keyDown(list, { key: "Home" });
@@ -1815,7 +1851,7 @@ describe("Changes page — scope pickers, card counts and warning causes", () =>
     // The page's own reads; the pickers' unfiltered read asks for one row.
     const lastQuery = () => vi.mocked(api.awsChanges).mock.calls.map((c) => c[0] as ChangesQuery).filter((c) => c.limit !== 1).at(-1) as ChangesQuery;
     const options = async (name: string) => {
-      fireEvent.click(screen.getByRole("button", { name }));
+      fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${name}: `) }));
       const texts = (await screen.findAllByRole("option")).map((o) => o.textContent);
       fireEvent.keyDown(screen.getByRole("listbox", { name }), { key: "Escape" });
       return texts;
@@ -1825,26 +1861,31 @@ describe("Changes page — scope pickers, card counts and warning causes", () =>
     await pick("Accounts", 1);
     await waitFor(() => expect(lastQuery()).toMatchObject({ account: PROD }));
     await waitFor(() => expect(num("accounts")).toBe("1/1"));
-    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Accounts" }));
-    expect(screen.getByRole("button", { name: "Accounts" }).textContent).toContain("Prod (204811974821)");
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: /^Accounts: / }));
+    expect(screen.getByRole("button", { name: /^Accounts: / }).textContent).toBe("Prod 204811974821");
     expect(await options("Accounts")).toEqual(expect.arrayContaining(["All 3", expect.stringContaining("Staging")]));
-    expect(screen.getByRole("button", { name: "Regions" }).textContent).toBe("3 regions");
+    // Each button's name holds the value it shows, so the list need not repeat it.
+    expect(screen.getByRole("button", { name: "Regions: 2 regions" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Accounts: Prod 204811974821" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /^Regions: / }).textContent).toBe("2 regions");
 
     // Regions, by keyboard, while an account is chosen: eu-west-1 is the second option.
     await pick("Regions", 1);
     await waitFor(() => expect(lastQuery()).toMatchObject({ account: PROD, region: "eu-west-1" }));
-    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Regions" }));
-    expect(await options("Regions")).toEqual(["3 regions", "eu-west-1 — complete", "us-east-1 — complete", "Global (IAM, …) — complete"]);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: /^Regions: / }));
+    expect(await options("Regions")).toEqual(["2 regions", "eu-west-1 Ireland", "us-east-1 N. Virginia", "Global"]);
+    // The closed picker shows the same label as its option.
+    expect(screen.getByRole("button", { name: /^Regions: / }).textContent).toBe("eu-west-1 Ireland");
     expect(await options("Accounts")).toContain("All 3");
 
     // All clears each filter in turn.
     await pick("Accounts", 0);
     await waitFor(() => expect(lastQuery().account).toBeUndefined());
-    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Accounts" }));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: /^Accounts: / }));
     await pick("Regions", 0);
     await waitFor(() => expect(lastQuery().region).toBeUndefined());
-    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Regions" }));
-    expect(screen.getByRole("button", { name: "Regions" }).textContent).toBe("3 regions");
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: /^Regions: / }));
+    expect(screen.getByRole("button", { name: /^Regions: / }).textContent).toBe("2 regions");
   });
 
   it("the Regions options read in full: they wrap in a list that may grow wider than the button", async () => {
@@ -1853,19 +1894,63 @@ describe("Changes page — scope pickers, card counts and warning causes", () =>
         regions: [
           { region: "us-east-1", state: "selected", complete: false },
           { region: "global", state: "global", complete: false },
-          { region: "af-south-1", state: "not_enabled", complete: false },
         ],
       }),
     );
     renderPage();
     await summary();
-    fireEvent.click(screen.getByRole("button", { name: "Regions" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Regions: / }));
     const list = screen.getByRole("listbox", { name: "Regions" });
     expect(list.className).toContain("w-max");
     expect(list.classList.contains("w-full")).toBe(false);
     const labels = [...list.querySelectorAll("[role=option] > span")];
-    expect(labels.map((l) => l.textContent)).toEqual(["2 regions", "us-east-1 — partly unknown", "Global (IAM, …) — partly unknown", "af-south-1 — not enabled"]);
+    expect(labels.map((l) => l.textContent)).toEqual(["1 region", "us-east-1 N. Virginia", "Global"]);
+    expect(list.textContent).not.toMatch(/[·•∙]| — |\(|\)|complete|partly unknown/);
     labels.forEach((l) => expect(l.className).not.toContain("truncate"));
+  });
+
+  it("the Regions picker offers only the Regions the server lists: a not-enabled Region named in a gap is neither an option nor counted", async () => {
+    serve(
+      usualView({
+        regions: [
+          { region: "us-east-1", state: "selected", complete: true },
+          { region: "global", state: "global", complete: true },
+        ],
+        gaps: [{ account: PROD, region: "af-south-1", from: at(-24 * 3_600_000), to: NOW, reason: "region_not_enabled" }],
+      }),
+    );
+    renderPage();
+    await summary();
+    expect(screen.getByRole("button", { name: /^Regions: / }).textContent).toBe("1 region");
+    fireEvent.click(screen.getByRole("button", { name: /^Regions: / }));
+    const labels = [...screen.getByRole("listbox", { name: "Regions" }).querySelectorAll("[role=option] > span")].map((l) => l.textContent);
+    expect(labels).toEqual(["1 region", "us-east-1 N. Virginia", "Global"]);
+    expect(labels.join(" ")).not.toContain("not enabled");
+  });
+
+  it("counts the listed Regions, not every Region read, and keeps a selected Region outside the list", async () => {
+    const base = usualView({
+      regions: [
+        { region: "us-east-1", state: "selected", complete: true },
+        { region: "global", state: "global", complete: true },
+      ],
+    });
+    serve({
+      ...base,
+      coverage: {
+        accounts_read: 3,
+        accounts_total: 3,
+        regions: ["ap-south-1", "eu-central-1", "eu-west-1", "us-east-1", "us-west-2"],
+        accounts: base.accounts.map((a) => ({ account: a.account, read: "read" })),
+        warning: null,
+      },
+    });
+    renderPage("/aws/changes?region=sa-east-1");
+    await summary();
+    fireEvent.click(screen.getByRole("button", { name: /^Regions: / }));
+    const labels = [...screen.getByRole("listbox", { name: "Regions" }).querySelectorAll("[role=option] > span")].map((l) => l.textContent);
+    expect(labels[0]).toBe("2 regions");
+    expect(labels.slice(1)).toEqual(["sa-east-1 São Paulo", "us-east-1 N. Virginia", "Global"]);
   });
 
   it("By people counts changes by people, the same figure as the grid's Person row, not distinct people", async () => {
@@ -2151,7 +2236,7 @@ describe("Changes page — banned wording guard", () => {
 });
 
 describe("AwsChangesPage — the shared coverage block", () => {
-  it("counts accounts whose change history was read, takes the Regions count from the coverage read, and names a never-read account's reason", async () => {
+  it("counts accounts whose change history was read, counts the listed Regions, and names a never-read account's reason behind the warning icon, not in its option", async () => {
     const base = usualView();
     serve({
       ...base,
@@ -2167,12 +2252,18 @@ describe("AwsChangesPage — the shared coverage block", () => {
     renderPage();
     await summary();
     expect(num("accounts")).toBe("3/3");
-    expect(screen.getByRole("button", { name: "Regions" }).textContent).toContain("4 regions");
-    fireEvent.click(screen.getByRole("button", { name: "Accounts" }));
+    // The Regions read are not the count: only the Regions the picker lists, "global" left out.
+    expect(screen.getByRole("button", { name: /^Regions: / }).textContent).toContain("1 region");
+    fireEvent.click(screen.getByRole("button", { name: /^Accounts: / }));
     const options = await screen.findAllByRole("option");
     const third = options.find((o) => o.textContent?.includes(base.accounts[2].account)) as HTMLElement;
-    expect(third.textContent).toContain("Read role could not be assumed");
-    expect(third.textContent).not.toMatch(/assume_role_failed|disconnected/);
+    expect(third.textContent).not.toMatch(/[·•∙()]| — |not read|could not be assumed|assume_role_failed|disconnected/i);
+    fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+    const panel = openPageWarnings() as HTMLElement;
+    const item = panel.querySelector(`[data-account-not-read="${base.accounts[2].account}"]`) as HTMLElement;
+    expect(item.textContent).toBe(`${base.accounts[2].name}: Read role could not be assumed`);
+    expect(item.textContent).not.toMatch(/assume_role_failed|disconnected/);
+    expect(document.querySelector("main")?.textContent).not.toContain("could not be assumed");
   });
 
   it("names a never-read account's reason in the warning line, never 'disconnected', and keeps the others' numbers", async () => {

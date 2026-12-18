@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -85,7 +86,8 @@ func syncReport(t *testing.T, h harness) {
 //   - not generated yet: with the optional setting on, the reader asks IAM
 //     for one, once, and the read is "not read yet" with nothing to add;
 //     the next run reads it. With the setting off, it never asks: "not
-//     assessed, add iam:GenerateCredentialReport";
+//     assessed", optional data off (never denied), with the setting as the
+//     fix and no permission to add;
 //   - being generated: not read yet, and nothing is asked;
 //   - present and recent: read as of its own generation time;
 //   - older than four hours: read as of its time and, with the setting on,
@@ -115,13 +117,15 @@ func TestCredentialReportStates(t *testing.T) {
 		generateDenied bool
 		first, second  want
 		generatedAt    time.Duration
+		// reason is the credential report's gap, when it has one.
+		reason model.GapReason
 	}{
 		{name: "not present", state: fakeaws.CredentialReportNotPresent,
 			first:  want{read: issues.ReadNotRead, generates: 1},
 			second: want{read: issues.ReadOK, generates: 1, records: 2}},
-		{name: "not present, setting off", state: fakeaws.CredentialReportNotPresent, off: true,
-			first:  want{read: issues.ReadNotRead, add: "iam:GenerateCredentialReport"},
-			second: want{read: issues.ReadNotRead, add: "iam:GenerateCredentialReport"}},
+		{name: "not present, setting off", state: fakeaws.CredentialReportNotPresent, off: true, reason: model.GapOptionalOff,
+			first:  want{read: issues.ReadNotRead},
+			second: want{read: issues.ReadNotRead}},
 		{name: "being generated", state: fakeaws.CredentialReportGenerating,
 			first:  want{read: issues.ReadNotRead},
 			second: want{read: issues.ReadNotRead}},
@@ -137,7 +141,7 @@ func TestCredentialReportStates(t *testing.T) {
 		{name: "stale and generate denied", state: fakeaws.CredentialReportStale, generateDenied: true,
 			first:  want{read: issues.ReadOK, generates: 1, records: 2, refresh: "denied"},
 			second: want{read: issues.ReadOK, generates: 1, records: 2, refresh: "denied"}, generatedAt: 6 * time.Hour},
-		{name: "not present and generate denied", state: fakeaws.CredentialReportNotPresent, generateDenied: true,
+		{name: "not present and generate denied", state: fakeaws.CredentialReportNotPresent, generateDenied: true, reason: model.GapDenied,
 			first:  want{read: issues.ReadNotRead, add: "iam:GenerateCredentialReport", generates: 1},
 			second: want{read: issues.ReadNotRead, add: "iam:GenerateCredentialReport", generates: 1}},
 		{name: "old reader policy", state: fakeaws.CredentialReportPresent, reportDenied: true,
@@ -167,6 +171,17 @@ func TestCredentialReportStates(t *testing.T) {
 				}
 				if got := h.fake.OperationCount("iam:GenerateCredentialReport"); got != expected.generates {
 					t.Errorf("%s: GenerateCredentialReport called %d times; want %d", where, got, expected.generates)
+				}
+				if tc.reason != "" {
+					var reasons []model.GapReason
+					for _, gap := range view.Gaps() {
+						if gap.Service == serviceCredentialReport {
+							reasons = append(reasons, gap.Reason)
+						}
+					}
+					if len(reasons) == 0 || slices.ContainsFunc(reasons, func(reason model.GapReason) bool { return reason != tc.reason }) {
+						t.Errorf("%s: credential report gaps %v; want %s", where, reasons, tc.reason)
+					}
 				}
 				records := credentialRecordsOf(t, h)
 				if len(records) != expected.records {

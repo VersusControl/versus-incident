@@ -886,6 +886,7 @@ func collectSecurityHub(ctx context.Context, c *call) (result, error) {
 	if !c.securityHub {
 		// Read nothing from AWS; a hub seen on before stays marked so.
 		out.resources = append(out.resources, c.statusRecord(findingsStatus{state: findingsOptionalOff}, c.storedSettings(ctx)))
+		out.readNothing = true
 		return out, nil
 	}
 	api, err := securityHubClient(c, c.endpointRegion)
@@ -923,8 +924,10 @@ func collectSecurityHub(ctx context.Context, c *call) (result, error) {
 		aggregation := status.ids[0]
 		if slices.Contains(c.regions, aggregation) || len(c.regions) == 0 || slices.Min(c.regions) != c.unit.Region {
 			// Read once, by the aggregation Region's own unit, or by the
-			// first Region read when that Region is not read.
+			// first Region read when that Region is not read. A status
+			// still fresh in the store asked AWS nothing on this run.
 			out.resources = append(out.resources, c.statusRecord(status, stored))
+			out.readNothing = status.stored
 			return c.settled(out, stored), nil
 		}
 		if api, err = securityHubClient(c, aggregation); err != nil {

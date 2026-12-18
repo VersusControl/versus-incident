@@ -172,7 +172,7 @@ describe("Topology too many to draw", () => {
     expect(document.querySelector("[data-canvas]")).toBeNull();
     expect(document.querySelector("[data-account-card]")).toBeNull();
     expect(document.querySelector("[data-list]")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Accounts" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Accounts: / }));
     fireEvent.mouseDown(await screen.findByRole("option", { name: /^platform/ }));
     await waitFor(() => expect(api.awsTopology).toHaveBeenLastCalledWith(expect.objectContaining({ level: "groups", account: PLATFORM })));
   });

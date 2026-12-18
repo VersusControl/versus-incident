@@ -298,9 +298,9 @@ export function ChangeList({
   stale?: boolean;
 }) {
   const multiAccount = view.accounts.length > 1;
-  const showRegion = multiRegion(view);
   const alarm = causeAlarm(view);
   const listed = items.filter((i) => showRoutine || i.kind !== "routine");
+  const showRegion = multiRegion(listed);
   const s = view.summary;
   const named = view.suspect.status === "found" ? (view.suspect.change_id ?? view.suspect.change?.id ?? null) : null;
   const equal = equallyLikelyIds(view);

@@ -65,6 +65,13 @@ type Target struct {
 	// rereads holds the unit keys due only because changes made them
 	// stale: their runs go on the unit's re-read ledger row.
 	rereads map[string]bool
+	// cadences holds, by unit key, the interval the scheduler runs each
+	// due unit at.
+	cadences map[string]time.Duration
+	// switches holds the change polls due only because their pair's
+	// stored poll interval is shorter than the one now planned: the poll
+	// runs only if the pair's record still says so.
+	switches map[string]bool
 	// changeShare is the daily share of the call target, in pages, of each
 	// Region whose change feed is read more slowly; zero without a daily
 	// target. changesOver is set while no plan of the account fits the
@@ -434,6 +441,10 @@ type UnitReport struct {
 	ReadEvery time.Duration `json:"read_every,omitempty"`
 	Waiting   bool          `json:"waiting,omitempty"`
 	PolledAt  time.Time     `json:"polled_at,omitzero"`
+	// PairEvery, on a change poll, is the poll interval its pair's
+	// shared record holds after the poll, as read or written under the
+	// pair's lock; zero when the poll could not tell.
+	PairEvery time.Duration `json:"-"`
 	// PolledEvery, on a change poll that read, is the interval it read at;
 	// Cut says a stretch it was to read was cut short and left marked
 	// incomplete.
@@ -685,6 +696,8 @@ func (collector *Collector) sync(ctx context.Context, target Target, kinds []Kin
 			changeBudget:     target.changeBudget,
 			changeHeld:       target.changeHeld,
 			flood:            target.changeFloods[item.unit.Region],
+			changeEvery:      target.cadences[item.unit.Key()],
+			changeSwitch:     target.switches[item.unit.Key()],
 		}
 		if at, ok := collector.fullReads.Load(item.unit.Key()); ok {
 			c.fullReadAt = at.(time.Time)
@@ -868,7 +881,8 @@ func (collector *Collector) runUnit(ctx context.Context, c *call, entry spec) Un
 			}
 			resources = append(resources, resource)
 		}
-		return snapshot.Candidate{Resources: resources, Health: out.health, Flags: out.flags, DetailGaps: out.gaps, NotSet: c.notSetCount, ExpectSeq: on}
+		return snapshot.Candidate{Resources: resources, Health: out.health, Flags: out.flags, DetailGaps: out.gaps, NotSet: c.notSetCount, ExpectSeq: on,
+			ReadNothing: out.readNothing}
 	}
 	generation, err := c.writer.Commit(c.unit, candidate(out, c.mergedOn))
 	// A merge of named records lands only on the generation it was built

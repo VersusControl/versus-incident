@@ -97,13 +97,13 @@ describe("AWS Topology, Accounts level", () => {
     expect(trust.getAttribute("data-sides")).toBe("one");
     expect(trust.getAttribute("class")).toContain("text-sev-warn");
     expect(trust.querySelector("path")?.getAttribute("stroke-dasharray")).toBe("6 4");
-    expect(trust.querySelector("title")?.textContent).toContain("Role trust · 2");
+    expect(trust.querySelector("title")?.textContent).toContain("Role trust 2");
     const both = [...document.querySelectorAll("[data-link]")].find((e) =>
       [`account:${PLATFORM}>account:${PROD}`, `account:${PROD}>account:${PLATFORM}`].includes(e.getAttribute("data-link") ?? ""),
     ) as SVGGElement;
     expect(both.getAttribute("data-sides")).toBe("both");
     expect(both.querySelector("path")?.getAttribute("stroke-dasharray")).toBeNull();
-    expect(both.querySelector("title")?.textContent).toContain("DNS · 12");
+    expect(both.querySelector("title")?.textContent).toContain("DNS 12");
     const policy = [...document.querySelectorAll("[data-link]")].find((e) =>
       [`account:${PROD}>account:${DATA}`, `account:${DATA}>account:${PROD}`].includes(e.getAttribute("data-link") ?? ""),
     ) as SVGGElement;
@@ -193,19 +193,20 @@ describe("AWS Topology, Accounts level", () => {
     expect(card.textContent).not.toContain("0 resources");
   });
 
-  it("reads a capped or partial account count as N+", async () => {
+  it("reads a capped account count as N+ and a partial, uncapped one as exact", async () => {
     const v = accountsTopology();
     v.nodes = v.nodes.map((n) => (n.account === PROD ? { ...n, resources_capped: true } : n.account === DATA ? { ...n, read: "partial" } : n));
     vi.mocked(api.awsTopology).mockResolvedValue(v);
     page();
     await screen.findByText("Organization");
     expect(document.querySelector(`[data-account-card="${PROD}"]`)?.textContent).toContain("1,200+ resources");
-    expect(document.querySelector(`[data-account-card="${DATA}"]`)?.textContent).toContain("900+ resources");
+    expect(document.querySelector(`[data-account-card="${DATA}"]`)?.textContent).toContain("900 resources");
+    expect(document.querySelector(`[data-account-card="${DATA}"]`)?.textContent).not.toContain("900+");
   });
 
-  it("lists a partly read account's resources and open issues as N+, as the map does", async () => {
+  it("lists a capped account's resources and open issues as N+, as the map does", async () => {
     const v = accountsTopology();
-    v.nodes = v.nodes.map((n) => (n.account === DATA ? { ...n, read: "partial", open_issues: 3 } : n));
+    v.nodes = v.nodes.map((n) => (n.account === DATA ? { ...n, read: "partial", open_issues: 3, resources_capped: true, open_issues_capped: true } : n));
     vi.mocked(api.awsTopology).mockResolvedValue(v);
     page("/aws/topology?level=accounts&view=list");
     await waitFor(() => expect(document.querySelectorAll("tbody tr").length).toBeGreaterThan(0));
@@ -215,9 +216,9 @@ describe("AWS Topology, Accounts level", () => {
     expect(cells).toContain("3+");
   });
 
-  it("names a partly read account's problem dot as a lower bound, matching its 3+", async () => {
+  it("names a capped account's problem dot as a lower bound, matching its 3+", async () => {
     const v = accountsTopology();
-    v.nodes = v.nodes.map((n) => (n.account === DATA ? { ...n, read: "partial", open_issues: 3, act_now: 0 } : n));
+    v.nodes = v.nodes.map((n) => (n.account === DATA ? { ...n, read: "partial", open_issues: 3, open_issues_capped: true, act_now: 0 } : n));
     vi.mocked(api.awsTopology).mockResolvedValue(v);
     page();
     await screen.findByText("Organization");
@@ -225,15 +226,27 @@ describe("AWS Topology, Accounts level", () => {
     expect(dot.getAttribute("aria-label")).toBe("at least 3 open issues");
   });
 
-  it("reads a partly read account's open issues as N+, never an exact count", async () => {
+  it("keeps a partly read account's open issues exact unless the server capped them", async () => {
     const v = accountsTopology();
     v.nodes = v.nodes.map((n) => (n.account === DATA ? { ...n, read: "partial", open_issues: 3 } : n));
     vi.mocked(api.awsTopology).mockResolvedValue(v);
     page();
     await screen.findByText("Organization");
     const card = document.querySelector(`[data-account-card="${DATA}"]`)?.textContent ?? "";
-    expect(card).toContain("3+ open issues");
-    expect(card).not.toMatch(/(^|[^\d])3 open issue/);
+    expect(card).toContain("3 open issues");
+    expect(card).not.toContain("3+");
+  });
+
+  it("lays out account cards and link labels with no dot between their parts", async () => {
+    const v = accountsTopology();
+    v.nodes = v.nodes.map((n) => (n.account === DATA ? { ...n, read: "partial", not_read_reason: "access denied" } : n));
+    vi.mocked(api.awsTopology).mockResolvedValue(v);
+    page();
+    await screen.findByText("Organization");
+    expect(document.querySelector(`[data-account-card="${NETWORK}"]`)?.textContent).toContain("transit gateway, 500 resources");
+    const map = document.querySelector("main") ?? document.body;
+    expect(map.textContent).not.toMatch(/[·•∙]/);
+    for (const t of map.querySelectorAll("[title], title")) expect(t.getAttribute("title") ?? t.textContent).not.toMatch(/[·•∙]/);
   });
 
   it("keeps 40 accounts with long names in their cards", async () => {
@@ -263,6 +276,15 @@ describe("AWS Topology, Groups level", () => {
     expect(ungrouped.textContent).toContain("39%");
     expect(ungrouped.textContent).toContain("volumes 212");
     expect(document.querySelector(`[data-pill="account:${PLATFORM}"]`)?.textContent).toContain("platform");
+  });
+
+  it("lays out group cards with no dot between their parts", async () => {
+    vi.mocked(api.awsTopology).mockImplementation(groupsAnswer());
+    page(`/aws/topology?level=groups&account=${PROD}`);
+    await screen.findByText("checkout");
+    const map = document.querySelector("main") ?? document.body;
+    expect(map.textContent).not.toMatch(/[·•∙]/);
+    for (const t of map.querySelectorAll("[title], title")) expect(t.getAttribute("title") ?? t.textContent).not.toMatch(/[·•∙]/);
   });
 
   it("opens one group's resources", async () => {
@@ -443,6 +465,22 @@ describe("AWS Topology, Focus level", () => {
     expect(document.querySelector("[data-hidden]")?.textContent).toBe("2 more resources not drawn");
   });
 
+  it("lays out each node's type and place as separate parts, with no dot", async () => {
+    vi.mocked(api.awsTopology).mockResolvedValue(focusTopology());
+    page(`/aws/topology?level=focus&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`);
+    await screen.findByText("checkout:42");
+    const root = document.querySelector("[data-root]") as HTMLElement;
+    const parts = Array.from(root.querySelectorAll("[data-node-parts] > span")).map((e) => e.textContent);
+    expect(parts.length).toBeGreaterThan(1);
+    // Every node FocusMap draws, root and neighbours, in text and tooltip.
+    const nodes = Array.from(document.querySelectorAll("[data-node]"));
+    expect(nodes.length).toBeGreaterThan(1);
+    for (const n of nodes) {
+      expect(n.textContent).not.toMatch(/[·•∙]/);
+      for (const t of n.querySelectorAll("[title]")) expect(t.getAttribute("title")).not.toMatch(/[·•∙]/);
+    }
+  });
+
   it("asks for more hops from the server", async () => {
     vi.mocked(api.awsTopology).mockResolvedValue(focusTopology());
     page(`/aws/topology?level=focus&ref=${encodeURIComponent(TG)}&sel=${encodeURIComponent(TG)}`);
@@ -613,13 +651,44 @@ describe("AWS Topology scope", () => {
     vi.mocked(api.awsTopology).mockImplementation(async (q) => (q.level === "accounts" || !q.level ? accountsTopology() : groupsAnswer()(q)));
     page("/aws/topology?level=accounts");
     await screen.findByText("Organization");
-    fireEvent.click(screen.getByRole("button", { name: "Accounts" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Accounts: / }));
     fireEvent.mouseDown(await screen.findByRole("option", { name: /^prod/ }));
     await waitFor(() => expect(location()).toContain(`level=groups&account=${PROD}`));
     await waitFor(() => expect(api.awsTopology).toHaveBeenLastCalledWith(expect.objectContaining({ level: "groups", account: PROD })));
-    fireEvent.click(screen.getByRole("button", { name: "Accounts" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Accounts: / }));
     fireEvent.mouseDown(await screen.findByRole("option", { name: /^All/ }));
     await waitFor(() => expect(api.awsTopology).toHaveBeenLastCalledWith(expect.objectContaining({ level: "accounts", account: undefined })));
+  });
+
+  it("lists the Regions holding resources, not Settings' Regions, and keeps a selected Region listed", async () => {
+    Element.prototype.scrollIntoView = vi.fn();
+    vi.mocked(api.awsTopology).mockResolvedValue({ ...accountsTopology(), regions: ["ap-south-1"] });
+    page("/aws/topology?level=accounts&region=sa-east-1");
+    await screen.findByText("Organization");
+    fireEvent.click(screen.getByRole("button", { name: /^Regions: / }));
+    const list = await screen.findByRole("listbox");
+    expect(within(list).getAllByRole("option").map((o) => o.textContent)).toEqual(["2 regions", "ap-south-1 Mumbai", "sa-east-1 São Paulo"]);
+    expect(list.textContent).not.toMatch(/[·•∙]| — |complete|partly unknown/);
+  });
+
+  it("never offers global or unknown, which the topology cannot be read for, even if the server lists them", async () => {
+    Element.prototype.scrollIntoView = vi.fn();
+    vi.mocked(api.awsTopology).mockResolvedValue({ ...accountsTopology(), regions: ["ap-south-1", "global", "unknown"] });
+    page("/aws/topology?level=accounts");
+    await screen.findByText("Organization");
+    fireEvent.click(screen.getByRole("button", { name: /^Regions: / }));
+    const list = await screen.findByRole("listbox");
+    expect(within(list).getAllByRole("option").map((o) => o.textContent)).toEqual(["1 region", "ap-south-1 Mumbai"]);
+    expect(list.textContent).not.toMatch(/[·•∙]| — |complete|partly unknown/);
+  });
+
+  it("labels the Region picker All, not 0 regions, before the first answer", async () => {
+    vi.mocked(api.awsTopology).mockReturnValue(new Promise(() => {}));
+    page("/aws/topology?level=accounts");
+    await waitFor(() => expect(api.awsTopology).toHaveBeenCalled());
+    const picker = screen.getByRole("button", { name: /^Regions: / });
+    expect(picker.textContent).toContain("All");
+    expect(picker.textContent).not.toContain("0 regions");
   });
 
   it("passes the Region to the topology", async () => {
@@ -1001,16 +1070,16 @@ describe("AWS Topology view placement", () => {
 });
 
 describe("AWS Topology first read", () => {
-  it("shows an account in its first read with lower-bound counts and the reason", async () => {
+  it("shows an account in its first read with its capped counts and the reason", async () => {
     const v = accountsTopology();
-    v.nodes = v.nodes.map((n) => (n.account === DATA ? { ...n, read: "partial", not_read_reason: "first_read_in_progress" } : n));
+    v.nodes = v.nodes.map((n) => (n.account === DATA ? { ...n, read: "partial", not_read_reason: "first_read_in_progress", resources_capped: true } : n));
     vi.mocked(api.awsTopology).mockResolvedValue({ ...v, regions: ["eu-west-1", "us-east-1"] });
     page("/aws/topology?level=accounts");
     await screen.findByText("Organization");
     const card = document.querySelector(`[data-account-card="${DATA}"]`) as HTMLElement;
     expect(card.textContent).toContain("900+ resources");
     expect(card.textContent).toContain("First read in progress");
-    expect(screen.getByRole("button", { name: "Regions" }).textContent).toContain("2 regions");
+    expect(screen.getByRole("button", { name: /^Regions: / }).textContent).toContain("2 regions");
   });
 });
 

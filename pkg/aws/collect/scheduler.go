@@ -679,6 +679,10 @@ func (scheduler *Scheduler) runUnitsReport(ctx context.Context, target Target, k
 	// than after the retry.
 	unread := map[model.Unit]time.Duration{}
 	shared := scheduler.sharesUnits()
+	// planned is each unit's interval on this pass: a change poll stores
+	// it as its pair's poll interval.
+	planned := map[string]time.Duration{}
+	switches := map[string]bool{}
 	scheduler.mu.Lock()
 	quiet := map[string]bool{}
 	held := kind == KindHealth && scheduler.budgets[target.AccountID].pagesFloored()
@@ -698,6 +702,7 @@ func (scheduler *Scheduler) runUnitsReport(ctx context.Context, target Target, k
 		}
 		every := planCadenceWith(unit, cadenceState, intervals, plan, now, scheduler.fallbackOf(unit, intervals, now), quiet[unit.Region]).Interval
 		why[unit.Key()] = claimWhy{every: every, force: forced}
+		planned[unit.Key()] = every
 		switch {
 		case forced || state == nil:
 			due[unit.Key()] = true
@@ -766,6 +771,18 @@ func (scheduler *Scheduler) runUnitsReport(ctx context.Context, target Target, k
 			// The last run committed an answer AWS was still preparing.
 			due[unit.Key()] = true
 			why[unit.Key()] = claimWhy{every: every, force: true}
+		case unit.Service == snapshot.ChangeService && state.pairEvery > 0 && every > state.pairEvery && now.Sub(state.last) >= state.pairEvery:
+			// The change poll's interval grew (its Region went quiet), and
+			// the pair's record last held the shorter one: the change list
+			// judges the pair's coverage on it, so waiting the longer one
+			// would read a pair still polled as not checked. The poll due
+			// on the old cadence is the switch: under the pair's lock it
+			// runs and stores the new interval only if the record still
+			// holds a shorter one, so one replica makes it, and a poll that
+			// stored nothing never counts as it.
+			due[unit.Key()] = true
+			switches[unit.Key()] = true
+			why[unit.Key()] = claimWhy{every: state.pairEvery, force: forced}
 		case now.Sub(state.last) >= every:
 			due[unit.Key()] = true
 		}
@@ -827,6 +844,16 @@ func (scheduler *Scheduler) runUnitsReport(ctx context.Context, target Target, k
 		target.driven = driven
 	}
 	target.rereads = trueKeys(changeDriven)
+	target.cadences = make(map[string]time.Duration, len(due))
+	for key := range due {
+		target.cadences[key] = planned[key]
+		if switches[key] {
+			if target.switches == nil {
+				target.switches = map[string]bool{}
+			}
+			target.switches[key] = true
+		}
+	}
 	report, err := scheduler.sync(keeper.ctx, target, []Kind{kind}, due)
 	scheduler.backstopSpend(target.AccountID, report)
 	lost := keeper.stop()
@@ -895,6 +922,11 @@ func (scheduler *Scheduler) note(report Report, intervals Intervals, now time.Ti
 		}
 		if unit.Unit.Service == snapshot.ChangeService && (unit.Outcome == OutcomeCommitted || unit.Waiting || unit.ReadEvery > 0) {
 			state.readEvery = unit.ReadEvery
+		}
+		if unit.Unit.Service == snapshot.ChangeService && unit.PairEvery > 0 && !unit.Busy {
+			// What the pair's shared record holds, as the poll found or
+			// left it.
+			state.pairEvery = unit.PairEvery
 		}
 		if unit.Waiting {
 			// A Region read more slowly was polled less than its interval
@@ -1236,7 +1268,7 @@ func (scheduler *Scheduler) readChanges(ctx context.Context, account string, sin
 		changes, err := scheduler.changes(ctx, account, since, until)
 		return changes, nil, err
 	}
-	result, err := scheduler.collector.Store().Changes(ctx, snapshot.Query{Account: account}, since, until)
+	result, err := scheduler.collector.Store().ChangeList(ctx, snapshot.Query{Account: account}, since, until)
 	if err != nil {
 		return nil, nil, err
 	}

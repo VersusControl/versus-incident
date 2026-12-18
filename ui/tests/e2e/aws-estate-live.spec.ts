@@ -25,6 +25,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { openApp } from "./helpers";
 import { capturePath, harnessResultsDir } from "./support/capture";
+import { openPageWarnings } from "./support/pageWarnings";
 
 const LIVE = process.env.E2E_AWS_ESTATE === "1";
 test.skip(!LIVE, "needs the estate browser stack (aws-changes.sh browser-up with AWS_CHANGES_ACCOUNTS=estate)");
@@ -466,7 +467,6 @@ test("redirects and sidebar", async ({ browser }) => {
   const landed: Record<string, string> = {};
   const want: Record<string, RegExp> = {
     "/aws": /\/aws\/overview$/,
-    "/aws/resources": /\/aws\/topology\?view=list$/,
     "/aws/map": /\/aws\/topology$/,
     "/aws/applications": /\/aws\/topology\?level=groups$/,
     "/aws/security": /\/aws\/issues$/,
@@ -483,7 +483,7 @@ test("redirects and sidebar", async ({ browser }) => {
   const nav = page.locator('nav[aria-label="Primary"]');
   const items = await nav.locator('a[href^="/aws/"]').evaluateAll((as) => as.map((a) => (a.textContent ?? "").trim()));
   record("redirects", { landed, sidebar: items, http: watch.http });
-  expect(items).toEqual(["Overview", "Issues", "Topology", "Changes", "FinOps", "Settings"]);
+  expect(items).toEqual(["Overview", "Issues", "Topology", "Resources", "Changes", "FinOps", "Settings"]);
   await shotView(page, DESKTOP, "dark", "aws-sidebar", "redirects");
 });
 
@@ -492,8 +492,11 @@ test("changes warning line opens coverage", async ({ browser }) => {
   const page = await open(browser, DESKTOP, "dark", "/aws/changes", watch);
   await expect(page.locator("[data-summary-card]")).toBeVisible({ timeout: 30_000 });
   await settle(page);
-  const line = page.locator("[data-summary-card] [data-warning-line]");
-  const present = (await line.count()) > 0;
+  // No warning line under the numbers: the warning sits behind the top-bar icon.
+  const underNumbers = await page.locator("[data-summary-card] [data-warning-line]").count();
+  const panel = await openPageWarnings(page);
+  const line = page.locator("[data-page-warnings-panel] [data-warning-line]");
+  const present = panel !== null && (await line.count()) > 0;
   let after = "";
   if (present) {
     await shotView(page, DESKTOP, "dark", "aws-changes", "warning-line");
@@ -504,8 +507,9 @@ test("changes warning line opens coverage", async ({ browser }) => {
     await settle(page);
     await shotView(page, DESKTOP, "dark", "aws-coverage", "from-changes-details");
   }
-  record("changes details link", { present, after, http: watch.http });
-  expect(present, "the Changes page shows a warning line on this estate").toBe(true);
+  record("changes details link", { present, underNumbers, after, http: watch.http });
+  expect(underNumbers, "no warning line under the summary numbers").toBe(0);
+  expect(present, "the Changes page shows a warning behind its top-bar icon on this estate").toBe(true);
 });
 
 test("search: capped, results, open in focus", async ({ browser }) => {
@@ -666,7 +670,7 @@ test("side panel: rename, merge, move, changed by someone else", async ({ browse
   await settle(page);
   await shot(page, DESKTOP, theme, "aws-topology-panel", "moved");
   // The same panel in light, and on a phone.
-  for (const [vp, th] of [[DESKTOP, "light"], [ALL_VIEWPORTS[1], "dark"], [ALL_VIEWPORTS[1], "light"]] as const) {
+  for (const [vp, th] of ([[DESKTOP, "light"], [ALL_VIEWPORTS[1], "dark"], [ALL_VIEWPORTS[1], "light"]] as const).filter(([v]) => (VIEWPORTS as readonly Viewport[]).includes(v))) {
     const w: Watch = { console: [], http: [], aws: [] };
     const p2 = await open(browser, vp, th, `/aws/topology?level=groups&account=${GROUPS_ACCOUNT}&view=map`, w);
     await expect(p2.locator('[data-level="groups"]')).toBeVisible({ timeout: 30_000 });
@@ -695,7 +699,7 @@ test("keyboard focus on pickers, search and side panel", async ({ browser }) => 
       }, label);
     const seen: unknown[] = [];
     // Tab from the breadcrumb through the scope bar.
-    await page.locator("[data-scope-bar]").getByRole("button", { name: "Accounts" }).focus();
+    await page.locator("[data-scope-bar]").getByRole("button", { name: /^Accounts: / }).focus();
     await page.keyboard.press("Tab");
     await page.keyboard.press("Shift+Tab");
     seen.push(await ring("accounts picker"));
@@ -778,8 +782,8 @@ test("accounts agree across pages", async ({ browser }) => {
   const read = await page.locator('[data-account-card][data-state="read"], [data-account-card][data-state="partial"]').count();
   seen.topology = `${read}/${total}`;
   seen.warnings = JSON.stringify({
-    overview: await (async () => { await page.goto("/aws/overview"); await settle(page); return (await page.locator("[data-warning-line]").allInnerTexts()).join(" | "); })(),
-    changes: await (async () => { await page.goto("/aws/changes"); await settle(page); return (await page.locator("[data-warning-line]").allInnerTexts()).join(" | "); })(),
+    overview: await (async () => { await page.goto("/aws/overview"); await settle(page); return (await (await openPageWarnings(page))?.locator("[data-warning-line]").allInnerTexts() ?? []).join(" | "); })(),
+    changes: await (async () => { await page.goto("/aws/changes"); await settle(page); return (await (await openPageWarnings(page))?.locator("[data-warning-line]").allInnerTexts() ?? []).join(" | "); })(),
   });
   record("accounts agree", { seen });
   expect(new Set([seen.overview, seen.coverage, seen.changes, seen.topology]).size, JSON.stringify(seen)).toBe(1);

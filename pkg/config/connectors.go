@@ -119,6 +119,13 @@ type AWSCollectConfig struct {
 	Intervals AWSCollectIntervalsConfig `mapstructure:"intervals"`
 	History   AWSCollectHistoryConfig   `mapstructure:"history"`
 	Changes   AWSCollectChangesConfig   `mapstructure:"changes"`
+	// CountDefaultResources makes the default network AWS creates in every
+	// Region (the default VPC, its default subnets, security group, main
+	// route table, network ACL and internet gateway) count when a Region
+	// selector decides which Regions have data. Unset or false leaves a
+	// Region holding only that network out of the selectors; the resources
+	// are still listed and counted everywhere else.
+	CountDefaultResources bool `mapstructure:"count_default_resources"`
 }
 
 // AWSCollectChangesConfig shapes the CloudTrail change poller and the

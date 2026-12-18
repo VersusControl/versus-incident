@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -463,6 +464,40 @@ func TestCompareHidesClusterMarkers(t *testing.T) {
 	}
 }
 
+// The default mark on a VPC, subnet, security group or internet gateway
+// is derived and their default status never changes, so a record taken
+// before the mark existed compared with a marked one is not a change. A
+// real attribute change on the same resource is still listed, and the
+// default of a network ACL or route table is still compared.
+func TestCompareIgnoresTheDerivedDefaultMark(t *testing.T) {
+	for _, kind := range []string{"vpc", "subnet", "security-group", "internet-gateway"} {
+		old := model.Resource{ARN: "arn:aws:ec2:us-east-1:111122223333:" + kind + "/x-1", Type: kind,
+			Attributes: map[string]string{model.AttrID: "x-1"}}
+		marked := old
+		marked.Attributes = map[string]string{model.AttrID: "x-1", model.AttrDefault: "yes"}
+		if fields := diffResource(old, marked, nil); len(fields) != 0 {
+			t.Fatalf("%s: adding the default mark reads as a change: %+v", kind, fields)
+		}
+		if fields := diffResource(marked, old, nil); len(fields) != 0 {
+			t.Fatalf("%s: dropping the default mark reads as a change: %+v", kind, fields)
+		}
+		renamed := marked
+		renamed.Name = "renamed"
+		if fields := diffResource(old, renamed, nil); len(fields) != 1 || fields[0].Field != "name" {
+			t.Fatalf("%s: a rename beside the mark reads as %+v", kind, fields)
+		}
+	}
+	for _, kind := range []string{"network-acl", "route-table"} {
+		old := model.Resource{ARN: "arn:aws:ec2:us-east-1:111122223333:" + kind + "/x-1", Type: kind,
+			Attributes: map[string]string{model.AttrID: "x-1"}}
+		marked := old
+		marked.Attributes = map[string]string{model.AttrID: "x-1", model.AttrDefault: "yes"}
+		if fields := diffResource(old, marked, nil); len(fields) != 1 || fields[0].Field != model.AttrDefault {
+			t.Fatalf("%s: the default change reads as %+v", kind, fields)
+		}
+	}
+}
+
 // A side whose detail a call budget skipped is not a change: the fields it
 // could not read are left out, the not-read marker is never a field, and a
 // node group read through its cluster's skipped detail is neither removed
@@ -507,5 +542,112 @@ func TestCompareLeavesOutWhatANotReadSideCouldNotRead(t *testing.T) {
 	}
 	if len(answer.Changed) != 1 || len(answer.Changed[0].Fields) != 1 || answer.Changed[0].Fields[0].Field != model.AttrID {
 		t.Fatalf("a field both sides read = %+v", answer.Changed)
+	}
+}
+
+// readCountingProvider counts the unit status and change reads.
+type readCountingProvider struct {
+	inventoryProvider
+	mu    sync.Mutex
+	reads int
+}
+
+func (p *readCountingProvider) count() {
+	p.mu.Lock()
+	p.reads++
+	p.mu.Unlock()
+}
+
+func (p *readCountingProvider) total() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.reads
+}
+
+func (p *readCountingProvider) AWSUnits(ctx context.Context, scope tenancy.OrgScope, query storage.AWSUnitQuery) ([]storage.AWSUnitStatus, error) {
+	p.count()
+	return p.inventoryProvider.AWSUnits(ctx, scope, query)
+}
+
+func (p *readCountingProvider) AWSChangeFeed(ctx context.Context, scope tenancy.OrgScope, query storage.AWSChangeFeedQuery) (storage.AWSChangeFeed, error) {
+	p.count()
+	return p.inventoryProvider.AWSChangeFeed(ctx, scope, query)
+}
+
+// The before values of one change read the changes since its snapshot
+// once, whatever the number of fields: a feed page over a change with
+// many before-value fields reads the store as often as one with a single
+// field.
+func TestFeedPageReadsDoNotGrowWithFieldCount(t *testing.T) {
+	pageReads := func(t *testing.T, fields map[string]string) int {
+		t.Helper()
+		counting := &readCountingProvider{inventoryProvider: storage.NewMemory().(inventoryProvider)}
+		openBackend = func(*testing.T) inventoryProvider { return counting }
+		t.Cleanup(func() { openBackend = nil })
+		fixture := newFeedFixture(t, scopeOf(region))
+		resource := ecsService("41", nil)
+		resource.Attributes = map[string]string{model.AttrDesired: "41", model.AttrTaskDef: "web:7", model.AttrSize: "small",
+			model.AttrRuntime: "go1.x", model.AttrEngine: "postgres"}
+		if _, err := fixture.store.Commit(model.Unit{Account: account, Region: region, Service: "ecs"}, Candidate{Resources: []model.Resource{resource}}); err != nil {
+			t.Fatal(err)
+		}
+		earlier := scaled("s1", fixture.clock.Now().Add(2*time.Minute), "42")
+		later := scaled("s2", fixture.clock.Now().Add(4*time.Minute), "43")
+		for name, value := range fields {
+			later.Fields[name] = value
+		}
+		fixture.clock.Advance(20 * time.Minute)
+		fixture.pollSettled(account, region, earlier, later)
+		before := counting.total()
+		answer := fixture.answer(FeedRequest{})
+		var item *FeedItem
+		for index := range answer.Items {
+			if answer.Items[index].ID == "s2" {
+				item = &answer.Items[index]
+			}
+		}
+		if item == nil {
+			t.Fatalf("page has no s2 item: %+v", answer.Items)
+		}
+		if field := fieldNamed(item.Fields, "desired"); field.BeforeStatus != BeforeKnown || field.Before == nil || *field.Before != "42" {
+			t.Fatalf("desired = %+v; want the earlier change's 42 as the before value", field)
+		}
+		return counting.total() - before
+	}
+	one := pageReads(t, nil)
+	many := pageReads(t, map[string]string{"task_definition": "web:8", "size": "large", "runtime": "go2.x", "engine": "mysql",
+		"instance_type": "m5.large", "instance_class": "db.r5.large"})
+	if many != one {
+		t.Fatalf("a feed page read the store %d times for a change with seven before-value fields, %d for one; want the same", many, one)
+	}
+}
+
+// Changes reads the units once, for both the change poller's state and
+// which Regions are off; ChangeList reads no units at all.
+func TestChangeReadsReadUnitsOnce(t *testing.T) {
+	counting := &readCountingProvider{inventoryProvider: storage.NewMemory().(inventoryProvider)}
+	c := &clock{now: time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)}
+	store := New(counting, tenancy.DefaultOrgScope(), WithClock(c.Now))
+	now := c.Now()
+	if _, err := store.Commit(model.Unit{Account: account, Region: region, Service: "ecs"}, Candidate{Resources: []model.Resource{ecsService("41", nil)}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AppendChanges(account, region, []model.Change{scaled("s1", now.Add(-time.Minute), "42")},
+		[]changes.Interval{{From: now.Add(-time.Hour), To: now}}, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		read  func(context.Context, Query, time.Time, time.Time) (ChangesResult, error)
+		reads int
+	}{{"Changes", store.Changes, 2}, {"ChangeList", store.ChangeList, 1}} {
+		before := counting.total()
+		result, err := tc.read(context.Background(), Query{Account: account}, now.Add(-time.Hour), now)
+		if err != nil || len(result.Changes) != 1 {
+			t.Fatalf("%s = %+v, %v", tc.name, result, err)
+		}
+		if got := counting.total() - before; got != tc.reads {
+			t.Errorf("%s read the store %d times; want %d", tc.name, got, tc.reads)
+		}
 	}
 }

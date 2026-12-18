@@ -159,6 +159,9 @@ type result struct {
 	health    []model.Health
 	flags     []model.SecurityFlag
 	gaps      []model.Gap
+	// readNothing says the unit asked AWS nothing (its optional read is
+	// off): what it commits never counts as a read of its Region.
+	readNothing bool
 }
 
 // call is the context one unit runs with.
@@ -227,6 +230,13 @@ type call struct {
 	// poll to one page.
 	changeBudget string
 	changeHeld   bool
+	// changeEvery is the interval the scheduler polls this unit's change
+	// feed at (QuietChangesInterval in a quiet Region); zero outside the
+	// scheduler.
+	changeEvery time.Duration
+	// changeSwitch is set when the scheduler made the poll due only
+	// because the pair's stored poll interval is shorter than changeEvery.
+	changeSwitch bool
 	// flood is the Region's flood state from its polls before this one:
 	// with this poll's own reading added, it says whether a stretch a
 	// page budget under the normal one leaves unread is the Region's own

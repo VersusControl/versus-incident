@@ -26,6 +26,7 @@ import {
 import { AwsOff, AwsPage, NoAccounts, PageError, ScopeBar } from "../shared/AwsPage";
 import { ResourceSearch } from "../shared/ResourceSearch";
 import { useAwsAccounts } from "../shared/useAwsAccounts";
+import { useHeldRegions } from "../shared/useHeldRegions";
 import { AccountsMap } from "./AccountsMap";
 import { FocusMap } from "./FocusMap";
 import { FocusPanel } from "./FocusPanel";
@@ -277,7 +278,7 @@ function arnAccount(ref: string): string {
   return /^[0-9]{12}$/.test(account) ? account : "";
 }
 
-/** A list cell for an account's count; a partly read account's counts are lower bounds, as on the map. */
+/** A list cell for an account's count, "N+" only when the server capped it. */
 function countCell(n: TopologyNode, field: "resources" | "open_issues"): string {
   const c = accountCount(n, field);
   return c.state === "not_read" ? "not read" : countText(c.n, c.state);
@@ -314,6 +315,8 @@ export function AwsTopologyPage() {
     placeholderData: keepPreviousData,
   });
   const view = topology.data;
+  // The selector lists the Regions holding resources, not every Region Settings reads.
+  const { regions, known: regionsKnown } = useHeldRegions(view?.regions, p.region, { buckets: false });
   const names = new Map<string, string>();
   for (const a of known.accounts) names.set(a.account_id, a.display_name || a.account_id);
   for (const n of view?.nodes ?? []) if (n.kind === "account" && n.account && n.name && n.name !== n.account) names.set(n.account, n.name);
@@ -467,7 +470,8 @@ export function AwsTopologyPage() {
     <AwsPage title="Topology" crumbs={crumbs}>
       <ScopeBar
         accounts={known.accounts.map((a) => ({ id: a.account_id, name: a.display_name || a.account_id }))}
-        regions={view?.regions ?? known.regions}
+        regions={regions}
+        regionsKnown={regionsKnown}
         account={level === "accounts" ? "" : account}
         region={p.region}
         onRegion={(v) => set({ region: v })}

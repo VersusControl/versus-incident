@@ -230,6 +230,11 @@ type unitState struct {
 	// read at while its writes are more than its share of the daily call
 	// target reads (zero on the normal cadence), as its last poll said.
 	readEvery time.Duration
+	// pairEvery is, for a change poll, the poll interval its pair's shared
+	// record held when this process last polled it or found it polled
+	// (UnitReport.PairEvery). It only says when to check the record: the
+	// poll itself decides from the record, under the pair's lock.
+	pairEvery time.Duration
 	// recentCalls is, for a change poll, its price at its recent runs
 	// (measureCycle); zero for any other unit.
 	recentCalls float64

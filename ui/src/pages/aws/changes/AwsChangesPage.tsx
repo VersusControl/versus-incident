@@ -3,8 +3,10 @@ import { useSearchParams, Link } from "react-router-dom";
 import { keepPreviousData, useInfiniteQuery, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { Info, Search, Sparkles, X } from "lucide-react";
 import { TopBar } from "@/components/TopBar";
+import { PageWarnings, type PageWarning } from "@/components/PageWarnings";
 import { Breadcrumb } from "@/components/Breadcrumb";
 import { Dropdown } from "@/components/Dropdown";
+import { dropdownValueText } from "@/components/dropdownValueText";
 import { RetryableError } from "@/components/RetryableError";
 import { AccessNotice } from "@/components/AccessDenied";
 import { isForbidden, useRetryUnlessForbidden } from "@/lib/access";
@@ -15,14 +17,11 @@ import {
   DEFAULT_COMPARE,
   fmtSpanOrDay,
   pollInterval,
-  fmtClockOrDay,
   serviceParam,
-  gapReasonText,
   isCursorExpired,
   isPermissionDenied,
   isWindowLocked,
   windowAllowed,
-  notEnabledRegions,
   WINDOW_LABEL,
   type ChangesQuery,
   type ChangesView,
@@ -30,11 +29,12 @@ import {
   type ChangesLimits,
   type ChangesWindow,
 } from "@/lib/awsChanges";
-import { notReadBadge } from "@/lib/awsEstate";
+import { GLOBAL_REGION, notReadBadge, regionOption, regionsLabel } from "@/lib/awsEstate";
 import { ActivityGrid } from "./ActivityGrid";
 import { ChangeList } from "./ChangeList";
 import { ComparePanel } from "./ComparePanel";
 import { ChangesSummaryCard } from "./SummaryCard";
+import { changesWarning } from "./changesWarning";
 import { ServiceFilterChips, ServiceFilterPanel } from "./ServiceFilter";
 import { useServiceFilter } from "./useServiceFilter";
 import { AwsOff, NoAccounts, ScopeBar as SharedScopeBar } from "../shared/AwsPage";
@@ -132,12 +132,6 @@ function SearchBox({ value, onSearch }: { value: string; onSearch: (q: string) =
   );
 }
 
-/** "complete", "partly unknown", "not enabled": a Region's state, as its dropdown option names it. */
-function regionState(r: ChangesView["regions"][number]): string {
-  if (r.state === "not_enabled") return "not enabled";
-  return r.complete ? "complete" : "partly unknown";
-}
-
 /**
  * The Accounts and Regions pickers. Their options come from `scope`, the
  * answer without the account and Region filters, so every configured account
@@ -160,42 +154,29 @@ function ScopeBar({
   children?: React.ReactNode;
 }) {
   const accounts = scope.accounts;
-  // A gap over the whole window is named by its reason, not by its ends.
-  const coversWindow = (g: { from: string; to: string }) =>
-    Date.parse(g.from) <= Date.parse(scope.window.since) && Date.parse(g.to) >= Date.parse(scope.window.until);
+  // Each option is the account's name with its ID as a muted second part; an
+  // account's read state stays behind the warning icon.
   const accountOptions = [
     { value: "", label: `All ${accounts.length}` },
-    ...accounts.map((a) => {
-      const gaps = scope.gaps.filter((g) => g.account === a.account && g.reason !== "arriving");
-      // An account the shared coverage read could not read names its own reason.
-      const covered = scope.coverage?.accounts.find((c) => c.account === a.account);
-      const state = covered?.read === "not_read"
-        ? notReadBadge(covered.reason)
-        : a.complete
-        ? "complete"
-        : a.as_of
-          ? `as of ${fmtClockOrDay(a.as_of, scope.window.until)}`
-          : gaps[0] && !coversWindow(gaps[0])
-            ? `gap ${fmtSpanOrDay(gaps[0].from, gaps[0].to, scope.window.until)}`
-            : gapReasonText(gaps[0]?.reason ?? a.reason);
-      return { value: a.account, label: `${a.name || a.account} (${a.account}) — ${state}` };
-    }),
+    ...accounts.map((a) =>
+      a.name && a.name !== a.account ? { value: a.account, label: a.name, detail: a.account } : { value: a.account, label: a.account },
+    ),
     ...(account && !accounts.some((a) => a.account === account) ? [{ value: account, label: account }] : []),
   ];
-  // Every Region in scope comes from the server, not-enabled ones included;
-  // each option names its state, as the Accounts options do.
+  // The server lists the Regions with changes in the window, a Region not read
+  // in full, and the selected one; each option names the Region and its place,
+  // and a Region's read state stays behind the warning icon. A Region in the
+  // URL stays listed so it can be cleared.
   const known = scope.regions ?? [];
-  const notEnabled = notEnabledRegions(scope);
   const all: ChangesView["regions"] = [
     ...known,
-    ...notEnabled.filter((r) => !known.some((k) => k.region === r)).map((r) => ({ region: r, state: "not_enabled" as const, complete: false })),
-    ...(region && !known.some((k) => k.region === region) && !notEnabled.includes(region) ? [{ region, state: "selected" as const, complete: true }] : []),
+    ...(region && !known.some((k) => k.region === region) ? [{ region, state: "selected" as const, complete: true }] : []),
   ];
-  const order = (r: ChangesView["regions"][number]) => (r.state === "not_enabled" ? 2 : r.state === "global" || r.region === "global" ? 1 : 0);
+  const order = (r: ChangesView["regions"][number]) => (r.state === "global" || r.region === GLOBAL_REGION ? 1 : 0);
   const regions = [...all].sort((a, b) => order(a) - order(b) || a.region.localeCompare(b.region));
-  const readable = regions.filter((r) => r.state !== "not_enabled");
-  // The Regions count comes from the shared coverage read when there is one.
-  const regionCount = scope.coverage ? scope.coverage.regions.length : readable.length;
+  // The count is the listed Regions; "global" is never counted.
+  const allLabel = regionsLabel(regions.map((r) => r.region));
+  const regionOptions = [{ value: "", label: allLabel }, ...regions.map((r) => regionOption(r.region))];
   return (
     <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-ink-500/40 pb-3 text-xs text-ink-300">
       {/* Below `sm` the control is held to the screen width and its options
@@ -206,7 +187,9 @@ function ScopeBar({
           value={account}
           options={accountOptions}
           onChange={(v) => set("account", v)}
-          aria-label="Accounts"
+          // The button's name holds its value; the list is named "Accounts" alone, so the value is not read twice.
+          aria-label={`Accounts: ${dropdownValueText(accountOptions, account)}`}
+          listLabel="Accounts"
           wrapOptions
           className="min-w-0 max-w-full flex-1 sm:w-[26rem] sm:flex-none"
         />
@@ -214,18 +197,13 @@ function ScopeBar({
       <span className="inline-flex min-w-0 max-w-full items-center gap-1.5" data-regions-filter>
         <span aria-hidden="true">Regions</span>
         {/* The open list may grow wider than the button so each Region's
-            state reads in full; it wraps rather than leave the screen. */}
+            place reads in full; it wraps rather than leave the screen. */}
         <Dropdown
           value={region}
-          options={[
-            { value: "", label: `${regionCount} ${regionCount === 1 ? "region" : "regions"}` },
-            ...regions.map((r) => ({
-              value: r.region,
-              label: `${r.region === "global" ? "Global (IAM, …)" : r.region} — ${regionState(r)}`,
-            })),
-          ]}
+          options={regionOptions}
           onChange={(v) => set("region", v)}
-          aria-label="Regions"
+          aria-label={`Regions: ${dropdownValueText(regionOptions, region)}`}
+          listLabel="Regions"
           wrapOptions
           className="min-w-[9rem] max-w-full"
           listClassName="w-max min-w-full max-w-[min(20rem,calc(100vw-2rem))]"
@@ -367,6 +345,8 @@ export function AwsChangesPage() {
   );
 
   let body: React.ReactNode;
+  // Missing data is said once, behind the warnings icon in the top bar.
+  let warnings: PageWarning[] = [];
   if (connector === "off" || connector === "no-accounts") {
     // The same frame as Overview: the shared scope bar, then one card.
     body = (
@@ -395,6 +375,20 @@ export function AwsChangesPage() {
   } else if (list.isError && !lockedByServer && !(expired && view)) {
     body = <RetryableError error={list.error} onRetry={() => void list.refetch()} retrying={list.isFetching} context="Couldn't load changes" />;
   } else if (view) {
+    const warning = changesWarning(view, window, custom);
+    if (warning) warnings = [warning];
+    // An account whose change history was read in full but whose shared
+    // coverage read failed: the change warning says nothing of it, so it gets
+    // its own item naming the account and the reason.
+    for (const c of view.coverage?.accounts ?? []) {
+      const a = view.accounts.find((x) => x.account === c.account);
+      if (c.read !== "not_read" || !a?.complete) continue;
+      warnings.push({
+        key: `account-not-read-${c.account}`,
+        text: `${a.name || a.account}: ${notReadBadge(c.reason)}`,
+        attrs: { "data-account-not-read": c.account },
+      });
+    }
     body = (
       <div className="space-y-4">
         <ScopeBar
@@ -491,7 +485,7 @@ export function AwsChangesPage() {
 
   return (
     <main className="flex min-h-0 flex-1 flex-col overflow-auto">
-      <TopBar title="Changes" subtitle="AWS" actions={headerRight} />
+      <TopBar title="Changes" subtitle="AWS" actions={headerRight} titleAside={warnings.length > 0 ? <PageWarnings warnings={warnings} /> : undefined} />
       <div className="mx-auto w-full max-w-7xl space-y-3 p-4 lg:p-6">
         <Breadcrumb items={[{ label: "AWS", to: "/aws" }, { label: "Changes" }]} />
         {body}

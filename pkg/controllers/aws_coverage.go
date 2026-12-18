@@ -4,10 +4,15 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"slices"
+	"sort"
 	"strings"
 
 	"github.com/VersusControl/versus-incident/pkg/aws/collect"
 	"github.com/VersusControl/versus-incident/pkg/aws/snapshot"
+	"github.com/VersusControl/versus-incident/pkg/core"
+	"github.com/VersusControl/versus-incident/pkg/logging"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 
 	"github.com/gofiber/fiber/v2"
 )
@@ -23,6 +28,9 @@ type AWSCoverageController struct {
 	store  *snapshot.Store
 	scope  AWSCoverageScope
 	slowed func(ctx context.Context) []collect.SlowedRead
+	// withResources lists the Regions holding a resource in the caller's
+	// accounts; nil leaves the Region choices to the coverage read.
+	withResources func(ctx context.Context) ([]string, error)
 }
 
 // AWSCoverageOption adjusts the coverage controller.
@@ -33,6 +41,13 @@ type AWSCoverageOption func(*AWSCoverageController)
 // interval; nil lists none.
 func WithSlowedReads(slowed func(ctx context.Context) []collect.SlowedRead) AWSCoverageOption {
 	return func(c *AWSCoverageController) { c.slowed = slowed }
+}
+
+// WithRegionsWithResources lists the Regions holding at least one resource
+// in the caller's accounts. With it the page's Region choices are those
+// Regions and the ones with a gap, not every Region the scope reads.
+func WithRegionsWithResources(regions func(ctx context.Context) ([]string, error)) AWSCoverageOption {
+	return func(c *AWSCoverageController) { c.withResources = regions }
 }
 
 // NewAWSCoverageController builds the controller. A nil store answers with
@@ -74,8 +89,12 @@ type awsCoverageResponse struct {
 	OffInAWS []snapshot.CoverageRow   `json:"off_in_aws"`
 	Notes    []snapshot.CoverageNote  `json:"notes"`
 	NotGaps  snapshot.CoverageNotGaps `json:"not_gaps"`
-	// Accounts are the read states and Regions the Regions the scope
-	// reads, the same as Overview, Topology and Changes give.
+	// Accounts are the read states of the accounts the scope reads, the
+	// same as Overview, Topology and Changes give. Regions are the Region
+	// picker's choices: the Regions holding a resource or with a gap (a
+	// source not read, capped or partial) in the caller's accounts,
+	// whatever the account and Region asked for, and the Region asked
+	// for. A Region turned off in AWS is never one. Sorted, never null.
 	Accounts []snapshot.CoverageAccount `json:"accounts"`
 	Regions  []string                   `json:"regions"`
 	// SlowedReads are the reads running slower than their normal cadence,
@@ -128,8 +147,60 @@ func (c *AWSCoverageController) coverage(ctx *fiber.Ctx) error {
 			}
 		}
 	}
+	regions := view.Regions
+	if c.withResources != nil {
+		if regions, err = c.regionChoices(ctx.UserContext(), scope); err != nil {
+			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "aws coverage could not be read"})
+		}
+	}
 	return ctx.JSON(awsCoverageResponse{
 		Enabled: true, Summary: view.Summary, NotRead: view.NotRead, Capped: view.Capped, OffInAWS: view.OffInAWS, Notes: notes,
-		NotGaps: view.NotGaps, Accounts: view.Accounts, Regions: view.Regions, SlowedReads: slowed,
+		NotGaps: view.NotGaps, Accounts: view.Accounts, Regions: regions, SlowedReads: slowed,
 	})
+}
+
+// regionChoices are the named Regions the page has something to show
+// for: a resource, or a gap of the Region's own in an account the caller
+// may read. A source read once per account (AWS Health, the credential
+// report) is not a gap of any one Region, so it adds none. The account
+// and Region asked for do not narrow them; the Region asked for is added.
+// The global bucket is never offered: the page refuses it as a Region. When
+// the resources cannot be read the choices are the gaps and the Region
+// asked for, so the page still answers.
+func (c *AWSCoverageController) regionChoices(ctx context.Context, scope snapshot.CoverageScope) ([]string, error) {
+	set := map[string]bool{}
+	withResources, err := c.withResources(ctx)
+	if err != nil {
+		logging.Debugf("aws coverage: Regions with resources could not be read, offering Regions with gaps only: %s", utils.RedactSecrets(err.Error()))
+	}
+	for _, region := range withResources {
+		if coverageRegionPattern.MatchString(region) {
+			set[region] = true
+		}
+	}
+	expected := scope.Expected
+	if allowed := core.CallerAccountScope(ctx); allowed != nil {
+		expected = nil
+		for _, entry := range scope.Expected {
+			if slices.Contains(allowed.IDs, entry.Account) {
+				expected = append(expected, entry)
+			}
+		}
+	}
+	withGaps, err := c.store.RegionsWithOwnGaps(ctx, expected)
+	if err != nil {
+		return nil, err
+	}
+	for _, region := range withGaps {
+		set[region] = true
+	}
+	if scope.Region != "" {
+		set[scope.Region] = true
+	}
+	out := make([]string, 0, len(set))
+	for region := range set {
+		out = append(out, region)
+	}
+	sort.Strings(out)
+	return out, nil
 }

@@ -390,7 +390,7 @@ func rowAgainst(p Period, c Comparison) string {
 	return name
 }
 
-// rowNote is the note a report row's sentence ends with when the row's
+// rowNote is the note that follows a report row's sentence when the row's
 // figure is not the increase's own: a row that went down always, else a
 // row whose amount prints differently from the increase's stated change.
 func rowNote(row BridgeRow, stated Micros, against, currency string) string {
@@ -401,17 +401,16 @@ func rowNote(row BridgeRow, stated Micros, against, currency string) string {
 	return ""
 }
 
-// joinSentences adds a sentence after text that may or may not end in a
-// full stop.
-func joinSentences(text, next string) string {
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return next
+// decreaseSentence is the sentence of a row that went down on a line an
+// increase explains: the row's own figure against the comparison, never
+// the increase's.
+func decreaseSentence(sc *scope, row BridgeRow) string {
+	in := narrative.Decrease{
+		Currency: sc.st.Currency, ServiceKey: row.Service, ServiceName: row.ServiceLabel, UsageType: row.UsageType,
+		AccountName: row.AccountName, AccountID: row.Account, Amount: row.Amount, Cause: row.Cause,
+		Against: rowAgainst(sc.period, sc.comp),
 	}
-	if !strings.HasSuffix(text, ".") {
-		text += "."
-	}
-	return text + " " + next
+	return narrative.DecreaseSentence(in, sc.depth)
 }
 
 // lowerFirstWord turns a title ("Add VPC endpoints") into a phrase that
@@ -1001,10 +1000,10 @@ func (s *Service) buildReport(ctx context.Context, sc *scope) (ReportView, error
 			row.Sentence = iv.Sentence
 			// The row is the period against the comparison, the sentence
 			// the increase's own change: when they print differently the
-			// sentence says what the row's figure is.
-			if note := rowNote(*row, iv.StatedChange, rowAgainst(sc.period, sc.comp), sc.st.Currency); note != "" {
-				row.Sentence = joinSentences(row.Sentence, note)
-			}
+			// row note says what the row's figure is.
+			row.RowNote = rowNote(*row, iv.StatedChange, rowAgainst(sc.period, sc.comp), sc.st.Currency)
+		} else if row.besideIncrease {
+			row.Sentence = decreaseSentence(sc, *row)
 		}
 	}
 	svc, err := s.breakdownBody(ctx, sc, GroupService)

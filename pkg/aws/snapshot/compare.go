@@ -410,6 +410,23 @@ func childOfNotRead(resource model.Resource, other map[string]model.Resource) bo
 	return false
 }
 
+// fixedDefaultTypes are the kinds whose default status AWS fixes for their
+// lifetime and whose default mark is derived when they are read, so a
+// record stored before the mark existed lacks it without anything having
+// changed. Network ACLs and route tables are not here: their default
+// mark was always stored.
+var fixedDefaultTypes = map[string]bool{"vpc": true, "subnet": true, "security-group": true, "internet-gateway": true}
+
+// derivedDefaultMark reports whether a difference in attribute key is only
+// the default mark appearing on, or leaving, a kind whose default status
+// cannot change.
+func derivedDefaultMark(kind, key, before, after string) bool {
+	if key != model.AttrDefault || !fixedDefaultTypes[kind] {
+		return false
+	}
+	return before == "" && after == "yes" || before == "yes" && after == ""
+}
+
 // diffResource lists the differing fields of one resource: name, state,
 // allowlisted attributes and tags. Hidden fields keep only the fact. A
 // side whose detail a call budget skipped could not read the fields it
@@ -446,7 +463,7 @@ func diffResource(old, current model.Resource, allowlist map[string]bool) []Comp
 		keys[key] = true
 	}
 	for _, key := range sortedKeysOf(keys) {
-		if !model.AllowedAttribute(key) {
+		if !model.AllowedAttribute(key) || derivedDefaultMark(current.Type, key, old.Attributes[key], current.Attributes[key]) {
 			continue
 		}
 		// The cluster markers are read from tag values, so they are hidden

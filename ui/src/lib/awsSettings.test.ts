@@ -467,8 +467,8 @@ describe("label maps", () => {
       state: "ok",
       synced_at: null,
       first_sync: true,
-      units_done: 7,
-      units_total: 7,
+      units_done: 8,
+      units_total: 8,
       services: [
         service("lambda", [{ reason: "capped", seen: 50 }]),
         service("rds", ["not_checked"]),
@@ -477,6 +477,7 @@ describe("label maps", () => {
         service("ebs", ["denied"]),
         service("health", ["not_on_plan"]),
         service("efs", ["not_available_in_region"]),
+        service("iam", ["optional_data_off"]),
       ],
     });
     const row = (name: string) => progress.rows.find((r) => r.service === name);
@@ -487,7 +488,9 @@ describe("label maps", () => {
     expect(row("ebs")).toMatchObject({ kind: "read", word: "Read", gaps: ["Denied"] });
     expect(row("health")).toMatchObject({ kind: "read", word: "Read", gaps: ["Not on this support plan"] });
     expect(row("efs")).toMatchObject({ kind: "ready", word: "Ready", gaps: ["Not offered in this Region"] });
-    expect(progress.label).toBe("7 of 7 ready");
+    // Optional data left off is unread, not refused: never a green Ready.
+    expect(row("iam")).toMatchObject({ kind: "read", word: "Read", gaps: ["Optional data off"] });
+    expect(progress.label).toBe("8 of 8 ready");
   });
 
   it("words a capped gap on the Changes and compare views", () => {
@@ -510,7 +513,12 @@ describe("label maps", () => {
 
   it("names known regions and falls back to the code", () => {
     expect(regionLabel("us-east-1")).toBe("US East (N. Virginia)");
-    expect(regionLabel("me-south-1")).toBe("me-south-1");
+    expect(regionLabel("ca-central-1")).toBe("Canada (Central)");
+    expect(regionLabel("ap-northeast-2")).toBe("Asia Pacific (Seoul)");
+    expect(regionLabel("eu-south-2")).toBe("Europe (Spain)");
+    expect(regionLabel("ap-southeast-5")).toBe("Asia Pacific (Malaysia)");
+    expect(regionLabel("me-south-1")).toBe("Middle East (Bahrain)");
+    expect(regionLabel("xx-nowhere-9")).toBe("xx-nowhere-9");
   });
 
   it("translates privacy payload codes", () => {
@@ -544,7 +552,7 @@ describe("privacy and optional data lines", () => {
       ai: { enabled: true, provider: "claude", model: "sonnet-4" },
       self_test: { passing: true, last_run_at: null, leaks_24h: 0 },
     };
-    expect(aiModelLine(privacy)).toBe("AI model: claude · sonnet-4");
+    expect(aiModelLine(privacy)).toBe("AI model: claude, sonnet-4");
     expect(
       aiModelLine({ ...privacy, ai: { enabled: false, provider: "claude", model: "sonnet-4" } }),
     ).toBe("AI is off — nothing is sent");
@@ -595,7 +603,7 @@ describe("connect wizard derivations", () => {
 
   it("writes the legend without hiding a retry", () => {
     expect(legendWords(deriveDraftCounts(services))).toBe(
-      "2 readable · 1 not used · 1 denied · 1 not on this support plan · 1 not checked · 18 checking",
+      "2 readable, 1 not used, 1 denied, 1 not on this support plan, 1 not checked, 18 checking",
     );
   });
 

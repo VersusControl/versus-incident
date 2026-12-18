@@ -75,16 +75,19 @@ func Assess(rule Rule, view View) (Assessment, []string) {
 // that Region's reads (or the input's global read). A gap in another Region
 // does not count. An empty region assesses the whole account.
 func AssessIn(rule Rule, view View, region string) (Assessment, []string) {
-	assessment, missing, _ := assessIn(rule, view, region)
+	assessment, missing, _, _ := assessIn(rule, view, region)
 	return assessment, missing
 }
 
 // assessIn is AssessIn with the inputs not read in full also named in
 // words, as a noun phrase each ("the IAM credential report in
-// eu-west-1"), for the Issues page's "needs ..." line.
-func assessIn(rule Rule, view View, region string) (Assessment, []string, []string) {
-	assessment := AssessComplete
-	var missing, needs []string
+// eu-west-1"), for the Issues page's "needs ..." line. offOnly says every
+// input that left the rule not assessed is off in AWS there: AWS answered
+// that the service, or the Region itself, is not turned on, so there is
+// nothing of it to read.
+func assessIn(rule Rule, view View, region string) (assessment Assessment, missing, needs []string, offOnly bool) {
+	assessment = AssessComplete
+	unreadable := false
 	where := ""
 	if region != "" {
 		where = " in " + region
@@ -93,6 +96,7 @@ func assessIn(rule Rule, view View, region string) (Assessment, []string, []stri
 		missing = append(missing, "labels")
 		needs = append(needs, InputName(labelsInput)+where)
 		assessment = AssessNotAssessed
+		unreadable = true
 	}
 	// A partial change read: what it shows is real, and what it does not
 	// show cannot be confirmed gone.
@@ -142,9 +146,10 @@ func assessIn(rule Rule, view View, region string) (Assessment, []string, []stri
 			missing = append(missing, input.Service+" not read"+where)
 			needs = append(needs, InputName(input.Service)+where)
 			assessment = AssessNotAssessed
+			unreadable = true
 		}
 	}
-	return assessment, missing, needs
+	return assessment, missing, needs, assessment == AssessNotAssessed && !unreadable
 }
 
 // Assessed is what one evaluation could say about a rule in one place.
@@ -178,18 +183,24 @@ type Assessed struct {
 	// WaitsSeenAt is when the read that waits on the user was last tried:
 	// a later try may since have been allowed. Zero when it does not wait.
 	WaitsSeenAt time.Time
+	// nothingThere marks a place not assessed only because every input it
+	// misses is off in AWS there (the service, or the Region, not turned
+	// on): there is nothing of it to read, so the place is not listed as
+	// not assessed. The account-wide answer still says so when an input
+	// is off in every Region.
+	nothingThere bool
 }
 
 // AssessWhere is AssessIn with the permissions to add: for each input not
 // read because AWS denied the read, the IAM actions that allow it.
 func AssessWhere(rule Rule, view View, region string) Assessed {
-	assessment, missing, needs := assessIn(rule, view, region)
-	assessed := Assessed{Assessment: assessment, Missing: missing, Needs: needs, ObservedAt: view.ObservedAt(rule, region)}
+	assessment, missing, needs, offOnly := assessIn(rule, view, region)
+	assessed := Assessed{Assessment: assessment, Missing: missing, Needs: needs, ObservedAt: view.ObservedAt(rule, region), nothingThere: offOnly}
 	if assessment != AssessNotAssessed {
 		return assessed
 	}
 	for _, unread := range UnreadOf(view, rule, region) {
-		if optional, ok := catalog.OptionalReadFor(unread.Source, unread.Operation); ok && unread.Reason == model.GapDenied && assessed.Fix == "" {
+		if optional, ok := catalog.OptionalReadFor(unread.Source, unread.Operation); ok && (unread.Reason == model.GapDenied || unread.Reason == model.GapOptionalOff) && assessed.Fix == "" {
 			assessed.Fix = optional.Fix
 		}
 		for _, action := range unread.Fix {
@@ -222,7 +233,7 @@ func waitsOnUser(rule Rule, view View, region string) (bool, time.Time) {
 			if gap.Service != input.Service || region != "" && gap.Region != region && gap.Region != model.GlobalRegion {
 				continue
 			}
-			if gap.Reason == model.GapDenied || gap.Reason == model.GapNotOnPlan {
+			if gap.Reason == model.GapDenied || gap.Reason == model.GapNotOnPlan || gap.Reason == model.GapOptionalOff {
 				return true, view.checkedAt(gap.Service, gap.Region)
 			}
 		}
@@ -570,7 +581,8 @@ func missedMarks(cycle Cycle, outcome RuleOutcome, found map[string]bool) []stri
 }
 
 // notAssessed lists where an outcome could not be assessed, in Region
-// order.
+// order. A Region with nothing of the inputs to read (each one off in AWS
+// there, or the Region not enabled) is not listed.
 func notAssessed(outcome RuleOutcome) []NotAssessed {
 	var out []NotAssessed
 	if outcome.Assessment == AssessNotAssessed {
@@ -582,7 +594,7 @@ func notAssessed(outcome RuleOutcome) []NotAssessed {
 	}
 	sort.Strings(regions)
 	for _, region := range regions {
-		if assessed := outcome.Regions[region]; assessed.Assessment == AssessNotAssessed {
+		if assessed := outcome.Regions[region]; assessed.Assessment == AssessNotAssessed && !assessed.nothingThere {
 			out = append(out, NotAssessed{Rule: outcome.Rule, Region: region, Missing: slices.Clone(assessed.Needs), Add: slices.Clone(assessed.Add), Fix: assessed.Fix})
 		}
 	}

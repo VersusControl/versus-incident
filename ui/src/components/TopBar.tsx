@@ -41,6 +41,8 @@ interface Props {
       second row on narrow screens. */
   control?: React.ReactNode;
   showCountWindow?: boolean;
+  /** Beside the title: the page's warnings icon. */
+  titleAside?: React.ReactNode;
 }
 
 export function TopBar({
@@ -49,6 +51,7 @@ export function TopBar({
   actions,
   control,
   showCountWindow = true,
+  titleAside,
 }: Props) {
   const shell = useContext(ShellContext);
   // The incident count and the agent state are incident reads: a role that
@@ -111,6 +114,7 @@ export function TopBar({
               {subtitle}
             </span>
           )}
+          {titleAside && <span className="flex shrink-0 self-center">{titleAside}</span>}
         </div>
       </div>
 
@@ -150,11 +154,13 @@ export function TopBar({
         {open !== undefined && open > 0 && (
           <Link
             to="/incidents?status=open"
-            title={`${open} open in the ${windowLabel} window — AI-detected vs webhook/alerts${countedAtHint ? ` · ${countedAtHint}` : ""}`}
+            title={`${open} open in the ${windowLabel} window — AI-detected vs webhook/alerts${countedAtHint ? `, ${countedAtHint}` : ""}`}
             // The darker critical text token on the tint: AA in both themes, for the counts and the window alike.
             className="flex items-center gap-1.5 rounded-full bg-sev-critical/10 px-2 py-0.5 text-2xs font-semibold tabular-nums text-sev-critical-text hover:bg-sev-critical/20"
           >
-            {formatOriginCounts(originCounts)}
+            {formatOriginCounts(originCounts)?.map((part) => (
+              <span key={part}>{part}</span>
+            ))}
             {showCountWindow && (
               <span className="font-normal text-sev-critical-text">
                 {windowLabel}

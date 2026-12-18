@@ -421,9 +421,10 @@ func TestPollErrorReasonsNeverGuessARegionOff(t *testing.T) {
 // an enabled one that refuses the token. With the account's identity check
 // passing or not known, the account's opt-in status (DescribeRegions lists
 // the Region as not opted in) is what makes it a Region that is not
-// enabled (a real gap until Settings records it, then confirmed for the
-// whole stretch); with the check failing it is a credential failure.
-// Inventory units follow the same rule.
+// enabled; with the check failing it is a credential failure. Inventory
+// units follow the same rule. With every read in the Region refused as not
+// enabled the Region is off, before and after Settings records it: no gap
+// and no Region of the answer. A credential failure stays a real gap.
 func TestUnrecognizedClientLabelledByAccountHealth(t *testing.T) {
 	regions := []string{testRegion, fakeaws.NotEnabledRegion}
 	for _, tc := range []struct {
@@ -431,8 +432,8 @@ func TestUnrecognizedClientLabelledByAccountHealth(t *testing.T) {
 		code   string
 		reason snapshot.ChangeGapReason
 	}{
-		{AccountHealthHealthy, "region_disabled", snapshot.GapRegionNotEnabled},
-		{AccountHealthUnknown, "region_disabled", snapshot.GapRegionNotEnabled},
+		{AccountHealthHealthy, "region_disabled", ""},
+		{AccountHealthUnknown, "region_disabled", ""},
 		{AccountHealthFailing, "no_server_identity", snapshot.GapCredentialsInvalid},
 	} {
 		h := newHarness(t, fakeaws.ScenarioRegionNotEnabled, WithAccountHealth(func(string) AccountHealth { return tc.health }))
@@ -464,26 +465,33 @@ func TestUnrecognizedClientLabelledByAccountHealth(t *testing.T) {
 				reason = gap.Reason
 			}
 		}
-		if reason != string(tc.reason) || answer.Complete {
-			t.Fatalf("health %d: gap %q (complete %v), want %q and a real gap", tc.health, reason, answer.Complete, tc.reason)
+		if reason != string(tc.reason) || answer.Complete != (tc.reason == "") {
+			t.Fatalf("health %d: gap %q (complete %v), want %q", tc.health, reason, answer.Complete, tc.reason)
+		}
+		if tc.reason == "" {
+			for _, entry := range answer.Regions {
+				if entry.Region == fakeaws.NotEnabledRegion {
+					t.Fatalf("health %d: a Region every read found off is offered: %+v", tc.health, answer.Regions)
+				}
+			}
 		}
 		if tc.health != AccountHealthHealthy {
 			continue
 		}
-		// Settings records the region as off: the whole stretch is the
-		// confirmed state, not a gap.
+		// Settings records the region as off: it has nothing to read, so it
+		// is neither a gap nor a Region of the answer.
 		scope = []snapshot.ScopeAccount{{Account: productionAccount, Regions: []string{testRegion}, NotEnabled: []string{fakeaws.NotEnabledRegion}}}
 		confirmed, err := feed.Answer(context.Background(), snapshot.FeedRequest{})
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, gap := range confirmed.Gaps {
-			if gap.Region == fakeaws.NotEnabledRegion && gap.Reason != string(snapshot.GapRegionNotEnabled) {
+			if gap.Region == fakeaws.NotEnabledRegion {
 				t.Fatalf("confirmed region keeps gap %+v", gap)
 			}
 		}
 		for _, entry := range confirmed.Regions {
-			if entry.Region == fakeaws.NotEnabledRegion && entry.State != snapshot.RegionNotEnabled {
+			if entry.Region == fakeaws.NotEnabledRegion {
 				t.Fatalf("regions = %+v", confirmed.Regions)
 			}
 		}
@@ -725,5 +733,89 @@ func TestUsEast1PollThatCannotStartLabelsTheGlobalStream(t *testing.T) {
 		if err != nil || len(stored.Gaps) == 0 {
 			t.Fatalf("%s feed gaps = %+v, %v; want the stretch it could not read", region, stored.Gaps, err)
 		}
+	}
+}
+
+// Each poll stores the interval its pair is polled at, so the change list
+// knows how old the pair's coverage gets on its own cadence: the base
+// interval on the normal cadence, the scheduler's 20 minutes for a quiet
+// Region.
+func TestChangePollStoresItsPollInterval(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)}
+	h := harnessAt(t, fakeaws.ScenarioChangesQuiet, clock)
+	pollEvery := func() time.Duration {
+		t.Helper()
+		pair, err := h.store.ChangePair(context.Background(), productionAccount, "eu-west-1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pair.PollEvery
+	}
+	mustSync(t, h, target(productionAccount, "eu-west-1"), KindChanges)
+	if got := pollEvery(); got != 5*time.Minute {
+		t.Fatalf("a poll on the normal cadence stored %s; want 5m", got)
+	}
+	clock.Advance(QuietChangesInterval)
+	quiet := target(productionAccount, "eu-west-1")
+	unit := model.Unit{Account: productionAccount, Region: "eu-west-1", Service: snapshot.ChangeService}
+	quiet.cadences = map[string]time.Duration{unit.Key(): QuietChangesInterval}
+	mustSync(t, h, quiet, KindChanges)
+	if got := pollEvery(); got != QuietChangesInterval {
+		t.Fatalf("a quiet Region's poll stored %s; want %s", got, QuietChangesInterval)
+	}
+}
+
+// A poll due only to store a longer interval decides from the pair's
+// record under its lock: it runs and stores the longer interval while the
+// record holds a shorter one, and reads nothing once another replica's
+// poll stored it.
+func TestQuietSwitchPollDecidesFromThePairRecord(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)}
+	h := harnessAt(t, fakeaws.ScenarioChangesQuiet, clock)
+	const region = "eu-west-1"
+	unit := model.Unit{Account: productionAccount, Region: region, Service: snapshot.ChangeService}
+	switchPoll := func() UnitReport {
+		t.Helper()
+		tgt := target(productionAccount, region)
+		tgt.cadences = map[string]time.Duration{unit.Key(): QuietChangesInterval}
+		tgt.switches = map[string]bool{unit.Key(): true}
+		report, err := h.collector.sync(context.Background(), tgt, []Kind{KindChanges}, map[string]bool{unit.Key(): true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, got := range report.Units {
+			if got.Unit == unit {
+				return got
+			}
+		}
+		t.Fatalf("no report for %s: %+v", unit.Key(), report.Units)
+		return UnitReport{}
+	}
+	stored := func() time.Duration {
+		t.Helper()
+		pair, err := h.store.ChangePair(context.Background(), productionAccount, region)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pair.PollEvery
+	}
+	mustSync(t, h, target(productionAccount, region), KindChanges)
+	if got := stored(); got != 5*time.Minute {
+		t.Fatalf("a poll on the normal cadence stored %s; want 5m", got)
+	}
+	clock.Advance(5 * time.Minute)
+	if got := switchPoll(); got.Outcome != OutcomeCommitted || got.PairEvery != QuietChangesInterval || stored() != QuietChangesInterval {
+		t.Fatalf("switch poll over a record of 5m = %+v, stored %s; want it to run and store %s", got, stored(), QuietChangesInterval)
+	}
+	lookups := h.fake.OperationCount("cloudtrail:LookupEvents")
+	// Another replica's switch poll, minutes later: the record already
+	// holds the quiet interval.
+	clock.Advance(4 * time.Minute)
+	got := switchPoll()
+	if got.Outcome != OutcomeSkipped || !got.Waiting || got.PairEvery != QuietChangesInterval {
+		t.Fatalf("switch poll over a record of %s = %+v; want it to wait and report the stored interval", QuietChangesInterval, got)
+	}
+	if extra := h.fake.OperationCount("cloudtrail:LookupEvents") - lookups; extra != 0 {
+		t.Fatalf("a switch poll the record already settled read CloudTrail %d times; want none", extra)
 	}
 }

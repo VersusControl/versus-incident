@@ -32,6 +32,7 @@ vi.mock("./pages/aws/overview/AwsOverviewPage", () => ({ AwsOverviewPage: () => 
 vi.mock("./pages/aws/topology/AwsTopologyPage", () => ({ AwsTopologyPage: () => <p>AwsTopologyPage</p> }));
 vi.mock("./pages/aws/coverage/AwsCoveragePage", () => ({ AwsCoveragePage: () => <p>AwsCoveragePage</p> }));
 vi.mock("./pages/aws/issues/AwsIssuesPage", () => ({ AwsIssuesPage: () => <p>AwsIssuesPage</p> }));
+vi.mock("./pages/aws/resources/AwsResourcesPage", () => ({ AwsResourcesPage: () => <p>AwsResourcesPage</p> }));
 vi.mock("./pages/aws/changes/AwsChangesPage", () => ({ AwsChangesPage: () => <p>AwsChangesPage</p> }));
 vi.mock("./pages/aws/finops/AwsFinOpsPage", () => ({ AwsFinOpsPage: () => <p>AwsFinOpsPage</p> }));
 vi.mock("./pages/aws/AwsSettingsPage", () => ({ AwsSettingsPage: () => <p>AwsSettingsPage</p> }));
@@ -58,6 +59,9 @@ describe("AWS links land on real pages", () => {
     ["/aws/topology?level=accounts", "AwsTopologyPage"],
     ["/aws/topology?level=focus&account=333344445555&ref=arn%3Aaws%3As3%3A%3A%3Ab", "AwsTopologyPage"],
     ["/aws/changes", "AwsChangesPage"],
+    // The Overview Resources card's links.
+    ["/aws/resources", "AwsResourcesPage"],
+    ["/aws/resources?account=333344445555&region=eu-west-1", "AwsResourcesPage"],
     // Every warning line's Details, and the breadcrumb.
     ["/aws/coverage", "AwsCoveragePage"],
     ["/aws/overview", "AwsOverviewPage"],
@@ -75,7 +79,6 @@ describe("AWS links land on real pages", () => {
   it.each([
     ["/aws", "/aws/overview"],
     ["/aws/map", "/aws/topology"],
-    ["/aws/resources", "/aws/topology?view=list"],
     ["/aws/applications", "/aws/topology?level=groups"],
     ["/aws/security", "/aws/issues"],
   ])("redirects %s to %s", async (from, to) => {

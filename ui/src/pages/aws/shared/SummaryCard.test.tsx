@@ -2,22 +2,26 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { CoverageWarningLine, SummaryCard, SummaryNumber } from "./SummaryCard";
+import { PageWarnings } from "@/components/PageWarnings";
+import { openPageWarnings } from "@/test-utils/pageWarnings";
+import { SummaryCard, SummaryNumber } from "./SummaryCard";
+import { coverageWarning, pageWarnings } from "./coverageWarning";
 
 afterEach(cleanup);
 
 const wrap = (ui: React.ReactElement) => render(<MemoryRouter>{ui}</MemoryRouter>);
 
 describe("Shared summary card", () => {
-  it("opens coverage from the warning line's Details link", () => {
-    wrap(<CoverageWarningLine warning={{ not_read: 2 }} />);
-    expect(screen.getByText("Data not complete: 2 sources not read")).toBeTruthy();
+  it("opens coverage from the warning's Details link behind the top-bar icon", () => {
+    wrap(<PageWarnings warnings={pageWarnings(coverageWarning({ not_read: 2 }))} />);
+    const panel = openPageWarnings() as HTMLElement;
+    expect(panel.querySelector("[data-warning-line] [data-warning-text]")?.textContent).toBe("Data not complete: 2 sources not read");
     expect(screen.getByRole("link", { name: "Details ›" }).getAttribute("href")).toBe("/aws/coverage");
   });
 
-  it("draws no warning line when nothing is missing", () => {
-    const { container } = wrap(<CoverageWarningLine warning={{ not_read: 0 }} />);
-    expect(container.querySelector("[data-warning-line]")).toBeNull();
+  it("has no warning when nothing is missing", () => {
+    expect(coverageWarning({ not_read: 0 })).toBeNull();
+    expect(coverageWarning(null)).toBeNull();
   });
 
   it("links a number to its page, but never a number that was not read", () => {

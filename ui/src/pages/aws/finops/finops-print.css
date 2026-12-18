@@ -55,9 +55,28 @@
 }
 
 @media print {
+  /* Paper is white whatever the app theme: the page margins take the
+     canvas colour, which follows the root's color-scheme, so the report's
+     print turns the root light and paints it white, backgrounds kept. */
+  html:has(.finops-report) {
+    color-scheme: light !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
   html,
   body {
     background: #fff !important;
+  }
+
+  /* The app root is a window-high box that clips (index.css). In print it
+     must grow with the report, or only the first sheet reaches the paper. */
+  html:has(.finops-report),
+  html:has(.finops-report) body,
+  #root:has(.finops-report) {
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
   }
 
   .finops-report {
@@ -67,12 +86,15 @@
     background: #fff;
   }
 
+  /* 1px each side: the printable box is 190mm, a fraction over a whole
+     pixel, and the PDF clips at the whole pixel, so a card border or pill
+     flush with the edge would lose its right side. */
   .finops-page {
     width: auto;
     min-height: 0;
     height: calc(279mm - 20mm);
     margin: 0;
-    padding: 0;
+    padding: 0 1px;
     box-shadow: none;
     break-after: page;
     page-break-after: always;
@@ -81,6 +103,12 @@
   .finops-page:last-child {
     break-after: auto;
     page-break-after: auto;
+  }
+
+  /* A soft card shadow prints as a grey box behind some cards and not
+     others: on paper the cards keep their border only. */
+  .finops-report .card {
+    box-shadow: none;
   }
 
   .finops-no-print {

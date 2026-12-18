@@ -4,8 +4,11 @@ import { useQuery } from "@tanstack/react-query";
 import clsx from "clsx";
 import { AlertTriangle, CircleSlash, Clock, Sparkles } from "lucide-react";
 import { TopBar } from "@/components/TopBar";
+import { pickerRegions, regionOption, regionsLabel } from "@/lib/awsEstate";
+import { PageWarnings, type PageWarning } from "@/components/PageWarnings";
 import { Breadcrumb } from "@/components/Breadcrumb";
 import { Dropdown } from "@/components/Dropdown";
+import { dropdownValueText } from "@/components/dropdownValueText";
 import { RetryableError } from "@/components/RetryableError";
 import { AccessNotice } from "@/components/AccessDenied";
 import { isForbidden, useRetryUnlessForbidden } from "@/lib/access";
@@ -28,18 +31,17 @@ import {
   compareRowName,
   periodYear,
   DEPTH_LABELS,
+  partialDaysInPeriod,
   fmtClock,
   fmtDay,
   fmtMoney,
   fmtStamp,
-  focusRowId,
   hasNoCostData,
   isNotFinal,
   isOrganizationView,
   missingAccountText,
   ownerColumn,
   periodOptions,
-  regionName,
   skippedCallsText,
   spendByLayout,
   staleNeedsAccessFix,
@@ -52,12 +54,13 @@ import { CostTrendChart } from "./CostTrendChart";
 import { SpendByService } from "./SpendByService";
 import { SpendByCard } from "./TeamSpend";
 import { SavingsList } from "./SavingsList";
+import { savingsGapsWarning } from "./savingsWarning";
 import { AccountsTab } from "./AccountsTab";
 import { ExportMenu } from "./ExportMenu";
 import { CostExplorerUnavailable, FinOpsOff } from "./FinOpsOff";
 import { AwsOff, NoAccounts } from "../shared/AwsPage";
 import { useAwsConnectorForCost } from "../shared/useAwsConnector";
-import { InfoTip, ResourcesNotNamed } from "./parts";
+import { InfoTip } from "./parts";
 import { NOTE_GUTTER, placeNote } from "./notePlacement";
 import { useNarrow } from "./useNarrow";
 import type { FinOpsExportHandlers } from "./exportHandlers";
@@ -181,10 +184,16 @@ function Freshness({ summary }: { summary: FinOpsSummaryView }) {
   );
 }
 
-function ScopeLabel({ label, value }: { label: string; value: string }) {
+function ScopeLabel({ label, value, detail }: { label: string; value: string; detail?: string }) {
   return (
     <span className="inline-flex items-center gap-1 px-1 text-xs text-ink-300">
       {label}: <span className="font-medium text-ink-100">{value}</span>
+      {detail && (
+        <>
+          {" "}
+          <span className="ml-0.5">{detail}</span>
+        </>
+      )}
     </span>
   );
 }
@@ -194,16 +203,31 @@ function ScopeDropdown({
   value,
   options,
   onChange,
+  keepDetailWhole = false,
 }: {
   label: string;
   value: string;
-  options: Array<{ value: string; label: string }>;
+  options: Array<{ value: string; label: string; detail?: string }>;
   onChange: (v: string) => void;
+  /** Never shorten an option's detail in the closed button (an account's ID). */
+  keepDetailWhole?: boolean;
 }) {
+  // The button's name holds its value ("Regions: 2 regions"); the list is named by the label alone, so the value is not read twice.
   return (
-    <span className="inline-flex items-center gap-1.5 text-xs text-ink-300">
+    <span className="inline-flex min-w-0 max-w-full items-center gap-1.5 text-xs text-ink-300">
       <span aria-hidden="true">{label}</span>
-      <Dropdown value={value} options={options} onChange={onChange} aria-label={label} className="min-w-[8rem]" />
+      <Dropdown
+        value={value}
+        options={options}
+        onChange={onChange}
+        aria-label={`${label}: ${dropdownValueText(options, value)}`}
+        listLabel={label}
+        // The open list may grow wider than the button so a Region's place or an account's ID reads in full; it wraps rather than leave the screen.
+        wrapOptions
+        keepDetailWhole={keepDetailWhole}
+        className="min-w-[8rem] max-w-full"
+        listClassName="w-max min-w-full max-w-[min(22rem,calc(100vw-2rem))]"
+      />
     </span>
   );
 }
@@ -319,7 +343,12 @@ export function AwsFinOpsPage({ handlers: handlersOverride }: { handlers?: FinOp
   const options = new Map((byService.data?.options ?? []).map((o) => [o.group_by, o]));
   const scope = s?.scope_options;
   const accountRows = (scope?.accounts ?? []).map((a) => ({ key: a.id, label: a.name || a.id }));
-  const regionRows = (scope?.regions ?? []).map((r) => ({ key: r, label: regionName(r) }));
+  // The name, then the ID as a muted second part; an account with no name of its own shows the ID alone.
+  const accountOption = (r: { key: string; label: string }) =>
+    r.label !== r.key ? { value: r.key, label: r.label, detail: r.key } : { value: r.key, label: r.key };
+  // Regions with cost in the period; a Region in the URL stays listed so it can be cleared.
+  const selectedRegion = q.regions?.[0] ?? "";
+  const regionRows = pickerRegions(scope?.regions ?? [], [selectedRegion]).map(regionOption);
   const teamRows = (scope?.teams ?? []).filter((t) => t !== "Unallocated").map((t) => ({ key: t, label: t }));
   const oneAccountName = accountRows[0]?.label ?? "";
   const regionOpt = options.get("region");
@@ -349,19 +378,20 @@ export function AwsFinOpsPage({ handlers: handlersOverride }: { handlers?: FinOp
         <ScopeDropdown
           label="Accounts"
           value={q.accounts?.[0] ?? ""}
-          options={[{ value: "", label: `All ${sync.accounts_total}` }, ...accountRows.map((r) => ({ value: r.key, label: r.label }))]}
+          options={[{ value: "", label: `All ${sync.accounts_total}` }, ...accountRows.map(accountOption)]}
+          keepDetailWhole
           onChange={(v) => set("accounts", v)}
         />
       )}
-      {regionRows.length === 1 || (regionOpt?.reason === "single_value" && regionRows[0]) ? (
-        <ScopeLabel label="Region" value={regionRows[0].label} />
+      {!selectedRegion && (regionRows.length === 1 || (regionOpt?.reason === "single_value" && regionRows[0])) ? (
+        <ScopeLabel label="Region" value={regionRows[0].label} detail={regionRows[0].detail} />
       ) : (
         <ScopeDropdown
           label="Regions"
-          value={q.regions?.[0] ?? ""}
+          value={selectedRegion}
           options={[
-            { value: "", label: org || regionRows.length === 0 ? "All" : `${regionRows.length} regions` },
-            ...regionRows.map((r) => ({ value: r.key, label: r.label })),
+            { value: "", label: org || regionRows.length === 0 ? "All" : regionsLabel(regionRows.map((r) => r.value)) },
+            ...regionRows,
           ]}
           onChange={(v) => set("regions", v)}
         />
@@ -389,27 +419,36 @@ export function AwsFinOpsPage({ handlers: handlersOverride }: { handlers?: FinOp
     </div>
   );
 
-  // Gap lines: what is missing plus the action, one line each ---------------
-  const gaps = s?.enabled && sync && !hasNoCostData(s) && (
-    <>
-      {sync.stale && staleNeedsAccessFix(sync.stale_reason) && (
-        // Stored cost stays on the page; access was lost, so the line names
-        // the cause behind its ⓘ and the fix beside it.
-        <p className="flex flex-wrap items-center gap-2 text-xs text-ink-100" data-gap="stale-access">
-          <AlertTriangle size={13} aria-hidden="true" className="text-sev-warn" />
-          <span>Stale since {fmtSince(sync.stale_detail?.since) || fmtDay(sync.last_complete_day)}</span>
-          <InfoTip label="About stale cost">
+  // Warnings: what is missing plus the action, behind the top-bar icon -----
+  const b = bridge.data;
+  const showsCost = Boolean(s?.enabled && sync && !hasNoCostData(s));
+  const owner = b ? ownerColumn(b, sync?.team_tag.active ?? false) : null;
+  const warnings: PageWarning[] = [];
+  if (showsCost && sync) {
+    if (sync.stale && staleNeedsAccessFix(sync.stale_reason)) {
+      // Stored cost stays on the page; access was lost, so the warning names
+      // the cause and the fix.
+      warnings.push({
+        key: "stale-access",
+        text: `Stale since ${fmtSince(sync.stale_detail?.since) || fmtDay(sync.last_complete_day)}`,
+        details: (
+          <p className="text-ink-300">
             {staleReasonText(sync.stale_reason)}. The cost stored to {fmtDay(sync.last_complete_day)} stays until a refresh can read again.
-          </InfoTip>
+          </p>
+        ),
+        actions: (
           <Link to="/aws/settings" className="text-link hover:underline">
             AWS settings ›
           </Link>
-        </p>
-      )}
-      {(sync.missing_accounts ?? []).map((m) => (
-        <p key={m.id} className="flex flex-wrap items-center gap-2 text-xs text-ink-100">
-          <AlertTriangle size={13} aria-hidden="true" className="text-sev-warn" />
-          {missingAccountText(m)}
+        ),
+        attrs: { "data-gap": "stale-access" },
+      });
+    }
+    for (const m of sync.missing_accounts ?? []) {
+      warnings.push({
+        key: `missing-${m.id}`,
+        text: missingAccountText(m),
+        actions: (
           <button
             type="button"
             className="text-link hover:underline"
@@ -420,24 +459,58 @@ export function AwsFinOpsPage({ handlers: handlersOverride }: { handlers?: FinOp
           >
             Copy fix
           </button>
-        </p>
-      ))}
-      {(sync.skipped_calls ?? []).length > 0 && (
-        <p className="flex flex-wrap items-center gap-2 text-xs text-ink-100">
-          <AlertTriangle size={13} aria-hidden="true" className="text-sev-warn" />
-          {skippedCallsText(sync.skipped_calls)}
+        ),
+        attrs: { "data-gap": "missing-account" },
+      });
+    }
+    if ((sync.skipped_calls ?? []).length > 0) {
+      warnings.push({
+        key: "skipped-calls",
+        text: skippedCallsText(sync.skipped_calls),
+        actions: (
           <Link to="/aws/settings" className="text-link hover:underline">
             Raise cap in Settings ›
           </Link>
-        </p>
-      )}
-      {(sync.other_currencies ?? []).map((c) => (
-        <p key={c.currency} className="text-xs text-ink-200">
-          Also billed in {c.currency}: {fmtMoney(c.amount_micros, { currency: c.currency })} (not converted)
-        </p>
-      ))}
-    </>
-  );
+        ),
+        attrs: { "data-gap": "skipped-calls" },
+      });
+    }
+    for (const c of sync.other_currencies ?? []) {
+      warnings.push({
+        key: `currency-${c.currency}`,
+        text: `Also billed in ${c.currency}: ${fmtMoney(c.amount_micros, { currency: c.currency })} (not converted)`,
+        attrs: { "data-gap": "other-currency" },
+      });
+    }
+    const partial = period?.open && s ? partialDaysInPeriod(s) : [];
+    if (partial.length > 0 && tab === "overview") {
+      const partialAmount = (s?.sparkline ?? []).filter((d) => d.partial).reduce((sum, d) => sum + d.amount_micros, 0);
+      warnings.push({
+        key: "partial-day",
+        text: `${fmtDay(partial[0])} partial: ${fmtMoney(partialAmount, { currency })} so far, not in the total`,
+        attrs: { "data-gap": "partial-day" },
+      });
+    }
+    if (tab === "overview" && b?.available && b.resource_note) {
+      warnings.push({ key: "resources-not-named", text: "Resources not named", details: <p className="text-ink-300">{b.resource_note}</p>, attrs: { "data-gap": "resources-not-named" } });
+    }
+    if (tab === "overview" && b?.available && owner && !owner.show && owner.note) {
+      warnings.push({
+        key: "owner",
+        text: owner.note,
+        actions: owner.setUpTags ? (
+          <Link to="/aws/settings" className="text-link hover:underline">
+            Set up tags ›
+          </Link>
+        ) : undefined,
+        attrs: { "data-gap": "owner" },
+      });
+    }
+    if (tab === "overview") {
+      const savingsGaps = savingsGapsWarning(savings.data?.gaps);
+      if (savingsGaps) warnings.push(savingsGaps);
+    }
+  }
 
   // Body --------------------------------------------------------------------
   let body: React.ReactNode;
@@ -466,7 +539,6 @@ export function AwsFinOpsPage({ handlers: handlersOverride }: { handlers?: FinOp
       <SkCard lines={8} />
     );
   } else {
-    const b = bridge.data;
     const readable = sync && sync.accounts_readable < sync.accounts_total ? `, ${sync.accounts_readable} accounts` : "";
     const year = periodYear(period);
     const baseLabel = readable ? `${compareRowName(compare, year)}${readable}` : compareBaseName(compare, year);
@@ -475,9 +547,6 @@ export function AwsFinOpsPage({ handlers: handlersOverride }: { handlers?: FinOp
       : period?.open
         ? `${period.short} to date`
         : `${period?.short ?? ""} total`;
-    const owner = b ? ownerColumn(b, sync?.team_tag.active ?? false) : null;
-    const focusId = focusRowId(b?.rows);
-    const focusService = b?.rows?.find((r) => r.id === focusId)?.service ?? null;
     const removed = layout.kind === "none";
     body = (
       <div className="space-y-4">
@@ -491,17 +560,6 @@ export function AwsFinOpsPage({ handlers: handlersOverride }: { handlers?: FinOp
               {b?.offset_note && <p className="mt-0.5 text-2xs text-ink-300">{b.offset_note}</p>}
             </div>
             {b && !b.available && b.note && <span className="text-xs text-ink-300">{b.note}</span>}
-            {b?.available && b.resource_note && <ResourcesNotNamed note={b.resource_note} />}
-            {b?.available && owner && !owner.show && (
-              <span className="inline-flex items-center gap-2 text-xs text-ink-300">
-                {owner.note}
-                {owner.setUpTags && (
-                  <Link to="/aws/settings" className="text-link hover:underline">
-                    Set up tags ›
-                  </Link>
-                )}
-              </span>
-            )}
           </div>
           <div className="px-4 pb-4 pt-3">
             {bridge.isPending ? (
@@ -515,10 +573,10 @@ export function AwsFinOpsPage({ handlers: handlersOverride }: { handlers?: FinOp
             ) : null}
           </div>
         </section>
-        <div className="grid gap-4 lg:grid-cols-3">
+        <div className="grid gap-4 lg:grid-cols-2">
           {byService.data ? (
             <div className={clsx("min-w-0", removed && "lg:col-span-2")}>
-              <SpendByService rows={byService.data.rows ?? []} currency={currency} focusService={focusService} showInside={removed} />
+              <SpendByService rows={byService.data.rows ?? []} currency={currency} showInside={removed} />
             </div>
           ) : (
             <SkCard lines={6} />
@@ -535,7 +593,9 @@ export function AwsFinOpsPage({ handlers: handlersOverride }: { handlers?: FinOp
               accountsTab={org ? "/aws/finops?tab=accounts" : undefined}
             />
           )}
-          {savings.data ? <SavingsList savings={savings.data} canDismiss={canAdmin} /> : <SkCard lines={5} />}
+          <div className="min-w-0 lg:col-span-2">
+            {savings.data ? <SavingsList savings={savings.data} canDismiss={canAdmin} /> : <SkCard lines={5} />}
+          </div>
         </div>
       </div>
     );
@@ -544,7 +604,12 @@ export function AwsFinOpsPage({ handlers: handlersOverride }: { handlers?: FinOp
   const accountsCount = sync?.accounts_total ?? 0;
   return (
     <main className="flex min-h-0 flex-1 flex-col overflow-auto">
-      <TopBar title="FinOps" subtitle="AWS" actions={headerRight} />
+      <TopBar
+        title="FinOps"
+        subtitle="AWS"
+        actions={headerRight}
+        titleAside={warnings.length > 0 ? <PageWarnings warnings={warnings} /> : undefined}
+      />
       <div className="mx-auto w-full max-w-7xl space-y-3 p-4 lg:p-6">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <Breadcrumb items={[{ label: "AWS", to: "/aws" }, { label: "FinOps" }]} />
@@ -584,7 +649,6 @@ export function AwsFinOpsPage({ handlers: handlersOverride }: { handlers?: FinOp
           </div>
         )}
         {scopeBar}
-        {gaps}
         {body}
       </div>
     </main>

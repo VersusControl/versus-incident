@@ -178,3 +178,183 @@ func TestCoverageLastGoodAtIsTheOldest(t *testing.T) {
 		t.Fatalf("row = %+v, want no last good read", row)
 	}
 }
+
+// rowCountingProvider counts the reads of whole account views (rows and
+// all), on any backend.
+type rowCountingProvider struct {
+	inventoryProvider
+	rows int
+}
+
+func (p *rowCountingProvider) AWSAccountView(ctx context.Context, scope tenancy.OrgScope, account string, asOf time.Time) (storage.AWSSnapshotView, error) {
+	p.rows++
+	return p.inventoryProvider.AWSAccountView(ctx, scope, account, asOf)
+}
+
+// A page that reads the store several times reads each account's rows at
+// most once; a later page over unchanged generations reads none; a new
+// generation is read again; and a cached view still applies the live
+// allowlist, so narrowing it hides a value at once.
+func TestAccountRowsReadOncePerPageAndNotWhenUnchanged(t *testing.T) {
+	for name, open := range map[string]func(t *testing.T) inventoryProvider{
+		"memory": func(*testing.T) inventoryProvider { return storage.NewMemory().(inventoryProvider) },
+		"file": func(t *testing.T) inventoryProvider {
+			provider, err := storage.NewFile(storage.FileOptions{DataDir: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return provider.(inventoryProvider)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			counting := &rowCountingProvider{inventoryProvider: open(t)}
+			allow := []string{"team"}
+			store := New(counting, tenancy.DefaultOrgScope(), WithTagAllowlist(func() []string { return allow }))
+			accounts := coverageAccounts[:2]
+			for _, account := range accounts {
+				arn := "arn:aws:lambda:" + region + ":" + account + ":function:fn"
+				if _, err := store.Commit(model.Unit{Account: account, Region: region, Service: "lambda"}, Candidate{Resources: []model.Resource{
+					{ARN: arn, Service: "lambda", Type: "function", Account: account, Region: region, Name: "fn", Tags: map[string]string{"team": "payments"}}}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			expected := []ScopeAccount{{Account: accounts[0], Regions: []string{region}}, {Account: accounts[1], Regions: []string{region}}}
+			page := func() []model.Resource {
+				t.Helper()
+				ctx := store.ReadContext(context.Background())
+				if _, err := store.Coverage(ctx, CoverageScope{Expected: expected, ExpectedKnown: true}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := store.RegionCoverage(ctx, expected); err != nil {
+					t.Fatal(err)
+				}
+				result, err := store.Resources(ctx, Query{PolicyEntries: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := store.Resources(ctx, Query{Account: accounts[0]}); err != nil {
+					t.Fatal(err)
+				}
+				return result.Resources
+			}
+			store.mu.Lock()
+			store.views, store.viewOrder = map[string]cachedView{}, nil
+			store.mu.Unlock()
+			counting.rows = 0
+			page()
+			if counting.rows != len(accounts) {
+				t.Errorf("a cold page read account rows %d times; want once per account (%d)", counting.rows, len(accounts))
+			}
+			counting.rows = 0
+			page()
+			if counting.rows != 0 {
+				t.Errorf("a page over unchanged generations read account rows %d times; want none", counting.rows)
+			}
+			arn := "arn:aws:lambda:" + region + ":" + accounts[0] + ":function:new"
+			if _, err := store.Commit(model.Unit{Account: accounts[0], Region: region, Service: "lambda"}, Candidate{Resources: []model.Resource{
+				{ARN: arn, Service: "lambda", Type: "function", Account: accounts[0], Region: region, Name: "new", Tags: map[string]string{"team": "payments"}}}}); err != nil {
+				t.Fatal(err)
+			}
+			counting.rows = 0
+			resources := page()
+			if counting.rows != 1 || !slices.ContainsFunc(resources, func(resource model.Resource) bool { return resource.ARN == arn }) {
+				t.Errorf("after a new generation: %d row reads, new resource listed %v; want 1 and listed", counting.rows,
+					slices.ContainsFunc(resources, func(resource model.Resource) bool { return resource.ARN == arn }))
+			}
+			allow = nil
+			counting.rows = 0
+			for _, resource := range page() {
+				if resource.Tags["team"] != model.RedactedValue {
+					t.Errorf("%s team = %q after the allowlist narrowed; want it hidden", resource.ARN, resource.Tags["team"])
+				}
+			}
+			if counting.rows != 0 {
+				t.Errorf("narrowing the allowlist read account rows %d times; want the cached views redacted again", counting.rows)
+			}
+		})
+	}
+}
+
+// unitCountingProvider counts the account row reads and the unit status
+// reads.
+type unitCountingProvider struct {
+	rowCountingProvider
+	units   int
+	unitsOf map[string]int
+}
+
+func (p *unitCountingProvider) AWSUnits(ctx context.Context, scope tenancy.OrgScope, query storage.AWSUnitQuery) ([]storage.AWSUnitStatus, error) {
+	p.units++
+	if p.unitsOf != nil {
+		p.unitsOf[query.Account]++
+	}
+	return p.inventoryProvider.AWSUnits(ctx, scope, query)
+}
+
+// Past eight accounts the cache still keeps every account's view: a page
+// over twelve unchanged accounts reads no rows, and checks each account's
+// unit statuses at most once for its key.
+func TestViewCacheKeepsEveryAccountWarm(t *testing.T) {
+	counting := &unitCountingProvider{rowCountingProvider: rowCountingProvider{inventoryProvider: storage.NewMemory().(inventoryProvider)}}
+	store := New(counting, tenancy.DefaultOrgScope())
+	var accounts []string
+	for index := range 12 {
+		account := "1234000001" + string(rune('0'+index/10)) + string(rune('0'+index%10))
+		accounts = append(accounts, account)
+		arn := "arn:aws:lambda:" + region + ":" + account + ":function:fn"
+		if _, err := store.Commit(model.Unit{Account: account, Region: region, Service: "lambda"}, Candidate{Resources: []model.Resource{
+			{ARN: arn, Service: "lambda", Type: "function", Account: account, Region: region, Name: "fn"}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page := func() {
+		t.Helper()
+		if _, err := store.Resources(store.ReadContext(context.Background()), Query{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page()
+	counting.rows, counting.units = 0, 0
+	page()
+	if counting.rows != 0 {
+		t.Errorf("a warm page over %d unchanged accounts read rows %d times; want none", len(accounts), counting.rows)
+	}
+	// The page lists the accounts once, then checks each account's key.
+	if counting.units > len(accounts)+1 {
+		t.Errorf("a warm page read unit statuses %d times; want at most one per account and the account list (%d)", counting.units, len(accounts)+1)
+	}
+	// A new generation drops the account's view: its rows are read once,
+	// with no key check first.
+	changed := accounts[0]
+	if _, err := store.Commit(model.Unit{Account: changed, Region: region, Service: "lambda"}, Candidate{Resources: []model.Resource{
+		{ARN: "arn:aws:lambda:" + region + ":" + changed + ":function:other", Service: "lambda", Type: "function", Account: changed, Region: region,
+			Name: "other"}}}); err != nil {
+		t.Fatal(err)
+	}
+	counting.rows, counting.unitsOf = 0, map[string]int{}
+	page()
+	if counting.rows != 1 || counting.unitsOf[changed] != 0 {
+		t.Errorf("after a new generation: %d row reads, %d key checks of the changed account; want 1 and none", counting.rows, counting.unitsOf[changed])
+	}
+}
+
+// The cache holds at most maxCachedResources resources: the least
+// recently used views go first, never the one just added.
+func TestViewCacheBoundsTheResourcesItHolds(t *testing.T) {
+	store := New(storage.NewMemory(), tenancy.DefaultOrgScope())
+	big := accountView{resources: make([]model.Resource, maxCachedResources*3/10)}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	for index := range 5 {
+		account := "12340000020" + string(rune('0'+index))
+		store.addViewLocked(account+"|k", account, true, big)
+	}
+	if store.cachedResources > maxCachedResources || len(store.views) != 3 || store.views["123400000204|k"].view.resources == nil {
+		t.Fatalf("cache holds %d views and %d resources; want 3 and at most %d, the newest kept", len(store.views), store.cachedResources, maxCachedResources)
+	}
+	huge := accountView{resources: make([]model.Resource, maxCachedResources+1)}
+	store.addViewLocked("123400000299|k", "123400000299", true, huge)
+	if len(store.views) != 1 || store.views["123400000299|k"].view.resources == nil || len(store.latestViews) != 1 {
+		t.Fatalf("one view past the bound = %d views, %d latest; want it alone", len(store.views), len(store.latestViews))
+	}
+}

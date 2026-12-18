@@ -66,6 +66,8 @@ export interface IssuesScope {
   tier: string;
   /** Search text the server matches on title, owner ARN and account name. */
   q: string;
+  /** One resource, by its whole ARN: the Resources page's "View all". */
+  owner: string;
 }
 
 const pick = (v: string | null, allowed: readonly string[]) => (v && allowed.includes(v) ? v : "");
@@ -82,6 +84,7 @@ export function scopeFromParams(params: URLSearchParams): IssuesScope {
     group: params.get("group") ?? "",
     tier: pick(params.get("tier"), ["act_now", "worth_a_look"]),
     q: (params.get("q") ?? "").slice(0, SEARCH_MAX),
+    owner: params.get("owner") ?? "",
   };
 }
 
@@ -96,6 +99,7 @@ export function scopeQuery(s: IssuesScope): AwsIssuesQuery {
     tier: s.tier || undefined,
     state: s.tab === "rejected" ? "rejected" : s.state || undefined,
     q: s.q.trim() || undefined,
+    owner: s.owner || undefined,
   };
 }
 
@@ -148,10 +152,10 @@ export function placeOf(
   return [issue.account_name || accountName(issue.account), issue.region ?? "", issue.where || ownerWords(issue.owner)];
 }
 
-/** "prod · eu-west-1 · cluster ci-eks · since 13:02": where, and since when if known. */
-export function whereLine(issue: AwsIssue, accountName: (id: string) => string, opts: { firstRead?: boolean } = {}): string {
+/** ["prod", "eu-west-1", "cluster ci-eks", "since 13:02"]: where, and since when if known, each part drawn apart. */
+export function whereParts(issue: AwsIssue, accountName: (id: string) => string, opts: { firstRead?: boolean } = {}): string[] {
   const since = issue.since_known && issue.since ? `since ${whenWords(issue.since)}` : opts.firstRead ? "existed when first read" : "";
-  return [...placeOf(issue, accountName), since].filter(Boolean).join(" · ");
+  return [...placeOf(issue, accountName), since].filter(Boolean);
 }
 
 /** A reason cut to `max` characters on a word boundary, with an ellipsis. */
@@ -163,12 +167,12 @@ export function shorten(text: string, max = 80): string {
   return `${(space > max / 2 ? cut.slice(0, space) : cut).trimEnd()}…`;
 }
 
-/** The muted line of a Rejected row: where, who, when and the reason, shortened. */
-export function rejectedLine(issue: AwsIssue, accountName: (id: string) => string): string {
+/** The parts of a Rejected row's muted line: where, who, when and the reason, shortened. */
+export function rejectedParts(issue: AwsIssue, accountName: (id: string) => string): string[] {
   const r = issue.rejection;
   const parts = placeOf(issue, accountName);
   if (r) parts.push(`rejected by ${actorWords(r.by)}`, dayOf(r.at), shorten(r.reason));
-  return parts.filter(Boolean).join(" · ");
+  return parts.filter(Boolean);
 }
 
 /** Characters as the server counts them: code points, around trimmed space. */
@@ -300,6 +304,24 @@ export function staleWrite(error: unknown): boolean {
   return error instanceof ApiError && (error.status === 409 || error.status === 404);
 }
 
+/** The server refused a filter value: kind, severity, state, group or the like. */
+export function invalidFilter(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 400 && (error.body as { code?: unknown } | undefined)?.code === "invalid_filter";
+}
+
+/** The server refused the owner filter alone (no such ARN form, too long): drop it and keep the rest. */
+export function invalidOwner(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 400 && (error.body as { code?: unknown } | undefined)?.code === "invalid_owner";
+}
+
+/** A resource's short ID from its ARN: "payments-api" from "…:service/prod/payments-api". */
+export function ownerShortId(owner: string): string {
+  if (!owner.startsWith("arn:")) return owner;
+  const resource = owner.split(":").slice(5).join(":");
+  const tail = resource.split(/[/:]/).filter(Boolean).pop();
+  return tail || resource || owner;
+}
+
 /** A cursor the server no longer takes for this list: start again from page 1. */
 export function invalidCursor(error: unknown): boolean {
   return error instanceof ApiError && error.status === 400 && (error.body as { code?: unknown } | undefined)?.code === "invalid_cursor";
@@ -421,10 +443,10 @@ export function groupNotAssessed(entries: AwsIssueNotAssessed[] | undefined): No
   return [...lines.values()].map(({ wide, ...line }) => ({ ...line, regions: wide ? [] : [...line.regions].sort() }));
 }
 
-/** The collapsed not-assessed line: "7 checks not assessed", and the rule notes after it. */
-export function notAssessedSummary(checks: number, notes: number): string {
+/** The collapsed not-assessed line's parts: "7 checks not assessed", and the rule notes after it. */
+export function notAssessedParts(checks: number, notes: number): string[] {
   const parts: string[] = [];
   if (checks > 0) parts.push(`${fmtNumber(checks)} ${checks === 1 ? "check" : "checks"} not assessed`);
   if (notes > 0) parts.push(`${fmtNumber(notes)} ${notes === 1 ? "note" : "notes"}`);
-  return parts.join(" · ");
+  return parts;
 }

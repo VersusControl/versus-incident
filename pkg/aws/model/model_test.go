@@ -311,3 +311,27 @@ func TestSanitizeKeepsLinksApartByKindAccessAndPattern(t *testing.T) {
 		t.Fatalf("read order changes the result:\n%s\n%s", left, right)
 	}
 }
+
+// Redacted hides what RedactName hides without touching the resource it
+// is given: the tag map is shared while nothing in it needs hiding, and
+// replaced, never written, when a value does.
+func TestRedactedLeavesTheSharedResourceAlone(t *testing.T) {
+	stored := Resource{ARN: "arn:aws:ec2:eu-west-1:111122223333:instance/i-0abc", Type: "instance", Name: "web-1",
+		Tags: map[string]string{NameTagKey: "web-1", "team": "payments", "cost": RedactedValue}}
+	same := Redacted(stored, map[string]bool{NameTagKey: true, "team": true})
+	if same.Name != "web-1" || len(same.Tags) != 3 {
+		t.Fatalf("allowlisted copy = %+v", same)
+	}
+	same.Tags["probe"] = "x"
+	if stored.Tags["probe"] != "x" {
+		t.Fatal("a copy with nothing to hide got its own tag map; want the stored one shared")
+	}
+	delete(stored.Tags, "probe")
+	hidden := Redacted(stored, map[string]bool{"team": true})
+	if hidden.Name != "i-0abc" || hidden.Tags[NameTagKey] != RedactedValue || hidden.Tags["team"] != "payments" {
+		t.Fatalf("redacted copy = %+v", hidden)
+	}
+	if stored.Name != "web-1" || stored.Tags[NameTagKey] != "web-1" {
+		t.Fatalf("Redacted changed the stored resource: %+v", stored)
+	}
+}

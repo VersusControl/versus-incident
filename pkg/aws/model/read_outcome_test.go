@@ -48,6 +48,7 @@ func TestEveryDeclaredGapReasonHasOneDecidedOutcome(t *testing.T) {
 		"denied":                  OutcomeNotRead,
 		"throttled":               OutcomeNotRead,
 		"not_on_plan":             OutcomeNotRead,
+		"optional_data_off":       OutcomeNotRead,
 		"not_checked":             OutcomeNotRead,
 		"capped":                  OutcomeCapped,
 		"not_enabled":             OutcomeOffInAWS,

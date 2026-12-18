@@ -335,3 +335,41 @@ func TestRowPartNote(t *testing.T) {
 		}
 	}
 }
+
+// The short label is the full label without the resource it names, at both
+// depths and for rows that went down. A new resource keeps its first date,
+// and a label that names no resource is the same as the full one.
+func TestDriverShortLine(t *testing.T) {
+	cases := []struct {
+		name  string
+		p     DriverPhrase
+		d     Depth
+		full  string
+		short string
+	}{
+		{"through", DriverPhrase{Cause: "usage_up", Amount: 1_515 * usd, ServiceKey: "network.nat", Resource: "nat-1a"}, Summary,
+			"Used more: network traffic (NAT) through nat-1a", "Used more: network traffic (NAT)"},
+		{"detailed slash", DriverPhrase{Cause: "usage_up", Amount: 1_515 * usd, ServiceKey: "network.nat", ServiceName: "EC2 - Other",
+			UsageType: "USE1-NatGateway-Bytes", Resource: "nat-1a"}, Details,
+			"usage_up: EC2 - Other / USE1-NatGateway-Bytes / nat-1a", "usage_up: EC2 - Other / USE1-NatGateway-Bytes"},
+		{"from date", DriverPhrase{Cause: "new_resource", Amount: 480 * usd, ServiceKey: "database.relational", Since: day(time.October, 20)}, Summary,
+			"New: databases (from Oct 20)", "New: databases (from Oct 20)"},
+		{"resource and from date", DriverPhrase{Cause: "new_resource", Amount: 480 * usd, ServiceKey: "database.relational",
+			Resource: "db-orders", Since: day(time.October, 20)}, Summary,
+			"New: databases through db-orders (from Oct 20)", "New: databases (from Oct 20)"},
+		{"down", DriverPhrase{Cause: "usage_down", Amount: -300 * usd, ServiceKey: "compute.vm", Resource: "i-0abc"}, Summary,
+			"Used less: virtual machines through i-0abc", "Used less: virtual machines"},
+		{"nothing to drop", DriverPhrase{Cause: "usage_up", Amount: 300 * usd, ServiceKey: "compute.vm"}, Summary,
+			"Used more: virtual machines", "Used more: virtual machines"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := DriverLine(c.p, c.d); got != c.full {
+				t.Fatalf("DriverLine = %q, want %q", got, c.full)
+			}
+			if got := DriverShortLine(c.p, c.d); got != c.short {
+				t.Fatalf("DriverShortLine = %q, want %q", got, c.short)
+			}
+		})
+	}
+}

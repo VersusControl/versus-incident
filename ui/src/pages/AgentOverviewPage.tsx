@@ -12,20 +12,21 @@ import { ServiceHealthSection } from "@/components/ServiceHealthSection";
 import "./AgentOverviewPage.css";
 
 const views = [
-  { id: "services", label: "Services", icon: Radio },
   { id: "activity", label: "Activity", icon: Activity },
+  { id: "services", label: "Services", icon: Radio },
   { id: "learning", label: "Learning", icon: Layers },
 ] as const;
 type ViewID = typeof views[number]["id"];
+const defaultView: ViewID = views[0].id;
 
 export function AgentOverviewPage() {
   const [params, setParams] = useSearchParams();
-  const view: ViewID = views.find((item) => item.id === params.get("view"))?.id ?? "services";
+  const view: ViewID = views.find((item) => item.id === params.get("view"))?.id ?? defaultView;
   const baseID = useId();
   const tabs = useRef<Array<HTMLButtonElement | null>>([]);
   const select = (id: ViewID) => setParams((previous) => {
     const next = new URLSearchParams(previous);
-    if (id === "services") next.delete("view"); else next.set("view", id);
+    if (id === defaultView) next.delete("view"); else next.set("view", id);
     return next;
   }, { replace: true });
   // Arrow keys, Home and End move between tabs and show the tab they land on.
@@ -51,8 +52,8 @@ export function AgentOverviewPage() {
         </div>
       </div>
       <div role="tabpanel" id={`${baseID}-panel`} aria-labelledby={`${baseID}-tab-${view}`} className="agent-overview-content">
-        {view === "services" && <ServiceHealthSection key="services" />}
         {view === "activity" && <AgentActivity key="activity" />}
+        {view === "services" && <ServiceHealthSection key="services" />}
         {view === "learning" && <AgentLearning key="learning" />}
       </div>
     </main>

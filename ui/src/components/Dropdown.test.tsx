@@ -126,4 +126,44 @@ describe("Dropdown — keyboard", () => {
     fireEvent.keyDown(button, { key: "ArrowDown" });
     expect(activeOption()).toBe("Staging — as of 09:20");
   });
+
+  it("shows an option's detail as a muted second part, after a space, in the list and the closed button", () => {
+    render(
+      <Dropdown
+        value="ap-southeast-1"
+        options={[{ value: "", label: "2 regions" }, { value: "ap-southeast-1", label: "ap-southeast-1", detail: "Singapore" }]}
+        onChange={() => {}}
+        aria-label="Regions"
+      />,
+    );
+    const button = screen.getByRole("button", { name: "Regions" });
+    expect(button.textContent).toBe("ap-southeast-1 Singapore");
+    expect(button.querySelector("[data-option-detail]")?.textContent).toBe("Singapore");
+    fireEvent.click(button);
+    const option = screen.getByRole("option", { name: "ap-southeast-1 Singapore" });
+    const detail = option.querySelector("[data-option-detail]") as HTMLElement;
+    expect(detail.textContent).toBe("Singapore");
+    expect(detail.className).toContain("text-ink-300");
+    expect(option.textContent).not.toMatch(/[·•∙]| — /);
+  });
+
+  it("names the open list with listLabel, so the button's value is not read twice", () => {
+    render(
+      <Dropdown
+        value="ap-southeast-1"
+        options={[{ value: "", label: "2 regions" }, { value: "ap-southeast-1", label: "ap-southeast-1", detail: "Singapore" }]}
+        onChange={() => {}}
+        aria-label="Regions: ap-southeast-1 Singapore"
+        listLabel="Regions"
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Regions: ap-southeast-1 Singapore" }));
+    expect(screen.getByRole("listbox").getAttribute("aria-label")).toBe("Regions");
+  });
+
+  it("names the open list with aria-label when no listLabel is given", () => {
+    render(<Dropdown value="" options={OPTIONS} onChange={() => {}} aria-label="Accounts" />);
+    fireEvent.click(screen.getByRole("button", { name: "Accounts" }));
+    expect(screen.getByRole("listbox").getAttribute("aria-label")).toBe("Accounts");
+  });
 });

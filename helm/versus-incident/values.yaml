@@ -75,6 +75,10 @@ ingress:
   #   hosts:
   #     - versus-incident.local
 
+# The 512Mi memory limit fits about 10k AWS resources. For larger AWS estates,
+# raise the limit and set GOMEMLIMIT (in extraEnv) to about 80% of it:
+#   25k resources: memory 768Mi,  GOMEMLIMIT=600MiB
+#   50k resources: memory 1536Mi, GOMEMLIMIT=1200MiB
 resources:
   limits:
     cpu: 500m
@@ -535,6 +539,11 @@ connectors:
     # VERSUS_CONNECTORS_AWS_COLLECT_HISTORY_{MAX_GENERATIONS,MAX_AGE,CHANGE_RETENTION}.
     collect:
       enable: true
+      # false leaves a Region that holds only the default VPC network AWS
+      # creates in every Region (default VPC, subnets, security group, main
+      # route table, network ACL, internet gateway) out of the Region
+      # selectors; true counts it. Those resources are listed either way.
+      countDefaultResources: false
       # Health runs every 10m, and every 2m while a unit is unhealthy or
       # changed in the last hour. Setting health alone turns the fast
       # cadence off; set healthHot too to keep it. inventory is the full

@@ -6,6 +6,7 @@ import type { OverviewAccount, OverviewView } from "@/lib/awsEstate";
 import { AwsOverviewPage } from "./AwsOverviewPage";
 import { renderAwsPage } from "../shared/renderAwsPage";
 import { DATA, NETWORK, overviewView, PLATFORM, PROD } from "../shared/estateFixtures";
+import { openPageWarnings } from "@/test-utils/pageWarnings";
 
 // Overview states the page must never get wrong: a count the server left
 // out or could not read is never a number or a clear answer, each number
@@ -17,7 +18,12 @@ vi.mock("@/lib/api", async (importActual) => {
 });
 
 vi.mock("@/components/TopBar", () => ({
-  TopBar: ({ title }: { title: string }) => <h1>{title}</h1>,
+  TopBar: ({ title, titleAside }: { title: string; titleAside?: React.ReactNode }) => (
+    <>
+      <h1>{title}</h1>
+      {titleAside}
+    </>
+  ),
 }));
 
 beforeEach(() => {
@@ -177,14 +183,17 @@ describe("AWS Overview, each number once", () => {
     }
   });
 
-  it("puts the warning and its count in the summary card only", async () => {
+  it("puts the warning and its count behind the top-bar icon only", async () => {
     vi.mocked(api.awsOverview).mockResolvedValue(distinct());
     page();
     await screen.findByText("Needs attention");
     const main = document.querySelector("main") as HTMLElement;
-    expect(main.querySelectorAll("[data-warning-line]")).toHaveLength(1);
-    expect(main.textContent?.match(/Data not complete/g)).toHaveLength(1);
-    expect(main.textContent?.match(/\b9 sources\b/g)).toHaveLength(1);
+    expect(main.querySelectorAll("[data-warning-line]")).toHaveLength(0);
+    expect(main.textContent).not.toMatch(/Data not complete/);
+    const panel = openPageWarnings() as HTMLElement;
+    expect(panel.querySelectorAll("[data-warning-line]")).toHaveLength(1);
+    expect(panel.textContent?.match(/Data not complete/g)).toHaveLength(1);
+    expect(panel.textContent?.match(/\b9 sources\b/g)).toHaveLength(1);
   });
 });
 
@@ -256,8 +265,10 @@ describe("AWS Overview robustness", () => {
     );
     page();
     await screen.findByText("Needs attention");
-    const title = screen.getByTitle(long);
-    expect(title.className).toContain("truncate");
+    // The title, the place and the actor each truncate on their own and keep the full text in a tooltip.
+    const cut = screen.getAllByTitle(long);
+    expect(cut).toHaveLength(3);
+    for (const el of cut) expect(el.className).toContain("truncate");
     expect(document.querySelectorAll("[data-issue]")).toHaveLength(1);
     expect(document.querySelectorAll("[data-change]")).toHaveLength(1);
   });

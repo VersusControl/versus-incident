@@ -49,7 +49,7 @@ function resourcesLine(a: TopologyNode) {
   return (
     <>
       {n}
-      {a.read === "partial" && a.not_read_reason && <span> · {notReadBadge(a.not_read_reason)}</span>}
+      {a.read === "partial" && a.not_read_reason && <span>, {notReadBadge(a.not_read_reason)}</span>}
       {issues.state === "not_read" && <span data-tier="not_read">, issues not read</span>}
       {issues.n !== null && issues.n > 0 && (
         <>
@@ -82,11 +82,11 @@ function ConnectedCard({ a, onOpen }: { a: TopologyNode; onOpen: (account: strin
       tag={a.role ? <Tag>{ROLE_LABEL[a.role]}</Tag> : undefined}
       subtitle={
         <span data-resources-line>
-          {detail && <span>{detail} · </span>}
+          {detail && <span>{detail}, </span>}
           {resourcesLine(a)}
         </span>
       }
-      subtitleText={[detail, words].filter(Boolean).join(" · ")}
+      subtitleText={[detail, words].filter(Boolean).join(", ")}
       dot={(act.n ?? 0) > 0 ? "critical" : (issues.n ?? 0) > 0 ? "warn" : null}
       dotLabel={`${issueWords.label ?? countText(issues.n, issues.state)} open issues`}
       variant={notRead ? "not_connected" : a.role === "hub" ? "hub" : "default"}
@@ -102,7 +102,7 @@ function SameOrgCard({ a }: { a: TopologyNode }) {
       icon={nodeIcon(a)}
       title={name}
       titleText={`${name} (${a.account ?? ""}), same organization, not connected`}
-      subtitle={`${accountDisplay({ id: a.account ?? "" })} · Same organization, not connected`}
+      subtitle={`${accountDisplay({ id: a.account ?? "" })}, same organization, not connected`}
       subtitleText={`${accountDisplay({ id: a.account ?? "" })}, same organization, not connected`}
       variant="not_connected"
       aside={

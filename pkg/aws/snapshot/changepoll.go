@@ -102,6 +102,10 @@ type ChangePoll struct {
 	// Reading, when set, is the pair's reduced reading after this poll;
 	// nil leaves the stored one as it is.
 	Reading *storage.AWSChangeReading
+	// PollEvery, when above zero, is the interval the collector polls the
+	// pair at; the change list reads it to know how old the pair's
+	// coverage gets on its own cadence.
+	PollEvery time.Duration
 }
 
 // RecordChangePoll is Store.RecordChangePoll, refused after a purge.
@@ -134,7 +138,8 @@ func (store *Store) recordChangePoll(account, region string, poll ChangePoll, gu
 	}
 	now := store.clock()
 	record := storage.AWSChangePoll{Account: account, Region: region, At: now, HistoryFrom: poll.HistoryFrom, Counts: poll.Counts,
-		Dropped: poll.Dropped, NotChanges: poll.NotChanges, ClockSkew: poll.ClockSkew, FailureKeep: poll.FailureKeep, Reading: poll.Reading}
+		Dropped: poll.Dropped, NotChanges: poll.NotChanges, ClockSkew: poll.ClockSkew, FailureKeep: poll.FailureKeep, Reading: poll.Reading,
+		PollEvery: poll.PollEvery}
 	for _, change := range poll.Found {
 		if change.ID == "" || change.Account != account || change.Time.IsZero() {
 			record.Dropped++
@@ -221,10 +226,12 @@ func (store *Store) ChangePairPolledAt(ctx context.Context, account, region stri
 }
 
 // ChangePair is what the shared store holds of one pair's polls: when any
-// replica last recorded one, and the reduced reading it left.
+// replica last recorded one, the reduced reading it left and the interval
+// it recorded the pair is polled at.
 type ChangePair struct {
-	PolledAt time.Time
-	Reading  storage.AWSChangeReading
+	PolledAt  time.Time
+	Reading   storage.AWSChangeReading
+	PollEvery time.Duration
 }
 
 // ChangePair reads the pair's poll state from the shared store; the zero
@@ -241,7 +248,7 @@ func (store *Store) ChangePair(ctx context.Context, account, region string) (Cha
 	if err != nil || !found {
 		return ChangePair{}, err
 	}
-	return ChangePair{PolledAt: state.LastPollAt, Reading: state.Reading}, nil
+	return ChangePair{PolledAt: state.LastPollAt, Reading: state.Reading, PollEvery: state.PollEvery}, nil
 }
 
 // ChangePairLockHeld reports whether this process still holds the pair's

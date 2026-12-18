@@ -193,8 +193,10 @@ func awsIssueError(ctx *fiber.Ctx, err error) error {
 	status, code := fiber.StatusInternalServerError, "internal"
 	message := "aws issues could not be read or written"
 	switch {
+	case errors.Is(err, issues.ErrInvalidOwner):
+		status, code, message = fiber.StatusBadRequest, "invalid_owner", "owner must be one resource ARN of at most 2048 bytes"
 	case errors.Is(err, issues.ErrInvalidFilter):
-		status, code, message = fiber.StatusBadRequest, "invalid_filter", "kind, severity, account, state, group, region, tier and q must be values the queue knows"
+		status, code, message = fiber.StatusBadRequest, "invalid_filter", "kind, severity, account, state, group, region, tier, q and owner must be values the queue knows"
 	case errors.Is(err, issues.ErrInvalidLimit):
 		status, code, message = fiber.StatusBadRequest, "invalid_limit", "limit must be a number from 1 to 200"
 	case errors.Is(err, issues.ErrInvalidCursor):
@@ -226,7 +228,8 @@ func issueFilter(ctx *fiber.Ctx) issues.Filter {
 		Kind: strings.Clone(ctx.Query("kind")), Severity: strings.Clone(ctx.Query("severity")),
 		Account: strings.Clone(ctx.Query("account")), State: strings.Clone(ctx.Query("state")),
 		Group: strings.Clone(ctx.Query("group")), Region: strings.Clone(ctx.Query("region")),
-		Tier: strings.Clone(ctx.Query("tier")), Query: strings.Clone(ctx.Query("q")),
+		Tier: strings.Clone(ctx.Query("tier")), Query: strings.Clone(ctx.Query("q")), Owner: strings.Clone(ctx.Query("owner")),
+		OwnerGiven: ctx.Context().QueryArgs().Has("owner"),
 	}
 }
 

@@ -96,6 +96,9 @@ type AWSChangePairState struct {
 	// more than its share of the daily call target can read: zero reads
 	// on the normal cadence.
 	Reading AWSChangeReading `json:"reading,omitzero"`
+	// PollEvery is the interval the collector polls the pair at, as its
+	// latest poll recorded it; zero when not recorded.
+	PollEvery time.Duration `json:"poll_every,omitzero"`
 }
 
 // AWSChangeReading is a pair's reduced reading, as its latest poll left
@@ -140,7 +143,7 @@ func mergeChangePairs(write string, states []AWSChangePairState) []AWSChangePair
 		}
 		if state.LastPollAt.After(merged.LastPollAt) {
 			// The latest poll decides the pair's reading too.
-			merged.LastPollAt, merged.ClockSkew, merged.Reading = state.LastPollAt, state.ClockSkew, state.Reading
+			merged.LastPollAt, merged.ClockSkew, merged.Reading, merged.PollEvery = state.LastPollAt, state.ClockSkew, state.Reading, state.PollEvery
 		}
 		merged.LateArrivals = max(merged.LateArrivals, state.LateArrivals)
 		merged.Dropped = max(merged.Dropped, state.Dropped)
@@ -193,6 +196,9 @@ type AWSChangePoll struct {
 	// Reading, when set, replaces the pair's reduced reading; nil leaves it
 	// as it is (a poll that could not start).
 	Reading *AWSChangeReading
+	// PollEvery, when above zero, replaces the interval the pair is
+	// polled at; zero leaves it as it is.
+	PollEvery time.Duration
 	// Zero bounds take the defaults above.
 	FailureKeep int
 	IntervalCap int
@@ -239,6 +245,8 @@ type AWSChangeFeedQuery struct {
 	IncludeDetail bool
 	// ServiceCounts asks for AWSChangeFeed.ServiceCounts.
 	ServiceCounts bool
+	// RegionCounts asks for AWSChangeFeed.RegionCounts.
+	RegionCounts bool
 	// Inherited, when set, limits what the read takes from the
 	// organizations the scope inherits.
 	Inherited *AWSInheritedLimit
@@ -276,6 +284,31 @@ func (limit *AWSInheritedLimit) inheritedCondition(write, alias, column string) 
 type AWSChangeServiceCount struct {
 	Service string `json:"service"`
 	Events  int64  `json:"events"`
+}
+
+// AWSChangeRegionCount counts one account's changes in one Region.
+type AWSChangeRegionCount struct {
+	Account string `json:"account"`
+	Region  string `json:"region"`
+	Events  int64  `json:"events"`
+}
+
+// regionCountQuery is the query a Region count uses: the window and the
+// organizations read, none of the page's filters.
+func regionCountQuery(query AWSChangeFeedQuery) AWSChangeFeedQuery {
+	query.Account, query.Region, query.Service, query.Services, query.ActorClass = "", "", "", nil, ""
+	query.ResourceARN, query.ResourceKey, query.Text = "", "", ""
+	return query
+}
+
+// sortRegionCounts orders Region counts by account, then Region.
+func sortRegionCounts(counts []AWSChangeRegionCount) {
+	sort.Slice(counts, func(left, right int) bool {
+		if counts[left].Account != counts[right].Account {
+			return counts[left].Account < counts[right].Account
+		}
+		return counts[left].Region < counts[right].Region
+	})
 }
 
 // serviceCountQuery is the query a service count uses: every filter but
@@ -355,6 +388,10 @@ type AWSChangeFeed struct {
 	// ServiceCounts are successful changes per service, most first,
 	// counted without the service filters. Set only when the query asks.
 	ServiceCounts []AWSChangeServiceCount
+	// RegionCounts are the changes, failed ones included, per account and
+	// Region in the window, counted without the account, Region, service,
+	// actor, resource and text filters. Set only when the query asks.
+	RegionCounts []AWSChangeRegionCount
 	// Rows are newest first.
 	Rows      []AWSChange
 	Truncated bool

@@ -21,6 +21,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { openApp } from "./helpers";
 import { capturePath, harnessResultsDir } from "./support/capture";
+import { openPageWarnings, pageWarningsButton } from "./support/pageWarnings";
 
 test.skip(process.env.E2E_AWS_CALL_BUDGET !== "1", "needs the aws-changes browser stack with a low daily call budget");
 
@@ -217,29 +218,28 @@ for (const viewport of VIEWPORTS) {
 
     test(`changes ${viewport.name} ${theme}`, async ({ browser }) => {
       const { page, errors } = await open(browser, viewport, theme, "/aws/changes");
-      await expect(page.locator("[data-warning-text], [data-summary-numbers], main h1").first()).toBeVisible();
+      await expect(page.locator("[data-summary-numbers], main h1").first()).toBeVisible();
       await page.waitForLoadState("networkidle").catch(() => {});
       const view = await api<Changes>(page, "/api/admin/aws/changes");
       const reasons = [...new Set([...view.gaps.map((g) => g.reason), ...view.accounts.filter((a) => a.reason).map((a) => `account:${a.reason}`)])];
       const budget = view.gaps.some((g) => g.reason === "daily_call_budget") || view.accounts.some((a) => a.reason === "daily_call_budget");
       const findings: string[] = [];
-      const warning = page.locator("[data-warning-text]");
+      await shot(page, viewport, capturePath("aws-changes", viewport.name, theme, STATE));
+      // The top-bar warnings list the warning, its Raise link and every gap.
+      const warnings = await openPageWarnings(page);
+      const warning = page.locator("[data-page-warnings-panel] [data-warning-text]");
       const warningText = (await warning.count()) ? (await warning.first().innerText()).replace(/\s+/g, " ") : "";
       const raise = await page.locator("[data-raise-calls]").count();
       if (budget && !view.sync.first_read_pending && raise === 0) findings.push("budget gaps but no Raise line");
       if (!budget && raise > 0) findings.push("Raise line with no budget gap");
-      await shot(page, viewport, capturePath("aws-changes", viewport.name, theme, STATE));
-      // The popover behind the warning line lists every gap.
       let popover = "";
-      const trigger = page.getByRole("button", { name: /Missing data|Data not complete/ });
-      if (await trigger.count()) {
-        await trigger.first().click();
-        const panel = page.locator("[data-warning-popover]");
+      const panel = page.locator("[data-warning-popover]");
+      if (warnings && (await panel.count())) {
         await expect(panel).toBeVisible();
         popover = (await panel.innerText()).replace(/\s+/g, " ");
         await page.screenshot({ path: capturePath("aws-changes", viewport.name, theme, `${STATE}-gaps`), fullPage: false });
-        await page.keyboard.press("Escape");
       }
+      if (warnings) await page.keyboard.press("Escape");
       const ox = await overflowX(page);
       if (ox > 1) findings.push(`page scrolls sideways by ${ox}px: ${(await overflowing(page)).join(", ")}`);
       // global is not a Region: "in N Regions" counts only the named ones.
@@ -596,21 +596,20 @@ for (const viewport of VIEWPORTS) {
         await route.fulfill({ response: res, json: { ...live, gaps, accounts } });
       });
       await page.goto("/aws/changes");
-      await expect(page.locator("[data-warning-text]").first()).toBeVisible();
+      await expect(pageWarningsButton(page)).toBeVisible();
       const findings: string[] = [];
-      const warningText = (await page.locator("[data-warning-text]").first().innerText()).replace(/\s+/g, " ");
-      const raise = page.locator("[data-raise-calls]");
-      if ((await raise.count()) !== 1) findings.push(`${await raise.count()} Raise lines on the warning line`);
       await shot(page, viewport, capturePath("aws-changes", viewport.name, theme, "fixture-budget-gaps"));
-      await page.getByRole("button", { name: /Missing data|Data not complete/ }).first().click();
+      await openPageWarnings(page);
+      const warningText = (await page.locator("[data-page-warnings-panel] [data-warning-text]").first().innerText()).replace(/\s+/g, " ");
+      const raise = page.locator("[data-raise-calls]");
+      if ((await raise.count()) !== 1) findings.push(`${await raise.count()} Raise lines on the warning`);
       const panel = page.locator("[data-warning-popover]");
       await expect(panel).toBeVisible();
       const popover = (await panel.innerText()).replace(/\s+/g, " ");
       if (!popover.includes("daily call budget reached")) findings.push("popover does not name the daily call budget");
       if (!popover.includes("too many events to fetch in time")) findings.push("popover lost the too-busy gaps");
       await page.screenshot({ path: capturePath("aws-changes", viewport.name, theme, "fixture-budget-gaps-popover"), animations: "disabled" });
-      await page.keyboard.press("Escape");
-      // The Raise link by keyboard: focus it and follow it.
+      // The Raise link by keyboard, in the open panel: focus it and follow it.
       await raise.first().focus();
       const ring = await raise.first().evaluate((el) => getComputedStyle(el).boxShadow);
       await page.keyboard.press("Enter");

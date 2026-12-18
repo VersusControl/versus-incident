@@ -34,9 +34,6 @@ const (
 	// stackGroupWindow is how long after a stack operation the calls
 	// CloudFormation made for the same principal join its group.
 	stackGroupWindow = time.Hour
-	// staleIntervals is how many poll intervals a pair may miss before its
-	// unread tail is collector_down rather than still arriving.
-	staleIntervals = 3
 )
 
 var (
@@ -316,9 +313,6 @@ type pairScope struct {
 	region  string
 	outage  ChangeGapReason
 	since   time.Time
-	// notEnabled marks a selected region AWS reports as not enabled: it is
-	// listed with region_not_enabled, never expected to be read.
-	notEnabled bool
 }
 
 // expectedPairs lists the pairs the answer must cover: every configured
@@ -358,6 +352,12 @@ func (feed *ChangeFeed) expectedPairs(ctx context.Context, request FeedRequest, 
 			accounts = append(accounts, *byAccount[account])
 		}
 	}
+	// A Region the account has not turned on (RegionsOff) has nothing to
+	// read: it is no pair, so it is no gap and no Region of the answer.
+	off, err := feed.store.regionsOff(feed.store.inherited(ctx), accounts, request.Account, request.Region)
+	if err != nil {
+		return nil, nil, err
+	}
 	var pairs []pairScope
 	for _, account := range accounts {
 		if request.Account != "" && account.Account != request.Account {
@@ -367,15 +367,10 @@ func (feed *ChangeFeed) expectedPairs(ctx context.Context, request FeedRequest, 
 		// Region: an account nobody has read is never complete and empty.
 		regions := append(append([]string(nil), account.Regions...), model.GlobalRegion)
 		for _, region := range regions {
-			if request.Region != "" && region != request.Region {
+			if request.Region != "" && region != request.Region || off[account.Account][region] {
 				continue
 			}
 			pairs = append(pairs, pairScope{account: account.Account, region: region, outage: account.Outage, since: account.OutageSince})
-		}
-		for _, region := range account.NotEnabled {
-			if request.Region == "" || region == request.Region {
-				pairs = append(pairs, pairScope{account: account.Account, region: region, notEnabled: true})
-			}
 		}
 	}
 	return pairs, accounts, nil
@@ -441,23 +436,38 @@ func (entry *pairCoverage) coverageEnd() time.Time {
 }
 
 // polling reports whether the collector is still attempting the pair: an
-// attempt, failed or not, within a few poll intervals. Only a pair that
-// stopped being attempted is collector_down; one whose reads fail keeps its
-// failure's reason, and a clock-skewed coverage end changes neither.
+// attempt, failed or not, within a few of the pair's own poll intervals
+// (changes.PolledWithin). Only a pair that stopped being attempted is
+// collector_down; one whose reads fail keeps its failure's reason, and a
+// clock-skewed coverage end changes neither. A Region read more slowly is
+// polled that much less often, so its own interval sets the limit.
+//
+// During a rolling update an older replica polls without recording the
+// interval: its poll keeps the interval a newer replica stored last, or
+// zero, so the pair is judged on that interval or the base one. That can
+// only lengthen the limit to a reading step a newer replica set, never
+// shorten it below the base interval, and a pair whose polls stop still
+// turns collector_down within PolledWithin of that interval.
 func (entry *pairCoverage) polling(now time.Time, options FeedOptions) bool {
 	if entry == nil || entry.state == nil {
 		return false
 	}
-	limit := time.Duration(staleIntervals)*options.Interval + options.Overlap
+	limit := changes.PolledWithin(options.Overlap, options.Interval, max(entry.state.PollEvery, entry.state.Reading.Every))
 	return !entry.state.LastPollAt.Before(now.Add(-limit))
 }
 
-// caughtUp reports whether the pair's coverage reaches within the normal
-// delivery lag of now (the overlap plus a few poll intervals). Only then is
-// its unread tail still arriving; an older unread stretch of a pair being
-// polled is a real gap.
+// caughtUp reports whether the pair's coverage reaches within the oldest
+// end its normal sweep cadence leaves (changes.CaughtUpWithin: the age a
+// sweep is due, plus one poll to land and one more of lateness). Only then
+// is its unread tail still arriving; an older unread stretch of a pair
+// being polled is a real gap. A pair polled less often than the base
+// interval (a quiet Region, or one read more slowly) sweeps that much
+// later, so its own poll interval sets the limit.
 func (entry *pairCoverage) caughtUp(now time.Time, options FeedOptions) bool {
-	limit := time.Duration(staleIntervals)*options.Interval + options.Overlap
+	if entry == nil || entry.state == nil {
+		return false
+	}
+	limit := changes.CaughtUpWithin(options.Overlap, options.Interval, max(entry.state.PollEvery, entry.state.Reading.Every))
 	end := entry.coverageEnd()
 	return !end.IsZero() && !end.Before(now.Add(-limit))
 }
@@ -642,40 +652,14 @@ func (view coverageView) settledFunc() func(account, region string, from, to tim
 // realGap reports a gap that makes the answer incomplete; the arriving
 // tail does not.
 func realGap(gap FeedGap) bool {
-	return gap.Reason != string(GapArriving) && !gap.confirmedOff
+	return gap.Reason != string(GapArriving)
 }
 
 func (feed *ChangeFeed) coverage(pairs []pairScope, accounts []ScopeAccount, stored storage.AWSChangeFeed, since, until, now time.Time, options FeedOptions) coverageView {
-	// A not-enabled region has nothing to read: it is listed as such for
-	// the whole window, and it neither makes the answer incomplete nor
-	// counts as a pair that should have been read.
+	// A selected Region AWS reports as not enabled (ScopeAccount.NotEnabled)
+	// has nothing to read: it is no pair, no gap and no Region of the
+	// answer, so it never makes the answer incomplete.
 	index := indexPairs(stored)
-	var notEnabled []FeedGap
-	read := make([]pairScope, 0, len(pairs))
-	for _, pair := range pairs {
-		if pair.notEnabled {
-			entry := index[pairKey(pair.account, pair.region)]
-			if entry == nil {
-				notEnabled = append(notEnabled, FeedGap{Account: pair.account, Region: pair.region, From: since, To: until, Reason: string(GapRegionNotEnabled), confirmedOff: true})
-				continue
-			}
-			// It was polled before Settings recorded it as off: what was
-			// read counts, and a stretch whose read failed for another
-			// reason keeps that real reason. An opt-in refusal, a refused
-			// token (the answer an off Region gives) and the unread rest
-			// are now the confirmed region_not_enabled.
-			ctx := gapContext{pair: pair, entry: entry, settledUntil: until, retentionCutoff: time.Time{}}
-			for _, gap := range labelGaps(ctx, since, until) {
-				if !labelled(entry, gap.From) || gap.Reason == string(GapRegionNotEnabled) || gap.Reason == string(GapCredentialsInvalid) {
-					gap.Reason, gap.MissingPermission, gap.EventsPerHour, gap.confirmedOff = string(GapRegionNotEnabled), nil, nil, true
-				}
-				notEnabled = append(notEnabled, gap)
-			}
-			continue
-		}
-		read = append(read, pair)
-	}
-	pairs = read
 	view := coverageView{since: since, until: until, gaps: []FeedGap{}, accounts: []FeedAccount{}, regions: []FeedRegion{}, pairs: len(pairs)}
 	retention := feed.store.ChangeRetention()
 	var retentionCutoff time.Time
@@ -780,11 +764,6 @@ func (feed *ChangeFeed) coverage(pairs []pairScope, accounts []ScopeAccount, sto
 			}
 			view.accounts = append(view.accounts, entry)
 		}
-		for _, region := range account.NotEnabled {
-			if regions[region] == "" {
-				regions[region] = RegionNotEnabled
-			}
-		}
 	}
 	for _, pair := range pairs {
 		state := RegionSelected
@@ -795,27 +774,7 @@ func (feed *ChangeFeed) coverage(pairs []pairScope, accounts []ScopeAccount, sto
 	}
 	for _, region := range sortedKeysOf(regions) {
 		state := regions[region]
-		view.regions = append(view.regions, FeedRegion{Region: region, State: state, Complete: state != RegionNotEnabled && !regionIncomplete[region]})
-	}
-	view.gaps = append(view.gaps, notEnabled...)
-	// A failed read of a region Settings later recorded as off is still a
-	// real gap: the answer and its account are incomplete.
-	for _, gap := range notEnabled {
-		if !realGap(gap) {
-			continue
-		}
-		view.complete = false
-		for index := range view.accounts {
-			if view.accounts[index].Account == gap.Account && view.accounts[index].Complete {
-				reason := gap.Reason
-				view.accounts[index].Complete, view.accounts[index].Reason = false, &reason
-			}
-		}
-		for index := range view.regions {
-			if view.regions[index].Region == gap.Region {
-				view.regions[index].Complete = false
-			}
-		}
+		view.regions = append(view.regions, FeedRegion{Region: region, State: state, Complete: !regionIncomplete[region]})
 	}
 	return view
 }
@@ -828,8 +787,7 @@ func (feed *ChangeFeed) coverage(pairs []pairScope, accounts []ScopeAccount, sto
 // never trimmed to fit stored rows: a row newer than the as-of time was
 // read, but late events around it may be missing. Every gap in the trailing
 // run reads account_disconnected, whatever the collector recorded there (a
-// role failure, say); a gap before the run keeps its own reason, and a
-// Region confirmed off stays as it is.
+// role failure, say); a gap before the run keeps its own reason.
 func (view *coverageView) settleDisconnected(accounts []ScopeAccount, pairs []pairScope) {
 	for _, account := range accounts {
 		if !account.Disconnected {
@@ -838,7 +796,7 @@ func (view *coverageView) settleDisconnected(accounts []ScopeAccount, pairs []pa
 		var asOf time.Time
 		trailing := map[string]time.Time{}
 		for _, pair := range pairs {
-			if pair.account != account.Account || pair.notEnabled {
+			if pair.account != account.Account {
 				continue
 			}
 			end := view.until
@@ -855,7 +813,7 @@ func (view *coverageView) settleDisconnected(accounts []ScopeAccount, pairs []pa
 		}
 		for index := range view.gaps {
 			gap := &view.gaps[index]
-			if gap.Account != account.Account || gap.confirmedOff {
+			if gap.Account != account.Account {
 				continue
 			}
 			start, ok := trailing[gap.Region]
@@ -886,7 +844,7 @@ func (view *coverageView) settleDisconnected(accounts []ScopeAccount, pairs []pa
 func trailingGapStart(gaps []FeedGap, account, region string, until time.Time) time.Time {
 	var pair []FeedGap
 	for _, gap := range gaps {
-		if gap.Account == account && gap.Region == region && !gap.confirmedOff {
+		if gap.Account == account && gap.Region == region {
 			pair = append(pair, gap)
 		}
 	}

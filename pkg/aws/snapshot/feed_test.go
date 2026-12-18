@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -860,5 +861,271 @@ func TestBucketsSumToSummaryOffMinuteBoundaries(t *testing.T) {
 				t.Fatalf("bucket errors %d, summary errors %d", sum.Errors, summary.Errors)
 			}
 		})
+	}
+}
+
+// sweepPoll records a sweep the way the collector claims one: read back
+// from before the last coverage end, settled up to start minus the overlap.
+// start is when the poll began; the clock is when it commits.
+func (fixture *feedFixture) sweepPoll(accountID, regionName string, start time.Time) {
+	fixture.t.Helper()
+	fixture.poll(accountID, regionName, ChangePoll{Covered: []changes.Interval{{From: start.Add(-35 * time.Minute), To: start.Add(-15 * time.Minute)}},
+		Read: []changes.Interval{{From: start.Add(-35 * time.Minute), To: start}}})
+}
+
+// steadyPoll records a poll that reads forward and claims no coverage.
+func (fixture *feedFixture) steadyPoll(accountID, regionName string, start time.Time) {
+	fixture.t.Helper()
+	fixture.poll(accountID, regionName, ChangePoll{Read: []changes.Interval{{From: start.Add(-10 * time.Minute), To: start}}})
+}
+
+// realGaps lists the gaps of an answer that make it incomplete.
+func realGaps(answer ChangesAnswer) []FeedGap {
+	var out []FeedGap
+	for _, gap := range answer.Gaps {
+		if realGap(gap) {
+			out = append(out, gap)
+		}
+	}
+	return out
+}
+
+// A pair polled every 5 minutes whose sweep is one poll away has coverage
+// a little over 30 minutes old. That is its normal cadence, not a gap: the
+// answer stays complete.
+func TestCoverageJustPastThirtyMinutesWhilePollingIsNotAGap(t *testing.T) {
+	eachBackend(t, func(t *testing.T) {
+		fixture := newFeedFixture(t, scopeOf(region))
+		fixture.pollSettled(account, region)
+		fixture.pollSettled(account, model.GlobalRegion)
+		fixture.clock.Advance(10*time.Minute + time.Second)
+		now := fixture.clock.Now()
+		fixture.steadyPoll(account, region, now)
+		fixture.steadyPoll(account, model.GlobalRegion, now)
+		fixture.clock.Advance(5 * time.Minute)
+		answer := fixture.answer(FeedRequest{Window: 24 * time.Hour})
+		if !answer.Complete {
+			t.Fatalf("coverage 30m1s old, last poll 5m ago: complete false, gaps %+v", realGaps(answer))
+		}
+		for _, entry := range answer.Accounts {
+			if !entry.Complete {
+				t.Fatalf("account %+v incomplete", entry)
+			}
+		}
+	})
+}
+
+// pairCadence is one pair's simulated polls: polled every pollEvery, each
+// start offset from its slot by the next drift, each committing took after
+// it starts, cycled.
+type pairCadence struct {
+	region    string
+	pollEvery time.Duration
+	drift     []time.Duration
+	took      []time.Duration
+}
+
+// simulateCadence runs the pairs' polls for the given span on the fake
+// clock, deciding each sweep with the collector's rule (reading back 20
+// minutes before the last coverage end) and recording the
+// pair's poll interval as the collector does, and samples the answer every
+// sample: it must never turn incomplete. It returns the sweeps and samples
+// so a caller can check the run was long enough.
+func simulateCadence(t *testing.T, fixture *feedFixture, span, sample time.Duration, pairs []pairCadence) (sweeps, samples int) {
+	t.Helper()
+	const (
+		interval = 5 * time.Minute
+		overlap  = 15 * time.Minute
+	)
+	type due struct {
+		pair   int
+		poll   int
+		start  time.Time
+		commit time.Time
+	}
+	origin := fixture.clock.Now()
+	covered := make([]time.Time, len(pairs))
+	var polls []due
+	for index, pair := range pairs {
+		fixture.poll(account, pair.region, ChangePoll{PollEvery: pair.pollEvery,
+			Covered: []changes.Interval{{From: origin.Add(-26 * time.Hour), To: origin.Add(-overlap)}},
+			Read:    []changes.Interval{{From: origin.Add(-26 * time.Hour), To: origin}}})
+		covered[index] = origin.Add(-overlap)
+		for poll := 1; time.Duration(poll)*pair.pollEvery <= span; poll++ {
+			start := origin.Add(time.Duration(poll)*pair.pollEvery + pair.drift[poll%len(pair.drift)])
+			polls = append(polls, due{pair: index, poll: poll, start: start, commit: start.Add(pair.took[poll%len(pair.took)])})
+		}
+	}
+	sort.Slice(polls, func(i, j int) bool { return polls[i].commit.Before(polls[j].commit) })
+	for _, next := range polls {
+		// Sample up to the commit; the poll's claim is not stored yet.
+		for at := fixture.clock.Now().Add(sample); at.Before(next.commit); at = fixture.clock.Now().Add(sample) {
+			fixture.clock.Advance(at.Sub(fixture.clock.Now()))
+			answer := fixture.answer(FeedRequest{Window: 24 * time.Hour})
+			samples++
+			if !answer.Complete {
+				t.Fatalf("%s after start: complete false, gaps %+v", fixture.clock.Now().Sub(origin), realGaps(answer))
+			}
+		}
+		fixture.clock.Advance(next.commit.Sub(fixture.clock.Now()))
+		pair := pairs[next.pair]
+		if next.start.Sub(covered[next.pair]) >= changes.SweepDue(overlap, interval) {
+			fixture.poll(account, pair.region, ChangePoll{PollEvery: pair.pollEvery,
+				Covered: []changes.Interval{{From: covered[next.pair].Add(-20 * time.Minute), To: next.start.Add(-overlap)}},
+				Read:    []changes.Interval{{From: covered[next.pair].Add(-20 * time.Minute), To: next.start}}})
+			covered[next.pair] = next.start.Add(-overlap)
+			sweeps++
+			continue
+		}
+		fixture.poll(account, pair.region, ChangePoll{PollEvery: pair.pollEvery, Read: []changes.Interval{{From: next.start.Add(-10 * time.Minute), To: next.start}}})
+	}
+	return sweeps, samples
+}
+
+// Hours of polls on the collector's cadence, some early, some late, with
+// sweeps that take a while to commit: the answer never turns incomplete,
+// sampled every 15 seconds.
+func TestNormalSweepCadenceNeverFlipsComplete(t *testing.T) {
+	fixture := newFeedFixture(t, scopeOf(region))
+	// A mix of early, on-time and late polls, the latest two minutes behind
+	// its slot, and commits up to 70 seconds after the start.
+	drift := []time.Duration{29 * time.Second, -13 * time.Second, 31 * time.Second, 62 * time.Second, -47 * time.Second, 23 * time.Second,
+		2 * time.Minute, 0, 41 * time.Second, -29 * time.Second, 90 * time.Second, 17 * time.Second, 75 * time.Second}
+	took := []time.Duration{time.Second, 40 * time.Second, 5 * time.Second, 70 * time.Second, 12 * time.Second}
+	cadence := []pairCadence{{region: region, pollEvery: 5 * time.Minute, drift: drift, took: took}, {region: model.GlobalRegion, pollEvery: 5 * time.Minute, drift: drift, took: took}}
+	sweeps, samples := simulateCadence(t, fixture, 8*time.Hour, 15*time.Second, cadence)
+	if sweeps < 60 || samples < 1500 {
+		t.Fatalf("simulation too short: %d sweeps, %d samples", sweeps, samples)
+	}
+}
+
+// A quiet Region's change feed polls every 20 minutes, so every poll
+// sweeps and its coverage gets 35 minutes old before the next one, more
+// with a late poll. With its poll interval stored, the answer never turns
+// incomplete while the global stream keeps the normal cadence.
+func TestQuietRegionCadenceNeverFlipsComplete(t *testing.T) {
+	const quietRegion = "eu-west-1"
+	eachBackend(t, func(t *testing.T) {
+		fixture := newFeedFixture(t, []ScopeAccount{{Account: account, Name: "production", Regions: []string{region, quietRegion}}})
+		took := []time.Duration{time.Second, 40 * time.Second, 5 * time.Second, 70 * time.Second}
+		cadence := []pairCadence{
+			{region: region, pollEvery: 5 * time.Minute, drift: []time.Duration{0, 20 * time.Second, -10 * time.Second, 45 * time.Second}, took: took},
+			{region: model.GlobalRegion, pollEvery: 5 * time.Minute, drift: []time.Duration{0, 20 * time.Second, -10 * time.Second, 45 * time.Second}, took: took},
+			// Up to five minutes late, a quarter of the quiet interval.
+			{region: quietRegion, pollEvery: 20 * time.Minute, drift: []time.Duration{3 * time.Minute, -2 * time.Minute, 5 * time.Minute, 30 * time.Second, 4 * time.Minute}, took: took},
+		}
+		sweeps, samples := simulateCadence(t, fixture, 6*time.Hour, 30*time.Second, cadence)
+		if sweeps < 40 || samples < 600 {
+			t.Fatalf("simulation too short: %d sweeps, %d samples", sweeps, samples)
+		}
+	})
+}
+
+// A busy Region widened to the slowest reading step polls every 30 minutes,
+// so its last attempt is often more than 30 minutes old by the next poll,
+// later still with a late poll. Judged on its own interval, it is never
+// taken for a collector that stopped, and the answer never turns
+// incomplete.
+func TestSlowestReadingStepCadenceNeverFlipsComplete(t *testing.T) {
+	const slowRegion = "eu-west-1"
+	eachBackend(t, func(t *testing.T) {
+		fixture := newFeedFixture(t, []ScopeAccount{{Account: account, Name: "production", Regions: []string{region, slowRegion}}})
+		took := []time.Duration{time.Second, 40 * time.Second, 5 * time.Second, 70 * time.Second}
+		cadence := []pairCadence{
+			{region: region, pollEvery: 5 * time.Minute, drift: []time.Duration{0, 20 * time.Second, -10 * time.Second, 45 * time.Second}, took: took},
+			{region: model.GlobalRegion, pollEvery: 5 * time.Minute, drift: []time.Duration{0, 20 * time.Second, -10 * time.Second, 45 * time.Second}, took: took},
+			// Up to four minutes late.
+			{region: slowRegion, pollEvery: 30 * time.Minute, drift: []time.Duration{0, 4 * time.Minute, -time.Minute, 2 * time.Minute, 30 * time.Second}, took: took},
+		}
+		sweeps, samples := simulateCadence(t, fixture, 6*time.Hour, 30*time.Second, cadence)
+		if sweeps < 40 || samples < 600 {
+			t.Fatalf("simulation too short: %d sweeps, %d samples", sweeps, samples)
+		}
+	})
+}
+
+// A pair polled every 30 minutes whose polls stop is not collector_down
+// while its last attempt is within its own polling bound, and is right
+// after it.
+func TestStoppedSlowPairTurnsCollectorDownWithinItsOwnBound(t *testing.T) {
+	const slowRegion = "eu-west-1"
+	fixture := newFeedFixture(t, scopeOf(slowRegion))
+	fixture.pollSettled(account, model.GlobalRegion)
+	start := fixture.clock.Now()
+	fixture.poll(account, slowRegion, ChangePoll{PollEvery: 30 * time.Minute,
+		Covered: []changes.Interval{{From: start.Add(-26 * time.Hour), To: start.Add(-15 * time.Minute)}},
+		Read:    []changes.Interval{{From: start.Add(-26 * time.Hour), To: start}}})
+	// The Region's polls stop here; the global stream keeps sweeping.
+	bound := changes.PolledWithin(15*time.Minute, 5*time.Minute, 30*time.Minute)
+	if bound != 105*time.Minute {
+		t.Fatalf("polling bound = %s", bound)
+	}
+	collectorDown := func() bool {
+		for _, gap := range gapsOf(fixture.answer(FeedRequest{Window: 24 * time.Hour}), slowRegion) {
+			if gap.Reason == string(GapCollectorDown) {
+				return true
+			}
+		}
+		return false
+	}
+	for fixture.clock.Now().Add(5 * time.Minute).Before(start.Add(bound)) {
+		fixture.clock.Advance(5 * time.Minute)
+		fixture.sweepPoll(account, model.GlobalRegion, fixture.clock.Now())
+		if collectorDown() {
+			t.Fatalf("%s after the last poll, within its bound: collector_down", fixture.clock.Now().Sub(start))
+		}
+	}
+	fixture.clock.Advance(start.Add(bound - time.Second).Sub(fixture.clock.Now()))
+	if collectorDown() {
+		t.Fatal("one second inside the bound: collector_down")
+	}
+	fixture.clock.Advance(2 * time.Second)
+	if !collectorDown() {
+		t.Fatal("a pair whose polls stopped is not collector_down past its own bound")
+	}
+}
+
+// A pair whose polls stopped stays complete only while its normal sweep
+// could still land, then turns not checked, and collector down once its
+// last poll is old.
+func TestStoppedPollsTurnNotCheckedWithinBound(t *testing.T) {
+	fixture := newFeedFixture(t, scopeOf(region))
+	for _, pair := range []string{region, model.GlobalRegion} {
+		fixture.pollSettled(account, pair)
+	}
+	coverageEnd := fixture.clock.Now().Add(-15 * time.Minute)
+	fixture.clock.Advance(5 * time.Minute)
+	fixture.steadyPoll(account, region, fixture.clock.Now())
+	fixture.steadyPoll(account, model.GlobalRegion, fixture.clock.Now())
+	fixture.clock.Advance(5 * time.Minute)
+	fixture.steadyPoll(account, model.GlobalRegion, fixture.clock.Now())
+	// The Region's polls stop here; the global stream keeps sweeping.
+	bound := changes.CaughtUpWithin(15*time.Minute, 5*time.Minute, 0)
+	if bound != 37*time.Minute+30*time.Second {
+		t.Fatalf("caught-up bound = %s", bound)
+	}
+	keepGlobal := func() {
+		start := fixture.clock.Now()
+		fixture.sweepPoll(account, model.GlobalRegion, start)
+	}
+	fixture.clock.Advance(coverageEnd.Add(bound - time.Second).Sub(fixture.clock.Now()))
+	keepGlobal()
+	if answer := fixture.answer(FeedRequest{Window: 24 * time.Hour}); !answer.Complete {
+		t.Fatalf("within the sweep bound: complete false, gaps %+v", realGaps(answer))
+	}
+	fixture.clock.Advance(2 * time.Second)
+	answer := fixture.answer(FeedRequest{Window: 24 * time.Hour})
+	if answer.Complete {
+		t.Fatal("coverage past the sweep bound still complete")
+	}
+	gaps := realGaps(answer)
+	if len(gaps) == 0 || gaps[0].Region != region || gaps[0].Reason != string(GapChangesNotChecked) {
+		t.Fatalf("gaps past the bound = %+v", gaps)
+	}
+	fixture.clock.Advance(30 * time.Minute)
+	keepGlobal()
+	gaps = realGaps(fixture.answer(FeedRequest{Window: 24 * time.Hour}))
+	if len(gaps) == 0 || gaps[0].Region != region || gaps[0].Reason != string(GapCollectorDown) {
+		t.Fatalf("gaps once polls are old = %+v", gaps)
 	}
 }

@@ -1,11 +1,11 @@
-import clsx from "clsx";
 import type { FinOpsBreakdownRow } from "@/lib/api";
 import { fmtMoney, fmtShare, isZeroAmount } from "@/lib/finops";
-import { Card, ClippedText, Estimated } from "./parts";
+import { ListTable, type ListColumn } from "@/components/list/ListTable";
+import { CardHead, Estimated } from "./parts";
 
-// "Spend by service": ranked bars with amount and share, top six plus
-// Other. When no "Spend by" option splits the cost the card widens and adds
-// what is inside each service (the top usage groups).
+// "Spend by service": a ranked table of service, cost and share, top six
+// plus Other. When no "Spend by" option splits the cost the card widens and
+// names what is inside each service (the top usage groups) under its name.
 
 /**
  * The groups inside a service, without groups that round to nothing. A
@@ -19,59 +19,83 @@ function insideLine(row: FinOpsBreakdownRow, currency?: string): string {
   return groups.map((i) => `${i.label} ${fmtMoney(i.amount_micros, { currency })}`).join(", ");
 }
 
+/** Highest cost first; the Other bucket stays last. */
+function byCost(rows: FinOpsBreakdownRow[]): FinOpsBreakdownRow[] {
+  return [...rows].sort((a, b) => {
+    const ao = a.key === "other" ? 1 : 0;
+    const bo = b.key === "other" ? 1 : 0;
+    return ao - bo || b.amount_micros - a.amount_micros;
+  });
+}
+
 export function SpendByService({
   rows,
   currency,
-  focusService,
   showInside,
 }: {
   rows: FinOpsBreakdownRow[];
   currency?: string;
-  focusService?: string | null;
   showInside: boolean;
 }) {
-  const max = Math.max(1, ...rows.map((r) => r.amount_micros));
-  return (
-    <Card title="Spend by service">
-      <ul className="space-y-2.5">
-        {rows.map((r) => {
-          const isOther = r.key === "other";
-          const focus = focusService != null && r.key === focusService;
-          const width = r.amount_micros > 0 ? Math.max((r.amount_micros / max) * 100, 1) : 0;
-          const inside = showInside ? insideLine(r, currency) : "";
-          return (
-            <li key={r.key} className="grid grid-cols-[minmax(0,9rem)_minmax(0,1fr)_auto_2.75rem] items-center gap-x-3">
-              <span className={clsx("truncate text-xs", isOther ? "text-ink-300" : "text-ink-100")}>{r.label}</span>
-              <svg
-                role="img"
-                aria-label={`${r.label}, ${fmtMoney(r.amount_micros, { currency })}, ${fmtShare(r.share_bp)}`}
-                viewBox="0 0 100 6"
-                preserveAspectRatio="none"
-                className="h-1.5 w-full"
-              >
-                {width > 0 && (
-                  <rect width={width} height={6} rx={1} className={focus ? "fill-sev-high-solid" : "fill-ink-400"} />
-                )}
-              </svg>
-              <span
-                className={clsx(
-                  "inline-flex items-center justify-end font-mono text-xs tabular-nums",
-                  r.amount_micros < 0 ? "text-sev-ok" : "text-ink-100",
-                )}
-              >
-                {r.estimated && <Estimated />}
-                {fmtMoney(r.amount_micros, { currency })}
+  const inside = (r: FinOpsBreakdownRow) => (showInside ? insideLine(r, currency) : "");
+  const columns: ListColumn<FinOpsBreakdownRow>[] = [
+    {
+      key: "service",
+      header: "Service",
+      width: "w-auto",
+      cell: (r) => {
+        const sub = inside(r);
+        return (
+          <span className="block min-w-0">
+            <span className={r.key === "other" ? "block truncate text-ink-300" : "block truncate"}>{r.label}</span>
+            {sub && (
+              <span className="block truncate text-2xs text-ink-300" data-service-inside>
+                {sub}
               </span>
-              <span className="text-right font-mono text-2xs tabular-nums text-ink-300">{fmtShare(r.share_bp)}</span>
-              {inside && (
-                <span className="col-span-4 -mt-1 min-w-0">
-                  <ClippedText text={inside} className="font-mono text-2xs text-ink-400" />
-                </span>
-              )}
-            </li>
-          );
-        })}
-      </ul>
-    </Card>
+            )}
+          </span>
+        );
+      },
+      tip: (r) => (inside(r) ? `${r.label}\n${inside(r)}` : r.label),
+    },
+    {
+      key: "cost",
+      header: "Cost",
+      width: "w-[7rem]",
+      align: "right",
+      kind: "number",
+      cell: (r) => (
+        <span className={r.amount_micros < 0 ? "inline-flex items-center justify-end text-sev-ok" : "inline-flex items-center justify-end text-ink-100"}>
+          {r.estimated && <Estimated />}
+          {fmtMoney(r.amount_micros, { currency })}
+        </span>
+      ),
+      tip: (r) => fmtMoney(r.amount_micros, { currency }),
+    },
+    {
+      key: "share",
+      header: "Share",
+      width: "w-[4.5rem]",
+      align: "right",
+      kind: "number",
+      cell: (r) => <span className="text-ink-300">{fmtShare(r.share_bp)}</span>,
+      tip: (r) => fmtShare(r.share_bp),
+    },
+  ];
+  return (
+    <ListTable
+      label="Spend by service"
+      toolbar={<CardHead title="Spend by service" />}
+      columns={columns}
+      rows={byCost(rows)}
+      rowKey={(r) => r.key}
+      rowData={(r) => ({ "data-service-row": r.key })}
+      status="ready"
+      empty={{ title: "No spend" }}
+      fit="content"
+      minWidth="min-w-[18rem]"
+      className="h-full"
+      data={{ "data-spend-by-service": "" }}
+    />
   );
 }

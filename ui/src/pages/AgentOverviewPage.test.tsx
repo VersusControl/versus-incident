@@ -42,19 +42,30 @@ beforeEach(() => {
 });
 
 describe("Agent Overview workspace", () => {
-  it.each([false, true])("shows one tab panel at a time with services by default (phone %s)", async (mobile) => {
-    renderPage("", mobile);
+  it.each([false, true])("orders the tabs Activity, Services, Learning and shows Activity by default (phone %s)", async (mobile) => {
+    setViewport(mobile);
+    render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <MemoryRouter initialEntries={["/agent"]}><AgentOverviewPage /></MemoryRouter>
+    </QueryClientProvider>);
     const tablist = screen.getByRole("tablist", { name: "Overview views" });
     const tabs = within(tablist).getAllByRole("tab");
-    expect(tabs.map((tab) => tab.textContent)).toEqual(["Services", "Activity", "Learning"]);
+    expect(tabs.map((tab) => tab.textContent)).toEqual(["Activity", "Services", "Learning"]);
     expect(tabs.map((tab) => tab.getAttribute("aria-selected"))).toEqual(["true", "false", "false"]);
     const panel = screen.getByRole("tabpanel");
     expect(panel.getAttribute("aria-labelledby")).toBe(tabs[0].id);
     expect(tabs[0].getAttribute("aria-controls")).toBe(panel.id);
-    expect(await within(panel).findByRole("heading", { name: "Service Heatmap" })).toBeTruthy();
-    expect(screen.queryByRole("heading", { name: "Agent Activity" })).toBeNull();
+    expect(await within(panel).findByRole("heading", { name: "Agent Activity" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Service Heatmap" })).toBeNull();
     expect(screen.queryByRole("heading", { name: "Learning" })).toBeNull();
+    expect(api.getServiceHealth).not.toHaveBeenCalled();
   });
+
+  it.each([["services", "Services", "Service Heatmap"], ["activity", "Activity", "Agent Activity"], ["learning", "Learning", "Learning"], ["unknown", "Activity", "Agent Activity"]])(
+    "opens ?view=%s on the %s tab", async (view, name, heading) => {
+      renderPage(view);
+      expect(screen.getAllByRole("tab", { selected: true }).map((tab) => tab.textContent)).toEqual([name]);
+      expect(await within(screen.getByRole("tabpanel")).findByRole("heading", { name: heading, exact: true })).toBeTruthy();
+    });
 
   it("does not start the queries of a tab that is not shown", async () => {
     renderPage();
@@ -75,7 +86,7 @@ describe("Agent Overview workspace", () => {
 
   it("stops watching a tab's queries once another tab is shown, so a hidden tab never polls", async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    render(<QueryClientProvider client={client}><MemoryRouter initialEntries={["/agent"]}><AgentOverviewPage /></MemoryRouter></QueryClientProvider>);
+    render(<QueryClientProvider client={client}><MemoryRouter initialEntries={["/agent?view=services"]}><AgentOverviewPage /></MemoryRouter></QueryClientProvider>);
     // A query with no observer has no refetch interval running; one still observed by a hidden panel keeps polling.
     const watchers = (key: string) => client.getQueryCache().find({ queryKey: [key], exact: true })?.getObserversCount() ?? 0;
     expect(await screen.findByRole("heading", { name: "Service Heatmap" })).toBeTruthy();
@@ -99,7 +110,7 @@ describe("Agent Overview workspace", () => {
     expect(tab("Activity").getAttribute("aria-selected")).toBe("true");
     expect(tab("Activity").tabIndex).toBe(0);
     expect(tab("Services").tabIndex).toBe(-1);
-    const keys: Array<[string, string, string]> = [["ArrowRight", "Learning", "Learning"], ["ArrowRight", "Services", "Service Heatmap"], ["ArrowLeft", "Learning", "Learning"], ["Home", "Services", "Service Heatmap"], ["End", "Learning", "Learning"], ["ArrowLeft", "Activity", "Agent Activity"]];
+    const keys: Array<[string, string, string]> = [["ArrowRight", "Services", "Service Heatmap"], ["ArrowRight", "Learning", "Learning"], ["ArrowRight", "Activity", "Agent Activity"], ["ArrowLeft", "Learning", "Learning"], ["Home", "Activity", "Agent Activity"], ["End", "Learning", "Learning"], ["ArrowLeft", "Services", "Service Heatmap"]];
     for (const [key, name, heading] of keys) {
       fireEvent.keyDown(document.activeElement === document.body ? tab("Activity") : document.activeElement!, { key });
       expect(tab(name).getAttribute("aria-selected")).toBe("true");
@@ -110,7 +121,7 @@ describe("Agent Overview workspace", () => {
     }
   });
 
-  it("switches tabs without adding history entries, so Back leaves the page", async () => {
+  it("keeps the default tab out of the URL and switches tabs without adding history entries, so Back leaves the page", async () => {
     function Back() { const navigate = useNavigate(); return <button type="button" onClick={() => navigate(-1)}>Back</button>; }
     function Where() { const location = useLocation(); return <output aria-label="Location">{location.pathname}{location.search}</output>; }
     render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
@@ -118,9 +129,15 @@ describe("Agent Overview workspace", () => {
         <Route path="/agent" element={<AgentOverviewPage />} /><Route path="/incidents" element={<p>Incidents</p>} />
       </Routes></MemoryRouter>
     </QueryClientProvider>);
+    const location = () => screen.getByLabelText("Location").textContent;
     fireEvent.click(screen.getByRole("tab", { name: "Activity" }));
-    fireEvent.keyDown(screen.getByRole("tab", { name: "Activity" }), { key: "ArrowRight" });
-    expect(screen.getByLabelText("Location").textContent).toBe("/agent?view=learning");
+    expect(location()).toBe("/agent");
+    fireEvent.click(screen.getByRole("tab", { name: "Services" }));
+    expect(location()).toBe("/agent?view=services");
+    fireEvent.keyDown(screen.getByRole("tab", { name: "Services" }), { key: "ArrowRight" });
+    expect(location()).toBe("/agent?view=learning");
+    fireEvent.click(screen.getByRole("tab", { name: "Activity" }));
+    expect(location()).toBe("/agent");
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
     expect(screen.getByLabelText("Location").textContent).toBe("/incidents");
   });

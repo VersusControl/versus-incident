@@ -239,8 +239,8 @@ func TestChangesStateCompare(t *testing.T) {
 	}
 }
 
-// States 11 and 12: a disconnected account and a Region that is not
-// enabled are named, never shown as quiet.
+// States 11 and 12: a disconnected account is named, never shown as
+// quiet; a Region that is not enabled is left out.
 func TestChangesStateDisconnectedAndRegionNotEnabled(t *testing.T) {
 	h := newHarness(t, fakeaws.ScenarioChangesQuiet)
 	mustSync(t, h, target(productionAccount), KindChanges)
@@ -251,12 +251,17 @@ func TestChangesStateDisconnectedAndRegionNotEnabled(t *testing.T) {
 	if answer.Complete || !gapReasons(answer, stagingAccount)[string(snapshot.GapAccountDisconnected)] {
 		t.Fatalf("disconnected = complete %v gaps %+v", answer.Complete, answer.Gaps)
 	}
-	notEnabled := false
+	// A Region that is not enabled has nothing to read: it is neither
+	// offered nor a gap.
 	for _, region := range answer.Regions {
-		notEnabled = notEnabled || (region.Region == "ap-southeast-1" && region.State == snapshot.RegionNotEnabled)
+		if region.Region == "ap-southeast-1" {
+			t.Fatalf("a Region that is not enabled is offered: %+v", answer.Regions)
+		}
 	}
-	if !notEnabled {
-		t.Fatalf("regions = %+v", answer.Regions)
+	for _, gap := range answer.Gaps {
+		if gap.Region == "ap-southeast-1" {
+			t.Fatalf("a Region that is not enabled is a gap: %+v", gap)
+		}
 	}
 }
 
