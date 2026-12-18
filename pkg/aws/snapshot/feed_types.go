@@ -28,9 +28,8 @@ const (
 
 // Region states in the region filter.
 const (
-	RegionSelected   = "selected"
-	RegionNotEnabled = "not_enabled"
-	RegionGlobal     = "global"
+	RegionSelected = "selected"
+	RegionGlobal   = "global"
 )
 
 // Suspect statuses.
@@ -149,11 +148,6 @@ type FeedGap struct {
 	// EventsPerHour is the event rate of a too_busy or daily_call_budget
 	// stretch, when known.
 	EventsPerHour *int64 `json:"events_per_hour,omitempty"`
-
-	// confirmedOff marks a stretch of a region Settings recorded as not
-	// enabled: listed, never a real gap. A region_not_enabled reason from
-	// a failed poll is a real gap.
-	confirmedOff bool
 }
 
 // FeedAccount is one account's completeness.

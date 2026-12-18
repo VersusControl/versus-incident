@@ -409,7 +409,10 @@ describe("IncidentsPage — tab counts come from server by_status", () => {
     renderPage();
 
     const badge = await screen.findByTitle(/7 open in the last 24h window/);
-    expect(within(badge).getByText("AI: 3 · Webhook: 4")).toBeTruthy();
+    expect(within(badge).getByText("AI: 3")).toBeTruthy();
+    expect(within(badge).getByText("Webhook: 4")).toBeTruthy();
+    expect(badge.textContent).not.toMatch(/[·•∙]/);
+    expect(badge.getAttribute("title")).not.toMatch(/[·•∙]/);
     expect(within(badge).queryByText("last 24h")).toBeNull();
     expect(api.getCountSettings).not.toHaveBeenCalled();
   });

@@ -19,6 +19,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { openApp } from "./helpers";
 import { capturePath, harnessResultsDir } from "./support/capture";
+import { closePageWarnings, openPageWarnings, peekPageWarnings } from "./support/pageWarnings";
 
 // Headless Chromium hides every scroll bar (--hide-scrollbars); a user's
 // browser does not, and these tests check whether the panel's bar shows. Keep it.
@@ -194,7 +195,15 @@ async function toggle(page: Page, label: string) {
   await servicesDialog(page).locator("li label").filter({ hasText: new RegExp(`^${label}\\s*[\\d,]+$`) }).locator("input").click();
 }
 
+/** The summary card as read, with the warning read from the top-bar warnings panel. */
 async function card(page: Page) {
+  const warned = await peekPageWarnings(page).catch(() => false);
+  const read = await cardNow(page);
+  if (warned) await closePageWarnings(page).catch(() => {});
+  return read;
+}
+
+async function cardNow(page: Page) {
   return page.evaluate(() => {
     const t = (e: Element | null | undefined) => ((e as HTMLElement | null)?.innerText ?? "").replace(/\s+/g, " ").trim();
     const c = document.querySelector("[data-summary-card]");
@@ -207,7 +216,7 @@ async function card(page: Page) {
       pipeline: num("pipeline"),
       awsService: num("aws_service"),
       noChanges: t(c?.querySelector("[data-no-changes]")),
-      warning: t(c?.querySelector("[data-warning-line]")),
+      warning: t(document.querySelector("[data-page-warnings-panel] [data-warning-text]")),
       likely: t(c?.querySelector("[data-likely-cause]")),
       outside: t(c?.querySelector("[data-outside-filter]")),
       rowTotals: Array.from(document.querySelectorAll<HTMLElement>("[data-row]")).map((r) => ({
@@ -548,11 +557,10 @@ test("9 regression: equal heights and banned words with the filter on", async ({
     if (m.changesCard && m.changes && Math.abs(m.changesCard.height - m.changes.height) > 1) problems.push(`${theme}: Changes card does not fill its slot`);
     if (m.compareCard && m.compare && Math.abs(m.compareCard.height - m.compare.height) > 1) problems.push(`${theme}: Compare card does not fill its slot`);
     problems.push(...banned("page", await page.locator("main").innerText()).map((p) => `${theme}: ${p}`));
-    // Popovers: the warning line's, if any, and the Services panel.
-    const warn = page.locator("[data-warning-line] button[aria-haspopup='dialog']");
-    if (await warn.count()) {
-      await warn.first().click();
-      problems.push(...banned("warning popover", await page.getByRole("dialog").last().innerText()).map((p) => `${theme}: ${p}`));
+    // Popovers: the top-bar warnings, if any, and the Services panel.
+    const warn = await openPageWarnings(page);
+    if (warn) {
+      problems.push(...banned("warning popover", await warn.innerText()).map((p) => `${theme}: ${p}`));
       await page.keyboard.press("Escape");
     }
     await servicesButton(page).click();
@@ -889,8 +897,8 @@ test("5 warning line is the same with any filter", async ({ browser }) => {
     const pop = async (url: string) => {
       await page.goto(url);
       await settled(page);
-      await page.locator("[data-warning-line] button[aria-haspopup='dialog']").first().click();
-      const text = (await page.getByRole("dialog").last().innerText()).replace(/\s+/g, " ").trim();
+      const panel = await openPageWarnings(page);
+      const text = ((await panel?.innerText()) ?? "").replace(/\s+/g, " ").trim();
       await page.keyboard.press("Escape");
       return text;
     };

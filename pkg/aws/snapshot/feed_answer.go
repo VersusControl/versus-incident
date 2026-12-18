@@ -2,12 +2,14 @@ package snapshot
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/aws/changes"
 	"github.com/VersusControl/versus-incident/pkg/aws/model"
+	"github.com/VersusControl/versus-incident/pkg/core"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 )
 
@@ -111,7 +113,7 @@ func (feed *ChangeFeed) Answer(ctx context.Context, request FeedRequest) (Change
 	query := storage.AWSChangeFeedQuery{
 		Account: request.Account, Region: request.Region, Service: request.Service, Services: request.Services, ActorClass: request.ActorClass,
 		ResourceARN: request.Resource, ResourceKey: resourceKey, Text: request.Text, Since: since, Until: until, RecordedBefore: cursor.RecordedBefore,
-		RowLimit: options.ReadCap, ServiceCounts: request.ServiceFacet, Inherited: feed.store.inherited(ctx).limit(),
+		RowLimit: options.ReadCap, ServiceCounts: request.ServiceFacet, RegionCounts: true, Inherited: feed.store.inherited(ctx).limit(),
 	}
 	stored, err := feeds.AWSChangeFeed(ctx, feed.store.scope, query)
 	if err != nil {
@@ -129,7 +131,7 @@ func (feed *ChangeFeed) Answer(ctx context.Context, request FeedRequest) (Change
 		Limits:   limits.View(),
 		Gaps:     view.gaps,
 		Accounts: view.accounts,
-		Regions:  view.regions,
+		Regions:  regionsWithChanges(view.regions, view.gaps, stored.RegionCounts, request.Region, core.CallerAccountScope(ctx)),
 		Sync:     view.sync,
 		Alarms:   []FeedAlarm{},
 	}
@@ -514,4 +516,32 @@ func (feed *ChangeFeed) coverageBlock(ctx context.Context, request FeedRequest) 
 		block.Warning = &WarningLine{NotRead: view.Summary.NotRead}
 	}
 	return block, nil
+}
+
+// regionsWithChanges keeps the answer's Regions that have something to
+// show: at least one change in the window in an account the caller may
+// read, whatever the page's other filters; a Region not read in full in
+// one of those accounts, whose changes are not known; and the selected
+// Region. Another account's gap never adds a Region.
+func regionsWithChanges(regions []FeedRegion, gaps []FeedGap, counts []storage.AWSChangeRegionCount, selected string, allowed *core.AccountScope) []FeedRegion {
+	mayRead := func(account string) bool { return allowed == nil || slices.Contains(allowed.IDs, account) }
+	changed := map[string]bool{}
+	for _, count := range counts {
+		if count.Events > 0 && mayRead(count.Account) {
+			changed[count.Region] = true
+		}
+	}
+	unread := map[string]bool{}
+	for _, gap := range gaps {
+		if realGap(gap) && mayRead(gap.Account) {
+			unread[gap.Region] = true
+		}
+	}
+	out := make([]FeedRegion, 0, len(regions))
+	for _, region := range regions {
+		if changed[region.Region] || (!region.Complete && unread[region.Region]) || region.Region == selected {
+			out = append(out, region)
+		}
+	}
+	return out
 }

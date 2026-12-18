@@ -208,9 +208,14 @@ func collectCredentialReport(ctx context.Context, c *call) (result, error) {
 		}
 		if ask.answer == refreshDenied || ask.answer == refreshOff {
 			// Nothing to read and the reader may not ask for it: the fix
-			// names the optional permission and setting.
+			// names the optional permission and setting. With the setting
+			// off nothing was asked, so nothing was denied.
+			reason := model.GapDenied
+			if ask.answer == refreshOff {
+				reason = model.GapOptionalOff
+			}
 			out.gaps = append(out.gaps, model.Gap{Account: c.unit.Account, Region: c.unit.Region, Service: c.unit.Service,
-				Reason: model.GapDenied, Operation: "GenerateCredentialReport"})
+				Reason: reason, Operation: "GenerateCredentialReport"})
 			return out, nil
 		}
 		notYet("GetCredentialReport")

@@ -103,6 +103,10 @@ type Candidate struct {
 	// generation is this one (ErrGenerationMoved otherwise): a candidate
 	// merged into a stored generation never replaces a newer one.
 	ExpectSeq uint64
+	// ReadNothing says the unit asked AWS nothing on this run (an optional
+	// read the settings leave off): what it commits is Versus's own
+	// record, never proof that its Region was read.
+	ReadNothing bool
 }
 
 // Generation is one committed, immutable snapshot of a unit.
@@ -115,6 +119,9 @@ type Generation struct {
 	Health      []model.Health       `json:"health,omitempty"`
 	Flags       []model.SecurityFlag `json:"flags,omitempty"`
 	DetailGaps  []model.Gap          `json:"detail_gaps,omitempty"`
+	// ReadNothing is the candidate's: the generation was committed
+	// without asking AWS anything.
+	ReadNothing bool `json:"read_nothing,omitempty"`
 }
 
 // Store persists snapshots in the provider's inventory tables under the
@@ -140,6 +147,10 @@ type Store struct {
 	// connected lists the accounts connected now; nil reads every
 	// inherited row.
 	connected ConnectedAccountsFunc
+	// regionScope lists the accounts as Settings know them, so the change
+	// reads drop the Regions Settings found not enabled; nil judges off
+	// Regions on the stored units alone.
+	regionScope ScopeFunc
 
 	sweepMu     sync.Mutex
 	sweep       storage.AWSRetentionCursor
@@ -154,6 +165,10 @@ type Store struct {
 	mu        sync.Mutex
 	views     map[string]cachedView
 	viewOrder []string
+	// latestViews names each account's cached latest view;
+	// cachedResources counts the resources every cached view holds.
+	latestViews     map[string]string
+	cachedResources int
 }
 
 // Option adjusts a Store.
@@ -201,6 +216,26 @@ func WithAfterWrite(fn func(unit model.Unit)) Option {
 	return func(store *Store) { store.afterWrite = fn }
 }
 
+// WithRegionScope wires the Settings account scope the change list reads
+// (WithScope on the ChangeFeed), so Changes drops the same Regions
+// Settings found not enabled as the change list does.
+func WithRegionScope(scope ScopeFunc) Option {
+	return func(store *Store) { store.regionScope = scope }
+}
+
+// expectedRegions reads the Settings scope, if wired; an unknown scope
+// judges off Regions on the stored units alone.
+func (store *Store) expectedRegions(ctx context.Context) ([]ScopeAccount, error) {
+	if store.regionScope == nil {
+		return nil, nil
+	}
+	accounts, ok, err := store.regionScope(ctx)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return accounts, nil
+}
+
 // notifyWrite runs the after-write hook, if any.
 func (store *Store) notifyWrite(unit model.Unit) {
 	if store.afterWrite != nil {
@@ -242,6 +277,7 @@ func New(provider storage.Provider, scope tenancy.OrgScope, options ...Option) *
 		sweepBudget: DefaultRetentionSweepBudget,
 		sweepBatch:  storage.DefaultAWSRetentionBatch,
 		views:       make(map[string]cachedView),
+		latestViews: make(map[string]string),
 	}
 	for _, option := range options {
 		option(store)
@@ -316,15 +352,11 @@ func pairKey(account, region string) string { return account + "/" + region }
 func (store *Store) invalidateViews(account string) {
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	kept := store.viewOrder[:0]
-	for _, key := range store.viewOrder {
+	for _, key := range append([]string(nil), store.viewOrder...) {
 		if len(key) > len(account) && key[:len(account)+1] == account+"|" {
-			delete(store.views, key)
-			continue
+			store.dropViewLocked(key)
 		}
-		kept = append(kept, key)
 	}
-	store.viewOrder = kept
 }
 
 // Commit validates a candidate and makes it the unit's current snapshot in
@@ -346,7 +378,7 @@ func (store *Store) commit(unit model.Unit, candidate Candidate, guard *uint64) 
 		return Generation{}, err
 	}
 	now := store.now().UTC()
-	rows := storage.AWSCandidate{At: now, Digest: generation.Digest, Gaps: encodeGaps(generation.DetailGaps), NotSet: max(candidate.NotSet, 0),
+	rows := storage.AWSCandidate{At: now, Digest: generation.Digest, Gaps: encodeDetail(generation.DetailGaps, generation.ReadNothing), NotSet: max(candidate.NotSet, 0),
 		ExpectSeq: candidate.ExpectSeq}
 	for _, resource := range generation.Resources {
 		rows.Resources = append(rows.Resources, resourceRow(resource))
@@ -667,7 +699,7 @@ func normalizeCandidate(unit model.Unit, candidate Candidate) (Generation, error
 	gaps := append([]model.Gap(nil), candidate.DetailGaps...)
 	sort.Slice(gaps, func(left, right int) bool { return gaps[left].Operation < gaps[right].Operation })
 
-	generation := Generation{Unit: unit, Resources: resources, Health: health, Flags: flags, DetailGaps: gaps}
+	generation := Generation{Unit: unit, Resources: resources, Health: health, Flags: flags, DetailGaps: gaps, ReadNothing: candidate.ReadNothing}
 	digest, err := digestOf(generation)
 	if err != nil {
 		return Generation{}, ErrInvalidCandidate
@@ -682,7 +714,10 @@ func digestOf(generation Generation) (string, error) {
 		Health    []model.Health       `json:"h"`
 		Flags     []model.SecurityFlag `json:"f"`
 		Gaps      []model.Gap          `json:"g"`
-	}{generation.Resources, generation.Health, generation.Flags, generation.DetailGaps})
+		// Left out when false, so the digest of every other read is
+		// unchanged.
+		ReadNothing bool `json:"n,omitempty"`
+	}{generation.Resources, generation.Health, generation.Flags, generation.DetailGaps, generation.ReadNothing})
 	if err != nil {
 		return "", err
 	}

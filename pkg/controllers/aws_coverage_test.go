@@ -210,3 +210,180 @@ func TestCoverageRouteListsSlowedReads(t *testing.T) {
 func containsJSON(body []byte, part string) bool {
 	return strings.Contains(string(body), part)
 }
+
+// The Region choices are the Regions with a resource or a gap in the
+// caller's accounts: a Region read in full with nothing in it is left out,
+// the account and Region asked for never narrow them, the Region asked for
+// is echoed, and a gap in an account outside the caller's scope adds none.
+func TestCoverageRegionChoicesHoldResourcesOrGaps(t *testing.T) {
+	store := snapshot.New(storage.NewMemory(), tenancy.DefaultOrgScope())
+	own, other := "123400000001", "123400000002"
+	west, central, south, north := "eu-west-1", "eu-central-1", "ap-south-1", "eu-north-1"
+	if _, err := store.Commit(model.Unit{Account: own, Region: west, Service: "sqs"}, snapshot.Candidate{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Commit(model.Unit{Account: own, Region: central, Service: "sqs"}, snapshot.Candidate{
+		DetailGaps: []model.Gap{{Reason: model.GapDenied, Operation: "GetQueueAttributes", Seen: 1, Total: 2}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordFailure(model.Unit{Account: other, Region: south, Service: "sqs"}, "AccessDenied"); err != nil {
+		t.Fatal(err)
+	}
+	scope := func(context.Context) ([]snapshot.ScopeAccount, bool, error) {
+		return []snapshot.ScopeAccount{{Account: own, Regions: []string{west, central}}, {Account: other, Regions: []string{south}}}, true, nil
+	}
+	withResources := WithRegionsWithResources(func(context.Context) ([]string, error) { return []string{north}, nil })
+	choices := func(app *fiber.App, path string) []string {
+		t.Helper()
+		res, body := awsTestRequest(t, app, http.MethodGet, path, "")
+		var answer struct {
+			Regions []string `json:"regions"`
+		}
+		if res.StatusCode != fiber.StatusOK || json.Unmarshal(body, &answer) != nil || answer.Regions == nil {
+			t.Fatalf("%s = %d %s", path, res.StatusCode, body)
+		}
+		return answer.Regions
+	}
+	view := map[string]bool{string(core.PermissionInfrastructureView): true}
+	app := coverageApp(t, view, store, scope, withResources)
+	every := []string{south, central, north}
+	if got := choices(app, "/api/admin/aws/coverage"); !reflect.DeepEqual(got, every) {
+		t.Errorf("regions = %v; want %v, never %s read in full with nothing in it", got, every, west)
+	}
+	if got := choices(app, "/api/admin/aws/coverage?account="+own); !reflect.DeepEqual(got, every) {
+		t.Errorf("one account asked for = %v; want %v", got, every)
+	}
+	if got, want := choices(app, "/api/admin/aws/coverage?region="+west), []string{south, central, north, west}; !reflect.DeepEqual(got, want) {
+		t.Errorf("%s asked for = %v; want %v", west, got, want)
+	}
+
+	scoped := fiber.New(fiber.Config{Immutable: true})
+	scoped.Use(middleware.OrgInjector())
+	scoped.Use(func(ctx *fiber.Ctx) error {
+		middleware.MarkAuthorized(ctx)
+		middleware.SetRequestPermission(ctx, string(core.PermissionInfrastructureView), true)
+		middleware.SetRequestAccountScope(ctx, []string{own})
+		return ctx.Next()
+	})
+	NewAWSCoverageController(store, scope, withResources).Register(scoped.Group("/api"))
+	if got, want := choices(scoped, "/api/admin/aws/coverage"), []string{central, north}; !reflect.DeepEqual(got, want) {
+		t.Errorf("caller limited to %s = %v; want %v, never the other account's gap", own, got, want)
+	}
+}
+
+// The Coverage page refuses the global bucket as a Region, so it never
+// offers it, even when the Regions with resources hold it. When the Regions with resources cannot be read, the page
+// still answers, with the Regions holding a gap and the Region asked for.
+func TestCoverageRegionChoicesLeaveOutGlobalAndSurviveAResourceReadError(t *testing.T) {
+	store := snapshot.New(storage.NewMemory(), tenancy.DefaultOrgScope())
+	own := "123400000001"
+	west, central, north := "eu-west-1", "eu-central-1", "eu-north-1"
+	if _, err := store.Commit(model.Unit{Account: own, Region: west, Service: "sqs"}, snapshot.Candidate{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordFailure(model.Unit{Account: own, Region: central, Service: "sqs"}, "AccessDenied"); err != nil {
+		t.Fatal(err)
+	}
+	scope := func(context.Context) ([]snapshot.ScopeAccount, bool, error) {
+		return []snapshot.ScopeAccount{{Account: own, Regions: []string{west, central}}}, true, nil
+	}
+	choices := func(app *fiber.App, path string) []string {
+		t.Helper()
+		res, body := awsTestRequest(t, app, http.MethodGet, path, "")
+		var answer struct {
+			Regions []string `json:"regions"`
+		}
+		if res.StatusCode != fiber.StatusOK || json.Unmarshal(body, &answer) != nil || answer.Regions == nil {
+			t.Fatalf("%s = %d %s; want 200 with a Region list", path, res.StatusCode, body)
+		}
+		return answer.Regions
+	}
+	view := map[string]bool{string(core.PermissionInfrastructureView): true}
+
+	withGlobal := WithRegionsWithResources(func(context.Context) ([]string, error) {
+		return []string{model.GlobalRegion, north}, nil
+	})
+	app := coverageApp(t, view, store, scope, withGlobal)
+	got := choices(app, "/api/admin/aws/coverage")
+	if want := []string{central, north}; !reflect.DeepEqual(got, want) {
+		t.Errorf("regions = %v; want %v, never the global bucket", got, want)
+	}
+	for _, region := range got {
+		res, body := awsTestRequest(t, app, http.MethodGet, "/api/admin/aws/coverage?region="+region, "")
+		if res.StatusCode != fiber.StatusOK {
+			t.Errorf("offered Region %s = %d %s; want 200", region, res.StatusCode, body)
+		}
+	}
+
+	failing := WithRegionsWithResources(func(context.Context) ([]string, error) {
+		return nil, errors.New("inventory read failed")
+	})
+	broken := coverageApp(t, view, store, scope, failing)
+	if got, want := choices(broken, "/api/admin/aws/coverage"), []string{central}; !reflect.DeepEqual(got, want) {
+		t.Errorf("resource read failed: regions = %v; want the Regions with a gap, %v", got, want)
+	}
+	if got, want := choices(broken, "/api/admin/aws/coverage?region="+west), []string{central, west}; !reflect.DeepEqual(got, want) {
+		t.Errorf("resource read failed, %s asked for: regions = %v; want %v", west, got, want)
+	}
+}
+
+// A source read once per account (AWS Health not on the support plan) is
+// no gap of any one Region, so it adds no Region choice; a Region holding
+// only AWS defaults joins for a gap of its own. The Coverage rows still
+// show the account-wide gap, in every Region.
+func TestCoverageRegionChoicesLeaveOutAccountWideGaps(t *testing.T) {
+	store := snapshot.New(storage.NewMemory(), tenancy.DefaultOrgScope())
+	own := "123400000001"
+	withData, defaultsOnly, denied := "ap-southeast-1", "eu-central-1", "ap-southeast-5"
+	for _, region := range []string{withData, defaultsOnly} {
+		if _, err := store.Commit(model.Unit{Account: own, Region: region, Service: "ec2"}, snapshot.Candidate{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.Commit(model.Unit{Account: own, Region: denied, Service: "lambda"}, snapshot.Candidate{
+		DetailGaps: []model.Gap{{Reason: model.GapDenied, Operation: "ListFunctionUrlConfigs", Seen: 1, Total: 2}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordFailure(model.Unit{Account: own, Region: model.GlobalRegion, Service: "aws-health"}, "not_on_plan"); err != nil {
+		t.Fatal(err)
+	}
+	scope := func(context.Context) ([]snapshot.ScopeAccount, bool, error) {
+		return []snapshot.ScopeAccount{{Account: own, Regions: []string{withData, defaultsOnly, denied}}}, true, nil
+	}
+	withResources := WithRegionsWithResources(func(context.Context) ([]string, error) { return []string{withData}, nil })
+	app := coverageApp(t, map[string]bool{string(core.PermissionInfrastructureView): true}, store, scope, withResources)
+	answer := func(path string) (regions []string, notRead []snapshot.CoverageRow) {
+		t.Helper()
+		res, body := awsTestRequest(t, app, http.MethodGet, path, "")
+		var view struct {
+			Regions []string               `json:"regions"`
+			NotRead []snapshot.CoverageRow `json:"not_read"`
+		}
+		if res.StatusCode != fiber.StatusOK || json.Unmarshal(body, &view) != nil {
+			t.Fatalf("%s = %d %s", path, res.StatusCode, body)
+		}
+		return view.Regions, view.NotRead
+	}
+	regions, notRead := answer("/api/admin/aws/coverage")
+	if want := []string{withData, denied}; !reflect.DeepEqual(regions, want) {
+		t.Errorf("regions = %v; want %v, never %s whose only gap is the account-wide AWS Health read", regions, want, defaultsOnly)
+	}
+	hasHealth := func(rows []snapshot.CoverageRow) bool {
+		for _, row := range rows {
+			if row.Source == "aws-health" {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasHealth(notRead) {
+		t.Errorf("not read = %+v; want the AWS Health row", notRead)
+	}
+	regions, notRead = answer("/api/admin/aws/coverage?region=" + defaultsOnly)
+	if want := []string{withData, denied, defaultsOnly}; !reflect.DeepEqual(regions, want) {
+		t.Errorf("%s asked for: regions = %v; want %v, the Region asked for echoed", defaultsOnly, regions, want)
+	}
+	if !hasHealth(notRead) {
+		t.Errorf("%s asked for: not read = %+v; want the AWS Health row", defaultsOnly, notRead)
+	}
+}

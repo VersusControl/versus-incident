@@ -102,3 +102,70 @@ func TestChangeRetentionTrimsCoverageAndDays(t *testing.T) {
 		}
 	})
 }
+
+// A Region whose change read was refused as not enabled has no changes to
+// read: it is no gap and leaves the read complete. A Region never read is
+// unknown, not off, and still leaves it incomplete.
+func TestChangesRegionNotEnabledIsNoGap(t *testing.T) {
+	eachBackend(t, func(t *testing.T) {
+		store, _, c := newStore(t)
+		now := c.Now()
+		ctx := context.Background()
+		if err := store.AppendChanges(account, region, nil, []changes.Interval{{From: now.Add(-time.Hour), To: now}}, ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.RecordFailure(model.Unit{Account: account, Region: "af-south-1", Service: ChangeService}, regionDisabledCode); err != nil {
+			t.Fatal(err)
+		}
+		off, err := store.Changes(ctx, Query{Account: account}, now.Add(-time.Hour), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !off.Complete || len(off.Gaps) != 0 {
+			t.Fatalf("a Region not enabled made the read incomplete: %+v", off.Gaps)
+		}
+		if err := store.RecordPending([]model.Unit{{Account: account, Region: "me-south-1", Service: ChangeService}}); err != nil {
+			t.Fatal(err)
+		}
+		unknown, err := store.Changes(ctx, Query{Account: account}, now.Add(-time.Hour), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if unknown.Complete || len(unknown.Gaps) != 1 || unknown.Gaps[0].Region != "me-south-1" {
+			t.Fatalf("a Region never read = %+v; want its gap, the read incomplete", unknown.Gaps)
+		}
+	})
+}
+
+// A Region Settings found not enabled is no gap of the change read behind
+// suspects, as it is no gap of the change list: both read one Settings
+// scope, so they agree even before any read was refused there.
+func TestChangesAndFeedAgreeOnSettingsOffRegion(t *testing.T) {
+	eachBackend(t, func(t *testing.T) {
+		const offRegion = "eu-west-1"
+		scope := []ScopeAccount{{Account: account, Name: "production", Regions: []string{region}, NotEnabled: []string{offRegion}}}
+		fixture := newFeedFixture(t, scope)
+		fixture.store.regionScope = func(context.Context) ([]ScopeAccount, bool, error) { return scope, true, nil }
+		now := fixture.clock.Now()
+		fixture.pollSettled(account, region)
+		if err := fixture.store.RecordPending([]model.Unit{{Account: account, Region: offRegion, Service: ChangeService}}); err != nil {
+			t.Fatal(err)
+		}
+		since, until := now.Add(-2*time.Hour), now.Add(-time.Hour)
+		read, err := fixture.store.Changes(context.Background(), Query{Account: account}, since, until)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, gap := range read.Gaps {
+			if gap.Region == offRegion {
+				t.Fatalf("change read reports the Settings-off Region as a gap: %+v", read.Gaps)
+			}
+		}
+		if !read.Complete {
+			t.Fatalf("change read incomplete over a Settings-off Region: %+v", read)
+		}
+		if gaps := gapsOf(fixture.answer(FeedRequest{}), offRegion); len(gaps) != 0 {
+			t.Fatalf("change list reports the Settings-off Region as a gap: %+v", gaps)
+		}
+	})
+}

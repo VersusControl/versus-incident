@@ -12,7 +12,10 @@ import { api, AWS_ISSUES_BULK_MAX, type AwsIssue, type AwsIssuesPage as IssuesPa
 import { countWords, fixStatement, fmtNumber, type CountWords } from "@/lib/awsEstate";
 import { AwsOff, AwsPage, NoAccounts, PageError, ScopeBar } from "../shared/AwsPage";
 import { useAwsAccounts } from "../shared/useAwsAccounts";
-import { CoverageWarningLine, SummaryCard, SummaryNumber } from "../shared/SummaryCard";
+import { useHeldRegions } from "../shared/useHeldRegions";
+import { MetaParts } from "../shared/MetaParts";
+import { SummaryCard, SummaryNumber } from "../shared/SummaryCard";
+import { coverageWarning, pageWarnings } from "../shared/coverageWarning";
 import { RejectDialog } from "./RejectDialog";
 import {
   ISSUE_PAGE_SIZES,
@@ -42,15 +45,18 @@ import {
   SEARCH_MAX,
   causeFound,
   invalidCursor,
-  notAssessedSummary,
-  rejectedLine,
+  invalidFilter,
+  invalidOwner,
+  ownerShortId,
+  notAssessedParts,
+  rejectedParts,
   ruleWords,
   reportHref,
   scopeFromParams,
   scopeQuery,
   staleWrite,
   whenWords,
-  whereLine,
+  whereParts,
   type IssuesScope,
 } from "./issueWords";
 
@@ -87,7 +93,6 @@ function Summary({ page }: { page: IssuesPageData }) {
         <SummaryNumber k="worth_a_look" label="Worth a look" words={words(s?.worth_a_look)} />
         <SummaryNumber k="accounts" label="Accounts" value={`${s?.accounts_read ?? 0}/${s?.accounts_total ?? 0}`} to="/aws/coverage" />
       </dl>
-      <CoverageWarningLine warning={page.warning} />
     </SummaryCard>
   );
 }
@@ -209,8 +214,8 @@ function OpenRow({
         >
           {issue.title}
         </Link>
-        <span className="mt-0.5 block truncate text-2xs text-ink-300" data-where>
-          {whereLine(issue, accountName)}
+        <span className="mt-0.5 block" data-where>
+          <MetaParts parts={whereParts(issue, accountName)} className="text-2xs" />
         </span>
       </span>
       {/* With no likely cause the cell keeps its desktop column but takes no row on a phone. */}
@@ -247,8 +252,8 @@ function RejectedRow({
           <Link to={`/aws/issues/${encodeURIComponent(issue.id)}`} className="block break-words text-sm text-ink-50 hover:underline">
             {issue.title}
           </Link>
-          <span className="mt-0.5 block truncate text-2xs text-ink-300" title={issue.rejection?.reason} data-rejected-line>
-            {rejectedLine(issue, accountName)}
+          <span className="mt-0.5 block" title={issue.rejection?.reason} data-rejected-line>
+            <MetaParts parts={rejectedParts(issue, accountName)} className="text-2xs" />
           </span>
         </span>
       </span>
@@ -300,7 +305,9 @@ function NotAssessedList({ page, accountName }: { page: IssuesPageData; accountN
         </Link>
       </div>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2.5 text-xs text-ink-300" data-not-assessed-summary>
-        <span>{notAssessedSummary(rows.length, notes.length)}</span>
+        {notAssessedParts(rows.length, notes.length).map((part) => (
+          <span key={part}>{part}</span>
+        ))}
         <button
           type="button"
           className="text-link hover:underline"
@@ -322,10 +329,9 @@ function NotAssessedList({ page, accountName }: { page: IssuesPageData; accountN
                   <span className="min-w-0 flex-1">
                     {accountName(r.account)}
                     {r.regions.length > 0 && (
-                      <>
-                        {" · "}
+                      <span className="ml-3">
                         <RegionList regions={r.regions} />
-                      </>
+                      </span>
                     )}
                     : {ruleWords(r.rule)}, needs {r.missing.join(", ")}
                     {r.fix ? (
@@ -532,7 +538,7 @@ export function AwsIssuesPage() {
   const pageQuery = (at: string) => ({
     queryKey: ["aws-issues", q, pageSize, at],
     queryFn: () => api.awsIssues({ ...q, limit: pageSize, cursor: at || undefined }),
-    retry: (n: number, e: unknown) => !invalidCursor(e) && retry(n, e),
+    retry: (n: number, e: unknown) => !invalidCursor(e) && !invalidFilter(e) && !invalidOwner(e) && retry(n, e),
   });
   const list = useQuery({
     ...pageQuery(cursor),
@@ -547,6 +553,8 @@ export function AwsIssuesPage() {
     enabled: !legacyId,
   });
   const data = list.data;
+  // The selector lists the Regions with at least one issue, whatever the other filters.
+  const { regions, known: regionsKnown } = useHeldRegions(data?.regions, scope.region);
   const settled = list.isSuccess && !list.isPlaceholderData;
 
   // Page 1 as it was when the reader left it: a later page's minute read is compared with it.
@@ -638,6 +646,16 @@ export function AwsIssuesPage() {
 
   // A cursor the server no longer takes: start again from page 1, without a word.
   const cursorRefused = invalidCursor(list.error);
+
+  // An owner the server cannot use is dropped from the URL, with one plain line saying so.
+  const ownerRefused = Boolean(scope.owner) && invalidOwner(list.error);
+  const [ownerDropped, setOwnerDropped] = useState(false);
+  useEffect(() => {
+    if (!ownerRefused) return;
+    setOwnerDropped(true);
+    set("owner", "");
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- reacts to the refusal only
+  }, [ownerRefused]);
   useEffect(() => {
     if (!cursorRefused) return;
     setStack(firstPage(pagingKey));
@@ -720,13 +738,15 @@ export function AwsIssuesPage() {
   const visibleIds = shown.map((i) => i.id);
   const allTicked = visibleIds.length > 0 && visibleIds.every((id) => selected.has(id));
   const tooMany = selected.size > AWS_ISSUES_BULK_MAX;
-  const filtered = Boolean(scope.kind || scope.severity || scope.state || scope.tier || scope.group || scope.q || scope.region);
+  const filtered = Boolean(scope.kind || scope.severity || scope.state || scope.tier || scope.group || scope.q || scope.region || scope.owner);
   // The server counts the whole filter in the same read as the shown page.
   const total = data?.total ?? null;
   const busy = moving || list.isPlaceholderData;
+  // Partial data is said once, behind the warnings icon in the top bar.
+  const warnings = data?.enabled && (data.summary?.accounts_total ?? 0) > 0 ? pageWarnings(coverageWarning((counts ?? data).warning)) : [];
 
   let body: React.ReactNode;
-  if (list.isPending || (cursorRefused && !data)) {
+  if (list.isPending || ((cursorRefused || ownerRefused) && !data)) {
     body = (
       <div className="space-y-4" data-loading>
         <SkCard lines={2} />
@@ -744,6 +764,29 @@ export function AwsIssuesPage() {
       <>
         <Summary page={counts ?? data} />
         <Filters scope={scope} set={set} />
+        {ownerDropped && !scope.owner && (
+          <p className="text-xs text-ink-300" data-owner-dropped>
+            That resource filter could not be used. Showing all issues.
+          </p>
+        )}
+        {scope.owner && (
+          <div className="flex flex-wrap items-center gap-2 text-xs text-ink-300" data-owner-filter>
+            <span>Resource</span>
+            <span className="inline-flex max-w-full items-center gap-1 rounded-full border border-accent/60 bg-accent/10 py-0.5 pl-2.5 pr-1 font-mono text-link">
+              <span className="truncate" title={scope.owner}>
+                {ownerShortId(scope.owner)}
+              </span>
+              <button
+                type="button"
+                className="rounded-full p-0.5 hover:bg-accent/20"
+                aria-label={`Remove filter ${scope.owner}`}
+                onClick={() => set("owner", "")}
+              >
+                <X size={11} aria-hidden="true" />
+              </button>
+            </span>
+          </div>
+        )}
         <section ref={queueRef} tabIndex={-1} aria-label="Issue list" aria-busy={busy} className="card min-w-0 focus:outline-none" data-queue>
           <div role="tablist" aria-label="Issues" className="flex gap-4 border-b border-ink-500/40 px-4 text-sm">
             {(["open", "rejected"] as const).map((tab) => (
@@ -895,13 +938,14 @@ export function AwsIssuesPage() {
   }
 
   return (
-    <AwsPage title="Issues" crumbs={[{ label: "Issues" }]}>
+    <AwsPage title="Issues" crumbs={[{ label: "Issues" }]} warnings={warnings}>
       <ScopeBar
         accounts={known.accounts.map((a) => ({
           id: a.account_id,
           name: a.display_name || a.account_id,
         }))}
-        regions={known.regions}
+        regions={regions}
+        regionsKnown={regionsKnown}
         account={scope.account}
         region={scope.region}
         onAccount={(v) => set("account", v)}

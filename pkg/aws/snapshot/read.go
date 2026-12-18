@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -67,6 +68,10 @@ type UnitStatus struct {
 	VerifiedAt  time.Time       `json:"verified_at,omitzero"`
 	Count       int             `json:"count"`
 	HasData     bool            `json:"has_data"`
+	// ReadNothing says the unit's committed generation was made without
+	// asking AWS anything (an optional read the settings leave off): it
+	// holds data, but it is no read of its Region.
+	ReadNothing bool `json:"read_nothing,omitempty"`
 }
 
 // ResourcesResult is the Resources answer: resources plus every unit status
@@ -106,6 +111,9 @@ type NotReadResource struct {
 }
 
 type accountView struct {
+	// key is what the view was built from (viewKey): equal keys, equal
+	// views.
+	key       string
 	resources []model.Resource
 	health    []model.Health
 	flags     []model.SecurityFlag
@@ -149,6 +157,11 @@ func statusAt(unit storage.AWSUnitStatus, asOf time.Time) (UnitStatus, []model.G
 			status.Count = 0
 		}
 		status.HasData = true
+		// A document that cannot be decoded cannot show AWS was read: it
+		// is not counted as a read.
+		if _, readNothing, err := decodeDetail(generation.Gaps); err != nil || readNothing {
+			status.ReadNothing = true
+		}
 	}
 	var gaps []model.Gap
 	sync, readable := syncOf(unit.Sync)
@@ -194,22 +207,69 @@ func statusAt(unit storage.AWSUnitStatus, asOf time.Time) (UnitStatus, []model.G
 	return status, gaps
 }
 
-// viewCacheSize is how many assembled account views the store keeps. Views
-// are keyed by what they were built from, so many as-of reads that land on
-// the same generations share one entry.
-const viewCacheSize = 8
+// The view cache keeps the assembled account views, keyed by what they
+// were built from, so many as-of reads that land on the same generations
+// share one entry, and every page over unchanged generations reads no
+// rows. It keeps one latest view per account (a newer one replaces it)
+// and is bounded twice: at most maxCachedViews views, and at most
+// maxCachedResources resources across them, the least recently used
+// dropped first. A resource is held once in the cache, about 1 to 2 KB
+// with its tags, relations and attributes, so the cache stays under about
+// 100 to 200 MB; each read copies only the account views it serves.
+const (
+	maxCachedViews     = 256
+	maxCachedResources = 100_000
+)
 
 // buildAccount assembles one account's view at asOf: resources with merged
 // tags, stack membership and resolved applications; health; collector and
 // derived security flags; unit statuses and gaps. The answer is always a
 // copy the caller may change freely.
+//
+// A view is keyed by what it is built from: the unit statuses and their
+// committed generations. For the latest view the key is read from the
+// unit statuses alone, so an unchanged account answers from the cache
+// without reading its rows; a new commit changes the key. Within one read
+// (a context from ReadContext) every step shares the first view of each
+// account. Views hold what was stored: callers apply the live tag-value
+// allowlist to their copy.
 func (store *Store) buildAccount(filter inheritedFilter, account string, asOf time.Time) (accountView, error) {
+	view, err := store.sharedView(filter, account, asOf)
+	if err != nil {
+		return accountView{}, err
+	}
+	return copyView(view), nil
+}
+
+// sharedView is buildAccount without the copy: the view is the cache's
+// own, shared by every reader, and nobody may change it or anything it
+// holds. Read-only steps use it directly; everything else copies it.
+func (store *Store) sharedView(filter inheritedFilter, account string, asOf time.Time) (accountView, error) {
 	if !store.ready() {
 		return accountView{}, ErrNoStorage
 	}
+	if view, ok := filter.views.get(account, asOf); ok {
+		return view, nil
+	}
+	ctx := context.Background()
+	// The cheap key read pays only when a view of the account is cached;
+	// otherwise the rows are read at once.
+	if asOf.IsZero() && store.hasCachedAccount(account) {
+		units, err := store.inventory.AWSUnits(ctx, store.scope, storage.AWSUnitQuery{Account: account})
+		if err != nil {
+			return accountView{}, err
+		}
+		key, _, _, _, err := store.viewKey(filter, account, units, asOf)
+		if err != nil {
+			return accountView{}, err
+		}
+		if view, ok := store.cachedView(key); ok {
+			filter.views.put(account, asOf, view)
+			return view, nil
+		}
+	}
 	// Units and rows come from one consistent read, so a concurrent commit
 	// or purge can never pair one generation's status with another's rows.
-	ctx := context.Background()
 	snapshot, err := store.inventory.AWSAccountView(ctx, store.scope, account, asOf)
 	if err != nil {
 		return accountView{}, err
@@ -217,7 +277,105 @@ func (store *Store) buildAccount(filter inheritedFilter, account string, asOf ti
 	// Rows belong to the units that answer for them; a hidden unit's rows
 	// are never served, because only held units' rows are assembled.
 	snapshot.Units = store.keepUnits(filter, snapshot.Units)
-	units := snapshot.Units
+	viewKey, statuses, gaps, held, err := store.viewKey(filter, account, snapshot.Units, asOf)
+	if err != nil {
+		return accountView{}, err
+	}
+	if cached, ok := store.cachedView(viewKey); ok {
+		filter.views.put(account, asOf, cached)
+		return cached, nil
+	}
+
+	generations := accountGenerations(snapshot, held)
+	view := assemble(generations, store.effectiveOptions().AppSources)
+	view.key = viewKey
+	view.units = statuses
+	view.gaps = gaps
+
+	store.mu.Lock()
+	store.addViewLocked(viewKey, account, asOf.IsZero(), view)
+	store.mu.Unlock()
+	filter.views.put(account, asOf, view)
+	return view, nil
+}
+
+// hasCachedAccount reports whether a latest view of account is cached:
+// only then can its unit statuses alone answer a read. A local write
+// drops the account's views, so a cached latest view is stale only when
+// another process committed since.
+func (store *Store) hasCachedAccount(account string) bool {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	return store.latestViews[account] != ""
+}
+
+// addViewLocked caches a view. A latest view replaces the account's older
+// latest one; then the least recently used views are dropped until both
+// bounds hold, never the one just added.
+func (store *Store) addViewLocked(key, account string, latest bool, view accountView) {
+	if _, ok := store.views[key]; ok {
+		return
+	}
+	if latest {
+		if old := store.latestViews[account]; old != "" {
+			store.dropViewLocked(old)
+		}
+		store.latestViews[account] = key
+	}
+	store.views[key] = cachedView{fingerprint: key, view: view}
+	store.viewOrder = append(store.viewOrder, key)
+	store.cachedResources += len(view.resources)
+	for len(store.viewOrder) > 1 && (len(store.viewOrder) > maxCachedViews || store.cachedResources > maxCachedResources) {
+		store.dropViewLocked(store.viewOrder[0])
+	}
+}
+
+// dropViewLocked removes one cached view.
+func (store *Store) dropViewLocked(key string) {
+	cached, ok := store.views[key]
+	if !ok {
+		return
+	}
+	delete(store.views, key)
+	store.cachedResources -= len(cached.view.resources)
+	for account, latest := range store.latestViews {
+		if latest == key {
+			delete(store.latestViews, account)
+		}
+	}
+	for position, existing := range store.viewOrder {
+		if existing == key {
+			store.viewOrder = append(store.viewOrder[:position:position], store.viewOrder[position+1:]...)
+			break
+		}
+	}
+}
+
+// cachedView answers a cached view by key, marking it recently used. The
+// view is the cache's own: callers copy it.
+func (store *Store) cachedView(key string) (accountView, bool) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	cached, ok := store.views[key]
+	if ok {
+		store.touchViewLocked(key)
+	}
+	return cached.view, ok
+}
+
+// viewKey keys one account's view by its unit statuses at asOf (hidden
+// units dropped), their gaps, their committed generations and the
+// application sources, and returns the statuses, gaps and held units the
+// view is built from.
+func (store *Store) viewKey(filter inheritedFilter, account string, units []storage.AWSUnitStatus, asOf time.Time) (string, []UnitStatus,
+	[]model.Gap, map[string]storage.AWSUnitStatus, error) {
+	units = store.keepUnits(filter, units)
+	sort.Slice(units, func(left, right int) bool {
+		if units[left].Org != units[right].Org {
+			return units[left].Org < units[right].Org
+		}
+		return modelUnit(units[left].Unit).Key() < modelUnit(units[right].Unit).Key()
+	})
 	statuses := make([]UnitStatus, 0, len(units))
 	gaps := make([]model.Gap, 0)
 	sequences := make(map[string]uint64, len(units))
@@ -234,46 +392,22 @@ func (store *Store) buildAccount(filter inheritedFilter, account string, asOf ti
 		// A historical read reports the gaps the generation was committed
 		// with; the latest read already has them in the unit's sync state.
 		if !asOf.IsZero() {
-			gaps = append(gaps, generationGaps(unit)...)
+			detail, _ := generationGaps(unit)
+			gaps = append(gaps, detail...)
 		}
 	}
-	options := store.effectiveOptions()
 	encoded, err := json.Marshal(struct {
 		Latest    bool              `json:"l"`
 		Units     []UnitStatus      `json:"u"`
 		Gaps      []model.Gap       `json:"g"`
 		Sequences map[string]uint64 `json:"s"`
 		Sources   []string          `json:"a"`
-	}{asOf.IsZero(), statuses, gaps, sequences, options.AppSources})
+	}{asOf.IsZero(), statuses, gaps, sequences, store.effectiveOptions().AppSources})
 	if err != nil {
-		return accountView{}, err
+		return "", nil, nil, nil, err
 	}
 	sum := sha256.Sum256(encoded)
-	viewKey := account + "|" + hex.EncodeToString(sum[:])
-	store.mu.Lock()
-	if cached, ok := store.views[viewKey]; ok {
-		store.touchViewLocked(viewKey)
-		store.mu.Unlock()
-		return copyView(cached.view), nil
-	}
-	store.mu.Unlock()
-
-	generations := accountGenerations(snapshot, held)
-	view := assemble(generations, options.AppSources)
-	view.units = statuses
-	view.gaps = gaps
-
-	store.mu.Lock()
-	if _, ok := store.views[viewKey]; !ok {
-		store.views[viewKey] = cachedView{fingerprint: viewKey, view: view}
-		store.viewOrder = append(store.viewOrder, viewKey)
-		for len(store.viewOrder) > viewCacheSize {
-			delete(store.views, store.viewOrder[0])
-			store.viewOrder = store.viewOrder[1:]
-		}
-	}
-	store.mu.Unlock()
-	return copyView(view), nil
+	return account + "|" + hex.EncodeToString(sum[:]), statuses, gaps, held, nil
 }
 
 // accountGenerations groups one consistent snapshot's rows into the units
@@ -282,7 +416,9 @@ func (store *Store) buildAccount(filter inheritedFilter, account string, asOf ti
 func accountGenerations(snapshot storage.AWSSnapshotView, held map[string]storage.AWSUnitStatus) map[string]*Generation {
 	generations := make(map[string]*Generation, len(held))
 	for key, unit := range held {
-		generations[key] = &Generation{Seq: unit.Generation.Seq, Unit: modelUnit(unit.Unit), CommittedAt: unit.Generation.CommittedAt, DetailGaps: generationGaps(unit)}
+		detail, readNothing := generationGaps(unit)
+		generations[key] = &Generation{Seq: unit.Generation.Seq, Unit: modelUnit(unit.Unit), CommittedAt: unit.Generation.CommittedAt,
+			DetailGaps: detail, ReadNothing: readNothing}
 	}
 	if len(generations) == 0 {
 		return generations
@@ -319,6 +455,7 @@ func (store *Store) touchViewLocked(key string) {
 // slices.
 func copyView(view accountView) accountView {
 	out := accountView{
+		key:       view.key,
 		resources: make([]model.Resource, len(view.resources)),
 		health:    make([]model.Health, len(view.health)),
 		flags:     append([]model.SecurityFlag(nil), view.flags...),
@@ -374,7 +511,7 @@ func (store *Store) accountViewsWith(filter inheritedFilter, query Query, keepTa
 		accounts = listed
 	}
 	views := make([]accountView, 0, len(accounts))
-	allowlist := store.readAllowlist()
+	allowlist := store.allowlistFor(filter)
 	for _, account := range accounts {
 		view, err := store.buildAccount(filter, account, query.AsOf)
 		if err != nil {
@@ -395,6 +532,15 @@ func (store *Store) accountViewsWith(filter inheritedFilter, query Query, keepTa
 	return views, nil
 }
 
+// allowlistFor is the allowlist a read uses: the one its ReadContext read,
+// else the live one now.
+func (store *Store) allowlistFor(filter inheritedFilter) map[string]bool {
+	if filter.allowlistRead {
+		return filter.allowlist
+	}
+	return store.readAllowlist()
+}
+
 // readAllowlist is the live tag-value allowlist as a set; nil when the store
 // has none wired.
 func (store *Store) readAllowlist() map[string]bool {
@@ -407,6 +553,14 @@ func (store *Store) readAllowlist() map[string]bool {
 		set[key] = true
 	}
 	return set
+}
+
+// TagValueAllowed reports whether reads show the values of tag key under
+// the live allowlist, so a caller may filter or count by them. Without an
+// allowlist wired no value is known to be shown, and it answers false.
+func (store *Store) TagValueAllowed(key string) bool {
+	allowlist := store.readAllowlist()
+	return allowlist != nil && model.TagAllowed(allowlist, key)
 }
 
 func matchUnit(query Query, unit model.Unit) bool {
@@ -484,6 +638,103 @@ func filterUnits(query Query, statuses []UnitStatus, gaps []model.Gap) ([]UnitSt
 // status and gaps of every unit behind them.
 func (store *Store) Resources(ctx context.Context, query Query) (ResourcesResult, error) {
 	return store.resources(store.inherited(ctx), query, false)
+}
+
+// SharedResources is Resources for a reader that only reads: the
+// resources are not copied, so their tag maps, attributes and relations
+// are the store's own, shared with every other reader, and must never be
+// changed. Names, applications and tag values are redacted by the live
+// allowlist as Resources redacts them, each resource that needs it getting
+// its own tag map. A page over a large estate costs one slice of resource
+// values, not a copy of the estate.
+func (store *Store) SharedResources(ctx context.Context, query Query) (ResourcesResult, error) {
+	filter := store.inherited(ctx)
+	accounts := []string{query.Account}
+	if query.Account == "" {
+		listed, err := store.accounts(filter)
+		if err != nil {
+			return ResourcesResult{}, err
+		}
+		accounts = listed
+	}
+	allowlist := store.allowlistFor(filter)
+	views := make([]accountView, 0, len(accounts))
+	total := 0
+	for _, account := range accounts {
+		view, err := store.sharedView(filter, account, query.AsOf)
+		if err != nil {
+			return ResourcesResult{}, err
+		}
+		views = append(views, view)
+		total += len(view.resources)
+	}
+	result := ResourcesResult{AsOf: query.AsOf, Resources: make([]model.Resource, 0, total), Units: []UnitStatus{}, Gaps: []model.Gap{}}
+	for _, view := range views {
+		for _, resource := range view.resources {
+			if allowlist != nil {
+				resource = model.Redacted(resource, allowlist)
+			}
+			if matchResource(query, resource) {
+				result.Resources = append(result.Resources, resource)
+			}
+		}
+		units, gaps := filterUnits(query, view.units, view.gaps)
+		for _, unit := range units {
+			unit.Sync.Gaps = append([]model.Gap(nil), unit.Sync.Gaps...)
+			result.Units = append(result.Units, unit)
+		}
+		result.Gaps = append(result.Gaps, gaps...)
+	}
+	return result, nil
+}
+
+// Fingerprint names what SharedResources would answer for query: the
+// views of its accounts and the live allowlist that redacts them. Two
+// reads with one fingerprint answer the same resources, whichever process
+// reads them, so a caller may keep what it builds from them under it. It
+// reads no rows when the views are cached, and shares them with the
+// read's later steps.
+func (store *Store) Fingerprint(ctx context.Context, query Query) (string, error) {
+	filter := store.inherited(ctx)
+	views, err := store.sharedViews(filter, query)
+	if err != nil {
+		return "", err
+	}
+	hash := sha256.New()
+	for _, view := range views {
+		hash.Write([]byte(view.key))
+		hash.Write([]byte{0})
+	}
+	allowlist := store.allowlistFor(filter)
+	keys := make([]string, 0, len(allowlist))
+	for key := range allowlist {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	fmt.Fprintf(hash, "%t|%q|%+v", allowlist != nil, keys, query)
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+// sharedViews are the views of the query's accounts as the cache holds
+// them, for a step that only reads them: unredacted, and never changed.
+func (store *Store) sharedViews(filter inheritedFilter, query Query) ([]accountView, error) {
+	accounts := []string{query.Account}
+	if query.Account == "" {
+		listed, err := store.accounts(filter)
+		if err != nil {
+			return nil, err
+		}
+		accounts = listed
+	}
+	views := make([]accountView, 0, len(accounts))
+	for _, account := range accounts {
+		view, err := store.sharedView(filter, account, query.AsOf)
+		if err != nil {
+			return nil, err
+		}
+		views = append(views, view)
+	}
+	return views, nil
 }
 
 func (store *Store) resources(filter inheritedFilter, query Query, keepTags bool) (ResourcesResult, error) {

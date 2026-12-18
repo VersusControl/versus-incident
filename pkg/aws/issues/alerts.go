@@ -1389,7 +1389,7 @@ func AlertWhere(alert Alert) string {
 
 // insightOwnerSep joins an EKS cluster's ARN and an insight ID in the
 // owner key of an insight issue.
-const insightOwnerSep = "/insight/"
+const insightOwnerSep = storage.AWSIssueInsightOwnerSep
 
 // OwnerResource is the resource an owner key is on: the cluster for an EKS
 // insight, whose key is the cluster's ARN and the insight's ID; the owner
@@ -1477,7 +1477,7 @@ func EvidenceWord(status EvidenceStatus) string {
 // optional permission was never granted gives the catalog's cause and fix.
 // fix is empty when there is nothing for the user to do.
 func UnreadWords(unread Unread) (cause, fix string) {
-	if optional, ok := catalog.OptionalReadFor(unread.Source, unread.Operation); ok && unread.Reason == model.GapDenied {
+	if optional, ok := catalog.OptionalReadFor(unread.Source, unread.Operation); ok && (unread.Reason == model.GapDenied || unread.Reason == model.GapOptionalOff) {
 		return optional.Cause, "To fix: " + optional.Fix
 	}
 	cause = ReasonWords(unread.Reason)
@@ -1496,6 +1496,8 @@ func ReasonWords(reason model.GapReason) string {
 		return "AWS throttled the reads"
 	case model.GapNotOnPlan:
 		return "not on the account's support plan"
+	case model.GapOptionalOff:
+		return "optional data off"
 	case "":
 		return "not read"
 	}

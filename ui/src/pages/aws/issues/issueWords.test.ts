@@ -11,7 +11,7 @@ import {
   evidenceSourceWords,
   eventWords,
   groupNotAssessed,
-  notAssessedSummary,
+  notAssessedParts,
   ruleWords,
   scopeFromParams,
   scopeQuery,
@@ -240,12 +240,12 @@ describe("event detail in a sentence", () => {
 
 describe("not assessed summary line", () => {
   it.each([
-    [7, 0, "7 checks not assessed"],
-    [1, 0, "1 check not assessed"],
-    [3, 2, "3 checks not assessed · 2 notes"],
-    [0, 1, "1 note"],
-    [1200, 0, "1,200 checks not assessed"],
-  ])("%i checks and %i notes read %s", (checks, notes, want) => {
-    expect(notAssessedSummary(checks, notes)).toBe(want);
+    [7, 0, ["7 checks not assessed"]],
+    [1, 0, ["1 check not assessed"]],
+    [3, 2, ["3 checks not assessed", "2 notes"]],
+    [0, 1, ["1 note"]],
+    [1200, 0, ["1,200 checks not assessed"]],
+  ])("%i checks and %i notes read %j", (checks, notes, want) => {
+    expect(notAssessedParts(checks, notes)).toEqual(want);
   });
 });

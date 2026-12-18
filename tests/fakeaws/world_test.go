@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -67,6 +69,30 @@ func TestLoadSizeSplitsAcrossServices(t *testing.T) {
 	total := len(w.instanceIDs()) - WorldTargets + len(w.functionNames()) - 1 + len(w.queueNames()) - 2 + len(w.tableNames()) - 1 + len(w.topicNames()) - 1
 	if total != 10 {
 		t.Fatalf("generated %d extra resources, want 10", total)
+	}
+}
+
+// The overrides file changes one account's load while the server runs,
+// read on every request; other accounts keep the server's size.
+func TestLoadOverridesFileChangesOneAccount(t *testing.T) {
+	server := New(t, ScenarioLoad5k)
+	server.SetLoadSize(100)
+	path := filepath.Join(t.TempDir(), "load-overrides")
+	t.Setenv(EnvLoadOverridesFile, path)
+	load := func(account string) int {
+		return server.worldFor(awsRequest{scenario: ScenarioLoad5k, account: Account{ID: account}}).load
+	}
+	if got := load("200000000001"); got != 100 {
+		t.Fatalf("no file yet: load %d, want 100", got)
+	}
+	if err := os.WriteFile(path, []byte("200000000001 101\nbad line\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, other := load("200000000001"), load("200000000002"); got != 101 || other != 100 {
+		t.Fatalf("after the override: %d and %d, want 101 and 100", got, other)
+	}
+	if got := server.worldFor(awsRequest{scenario: ScenarioBadDeploy, account: Account{ID: "200000000001"}}).load; got != 0 {
+		t.Fatalf("the override reached another scenario: load %d", got)
 	}
 }
 

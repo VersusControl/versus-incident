@@ -60,7 +60,15 @@ function NodeCard({
   // A dot only for a problem: critical health or an Act-now issue in red, a warning in amber.
   const problem =
     n.health?.state === "critical" || n.top_issue?.tier === "act_now" ? "critical" : n.health?.state === "warning" || (issues.n ?? 0) > 0 ? "warn" : null;
-  const line = [type, place, notRead ? "not read" : ""].filter(Boolean).join(" · ");
+  // Type, place and "not read", each its own part set apart by space; the tooltip joins them with commas.
+  const parts = [type, place, notRead ? "not read" : ""].filter(Boolean);
+  const line = (
+    <span className="inline-flex flex-wrap gap-x-2" data-node-parts>
+      {parts.map((p, i) => (
+        <span key={i}>{p}</span>
+      ))}
+    </span>
+  );
   return (
     <NodeShell
       as="button"
@@ -75,7 +83,7 @@ function NodeCard({
         ) : undefined
       }
       subtitle={line}
-      subtitleText={line}
+      subtitleText={parts.join(", ")}
       dot={problem}
       dotLabel={`${countText(issues.n, issues.state)} open issues`}
       variant={notRead && !root ? "not_connected" : "default"}

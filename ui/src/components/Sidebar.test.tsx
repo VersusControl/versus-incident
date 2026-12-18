@@ -494,6 +494,7 @@ describe("Sidebar — AWS connector submenu", () => {
       "/aws/overview",
       "/aws/issues",
       "/aws/topology",
+      "/aws/resources",
       "/aws/changes",
       "/aws/finops",
       "/aws/settings",

@@ -75,6 +75,9 @@ type AccountRow struct {
 	Resources       *int   `json:"resources"`
 	ResourcesCapped bool   `json:"resources_capped"`
 	OpenIssues      *int   `json:"open_issues"`
+	// OpenIssuesCapped says OpenIssues is a lower bound: the account's
+	// resources are not all listed.
+	OpenIssuesCapped bool `json:"open_issues_capped"`
 }
 
 // OtherAccounts counts the accounts links name that are not connected, and
@@ -106,13 +109,18 @@ type Overview struct {
 	AsOf         time.Time             `json:"as_of"`
 	Summary      OverviewSummary       `json:"summary"`
 	Warning      *snapshot.WarningLine `json:"warning"`
-	// Regions are the Regions the scope reads, as every AWS page counts
-	// them.
+	// Regions are the Region picker's choices: the Regions holding at
+	// least one resource in the caller's accounts, whatever the scope's
+	// accounts and Region, and the scope's Region. Sorted, never null.
 	Regions        []string       `json:"regions"`
 	NeedsAttention []AttentionRow `json:"needs_attention"`
-	Accounts       []AccountRow   `json:"accounts"`
-	OtherAccounts  OtherAccounts  `json:"other_accounts"`
-	PeopleChanges  []PeopleChange `json:"people_changes"`
+	// ResourceTypes counts summary.resources by type, the most first:
+	// the same resources, under the same null and capped rule, so the
+	// counts add up to it. Null when no account was read.
+	ResourceTypes []ResourceType `json:"resource_types"`
+	Accounts      []AccountRow   `json:"accounts"`
+	OtherAccounts OtherAccounts  `json:"other_accounts"`
+	PeopleChanges []PeopleChange `json:"people_changes"`
 }
 
 // Overview reads the Overview page over a scope. Issue counts come from
@@ -132,7 +140,9 @@ func (s *Service) Overview(ctx context.Context, scope Scope) (Overview, error) {
 	out.Enabled = true
 	out.Organization = read.organization
 	out.Warning = read.coverage.Warning()
-	out.Regions = read.regions
+	if out.Regions, err = s.regionChoices(ctx, read, callerAccounts(ctx)); err != nil {
+		return out, err
+	}
 	out.Summary.AccountsRead, out.Summary.AccountsTotal = read.coverage.AccountsRead, read.coverage.AccountsTotal
 
 	names := map[string]string{}
@@ -164,19 +174,28 @@ func (s *Service) Overview(ctx context.Context, scope Scope) (Overview, error) {
 	}
 
 	roleOf := roles(read.graph, read.byID)
-	total, grouped, anyRead, capped := 0, 0, false, false
+	// The resource figures cover the accounts the caller may read only.
+	allowed := callerAccounts(ctx)
+	total, grouped, anyRead, capped, resourcesCapped := 0, 0, false, false, false
 	for _, state := range read.accounts {
 		account := state.scope.Account
 		row := AccountRow{ID: account, Name: state.scope.Name, Role: roleOf[account].name, RoleDetail: roleOf[account].detail, Read: state.read}
 		row.NotReadReason = state.reason
 		if state.read == ReadNone {
 			capped = true
-		} else {
+		} else if mayRead(allowed, account) {
 			anyRead = true
 			total += state.resources
 		}
 		row.Resources, row.ResourcesCapped = state.resourceCount()
-		capped = capped || row.ResourcesCapped
+		// Issues are raised on the resources read: an account whose
+		// resources are not all listed caps them, the same rule as the
+		// resource counts. A source that lists no resources, or a detail
+		// read, is named by the warning instead, as on the Issues page.
+		capped = capped || state.issuesCapped()
+		if mayRead(allowed, account) && state.countsCapped() {
+			resourcesCapped = true
+		}
 		if s.issues != nil {
 			summary, ok := accountIssues[account]
 			if !ok {
@@ -185,27 +204,33 @@ func (s *Service) Overview(ctx context.Context, scope Scope) (Overview, error) {
 				}
 			}
 			open := summary.Open
-			row.OpenIssues = &open
+			row.OpenIssues, row.OpenIssuesCapped = &open, state.issuesCapped()
 		}
 		out.Accounts = append(out.Accounts, row)
 	}
 	for _, group := range read.groups.Groups {
-		if group.ID != groupingUngrouped && read.selected[group.Account] && read.byID[group.Account] != nil && read.byID[group.Account].read != ReadNone {
+		if group.ID != groupingUngrouped && read.selected[group.Account] && read.byID[group.Account] != nil && read.byID[group.Account].read != ReadNone &&
+			mayRead(allowed, group.Account) {
 			grouped += len(group.Members)
 		}
 	}
-	// Issues come from the reads: with an account in scope not read in
-	// full they are a lower bound. A scope with no account has nothing to
-	// count, and its zero is exact.
+	// Issues come from the reads: with an account in scope whose
+	// resources are not all listed they are a lower bound. A scope with
+	// no account has nothing to count, and its zero is exact.
 	if capped {
 		out.Summary.ActNowCapped, out.Summary.WorthALookCapped = out.Summary.ActNow != nil, out.Summary.WorthALook != nil
 	}
 	if anyRead {
-		out.Summary.Resources, out.Summary.ResourcesCapped = &total, capped
+		out.Summary.Resources, out.Summary.ResourcesCapped = &total, resourcesCapped
+		types := map[string]int{}
+		for _, resource := range read.listedResources(allowed) {
+			types[typeKey(*resource)]++
+		}
+		out.ResourceTypes = countTypes(types)
 		// A share of no resources is not a number: it stays null.
 		if total > 0 {
 			share := (grouped*100 + total/2) / total
-			out.Summary.GroupedShare, out.Summary.GroupedShareCapped = &share, capped
+			out.Summary.GroupedShare, out.Summary.GroupedShareCapped = &share, resourcesCapped
 		}
 	}
 	out.OtherAccounts = otherAccounts(read)

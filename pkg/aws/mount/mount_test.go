@@ -46,6 +46,7 @@ var awsRoutes = []string{
 	"GET /api/admin/aws/overview/",
 	"GET /api/admin/aws/topology/",
 	"GET /api/admin/aws/topology/search",
+	"GET /api/admin/aws/resources/",
 	"GET /api/admin/aws/accounts/labels/",
 	"PUT /api/admin/aws/accounts/labels/:id",
 	"DELETE /api/admin/aws/accounts/labels/:id",

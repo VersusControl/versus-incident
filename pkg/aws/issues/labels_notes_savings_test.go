@@ -178,3 +178,46 @@ func TestSourceReadsSavings(t *testing.T) {
 		t.Fatal("a failed savings read gave a saving")
 	}
 }
+
+// A Region where every input a rule misses is off in AWS (the service, or
+// the Region itself, not turned on) has nothing to assess: it is not
+// listed as not assessed. A Region never read still is, and an input off
+// in every Region is still not assessed for the whole account.
+func TestNotAssessedNowLeavesOutRegionsWithNothingToRead(t *testing.T) {
+	rules := NewRegistry()
+	if err := rules.Register(&testRule{id: "detector-findings", kind: KindSecurity, inputs: []Input{{Service: "guardduty"}}}); err != nil {
+		t.Fatal(err)
+	}
+	where := func(got []AccountNotAssessed) map[string]bool {
+		out := map[string]bool{}
+		for _, account := range got {
+			for _, row := range account.NotAssessed {
+				out[row.Region] = true
+			}
+		}
+		return out
+	}
+
+	source := newFakeSource(testAccount)
+	source.read(testAccount, "guardduty", "eu-west-1", ReadOK)
+	source.read(testAccount, "guardduty", "ap-east-1", ReadOffInAWS)
+	source.read(testAccount, "guardduty", "us-west-2", ReadNotRead)
+	got, err := NotAssessedNow(context.Background(), source, rules, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows := where(got); rows["ap-east-1"] || !rows["us-west-2"] || rows["eu-west-1"] {
+		t.Fatalf("not assessed in %v; want us-west-2 only, never the Region with nothing to read", rows)
+	}
+
+	off := newFakeSource(testAccount)
+	off.read(testAccount, "guardduty", "eu-west-1", ReadOffInAWS)
+	off.read(testAccount, "guardduty", "ap-east-1", ReadOffInAWS)
+	got, err = NotAssessedNow(context.Background(), off, rules, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows := where(got); len(rows) != 1 || !rows[""] {
+		t.Fatalf("not assessed in %v; want the whole account only, off in every Region", rows)
+	}
+}

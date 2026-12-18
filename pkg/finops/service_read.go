@@ -86,20 +86,33 @@ func (s *Service) summaryBody(ctx context.Context, sc *scope) (SummaryBody, erro
 }
 
 // scopeOptions lists the accounts, regions and owners of the period before
-// the query filters, so a filter never hides the other choices.
+// the query filters, so a filter never hides the other choices. A region
+// is offered only when its net cost in the period prints as at least a cent
+// either way, or when the query selects it, so it can be cleared. Amounts are
+// micro-units of the billing currency and every currency prints with two
+// decimals, so "rounds to zero" is under half a cent in that currency.
 func (sc *scope) scopeOptions() ScopeOptions {
 	out := ScopeOptions{Accounts: []ScopeAccountOption{}, Regions: []string{}, Teams: []string{}}
 	for _, id := range sortedKeys(sc.accounts) {
 		a := sc.accounts[id]
 		out.Accounts = append(out.Accounts, ScopeAccountOption{ID: a.ID, Name: a.DisplayName(), Kind: a.Kind})
 	}
-	regions, teams := map[string]bool{}, map[string]bool{}
+	costs, teams := map[string]Micros{}, map[string]bool{}
 	for _, l := range sc.scopeLines {
 		if !l.Day.After(sc.st.LastCompleteDay) {
 			r, _ := sc.groupKey(l, GroupRegion)
-			regions[r] = true
+			costs[r] += l.NetAmortizedMicros
 			teams[sc.ownerOf(l).Name] = true
 		}
+	}
+	regions := map[string]bool{}
+	for r, cost := range costs {
+		if narrative.ShowsPositive(cost) || narrative.ShowsPositive(-cost) {
+			regions[r] = true
+		}
+	}
+	for _, r := range sc.q.Regions {
+		regions[r] = true
 	}
 	out.Regions, out.Teams = sortedKeys(regions), sortedKeys(teams)
 	return out
@@ -310,8 +323,9 @@ func (s *Service) bridgeBody(ctx context.Context, sc *scope) (BridgeBody, error)
 		body.Rows = append(body.Rows, row)
 	}
 	if b.Other.Lines > 0 || b.Other.Amount != 0 {
+		phrase := narrative.DriverPhrase{Cause: CauseOther, Amount: b.Other.Amount, OffsetsCount: b.Other.Lines}
 		o := BridgeRow{ID: b.Other.ID, Cause: CauseOther, Amount: b.Other.Amount, Lines: b.Other.Lines,
-			Label: narrative.DriverLine(narrative.DriverPhrase{Cause: CauseOther, Amount: b.Other.Amount, OffsetsCount: b.Other.Lines}, sc.depth)}
+			Label: narrative.DriverLine(phrase, sc.depth), ShortLabel: narrative.DriverShortLine(phrase, sc.depth)}
 		body.Other = &o
 	}
 	if b.Steady {
@@ -395,11 +409,12 @@ func (s *Service) topResources(ctx context.Context, sc *scope, drivers []Driver)
 }
 
 func (s *Service) bridgeRow(sc *scope, d Driver, incs []IncreaseRecord) BridgeRow {
+	phrase := s.phrase(sc, d, incs)
 	row := BridgeRow{
 		ID: d.ID, Cause: d.Cause, Amount: d.Amount, Account: d.Key.Account,
 		AccountName: sc.accountName(d.Key.Account), Service: d.Key.Service,
 		RecordType: d.Key.RecordType, ResourceID: d.Key.ResourceID, Since: d.Since, Lines: d.Lines,
-		Label: narrative.DriverLine(s.phrase(sc, d, incs), sc.depth),
+		Label: narrative.DriverLine(phrase, sc.depth), ShortLabel: narrative.DriverShortLine(phrase, sc.depth),
 	}
 	if d.Key.Service != "" {
 		row.ServiceLabel = narrative.ServiceLabel(d.Key.Service, d.ServiceName, sc.depth)
@@ -412,6 +427,13 @@ func (s *Service) bridgeRow(sc *scope, d Driver, incs []IncreaseRecord) BridgeRo
 		row.Owner = &o
 	}
 	inc := matchIncrease(d, incs)
+	// An increase explains a row that went up. A row of the same line that
+	// went down (its unit price fell while its use grew) is not part of
+	// it: it carries none of the increase's status or cause, and the
+	// report gives it its own sentence.
+	if inc != nil && d.Amount < 0 {
+		row.besideIncrease, inc = true, nil
+	}
 	if inc != nil {
 		row.IncreaseID, row.Status, row.Expected = inc.ID, inc.Status, inc.Expected
 	}

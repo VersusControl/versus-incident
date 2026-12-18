@@ -88,7 +88,7 @@ func (s *Service) Search(ctx context.Context, query SearchQuery) (SearchResult, 
 	for _, account := range accounts {
 		// The light read: the stored resources of the scope, nothing
 		// joined, grouped or drawn.
-		result, err := s.snapshots.Resources(ctx, snapshot.Query{Account: account})
+		result, err := s.snapshots.SharedResources(ctx, snapshot.Query{Account: account})
 		if err != nil {
 			return out, err
 		}

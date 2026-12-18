@@ -121,6 +121,8 @@ var localTableMigrations = []string{
 	"migrations/060_aws_change_counts_actor_key.sql",
 	"migrations/061_aws_change_counts_caller_index.sql",
 	"migrations/062_aws_unit_claims.sql",
+	"migrations/064_aws_issues_owner_index.sql",
+	"migrations/065_aws_change_pairs_poll_every.sql",
 }
 
 // sqliteAddColumn matches one rendered ALTER TABLE … ADD COLUMN IF NOT

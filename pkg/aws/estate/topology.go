@@ -231,8 +231,7 @@ type Topology struct {
 	Group    string   `json:"group,omitempty"`
 	Accounts []string `json:"accounts"`
 	Region   string   `json:"region,omitempty"`
-	// Regions are the Regions the scope reads, as every AWS page counts
-	// them.
+	// Regions are the Region picker's choices, as Overview gives them.
 	Regions      []string              `json:"regions"`
 	Ref          string                `json:"ref,omitempty"`
 	Hops         int                   `json:"hops,omitempty"`
@@ -275,7 +274,10 @@ func (s *Service) Topology(ctx context.Context, query TopologyQuery) (Topology, 
 		return out, err
 	}
 	out.Enabled, out.Warning = true, read.coverage.Warning()
-	out.Accounts, out.Region, out.Regions = append([]string{}, query.Accounts...), query.Region, read.regions
+	out.Accounts, out.Region = append([]string{}, query.Accounts...), query.Region
+	if out.Regions, err = s.regionChoices(ctx, read, callerAccounts(ctx)); err != nil {
+		return out, err
+	}
 	if query.Level == "" {
 		query.Level = LevelAccounts
 		if len(read.accounts) == 1 {
@@ -441,35 +443,15 @@ func (s *Service) fillCounts(ctx context.Context, view *topologyRead, out *Topol
 			if err != nil {
 				return err
 			}
-			var queue []issues.Issue
-			if placed[node.Account] {
-				if queue, err = s.issues.Queue(ctx, issues.Filter{Account: node.Account, Region: view.scope.Region}, issueReadLimit+1); err != nil {
-					return err
-				}
-			}
-			if len(queue) > issueReadLimit {
-				queue, account.issuesCapped = queue[:issueReadLimit], true
-			}
 			account.open, account.actNow, account.worth = summary.Open, summary.ActNow(), summary.WorthALook
 			account.issues, account.issuesRead = map[string]int{}, true
 			account.tiers, account.top = map[string]int{}, map[string]issues.Issue{}
-			for _, issue := range queue {
-				group := issue.GroupID
-				if group == "" {
-					group = view.groupOf[issue.Owner]
+			if placed[node.Account] {
+				tally, err := s.tallyIssues(ctx, node.Account, view.scope.Region, view.groupOf)
+				if err != nil {
+					return err
 				}
-				tier := "act:"
-				if issue.Tier == issues.TierWorthALook {
-					tier = "look:"
-				}
-				if group != "" {
-					account.issues[groupNodeID(issue.Account, group)]++
-					account.tiers[tier+groupNodeID(issue.Account, group)]++
-				}
-				account.issues[issue.Owner]++
-				if top, ok := account.top[issue.Owner]; !ok || top.Tier == issues.TierWorthALook && issue.Tier != issues.TierWorthALook {
-					account.top[issue.Owner] = issue
-				}
+				account.issues, account.tiers, account.top, account.issuesCapped = tally.counts, tally.tiers, tally.top, tally.capped
 			}
 		}
 		// The changes lens counts changes; a Focus view also names each
@@ -491,7 +473,11 @@ func (s *Service) fillCounts(ctx context.Context, view *topologyRead, out *Topol
 		case node.Kind == NodeKindAccount && node.Read != "":
 			if account.issuesRead {
 				open, act, worth := account.open, account.actNow, account.worth
-				node.OpenIssues, node.ActNow, node.WorthALook = &open, &act, &worth
+				// The account card shows the same counts as its Overview
+				// row, so they are capped by the same rule.
+				capped := view.byID[node.Account].issuesCapped()
+				node.OpenIssues, node.OpenIssuesCapped = &open, capped
+				node.ActNow, node.ActNowCapped, node.WorthALook, node.WorthALookCapped = &act, capped, &worth, capped
 			}
 			if account.changesRead {
 				total := account.changeTotal
@@ -603,7 +589,9 @@ func (view *topologyRead) filtered() graph.Graph {
 	return out
 }
 
-// partialRead reports whether account's reads are lower bounds.
+// partialRead reports whether account's link counts are lower bounds:
+// links come from detail reads too, so any partial read caps them.
+// Resource counts follow countsCapped instead.
 func (view *topologyRead) partialRead(account string) bool {
 	state := view.byID[account]
 	return state != nil && state.read != ReadFull
@@ -725,7 +713,7 @@ func (view *topologyRead) groupCard(group grouping.Group) TopologyNode {
 	count := len(group.Members)
 	node := TopologyNode{ID: groupNodeID(group.Account, group.ID), Kind: NodeKindGroup, Name: group.Name, Account: group.Account,
 		Group: group.ID, Rule: group.Rule, Key: group.Key, Renamed: group.Renamed, ByType: group.ByType,
-		Resources: &count, ResourcesCapped: state != nil && state.read != ReadFull}
+		Resources: &count, ResourcesCapped: state != nil && state.countsCapped()}
 	return node
 }
 
@@ -777,7 +765,7 @@ func (view *topologyRead) groupsLevel(out *Topology) error {
 		}
 		cross := !strings.HasPrefix(from, "group:") || !strings.HasPrefix(to, "group:")
 		item := TopologyLink{From: from, To: to, Type: link.Type, Kind: link.Kind, Count: link.Count, BothSides: link.BothSides,
-			CountCapped: state.read != ReadFull, Sources: link.Sources}
+			CountCapped: view.partialRead(account), Sources: link.Sources}
 		if cross {
 			item.SeenFrom = seenFrom(link.Count, link.BothSides)
 		}

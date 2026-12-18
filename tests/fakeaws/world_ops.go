@@ -92,6 +92,8 @@ func worldOperation(request awsRequest) string {
 			action = "ListHealthChecks"
 		case path == "/2013-04-01/hostedzone":
 			action = "ListHostedZones"
+		case strings.HasPrefix(path, "/2013-04-01/hostedzone/") && strings.HasSuffix(path, "/rrset"):
+			action = "ListResourceRecordSets"
 		}
 	case "ram":
 		switch path {

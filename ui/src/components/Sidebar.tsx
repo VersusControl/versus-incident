@@ -3,6 +3,7 @@ import { NavLink, useLocation } from "react-router-dom";
 import {
   Activity,
   BellOff,
+  Box,
   Boxes,
   ChartNoAxesCombined,
   ChevronDown,
@@ -302,6 +303,7 @@ export function SidebarContent({
             { to: "/aws/overview", label: "Overview", icon: LayoutGrid },
             { to: "/aws/issues", label: "Issues", icon: CircleAlert },
             { to: "/aws/topology", label: "Topology", icon: Network },
+            { to: "/aws/resources", label: "Resources", icon: Box },
             { to: "/aws/changes", label: "Changes", icon: History },
             { to: "/aws/finops", label: "FinOps", icon: CircleDollarSign },
             { to: "/aws/settings", label: "Settings", icon: Settings },

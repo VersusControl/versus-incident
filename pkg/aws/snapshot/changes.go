@@ -95,6 +95,19 @@ func (store *Store) appendChanges(account, region string, found []model.Change, 
 // are gone. Every account and region the store expects coverage for reports
 // its uncovered stretches as gaps.
 func (store *Store) Changes(ctx context.Context, query Query, since, until time.Time) (ChangesResult, error) {
+	return store.readChanges(ctx, query, since, until, true)
+}
+
+// ChangeList lists the same changes as Changes, with when each was
+// recorded, but works out no coverage: Gaps stays empty and Complete
+// means nothing (it is true only for an empty window). It is for callers
+// that only look at the changes themselves, so they skip the unit and
+// Region reads the coverage needs.
+func (store *Store) ChangeList(ctx context.Context, query Query, since, until time.Time) (ChangesResult, error) {
+	return store.readChanges(ctx, query, since, until, false)
+}
+
+func (store *Store) readChanges(ctx context.Context, query Query, since, until time.Time, coverage bool) (ChangesResult, error) {
 	if !store.ready() {
 		return ChangesResult{}, ErrNoStorage
 	}
@@ -124,6 +137,11 @@ func (store *Store) Changes(ctx context.Context, query Query, since, until time.
 		return ChangesResult{}, err
 	}
 
+	if !coverage {
+		appendRows(&result, stored, query, feedQuery.ResourceKey, since, until)
+		return result, nil
+	}
+
 	type pair struct {
 		account  string
 		region   string
@@ -139,12 +157,35 @@ func (store *Store) Changes(ctx context.Context, query Query, since, until time.
 		}
 		pairs[pairKey(entry.Account, entry.Region)] = item
 	}
-	units, err := store.units(filter, query.Account, query.Region, ChangeService, time.Time{})
+	// One read of the units answers both the change poller's state and
+	// which Regions are off, judged on every unit (inventory and change
+	// reads alike) as the change list does.
+	units, err := store.units(filter, query.Account, query.Region, "", time.Time{})
 	if err != nil {
 		return ChangesResult{}, err
 	}
+	expected, err := store.expectedRegions(ctx)
+	if err != nil {
+		return ChangesResult{}, err
+	}
+	// A Region the account has not turned on has no changes to read: its
+	// stretches are no gap, so it never makes the read incomplete. The
+	// change list decides the same way (regionsOff), with the same
+	// Settings scope.
+	off := RegionsOff(expected, units)
+	for key, entry := range pairs {
+		if off[entry.account][entry.region] {
+			delete(pairs, key)
+		}
+	}
 	for _, unit := range units {
+		if unit.Unit.Service != ChangeService {
+			continue
+		}
 		key := pairKey(unit.Unit.Account, unit.Unit.Region)
+		if off[unit.Unit.Account][unit.Unit.Region] {
+			continue
+		}
 		if pairs[key] == nil {
 			pairs[key] = &pair{account: unit.Unit.Account, region: unit.Unit.Region}
 		}
@@ -170,8 +211,16 @@ func (store *Store) Changes(ctx context.Context, query Query, since, until time.
 			result.Gaps = append(result.Gaps, ChangeGap{Account: entry.account, Region: entry.region, From: gap.From, To: gap.To, Reason: reason})
 		}
 	}
+	appendRows(&result, stored, query, feedQuery.ResourceKey, since, until)
+	result.Complete = len(result.Gaps) == 0 && len(pairs) > 0 && !stored.Truncated
+	return result, nil
+}
+
+// appendRows adds the stored rows in [since, until) that match the query
+// to result, oldest first, with when each was recorded.
+func appendRows(result *ChangesResult, stored storage.AWSChangeFeed, query Query, resourceKey string, since, until time.Time) {
 	for _, row := range stored.Rows {
-		if query.ARN != "" && feedQuery.ResourceKey == "" {
+		if query.ARN != "" && resourceKey == "" {
 			// Not an ARN: a short name never matches (canonical ARNs only).
 			break
 		}
@@ -192,8 +241,6 @@ func (store *Store) Changes(ctx context.Context, query Query, since, until time.
 	}
 	sortChanges(result.Changes)
 	result.Truncated = stored.Truncated
-	result.Complete = len(result.Gaps) == 0 && len(pairs) > 0 && !stored.Truncated
-	return result, nil
 }
 
 func sortChanges(list []model.Change) {

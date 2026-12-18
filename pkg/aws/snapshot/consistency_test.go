@@ -133,6 +133,37 @@ func TestUnreadableGapsAreNamedNeverZero(t *testing.T) {
 	})
 }
 
+// A generation whose coverage document cannot be decoded cannot show it
+// read AWS: it counts as no read of its Region, never as one.
+func TestUnreadableGapsAreNotARead(t *testing.T) {
+	eachBackend(t, func(t *testing.T) {
+		c := &clock{now: time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)}
+		base := openBackend(t)
+		ctx := context.Background()
+		if _, err := New(base, tenancy.DefaultOrgScope(), WithClock(c.Now)).Commit(unit("ec2"), Candidate{Resources: []model.Resource{instance("i-1")}}); err != nil {
+			t.Fatal(err)
+		}
+		store := New(&gapsCorruptingProvider{inventoryProvider: base}, tenancy.DefaultOrgScope(), WithClock(c.Now))
+		statuses, err := store.Sync(ctx, Query{Account: account, Service: "ec2"})
+		if err != nil || len(statuses) != 1 {
+			t.Fatalf("statuses = %+v, %v", statuses, err)
+		}
+		if !statuses[0].ReadNothing {
+			t.Errorf("status with an unreadable coverage document = %+v; want counted as read nothing", statuses[0])
+		}
+		if current, _, ok, err := store.Current(ctx, unit("ec2")); err != nil || !ok || !current.ReadNothing {
+			t.Errorf("current generation with an unreadable coverage document = %+v, %v, %v; want read nothing", current, ok, err)
+		}
+		coverage, err := store.RegionCoverage(ctx, []ScopeAccount{{Account: account, Regions: []string{region}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if states := coverage[region]; len(states) != 1 || states[0].Read != AccountNotRead {
+			t.Errorf("%s with an unreadable coverage document = %+v; want not read", region, states)
+		}
+	})
+}
+
 func hasDeniedGap(gaps []model.Gap) bool {
 	for _, gap := range gaps {
 		if gap.Reason == model.GapDenied {

@@ -1,13 +1,11 @@
 import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 import clsx from "clsx";
-import { AlertTriangle } from "lucide-react";
-import { coverageWarningText, type CountWords, type CoverageWarning } from "@/lib/awsEstate";
+import type { CountWords } from "@/lib/awsEstate";
 
-// The summary card every AWS page shares: one row of plain numbers, a small
-// grey label above each, and, only when data is incomplete, one warning
-// line at the bottom. A number appears once on a page; the warning line
-// appears here and nowhere else.
+// The summary card every AWS page shares: one row of plain numbers with a
+// small grey label above each. A number appears once on a page; when data is
+// incomplete the page says so behind the warnings icon in its top bar.
 
 /** The card. `loading` marks an answer that stands in while the next one loads. */
 export function SummaryCard({ loading = false, children }: { loading?: boolean; children: ReactNode }) {
@@ -72,31 +70,5 @@ export function SummaryNumber({
         )}
       </dd>
     </div>
-  );
-}
-
-/** The warning line's frame: a hairline above, at the card's foot. */
-export function WarningLine({ children }: { children: ReactNode }) {
-  return (
-    <div className="mx-4 mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-ink-500/40 pt-3 text-xs text-ink-100" data-warning-line>
-      {children}
-    </div>
-  );
-}
-
-/** "Data not complete: 3 sources not read · Details ›", or nothing when data is complete. */
-export function CoverageWarningLine({ warning }: { warning: CoverageWarning | null | undefined }) {
-  const text = coverageWarningText(warning);
-  if (!text) return null;
-  return (
-    <WarningLine>
-      <p className="inline-flex items-center gap-2" data-warning-text>
-        <AlertTriangle size={14} aria-hidden="true" className="shrink-0 text-sev-warn" />
-        {text}
-      </p>
-      <Link to="/aws/coverage" className="ml-4 text-link hover:underline" data-details>
-        Details ›
-      </Link>
-    </WarningLine>
   );
 }

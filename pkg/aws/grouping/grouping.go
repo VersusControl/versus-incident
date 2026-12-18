@@ -133,6 +133,11 @@ type Options struct {
 
 // groupable reports a resource the grouping places: a stored resource, not
 // a policy entry kept beside one.
+// Groupable reports whether Build places a resource in a group: every
+// resource but policy entries, trails, health events and settings. Every
+// groupable resource lands in exactly one group, Ungrouped included.
+func Groupable(resource model.Resource) bool { return groupable(resource) }
+
 func groupable(resource model.Resource) bool {
 	return resource.ARN != "" && resource.Account != "" && resource.Type != model.ResourcePolicyType && resource.Type != model.TrailType &&
 		resource.Type != model.HealthEventType && resource.Type != model.SettingType

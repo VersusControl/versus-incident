@@ -241,6 +241,7 @@ data:
         health_check_interval: "5m"
         collect:
           enable: true
+          count_default_resources: false
           intervals:
             inventory: "6h"
             changes: "5m"
@@ -369,7 +370,7 @@ spec:
         app.kubernetes.io/name: versus-incident
         app.kubernetes.io/instance: versus-incident
       annotations:
-        checksum/config: 8205b135621a4aafc90534254d625ecc4ca6d559527f024a136cabc4d16036c0
+        checksum/config: f24b4958575269834c642bb2b5ef09f288a22173d540fc7990085bd6f584a89f
         checksum/secret: 19d852262216b388e326cb8e115ba00d25d7462612c4fb3907ac16ca96dc2bcd
     spec:
       serviceAccountName: versus-incident

@@ -5,6 +5,7 @@ import { Search } from "lucide-react";
 import { useRetryUnlessForbidden } from "@/lib/access";
 import { api } from "@/lib/api";
 import { resourceTypeWords, SEARCH_MAX, SEARCH_MIN, type SearchItem } from "@/lib/awsEstate";
+import { MetaParts } from "./MetaParts";
 
 // Search resources by name over the scope, from the stored reads, and open
 // the chosen one in Topology's Focus view. At most 20 results; more reads
@@ -75,9 +76,7 @@ export function ResourceSearch({ account, region, accountName }: { account?: str
                 <li key={item.ref} role="option" aria-selected={false}>
                   <button type="button" className="block w-full min-w-0 px-3 py-1.5 text-left hover:bg-ink-600/50" onClick={() => choose(item)}>
                     <span className="block truncate font-mono text-xs text-ink-50">{item.name}</span>
-                    <span className="block truncate text-2xs text-ink-300">
-                      {[resourceTypeWords(item.type, item.service), accountName(item.account), item.region].filter(Boolean).join(" · ")}
-                    </span>
+                    <MetaParts parts={[resourceTypeWords(item.type, item.service), accountName(item.account), item.region]} className="text-2xs" />
                   </button>
                 </li>
               ))}

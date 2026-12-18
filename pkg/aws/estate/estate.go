@@ -74,6 +74,14 @@ type Service struct {
 	corrections storage.AWSGroupCorrectionStore
 	org         tenancy.OrgScope
 	now         func() time.Time
+	// countDefaults reads, per request, whether the default network AWS
+	// creates in every Region counts when the Region choices list the
+	// Regions with resources. Nil leaves it out.
+	countDefaults func() bool
+	// keptBuilds and drawnBuilds keep the resources, graph and groups
+	// built from unchanged reads, so a warm page rebuilds none of them.
+	keptBuilds  *buildCache[keptBuild]
+	drawnBuilds *buildCache[drawnBuild]
 }
 
 // Option configures a Service.
@@ -107,10 +115,20 @@ func WithClock(now func() time.Time) Option {
 	}
 }
 
+// WithDefaultResourcesCounted makes the default VPC network AWS creates
+// in every Region count when the Region choices list the Regions with
+// resources, whenever counted answers true. It is read on every request,
+// so a reloaded setting applies at once. Without it that network is left
+// out of the choices; it is listed and counted everywhere else either way.
+func WithDefaultResourcesCounted(counted func() bool) Option {
+	return func(s *Service) { s.countDefaults = counted }
+}
+
 // New builds the service over the snapshot store, under one org scope.
 // A nil store answers enabled=false.
 func New(snapshots *snapshot.Store, org tenancy.OrgScope, scope ScopeFunc, options ...Option) *Service {
-	service := &Service{snapshots: snapshots, scope: scope, org: org.Normalized(), now: time.Now}
+	service := &Service{snapshots: snapshots, scope: scope, org: org.Normalized(), now: time.Now,
+		keptBuilds: newBuildCache[keptBuild](), drawnBuilds: newBuildCache[drawnBuild]()}
 	for _, option := range options {
 		option(service)
 	}
@@ -169,6 +187,9 @@ type accountState struct {
 	read      string
 	reason    string
 	resources int
+	// inventoryComplete says every resource was listed, even when a
+	// detail read left the account partial.
+	inventoryComplete bool
 }
 
 // estateRead is one request's read of the stores: the coverage, the
@@ -189,8 +210,6 @@ type estateRead struct {
 	groups       grouping.Result
 	// resources counts the grouped resources per account.
 	resources map[string]int
-	// regions are the Regions the scope reads, from the coverage read.
-	regions []string
 	// kept are the connected accounts' stored resources in the scope's
 	// Region.
 	kept []model.Resource
@@ -253,6 +272,13 @@ type Organization struct {
 // carry the snapshot store's read filter. An account the scope names that
 // is not connected is ErrNotFound.
 func (s *Service) read(ctx context.Context, scope Scope) (estateRead, error) {
+	return s.readWith(ctx, scope, true)
+}
+
+// readWith is read; without drawn it builds neither the graph nor the
+// groups, for a page that only lists resources: the listed resources are
+// the groupable ones, which every group build places once.
+func (s *Service) readWith(ctx context.Context, scope Scope, drawn bool) (estateRead, error) {
 	out := estateRead{byID: map[string]*accountState{}, resources: map[string]int{}, scope: scope, selected: map[string]bool{}}
 	if err := scope.Valid(); err != nil {
 		return out, err
@@ -291,7 +317,11 @@ func (s *Service) read(ctx context.Context, scope Scope) (estateRead, error) {
 		return out, err
 	}
 	out.coverage = issues.CoverageFromView(view)
-	result, err := s.snapshots.Resources(ctx, snapshot.Query{PolicyEntries: true})
+	// The read only reads the resources: it shares them with the cache,
+	// and what it keeps and draws from them with every request that reads
+	// the same generations.
+	resourcesQuery := snapshot.Query{PolicyEntries: true}
+	fingerprint, err := s.snapshots.Fingerprint(ctx, resourcesQuery)
 	if err != nil {
 		return out, err
 	}
@@ -312,7 +342,6 @@ func (s *Service) read(ctx context.Context, scope Scope) (estateRead, error) {
 			}
 		}
 	}
-	out.regions = view.Regions
 	accounts := make([]graph.Account, 0, len(expected))
 	for _, entry := range expected {
 		// The coverage read decides every account's state, so Overview,
@@ -320,7 +349,7 @@ func (s *Service) read(ctx context.Context, scope Scope) (estateRead, error) {
 		// scope is not in it: its state is not read.
 		state := &accountState{scope: entry, read: ReadNone, reason: snapshot.AccountNotReadYet}
 		if covered, ok := states[entry.Account]; ok {
-			state.read, state.reason = covered.Read, covered.Reason
+			state.read, state.reason, state.inventoryComplete = covered.Read, covered.Reason, covered.InventoryComplete
 		}
 		if out.selected[entry.Account] {
 			out.accounts = append(out.accounts, state)
@@ -331,43 +360,73 @@ func (s *Service) read(ctx context.Context, scope Scope) (estateRead, error) {
 	sort.Slice(out.accounts, func(left, right int) bool {
 		return out.accounts[left].scope.Account < out.accounts[right].scope.Account
 	})
-	labels, err := s.accountLabels(ctx)
-	if err != nil {
-		return out, err
-	}
 	// Only the connected accounts' reads are drawn: rows the store still
 	// holds for an account removed from settings are left out, so its
 	// links read from the other side stay, seen from one side.
-	kept := make([]model.Resource, 0, len(result.Resources))
-	for _, resource := range result.Resources {
-		if _, ok := out.byID[resource.Account]; !ok || !scope.inRegion(resource.Region) {
-			continue
+	connected := make([]string, 0, len(expected))
+	for _, entry := range expected {
+		connected = append(connected, entry.Account)
+	}
+	sort.Strings(connected)
+	// The build scope is what a key names without its generations: a
+	// newer build for it replaces the older one.
+	buildScope := buildKey("scope", scope.Region, connected)
+	keptKey := buildKey("kept", fingerprint, scope.Region, connected)
+	keptRead, err := s.keptBuilds.get(keptKey, buildScope, func() (*keptBuild, error) {
+		result, err := s.snapshots.SharedResources(ctx, resourcesQuery)
+		if err != nil {
+			return nil, err
 		}
-		if resource.Type == "organization" && out.organization == nil && out.selected[resource.Account] {
-			if id := resource.Attributes[model.AttrOrganizationID]; id != "" {
-				out.organization = &Organization{ID: id, Name: id, ManagementAccount: resource.Attributes[model.AttrManagementAccount]}
+		// The read's own slice is filtered in place: no second copy.
+		kept := result.Resources[:0]
+		for _, resource := range result.Resources {
+			if _, ok := out.byID[resource.Account]; ok && scope.inRegion(resource.Region) {
+				kept = append(kept, resource)
 			}
 		}
-		kept = append(kept, resource)
+		return &keptBuild{kept: kept}, nil
+	})
+	if err != nil {
+		return out, err
 	}
-	out.kept = kept
-	out.graph = buildGraph(kept, accounts, labels)
-	out.nodeIndex = make(map[string]graph.Node, len(out.graph.Nodes))
-	for _, node := range out.graph.Nodes {
-		out.nodeIndex[node.ID] = node
+	out.kept = keptRead.kept
+	for index := range out.kept {
+		resource := &out.kept[index]
+		if resource.Type == "organization" && out.selected[resource.Account] {
+			if id := resource.Attributes[model.AttrOrganizationID]; id != "" {
+				out.organization = &Organization{ID: id, Name: id, ManagementAccount: resource.Attributes[model.AttrManagementAccount]}
+				break
+			}
+		}
+	}
+	if !drawn {
+		return out, nil
+	}
+	labels, err := s.accountLabels(ctx)
+	if err != nil {
+		return out, err
 	}
 	corrections, err := s.groupCorrections(ctx)
 	if err != nil {
 		return out, err
 	}
-	connected := make([]string, 0, len(expected))
-	for _, entry := range expected {
-		connected = append(connected, entry.Account)
+	drawnKey := buildKey("drawn", keptKey, accounts, labels, corrections)
+	drawnRead, err := s.drawnBuilds.get(drawnKey, buildScope, func() (*drawnBuild, error) {
+		made := &drawnBuild{graph: buildGraph(out.kept, accounts, labels), resources: map[string]int{}}
+		made.nodeIndex = make(map[string]graph.Node, len(made.graph.Nodes))
+		for _, node := range made.graph.Nodes {
+			made.nodeIndex[node.ID] = node
+		}
+		made.groups = buildGroups(out.kept, nil, corrections, grouping.Options{Accounts: connected})
+		for _, group := range made.groups.Groups {
+			made.resources[group.Account] += len(group.Members)
+		}
+		return made, nil
+	})
+	if err != nil {
+		return out, err
 	}
-	out.groups = buildGroups(kept, nil, corrections, grouping.Options{Accounts: connected})
-	for _, group := range out.groups.Groups {
-		out.resources[group.Account] += len(group.Members)
-	}
+	out.graph, out.nodeIndex, out.groups, out.resources = drawnRead.graph, drawnRead.nodeIndex, drawnRead.groups, drawnRead.resources
 	for _, state := range out.accounts {
 		state.resources = out.resources[state.scope.Account]
 	}
@@ -406,13 +465,28 @@ func (s *Service) groupCorrections(ctx context.Context) ([]grouping.Correction, 
 }
 
 // resourceCount is an account's resource count: null when nothing was
-// read, capped when only part was.
+// read, capped when some resources may not be listed.
 func (state *accountState) resourceCount() (*int, bool) {
 	if state.read == ReadNone {
 		return nil, false
 	}
 	count := state.resources
-	return &count, state.read == ReadPartial
+	return &count, state.countsCapped()
+}
+
+// countsCapped says the account's resource counts are lower bounds: it
+// was not read, or a source was missed whole. A partial read whose every
+// resource was listed (a detail call capped or denied) counts exactly.
+func (state *accountState) countsCapped() bool {
+	return state.read == ReadNone || state.read == ReadPartial && !state.inventoryComplete
+}
+
+// issuesCapped says the account's issue counts are lower bounds. Issues
+// are raised on the resources read, so they follow the resource counts:
+// an account whose resources are not all listed may have issues not yet
+// raised. Overview, its summary and Topology all read this one rule.
+func (state *accountState) issuesCapped() bool {
+	return state.countsCapped()
 }
 
 // role is an account's place on the network and the relation that made

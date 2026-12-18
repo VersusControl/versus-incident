@@ -638,7 +638,7 @@ for (const theme of THEMES) {
     await changesSettled(page);
     const ch = await mainText(page);
     const problems: string[] = rawCodes(ch).map((c) => `raw "${c}" on Changes`);
-    const chAccounts = await listOptions(page, page.getByRole("button", { name: "Accounts" }));
+    const chAccounts = await listOptions(page, page.getByRole("button", { name: /^Accounts: / }));
     if (chAccounts.some((a) => /Production|111122223333/.test(a))) problems.push(`Changes Accounts lists Production: ${chAccounts.join(" | ")}`);
     if (/Production/.test(ch)) problems.push("Changes text names Production");
     await shot(page, "responder-limited", "changes", theme, "populated");

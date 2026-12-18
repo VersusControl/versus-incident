@@ -689,7 +689,7 @@ for (const { viewport, theme } of COMBOS) {
     await page.keyboard.press("Enter");
     await expect(dialog).toHaveCount(0);
     await expect(page.locator("[data-rejection]")).toContainText("Rejected by");
-    await expect(page.locator("[data-rejection]")).toContainText("review on 2027-01-15");
+    await expect(page.locator("[data-rejection] [data-review-on]")).toHaveText("Review on 2027-01-15");
     record(`rejected line ${viewport.name} ${theme}`, { line: await page.locator("[data-rejection]").innerText() });
     await settle(page);
     await shot(page, viewport, theme, "aws-issue-exposure", "rejected");

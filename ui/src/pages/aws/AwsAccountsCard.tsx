@@ -404,11 +404,12 @@ function AccountRow({
       ) : (
         account.sync &&
         (account.sync.state === "partial" || account.sync.state === "failed") && (
-          <p className="mt-1.5 text-2xs text-ink-200">
+          <p className="mt-1.5 flex flex-wrap gap-x-3 text-2xs text-ink-200">
             {account.sync.services
               .filter((sv) => sv.gaps.length > 0)
-              .map((sv) => `${serviceLabel(sv.service)}: ${sv.gaps.map(gapWords).join(", ")}`)
-              .join(" · ")}
+              .map((sv) => (
+                <span key={sv.service}>{`${serviceLabel(sv.service)}: ${sv.gaps.map(gapWords).join(", ")}`}</span>
+              ))}
           </p>
         )
       )}

@@ -165,6 +165,19 @@ func inlineService(key, label string) string {
 // DriverLine is the label of one bridge row ("Used more: network traffic
 // (NAT) through nat-1a").
 func DriverLine(p DriverPhrase, d Depth) string {
+	return driverLine(p, d, true)
+}
+
+// DriverShortLine is a bridge row's label on one short line: DriverLine
+// without the resource the row names ("Used more: network traffic (NAT)").
+// A new resource keeps its "(from <date>)". Built from the same parts, so
+// the two labels never disagree on the rest.
+func DriverShortLine(p DriverPhrase, d Depth) string {
+	return driverLine(p, d, false)
+}
+
+// driverLine builds a row label; full adds the resource the row names.
+func driverLine(p DriverPhrase, d Depth, full bool) string {
 	sign := 0
 	if p.Amount > 0 {
 		sign = 1
@@ -197,7 +210,7 @@ func DriverLine(p DriverPhrase, d Depth) string {
 	if d == Summary {
 		subject = inlineService(p.ServiceKey, subject)
 	}
-	if p.Resource != "" {
+	if p.Resource != "" && full {
 		if d == Summary {
 			subject += " through " + p.Resource
 		} else {
@@ -536,21 +549,69 @@ func RowPartNote(amount int64, cause, against, currency string) string {
 	if against != "" {
 		s += " against " + against
 	}
+	return s + causeFrom(cause, amount) + "."
+}
+
+// causeFrom says where a row's amount came from, when its cause says:
+// ", from a lower unit price". Empty for a cause with no such words.
+func causeFrom(cause string, amount int64) string {
 	switch {
 	case cause == "price_change" && amount > 0:
-		s += ", from a higher unit price"
+		return ", from a higher unit price"
 	case cause == "price_change" && amount < 0:
-		s += ", from a lower unit price"
+		return ", from a lower unit price"
 	case cause == "usage_up":
-		s += ", from more use"
+		return ", from more use"
 	case cause == "usage_down":
-		s += ", from less use"
+		return ", from less use"
 	case cause == "new_resource":
-		s += ", from new usage"
+		return ", from new usage"
 	case cause == "one_off":
-		s += ", from a one-time charge"
+		return ", from a one-time charge"
 	}
-	return s + "."
+	return ""
+}
+
+// Decrease is a report row that went down on a line that also went up: a
+// line whose unit price fell while its use grew splits into a "used more"
+// row, which the increase explains, and a "price went down" row, which it
+// does not.
+type Decrease struct {
+	Currency    string
+	ServiceKey  string
+	ServiceName string
+	UsageType   string
+	AccountName string
+	AccountID   string
+	// Amount is the row's change, below zero.
+	Amount int64
+	Cause  string
+	// Against names the comparison: "September", "the same days of
+	// November".
+	Against string
+}
+
+// DecreaseSentence is a decrease row's own sentence, so it never repeats
+// the increase's: "Virtual machines in prod cost $51 less than in the same
+// days of November, from a lower unit price."
+func DecreaseSentence(in Decrease, d Depth) string {
+	where := in.AccountName
+	if d == Details && in.AccountID != "" {
+		if where != "" {
+			where += " (" + in.AccountID + ")"
+		} else {
+			where = in.AccountID
+		}
+	}
+	s := serviceSubject(DriverPhrase{ServiceKey: in.ServiceKey, ServiceName: in.ServiceName, UsageType: in.UsageType}, d)
+	if where != "" {
+		s += " in " + where
+	}
+	s += " cost " + RowMoney(max(in.Amount, -in.Amount), in.Currency) + " less"
+	if in.Against != "" {
+		s += " than in " + in.Against
+	}
+	return s + causeFrom(in.Cause, -max(in.Amount, -in.Amount)) + "."
 }
 
 // IncreaseTitle is the trend-pin label ("went up $1,980 a month").

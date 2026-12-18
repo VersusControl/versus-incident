@@ -311,8 +311,8 @@ describe("lines", () => {
   it("words a link as its kind and count, a capped count as a lower bound", () => {
     const l = (over: Partial<TopologyLink>): TopologyLink => ({ from: "a", to: "b", type: "uses_security_group", kind: "configured", count: 1, both_sides: 0, ...over });
     const one = mapWords(l({}), "detail");
-    expect(mapWords(l({ count: 3 }), "detail")).toBe(`${one} · 3`);
-    expect(mapWords(l({ count: 1, count_capped: true }), "detail")).toBe(`${one} · 2+`);
+    expect(mapWords(l({ count: 3 }), "detail")).toBe(`${one} 3`);
+    expect(mapWords(l({ count: 1, count_capped: true }), "detail")).toBe(`${one} 2+`);
     expect(mapWords(l({ count: 3, sources: { "kms:GetKeyPolicy": 2, "ecr:GetRepositoryPolicy": 1 } }), "summary")).toBe("KMS key 2, ECR repository 1");
   });
 

@@ -38,3 +38,4 @@ analyze:
 !xoxb-test
 !smtp-pass
 !snow-pass
+count_default_resources: true

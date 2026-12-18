@@ -32,10 +32,10 @@ func TestChangeListBoundOnlyWhenEnabled(t *testing.T) {
 	}
 }
 
-// A selected region the account's health reports as not enabled is listed
-// not_enabled with the gap reason region_not_enabled; it never makes the
-// answer incomplete and is never read as quiet.
-func TestChangeScopeListsNotEnabledRegions(t *testing.T) {
+// A selected region the account's health reports as not enabled is left
+// out of the account's readable Regions and out of the Changes answer: it
+// is no Region the picker offers and no gap.
+func TestChangeScopeLeavesOutNotEnabledRegions(t *testing.T) {
 	provider := storage.NewMemory()
 	scope := tenancy.DefaultOrgScope()
 	settings := awssettings.NewStore(provider, scope)
@@ -72,7 +72,9 @@ func TestChangeScopeListsNotEnabledRegions(t *testing.T) {
 			reason = gap.Reason
 		}
 	}
-	if state != awssnapshot.RegionNotEnabled || reason != string(awssnapshot.GapRegionNotEnabled) {
+	// A Region that is not enabled has nothing to read: no Region the
+	// picker offers, no gap.
+	if state != "" || reason != "" {
 		t.Fatalf("af-south-1 state %q reason %q; regions %+v", state, reason, answer.Regions)
 	}
 }

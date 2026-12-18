@@ -9,7 +9,7 @@ import { NODE_H, NODE_W, type MapEdge, type MapLayout } from "./layout";
 afterEach(cleanup);
 
 function edge(key: string, from: string, to: string, mid: MapEdge["mid"]): MapEdge {
-  return { key, from, to, label: "Routes to · 2", title: `${from} routes to ${to}`, kind: "routes_to", sides: "both", count: 1, path: "M 288 44 L 400 44", mid, badge: [344, 44] };
+  return { key, from, to, label: "Routes to 2", title: `${from} routes to ${to}`, kind: "routes_to", sides: "both", count: 1, path: "M 288 44 L 400 44", mid, badge: [344, 44] };
 }
 
 function plan(): MapLayout {

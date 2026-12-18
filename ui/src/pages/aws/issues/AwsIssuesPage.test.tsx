@@ -6,6 +6,8 @@ import { copyText } from "@/lib/clipboard";
 import { AwsIssuesPage } from "./AwsIssuesPage";
 import { renderAwsPage } from "../shared/renderAwsPage";
 import { DATA, PROD, issue, issuesPage, openIssues, rejectedIssues } from "./issuesFixtures";
+import { openPageWarnings } from "@/test-utils/pageWarnings";
+import { awsAccount, awsSettings } from "../awsFixtures";
 
 const access = vi.hoisted(() => ({ permissions: null as string[] | null }));
 
@@ -27,7 +29,12 @@ vi.mock("@/lib/api", async (importActual) => {
 vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn(async () => true) }));
 
 vi.mock("@/components/TopBar", () => ({
-  TopBar: ({ title }: { title: string }) => <h1>{title}</h1>,
+  TopBar: ({ title, titleAside }: { title: string; titleAside?: React.ReactNode }) => (
+    <>
+      <h1>{title}</h1>
+      {titleAside}
+    </>
+  ),
 }));
 
 beforeEach(() => {
@@ -66,6 +73,41 @@ function number(k: string): HTMLElement {
 }
 
 describe("AWS Issues queue", () => {
+  it("lists the Regions with issues, not Settings' Regions, and keeps a selected Region listed", async () => {
+    Element.prototype.scrollIntoView = vi.fn();
+    vi.mocked(api.awsSettings).mockResolvedValue(
+      awsSettings({ accounts: [awsAccount({ account_id: PROD, regions: { selected: ["us-east-1", "eu-west-1"], enabled: 2, not_enabled: [] } })] }),
+    );
+    vi.mocked(api.awsIssues).mockResolvedValue(issuesPage({ regions: ["ap-south-1", "global"] }));
+    page("/aws/issues?region=sa-east-1");
+    await screen.findByText("Attack sequence detected on cluster ci-eks");
+    await waitFor(() => expect(api.awsSettings).toHaveBeenCalled());
+    fireEvent.click(screen.getByRole("button", { name: /^Regions: / }));
+    const list = await screen.findByRole("listbox");
+    // "All" counts the listed Regions; "global" is a choice, never counted.
+    expect(within(list).getAllByRole("option").map((o) => o.textContent)).toEqual(["2 regions", "ap-south-1 Mumbai", "sa-east-1 São Paulo", "Global"]);
+    expect(list.textContent).not.toMatch(/[·•∙]| — |complete|partly unknown/);
+  });
+
+  it("labels the Region picker All, not 0 regions, before the first answer", async () => {
+    vi.mocked(api.awsIssues).mockReturnValue(new Promise(() => {}));
+    page();
+    await waitFor(() => expect(api.awsIssues).toHaveBeenCalled());
+    const picker = screen.getByRole("button", { name: /^Regions: / });
+    expect(picker.textContent).toContain("All");
+    expect(picker.textContent).not.toContain("0 regions");
+  });
+
+  it("labels the Region picker All, not 0 regions, when the queue fails to load", async () => {
+    vi.mocked(api.awsIssues).mockRejectedValue(new ApiError(500, "boom"));
+    page();
+    await waitFor(() => expect(api.awsIssues).toHaveBeenCalled());
+    await waitFor(() => expect(document.querySelector("[data-loading]")).toBeNull());
+    const picker = screen.getByRole("button", { name: /^Regions: / });
+    expect(picker.textContent).toContain("All");
+    expect(picker.textContent).not.toContain("0 regions");
+  });
+
   it("shows the summary once, the warning line, the Open rows and the Rejected count", async () => {
     vi.mocked(api.awsIssues).mockResolvedValue(issuesPage());
     page();
@@ -74,7 +116,9 @@ describe("AWS Issues queue", () => {
     expect(number("open").textContent).toContain("7");
     expect(number("critical").textContent).toContain("1");
     expect(number("accounts").textContent).toContain("4/4");
-    expect(document.querySelectorAll("[data-warning-line]")).toHaveLength(1);
+    // The warning sits behind the top-bar icon, never as a line under the numbers.
+    expect(document.querySelector("[data-summary-card] [data-warning-line]")).toBeNull();
+    expect(openPageWarnings()?.querySelectorAll("[data-warning-line]")).toHaveLength(1);
     expect(screen.getByRole("tab", { name: /Rejected/ }).textContent).toContain("3");
     expect(screen.getByRole("tab", { name: "Open" }).getAttribute("aria-selected")).toBe("true");
     // The likely cause shows only when one was found.
@@ -258,13 +302,19 @@ describe("AWS Issues queue", () => {
     await screen.findByText("Bucket northwind-public-assets is public");
     expect(api.awsIssues).toHaveBeenCalledWith(expect.objectContaining({ state: "rejected" }));
     const rows = document.querySelectorAll("[data-rejected]");
-    expect(rows[0].querySelector("[data-rejected-line]")?.textContent).toBe(
-      "111122223333 · bucket northwind-public-assets · rejected by admin@local · 2026-11-18 · Static website assets, public on purpose",
-    );
+    const parts = (el: Element | null) => Array.from(el?.querySelectorAll("[data-meta] > *") ?? []).map((e) => e.textContent ?? "");
+    expect(parts(rows[0].querySelector("[data-rejected-line]"))).toEqual([
+      "111122223333",
+      "bucket northwind-public-assets",
+      "rejected by admin@local",
+      "2026-11-18",
+      "Static website assets, public on purpose",
+    ]);
     const second = rows[1] as HTMLElement;
-    const line = second.querySelector("[data-rejected-line]")?.textContent ?? "";
-    expect(line).toContain(`${DATA} · eu-west-1 · cluster prod-eks · rejected by admin@local · 2026-11-21 · <b>Access</b> limited`);
-    expect(line.endsWith("…")).toBe(true);
+    const line = parts(second.querySelector("[data-rejected-line]"));
+    expect(line.slice(0, 5)).toEqual([DATA, "eu-west-1", "cluster prod-eks", "rejected by admin@local", "2026-11-21"]);
+    expect(line[5].startsWith("<b>Access</b> limited")).toBe(true);
+    expect(line[5].endsWith("…")).toBe(true);
     // The reason is user text: markup in it is shown, never rendered.
     expect(second.querySelector("b")).toBeNull();
     expect(second.querySelector("[data-review-on]")?.textContent).toBe("Review on 2027-01-15");
@@ -656,7 +706,9 @@ describe("AWS Issues queue", () => {
     // The server's fix, as it sent it, with the first letter raised.
     expect(rows[0].querySelector("[data-fix]")?.textContent).toBe(`T${SERVER_FIX.slice(1)}`);
     expect(rows[0].querySelector("[data-add]")).toBeNull();
-    expect(rows[1].textContent).toContain(`${DATA} · eu-west-1, us-east-1: Function URL without auth, needs the function URL settings`);
+    expect(rows[1].textContent).toContain(`${DATA}eu-west-1, us-east-1: Function URL without auth, needs the function URL settings`);
+    // Account and Regions are set apart by space, not a dot.
+    expect(rows[1].querySelector(".ml-3 [data-region]")).not.toBeNull();
     // Each Region is one unit that never wraps inside its name; the list wraps only after a comma.
     const regions = [...rows[1].querySelectorAll("[data-region]")] as HTMLElement[];
     expect(regions.map((r) => r.textContent)).toEqual(["eu-west-1", "us-east-1"]);
@@ -721,7 +773,7 @@ describe("AWS Issues queue", () => {
     vi.mocked(api.awsIssues).mockResolvedValue(issuesPage({ items: [issue({ where: "group checkout", account_name: "prod" })] }));
     page();
     await screen.findByText("Cluster API for prod-eks is open to the internet");
-    expect(document.querySelector("[data-issue]")?.textContent).toContain("prod · eu-west-1 · group checkout");
+    expect([...(document.querySelector("[data-issue] [data-where]")?.querySelectorAll("[data-meta] > *") ?? [])].map((e) => e.textContent)).toEqual(["prod", "eu-west-1", "group checkout"]);
   });
 
   it("lists what could not be assessed, never as clear", async () => {
@@ -749,7 +801,7 @@ describe("AWS Issues queue", () => {
     expect((section.querySelector("[data-not-assessed-panel]") as HTMLElement).hidden).toBe(false);
     expect(section.textContent).toContain("Public bucket, needs the bucket policies");
     // The Region is named once, beside the account, not again in the input's words.
-    expect(section.textContent).toContain(`${DATA} · eu-west-1: Cluster insight, needs the EKS cluster insights`);
+    expect(section.textContent).toContain(`${DATA}eu-west-1: Cluster insight, needs the EKS cluster insights`);
     expect(section.textContent).toContain("Role trusting an unknown account, needs the account labels");
     expect(section.querySelector("[data-add]")?.textContent).toBe("s3:GetBucketPolicyStatus");
     fireEvent.click(within(section).getByRole("button", { name: "Copy the permission for Public bucket" }));
@@ -758,3 +810,32 @@ describe("AWS Issues queue", () => {
     );
   });
 });
+
+describe("AWS Issues: no dot separators", () => {
+  it("lays out the place, rejected and not-assessed lines as separate parts with no dot", async () => {
+    vi.mocked(api.awsIssues).mockResolvedValue(
+      issuesPage({
+        items: [issue({ account: DATA, region: "eu-south-2", where: "stack ingest-trial", since_known: true, since: "2026-11-26T13:02:00Z" })],
+        not_assessed: [
+          {
+            account: DATA,
+            not_assessed: [{ rule: "cluster_insight", region: "eu-west-1", missing: ["the EKS cluster insights in eu-west-1"] }],
+            notes: [{ rule: "brand-new-rule", note: "2 items not judged" }],
+          },
+        ],
+      }),
+    );
+    page();
+    await screen.findByRole("heading", { name: "Not assessed" });
+    fireEvent.click(screen.getByRole("button", { name: "Show" }));
+    const where = document.querySelector("[data-where]") as HTMLElement;
+    expect(Array.from(where.querySelectorAll("[data-meta] > *")).map((e) => e.textContent).slice(0, 3)).toEqual([DATA, "eu-south-2", "stack ingest-trial"]);
+    expect(document.body.textContent).not.toMatch(/[·•∙]/);
+    cleanup();
+    vi.mocked(api.awsIssues).mockResolvedValue(issuesPage({ items: rejectedIssues() }));
+    page("/aws/issues?tab=rejected");
+    await screen.findByText("Bucket northwind-public-assets is public");
+    expect(document.body.textContent).not.toMatch(/[·•∙]/);
+  });
+});
+

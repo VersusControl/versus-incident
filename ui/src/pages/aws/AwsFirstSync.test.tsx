@@ -113,7 +113,10 @@ describe("accounts row during the first sync", () => {
     render(card(settingsWith(polls[4])));
     expect(screen.queryByRole("status")).toBeNull();
     expect(screen.getByText("Synced 12 s ago")).toBeTruthy();
-    expect(document.body.textContent).toContain("SNS: Not checked: AWS throttled, retrying · ElastiCache: Denied");
+    // Each service's gaps stand apart with a gap between them, never joined by a dot.
+    const parts = Array.from(document.querySelectorAll("p.flex-wrap > span")).map((e) => e.textContent);
+    expect(parts).toEqual(["SNS: Not checked: AWS throttled, retrying", "ElastiCache: Denied"]);
+    expect(document.body.textContent).not.toMatch(/[·•∙]/);
   });
 
   it("shows a viewer the same progress with no write controls", () => {

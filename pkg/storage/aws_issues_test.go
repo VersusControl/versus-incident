@@ -544,3 +544,90 @@ func TestTablesParityAWSIssueEpisodes(t *testing.T) {
 		}
 	})
 }
+
+// An owner filter keeps the issues on exactly that resource, and the EKS
+// insights on it, on every backend: never a resource whose ARN only
+// starts with it. It combines with the other filters, counts alike, and
+// takes an ARN up to MaxAWSIssueOwnerBytes long.
+func TestTablesParityAWSIssueOwnerFilter(t *testing.T) {
+	runTablesParity(t, func(t *testing.T, backend tablesBackend, orgs tablesOrgs, record tablesRecorder) {
+		store, _ := AWSIssuesOf(backend.provider)
+		ctx := context.Background()
+		scope := tenancy.OrgScope{Write: orgs.ent}
+		at := time.Date(2026, 11, 25, 9, 0, 0, 0, time.UTC)
+		api := "arn:aws:lambda:eu-west-1:" + issueAccount + ":function:api"
+		cluster := "arn:aws:eks:eu-west-1:" + issueAccount + ":cluster/estate_%"
+		long := "arn:aws:s3:::" + strings.Repeat("b", MaxAWSIssueOwnerBytes-len("arn:aws:s3:::"))
+		var writes []AWSIssueWrite
+		for _, owner := range []string{api, api + "-v2", cluster, cluster + AWSIssueInsightOwnerSep + "0a0a0a0a-0000-4000-8000-0000000000b1",
+			"arn:aws:eks:eu-west-1:" + issueAccount + ":cluster/estateX%" + AWSIssueInsightOwnerSep + "x",
+			"arn:aws:eks:eu-west-1:" + issueAccount + ":cluster/ESTATE_%" + AWSIssueInsightOwnerSep + "case", long} {
+			writes = append(writes, AWSIssueWrite{Issue: issueRecord(owner, "open", 1, at)})
+		}
+		resolved := issueRecord(api+"-old", "resolved", 1, at)
+		resolved.Owner = api
+		writes = append(writes, AWSIssueWrite{Issue: resolved})
+		mustDo(t, store.WriteAWSIssues(ctx, scope, AWSIssueBatch{AccountID: issueAccount, Writes: writes}))
+		owners := func(query AWSIssueQuery) []string {
+			var out []string
+			for _, issue := range must(store.AWSIssues(ctx, scope, query)) {
+				out = append(out, issue.Owner)
+			}
+			return out
+		}
+		if got := owners(AWSIssueQuery{Owners: []string{api}}); len(got) != 2 {
+			t.Errorf("owner %s = %v; want its two issues, not api-v2", api, got)
+		}
+		if got := owners(AWSIssueQuery{Owners: []string{api}, State: "open", AccountID: issueAccount}); len(got) != 1 || got[0] != api {
+			t.Errorf("open issues of %s = %v; want one", api, got)
+		}
+		if got := owners(AWSIssueQuery{Owners: []string{cluster}}); len(got) != 2 {
+			t.Errorf("owner %s = %v; want the cluster and its insight, not a cluster its wildcard or another case would match", cluster, got)
+		}
+		if got := owners(AWSIssueQuery{Owners: []string{long}}); len(got) != 1 || got[0] != long {
+			t.Errorf("a %d-byte owner found %d issues; want 1", len(long), len(got))
+		}
+		if got := owners(AWSIssueQuery{Owners: []string{"arn:aws:lambda:eu-west-1:" + issueAccount + ":function:ap"}}); len(got) != 0 {
+			t.Errorf("an owner prefix found %v; want nothing", got)
+		}
+		counts := must(store.AWSIssueCounts(ctx, scope, AWSIssueQuery{Owners: []string{api}, State: "open"}))
+		if len(counts) != 1 || counts[0].Count != 1 {
+			t.Errorf("counts of %s = %+v; want one open issue", api, counts)
+		}
+		for _, bad := range [][]string{{""}, {long + "b"}} {
+			if _, err := store.AWSIssues(ctx, scope, AWSIssueQuery{Owners: bad}); !errors.Is(err, ErrInvalidAWSIssue) {
+				t.Errorf("owner of %d bytes = %v; want refused", len(bad[0]), err)
+			}
+		}
+		record("owner api", owners(AWSIssueQuery{Owners: []string{api}}))
+	})
+}
+
+// The owner index is schema only, and the tables carry it.
+func TestAWSIssuesOwnerIndexMigration(t *testing.T) {
+	text, err := os.ReadFile("migrations/064_aws_issues_owner_index.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if regexp.MustCompile(`(?i)\b(INSERT|UPDATE|DELETE)\b`).Match(stripSQLComments(string(text))) {
+		t.Fatalf("migration carries a data statement:\n%s", text)
+	}
+	for _, backend := range tablesBackends(t) {
+		if backend.raw == nil {
+			continue
+		}
+		t.Run(backend.name, func(t *testing.T) {
+			query := `SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'aws_issues_owner'`
+			if backend.postgres {
+				query = `SELECT count(*) FROM pg_indexes WHERE tablename = 'aws_issues' AND indexname = 'aws_issues_owner'`
+			}
+			var indexes int
+			if err := backend.raw.QueryRow(query).Scan(&indexes); err != nil {
+				t.Fatal(err)
+			}
+			if indexes != 1 {
+				t.Fatalf("owner index = %d; want 1", indexes)
+			}
+		})
+	}
+}

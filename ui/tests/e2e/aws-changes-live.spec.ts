@@ -35,6 +35,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { openApp } from "./helpers";
 import { capturePath, harnessResultsDir } from "./support/capture";
+import { closePageWarnings, openPageWarnings, pageWarningsButton, peekPageWarnings } from "./support/pageWarnings";
 
 const LIVE = process.env.E2E_AWS_CHANGES === "1";
 test.skip(!LIVE, "needs the aws-changes browser stack (aws-changes.sh browser-up)");
@@ -192,8 +193,15 @@ function record(name: string, data: Record<string, unknown>) {
 
 const norm = (s: string) => s.replace(/\s+/g, " ").trim();
 
-/** What the page shows that a user reads as numbers and states. */
+/** What the page shows that a user reads as numbers and states; the warning is read from the top-bar warnings panel. */
 async function readPage(page: Page) {
+  const warned = await peekPageWarnings(page).catch(() => false);
+  const view = await readPageNow(page);
+  if (warned) await closePageWarnings(page).catch(() => {});
+  return view;
+}
+
+async function readPageNow(page: Page) {
   return page.evaluate(() => {
     const t = (e: Element | null | undefined) => ((e as HTMLElement | null)?.innerText ?? "").replace(/\s+/g, " ").trim();
     const rect = (e: Element | null | undefined) => {
@@ -210,7 +218,7 @@ async function readPage(page: Page) {
     }));
     const likely = card?.querySelector<HTMLElement>("[data-likely-cause]") ?? null;
     const topActors = card?.querySelector<HTMLElement>("[data-top-actors]") ?? null;
-    const warningLine = card?.querySelector<HTMLElement>("[data-warning-line]") ?? null;
+    const warningLine = document.querySelector<HTMLElement>("[data-page-warnings-panel] [data-warning-line]");
     const grid = document.querySelector<HTMLElement>('section[aria-labelledby="changes-grid-title"]');
     const table = grid?.querySelector<HTMLElement>('[role="table"]') ?? null;
     const header = grid?.firstElementChild as HTMLElement | null;
@@ -226,11 +234,9 @@ async function readPage(page: Page) {
       cardText: t(card),
       numbers,
       noChanges: t(card?.querySelector("[data-no-changes]")),
-      warning: t(card?.querySelector("[data-warning-text]")),
+      warning: t(warningLine?.querySelector("[data-warning-text]")),
       warningLine: t(warningLine),
-      warningRect: rect(warningLine),
-      warningIsLast: Boolean(warningLine && card && card.lastElementChild === warningLine),
-      warningTrigger: Boolean(warningLine?.querySelector('button[aria-haspopup="dialog"]')),
+      warningInCard: Boolean(card?.querySelector("[data-warning-line], [data-warning-text]")),
       reconnect: warningLine?.querySelector("[data-reconnect]")?.getAttribute("href") ?? null,
       likely: likely
         ? {
@@ -436,6 +442,8 @@ function nothingReadWire(wire: Changes): boolean {
 
 // AWS_CHANGES_EXPECT_WARNING: the exact warning sentence the served scenario
 // must produce (e.g. the denied-trail sentence on changes-cloudtrail-denied); unset, not checked.
+/** The Changes page with every service listed, for this view only (nothing is saved). */
+const ALL_SERVICES = "/aws/changes?service=";
 const EXPECT_WARNING = process.env.AWS_CHANGES_EXPECT_WARNING ?? "";
 
 const NUMBER_ORDER = ["changes", "people", "pipeline", "aws_service", "unknown", "errors", "accounts"];
@@ -511,8 +519,7 @@ function cardCheck(view: View, wire: Changes): string[] {
   if (view.warning) {
     if (view.warningLine.includes("·")) out.push(`warning line has "·": ${view.warningLine}`);
     if (!/^Data not complete(?: (?:after|before|from) .+?)?: .+\.$/.test(view.warning) && !/^Reading /.test(view.warning)) out.push(`warning text shape: "${view.warning}"`);
-    if (!view.warningIsLast) out.push("warning line is not at the foot of the card");
-    if (view.warningRect && view.warningRect.height > 44) out.push(`warning line wraps (${view.warningRect.height}px high)`);
+    if (view.warningInCard) out.push("a warning line shows in the summary card; it belongs behind the top-bar icon");
   }
   // "No changes" only without a warning line.
   if (view.noChanges && view.warning) out.push(`"${view.noChanges}" shown with the warning line "${view.warning}"`);
@@ -581,15 +588,24 @@ async function stretchSpan(page: Page, from: string, to: string, until: string):
 }
 
 /**
- * Open the warning line's popover and hold its rows against the API: one row
- * per real gap (account, Region, span, reason), the Regions not enabled, the
- * dropped rows. Escape closes it and returns focus to the line.
+ * Open the top-bar warnings and hold the missing-data rows against the API:
+ * one row per real gap (account, Region, span, reason), the Regions not
+ * enabled, the dropped rows. Escape closes it and returns focus to the icon.
  */
 async function warningPopover(page: Page, wire: Changes, problems: string[], capture?: (state: string) => Promise<string>) {
-  const trigger = page.locator('[data-warning-line] button[aria-haspopup="dialog"]').first();
+  const trigger = pageWarningsButton(page);
   if (!(await trigger.count())) return null;
   await trigger.click();
-  const panel = page.locator("[data-warning-popover]");
+  // During the first read nothing is missing yet: the panel holds the
+  // Reading line alone, with no gap list to check.
+  if (wire.sync?.first_read_pending) {
+    const open = page.locator("[data-page-warnings-panel]");
+    await expect(open).toContainText("Reading", { timeout: 5_000 });
+    if (await open.locator("[data-warning-popover]").count()) problems.push("first read: the warnings panel lists missing data");
+    await page.keyboard.press("Escape");
+    return null;
+  }
+  const panel = page.locator("[data-page-warnings-panel] [data-warning-popover]");
   await expect(panel).toBeVisible({ timeout: 5_000 });
   const rows = await panel.locator("[data-stretch]").evaluateAll((els) =>
     els.map((e) => ({ reason: e.getAttribute("data-stretch"), text: (e as HTMLElement).innerText.replace(/\s+/g, " ").trim() })),
@@ -629,7 +645,7 @@ async function warningPopover(page: Page, wire: Changes, problems: string[], cap
   const closed = (await panel.count()) === 0;
   const focusBack = await trigger.evaluate((el) => el === document.activeElement);
   if (!closed) problems.push("Escape does not close the warning popover");
-  if (!focusBack) problems.push("Escape does not return focus to the warning line");
+  if (!focusBack) problems.push("Escape does not return focus to the warnings icon");
   return { rows, notEnabled, dropped, expected, text: norm(text).slice(0, 800), file };
 }
 
@@ -706,15 +722,18 @@ for (const viewport of VIEWPORTS) {
       await page.mouse.move(2, 2);
       const warning = await warningPopover(page, wire, problems, capture);
       const alarms = await alarmsPopover(page, wire, problems, capture);
-      // Regions: the status line is gone; each option names its state.
+      // Regions: each option names the Region and its place; read state stays behind the warning icon.
       let regionOptions: string[] = [];
-      const regions = page.getByRole("button", { name: "Regions", exact: true });
+      const regions = page.getByRole("button", { name: /^Regions: / });
       if (await regions.count()) {
         await regions.click();
         regionOptions = (await page.getByRole("listbox", { name: "Regions" }).getByRole("option").allInnerTexts()).map(norm);
         problems.push(...banned("Regions list", regionOptions.join("\n")));
-        for (const o of regionOptions.slice(1)) if (!/ — (complete|partly unknown|not enabled)$/.test(o)) problems.push(`Regions option "${o}" names no state`);
-        // The Region's state lives only here now: it must be readable, not cut by an ellipsis.
+        for (const o of regionOptions.slice(1)) {
+          if (/[·•∙()]| — | - /.test(o)) problems.push(`Regions option "${o}" has a separator`);
+          if (/complete|partly unknown|not enabled/.test(o)) problems.push(`Regions option "${o}" names a read state`);
+        }
+        // The Region's place must be readable, not cut by an ellipsis.
         const clipped = await page.getByRole("listbox", { name: "Regions" }).getByRole("option").evaluateAll((els) =>
           els
             .filter((e) => Array.from(e.querySelectorAll<HTMLElement>("*")).concat(e as HTMLElement).some((c) => c.scrollWidth - c.clientWidth > 1 && !c.getAttribute("title")))
@@ -722,20 +741,22 @@ for (const viewport of VIEWPORTS) {
         );
         for (const c of clipped) problems.push(`Regions option clipped on screen: "${c}"`);
         for (const r of wire.regions ?? []) {
-          const o = regionOptions.find((x) => x.startsWith(r.region === "global" ? "Global" : r.region));
-          const want = r.state === "not_enabled" ? "not enabled" : r.complete ? "complete" : "partly unknown";
+          const o = regionOptions.find((x) => (r.region === "global" ? x === "Global" : x === r.region || x.startsWith(`${r.region} `)));
           if (!o) problems.push(`Regions list has no ${r.region}`);
-          else if (!o.endsWith(`— ${want}`)) problems.push(`Regions option "${o}", API says ${want}`);
         }
         await capture("regions-open");
         await page.keyboard.press("Escape");
       }
       let accountOptions: string[] = [];
-      const accounts = page.getByRole("button", { name: "Accounts", exact: true });
+      const accounts = page.getByRole("button", { name: /^Accounts: / });
       if (await accounts.count()) {
         await accounts.click();
         accountOptions = (await page.getByRole("listbox", { name: "Accounts" }).getByRole("option").allInnerTexts()).map(norm);
         problems.push(...banned("Accounts list", accountOptions.join("\n")));
+        for (const o of accountOptions.slice(1)) {
+          if (/[·•∙]| — /.test(o)) problems.push(`Accounts option "${o}" has a separator`);
+          if (/complete|partly unknown|as of|\bgap\b/.test(o)) problems.push(`Accounts option "${o}" names a read state`);
+        }
         await capture("accounts-open");
         await page.keyboard.press("Escape");
       }
@@ -844,10 +865,18 @@ async function focusInfo(page: Page) {
   });
 }
 
+// The scope pickers' buttons are named "Accounts: <value>" and "Regions: <value>";
+// their lists keep the bare name. Other pickers (Compare from/to) keep one name.
+const SCOPE_PICKERS = new Set(["Accounts", "Regions"]);
+function pickerButton(page: Page, name: string) {
+  return SCOPE_PICKERS.has(name) ? page.getByRole("button", { name: new RegExp(`^${name}: `) }) : page.getByRole("button", { name, exact: true });
+}
+const isPickerLabel = (label: string, name: string) => (SCOPE_PICKERS.has(name) ? label.startsWith(`${name}: `) : label === name);
+
 async function keyboardDropdown(page: Page, name: string, capture?: (state: string) => Promise<string>) {
   const steps: Array<Record<string, unknown>> = [];
   const problems: string[] = [];
-  const button = page.getByRole("button", { name, exact: true }).first();
+  const button = pickerButton(page, name).first();
   if (!(await button.count())) return { name, skipped: true, steps, problems };
   const slug = name.toLowerCase().replace(/[^a-z]+/g, "-");
   await button.scrollIntoViewIfNeeded();
@@ -886,7 +915,7 @@ async function keyboardDropdown(page: Page, name: string, capture?: (state: stri
   if (after.expanded === "true") problems.push(`${name}: Enter does not close the list`);
   if (after.label !== chosen) problems.push(`${name}: Enter chose "${after.label}", highlighted "${chosen}"`);
   if (after.label === before.label && after.url === before.url) problems.push(`${name}: Enter chose nothing`);
-  if (f.label !== name) problems.push(`${name}: focus not back on the button after choosing (${f.tag}${f.role ? `[${f.role}]` : ""} ${f.label})`);
+  if (!isPickerLabel(f.label, name)) problems.push(`${name}: focus not back on the button after choosing (${f.tag}${f.role ? `[${f.role}]` : ""} ${f.label})`);
   // A scope picker must survive its own choice, or the user cannot widen the scope again.
   if (!(await button.count())) {
     const scopeText = norm(await page.locator("main").innerText()).match(/(Accounts?:? .{0,40}?Regions?:? \S+(?: \S+)?)/)?.[1] ?? "";
@@ -909,7 +938,7 @@ async function keyboardDropdown(page: Page, name: string, capture?: (state: stri
   steps.push({ key: "ArrowDown (open), Escape", opened, expanded: await button.getAttribute("aria-expanded"), focus: f });
   if (opened !== "true") problems.push(`${name}: ArrowDown on the button does not open the list`);
   if ((await button.getAttribute("aria-expanded")) === "true") problems.push(`${name}: Escape does not close the list opened from the keyboard`);
-  if (f.label !== name) problems.push(`${name}: Escape does not return focus to the button (${f.tag} ${f.label})`);
+  if (!isPickerLabel(f.label, name)) problems.push(`${name}: Escape does not return focus to the button (${f.tag} ${f.label})`);
   if (urlEsc !== urlPreEsc) problems.push(`${name}: Escape changed the choice`);
   // Escape after a mouse open.
   await button.click();
@@ -921,7 +950,7 @@ async function keyboardDropdown(page: Page, name: string, capture?: (state: stri
   steps.push({ key: "click (open), Escape", focusOnOpen: mouseFocus, expanded: await button.getAttribute("aria-expanded"), focus: f });
   if (mouseFocus.role !== "listbox") problems.push(`${name}: focus not in the list after a mouse open`);
   if ((await button.getAttribute("aria-expanded")) === "true") problems.push(`${name}: Escape does not close the list opened with a click`);
-  if (f.label !== name) problems.push(`${name}: Escape after a click does not return focus to the button`);
+  if (!isPickerLabel(f.label, name)) problems.push(`${name}: Escape after a click does not return focus to the button`);
   // Home + Enter restores the first option (All / default), by keyboard too.
   await button.focus();
   await page.keyboard.press("Enter");
@@ -956,7 +985,9 @@ test("dropdowns by keyboard: Accounts, Regions and Compare from/to", async ({ br
 
 // ---------------------------------------------------------------------------
 // An account, then a Region. Both pickers stay after each choice and
-// keep listing every configured account and Region; "All N" and "N regions"
+// keep the lists the unfiltered answer gave: every configured account, and
+// the Regions with changes in the window, any Region not read in full and
+// the selected one (Regions with nothing to show are not offered); "All N" and "N regions"
 // each clear only their own filter; focus returns to the picker's button.
 // By mouse and by keyboard, light and dark. A frame sampler records whether
 // the pickers or the card ever leave the screen, and how often each picker's
@@ -966,7 +997,7 @@ test("dropdowns by keyboard: Accounts, Regions and Compare from/to", async ({ br
 const ident = (o: string) => o.split(" — ")[0].trim();
 
 async function pickerOptions(page: Page, name: string): Promise<string[]> {
-  const button = page.getByRole("button", { name, exact: true });
+  const button = pickerButton(page, name);
   await button.click();
   const opts = (await page.getByRole("listbox", { name }).getByRole("option").allInnerTexts()).map(norm);
   await page.keyboard.press("Escape");
@@ -975,7 +1006,7 @@ async function pickerOptions(page: Page, name: string): Promise<string[]> {
 }
 
 async function choose(page: Page, name: string, mode: "mouse" | "keyboard", index: number) {
-  const button = page.getByRole("button", { name, exact: true });
+  const button = pickerButton(page, name);
   if (mode === "mouse") {
     await button.click();
     await page.getByRole("listbox", { name }).getByRole("option").nth(index).click();
@@ -1008,8 +1039,8 @@ for (const theme of THEMES) {
       const steps: Array<Record<string, unknown>> = [];
       const accAll = await pickerOptions(page, "Accounts");
       const regAll = await pickerOptions(page, "Regions");
-      const accLabel0 = norm(await page.getByRole("button", { name: "Accounts", exact: true }).innerText());
-      const regLabel0 = norm(await page.getByRole("button", { name: "Regions", exact: true }).innerText());
+      const accLabel0 = norm(await page.getByRole("button", { name: /^Accounts: / }).innerText());
+      const regLabel0 = norm(await page.getByRole("button", { name: /^Regions: / }).innerText());
       if (!/^All \d+$/.test(accLabel0)) problems.push(`Accounts starts at "${accLabel0}", want "All N"`);
       if (!/^\d+ regions?$/.test(regLabel0)) problems.push(`Regions starts at "${regLabel0}", want "N regions"`);
       // Frame sampler: one entry each time what the user sees in the scope bar changes.
@@ -1020,7 +1051,7 @@ for (const theme of THEMES) {
         let last = "";
         const t0 = performance.now();
         const tick = () => {
-          const btn = (n: string) => document.querySelector<HTMLElement>(`button[aria-haspopup="listbox"][aria-label="${n}"]`);
+          const btn = (n: string) => document.querySelector<HTMLElement>(`button[aria-haspopup="listbox"][aria-label^="${n}: "]`);
           const a = btn("Accounts");
           const r = btn("Regions");
           const f = {
@@ -1045,14 +1076,14 @@ for (const theme of THEMES) {
       const check = async (label: string, want: { account: boolean; region: boolean }, focusOn: string) => {
         const url = new URL(page.url());
         const f = await focusInfo(page);
-        const acc = page.getByRole("button", { name: "Accounts", exact: true });
-        const reg = page.getByRole("button", { name: "Regions", exact: true });
+        const acc = page.getByRole("button", { name: /^Accounts: / });
+        const reg = page.getByRole("button", { name: /^Regions: / });
         const present = { accounts: await acc.count(), regions: await reg.count() };
         const s: Record<string, unknown> = { step: label, url: url.search, focus: f, present };
         if (present.accounts !== 1 || present.regions !== 1) problems.push(`${label}: pickers on screen ${JSON.stringify(present)}, want both`);
         if (Boolean(url.searchParams.get("account")) !== want.account) problems.push(`${label}: account filter in URL is ${url.searchParams.get("account")}, want ${want.account ? "set" : "none"}`);
         if (Boolean(url.searchParams.get("region")) !== want.region) problems.push(`${label}: region filter in URL is ${url.searchParams.get("region")}, want ${want.region ? "set" : "none"}`);
-        if (f.label !== focusOn) problems.push(`${label}: focus on ${f.tag}${f.role ? `[${f.role}]` : ""} "${f.label}", want the ${focusOn} button`);
+        if (!isPickerLabel(f.label, focusOn)) problems.push(`${label}: focus on ${f.tag}${f.role ? `[${f.role}]` : ""} "${f.label}", want the ${focusOn} button`);
         if (present.accounts && present.regions) {
           s.accLabel = norm(await acc.innerText());
           s.regLabel = norm(await reg.innerText());
@@ -1074,17 +1105,17 @@ for (const theme of THEMES) {
       await check("then Region chosen", { account: true, region: true }, "Regions");
       // The filtered page with both pickers, and the Regions list open over it.
       const file = await shot(page, viewport, theme, `${STATE}-account-region-${mode}-both-chosen`);
-      await page.getByRole("button", { name: "Regions", exact: true }).click();
+      await page.getByRole("button", { name: /^Regions: / }).click();
       const listFile = await shotView(page, viewport, theme, `${STATE}-account-region-${mode}-both-chosen-regions-open`);
       await page.keyboard.press("Escape");
       await page.waitForTimeout(150);
       await choose(page, "Accounts", mode, 0);
       await check(`"${accLabel0}" chosen`, { account: false, region: true }, "Accounts");
-      const accAfter = norm(await page.getByRole("button", { name: "Accounts", exact: true }).innerText());
+      const accAfter = norm(await page.getByRole("button", { name: /^Accounts: / }).innerText());
       if (accAfter !== accLabel0) problems.push(`Accounts reads "${accAfter}" after All, want "${accLabel0}"`);
       await choose(page, "Regions", mode, 0);
       await check(`"${regLabel0}" chosen`, { account: false, region: false }, "Regions");
-      const regAfter = norm(await page.getByRole("button", { name: "Regions", exact: true }).innerText());
+      const regAfter = norm(await page.getByRole("button", { name: /^Regions: / }).innerText());
       if (regAfter !== regLabel0) problems.push(`Regions reads "${regAfter}" after clearing, want "${regLabel0}"`);
       const frames = (await page.evaluate(() => {
         const w = window as unknown as { __frames: Array<Record<string, unknown>>; __stop: boolean };
@@ -1241,7 +1272,10 @@ test("changes and compare: equal height, inner scroll, load more to 200", async 
   const problems: string[] = [];
   for (const theme of THEMES) {
     const watch: Watch = { console: [], http: [] };
-    const page = await open(browser, viewport, theme, "/aws/changes", watch);
+    // Every service for this view: a fresh install starts on RDS and IAM,
+    // which would hide most of the busy scenario's rows. An empty `service=`
+    // applies to this view only and saves nothing.
+    const page = await open(browser, viewport, theme, ALL_SERVICES, watch);
     await settled(page);
     const measure = () =>
       page.evaluate(() => {
@@ -1559,6 +1593,13 @@ test("watch over time", async ({ browser }) => {
   const theme: Theme = (process.env.AWS_CHANGES_WATCH_THEME as Theme) || "dark";
   const watch: Watch = { console: [], http: [] };
   const page = await open(browser, viewport, theme, "/aws/changes", watch);
+  // The answer the page rendered from, under its own service filter (RDS and
+  // IAM on a fresh install); the unfiltered API total is not what it shows.
+  let seen: Changes | null = null;
+  page.on("response", async (r) => {
+    const u = new URL(r.url());
+    if (u.pathname === "/api/admin/aws/changes" && !u.searchParams.get("cursor") && u.searchParams.get("limit") !== "1" && r.status() === 200) seen = ((await r.json().catch(() => null)) as Changes | null) ?? seen;
+  });
   await settled(page);
   const samples: Array<Record<string, unknown>> = [];
   const problems: string[] = [];
@@ -1577,7 +1618,7 @@ test("watch over time", async ({ browser }) => {
     }
     const view = await readPage(page);
     const at = new Date().toISOString();
-    if (reloaded) for (const p of cardCheck(view, (await api(page)).json)) problems.push(`${at} ${p}`);
+    if (reloaded) for (const p of cardCheck(view, seen ?? (await api(page)).json)) problems.push(`${at} ${p}`);
     for (const p of banned("page", view.cardText)) problems.push(`${at} ${p}`);
     samples.push({
       at,
@@ -1774,7 +1815,8 @@ test("expired cursor reloads quietly (fixture-assisted cursor)", async ({ browse
     }
     await route.fulfill({ response, json: body });
   });
-  await page.goto("/aws/changes");
+  // Every service, so the first page is full and has a next page to load.
+  await page.goto(ALL_SERVICES);
   await settled(page);
   const more = page.locator("[data-list-scroll]").getByRole("button", { name: "Load more", exact: true });
   await expect(more).toBeVisible();
@@ -1904,8 +1946,9 @@ for (const viewport of VIEWPORTS) {
       for (const [n, b] of [["filter", dom.filter], ["filter button", dom.filterButton]] as const) {
         if (b && (b.right > dom.viewport + 1 || b.left < -1)) problems.push(`Accounts ${n} runs past the screen (${b.left}..${b.right} of ${dom.viewport})`);
       }
-      const regionsInScope = new Set(wire.items.map((i) => i.region)).size;
       const byId = new Map(wire.items.map((i) => [i.id, i]));
+      // Rows name their Region when the listed rows sit in more than one place; global counts as one.
+      const regionsInScope = new Set(dom.rows.map((r) => (r.id ? byId.get(r.id)?.region : undefined)).filter(Boolean)).size;
       const acct = new Map(wire.accounts.map((a) => [a.account, a]));
       for (const row of dom.rows) {
         const it = row.id ? byId.get(row.id) : undefined;
@@ -1913,10 +1956,10 @@ for (const viewport of VIEWPORTS) {
         const asOf = acct.get(it.account)?.as_of;
         const newer = Boolean(asOf) && Date.parse(it.time) > Date.parse(asOf as string);
         if (newer !== Boolean(row.asOf)) problems.push(`row ${it.time} ${it.account}: as-of chip ${row.asOf ? "shown" : "missing"} (as_of ${asOf ?? "none"})`);
-        if (regionsInScope > 1 && row.kind !== "routine" && !row.region && it.region) problems.push(`row ${it.time} has no Region chip with ${regionsInScope} Regions in scope`);
+        if (regionsInScope > 1 && row.kind !== "routine" && !row.region && it.region) problems.push(`row ${it.time} has no Region chip with ${regionsInScope} Regions listed`);
       }
       let options: Array<{ text: string; clipped: boolean; right: number }> = [];
-      const picker = page.getByRole("button", { name: "Accounts", exact: true });
+      const picker = page.getByRole("button", { name: /^Accounts: / });
       if (await picker.count()) {
         await picker.first().click();
         await page.waitForTimeout(250);
@@ -1949,7 +1992,7 @@ for (const viewport of VIEWPORTS) {
 // reads "Data not complete after <as_of>: <name> was disconnected at
 // <disconnected_at>." with Reconnect ›, its popover lists each of the
 // account's stretches as "account disconnected", Accounts reads 1/2, and the
-// Accounts option reads "<name> (<id>) — as of <as_of>".
+// Accounts option reads "<name> <id>", with no read state.
 // AWS_CHANGES_DISCONNECTED names the account ID; AWS_CHANGES_TZ adds
 // comma-separated IANA zones (desktop, light) besides the host zone.
 
@@ -1993,8 +2036,9 @@ for (const run of DISCONNECTED_RUNS) {
     const warnWant = `Data not complete after ${expAsOf}: ${name} was disconnected at ${expDisc}${others ? "" : "."}`;
     if (!view.warning.startsWith(warnWant)) problems.push(`warning "${view.warning}", want "${warnWant}"`);
     if (view.reconnect !== "/aws/settings") problems.push(`Reconnect › in the warning line: ${view.reconnect}`);
+    await peekPageWarnings(page).catch(() => false);
     const reconnectHit = await page.evaluate(() => {
-      const el = document.querySelector<HTMLElement>("[data-warning-line] [data-reconnect]");
+      const el = document.querySelector<HTMLElement>("[data-page-warnings-panel] [data-warning-line] [data-reconnect]");
       if (!el) return { hit: false, w: 0, h: 0 };
       el.scrollIntoView({ block: "center" });
       const b = el.getBoundingClientRect();
@@ -2002,6 +2046,7 @@ for (const run of DISCONNECTED_RUNS) {
       return { hit: Boolean(at && (at === el || el.contains(at))), w: Math.round(b.width), h: Math.round(b.height), right: Math.round(b.right), vw: window.innerWidth };
     });
     if (!reconnectHit.hit) problems.push(`Reconnect › not hit-testable ${JSON.stringify(reconnectHit)}`);
+    await closePageWarnings(page).catch(() => {});
     const chips = await page.locator("[data-as-of-chip]").allInnerTexts();
     for (const c of chips.map(norm).filter((t) => t.startsWith(`${name},`))) if (c !== `${name}, as of ${expAsOf}`) problems.push(`chip "${c}", want "${name}, as of ${expAsOf}"`);
     if (/\bUTC\b/.test(await page.locator("main").innerText())) problems.push('Changes page prints "UTC"');
@@ -2011,15 +2056,14 @@ for (const run of DISCONNECTED_RUNS) {
     if (!mine.length) problems.push(`popover has no ${name} row`);
     for (const r of mine) {
       if (r.reason !== "account_disconnected" || !r.text.includes("account disconnected")) problems.push(`popover row "${r.text}" is not "account disconnected"`);
-      if (!r.text.includes("Reconnect ›")) problems.push(`popover row "${r.text}" has no Reconnect ›`);
     }
     // Accounts option.
-    const accounts = page.getByRole("button", { name: "Accounts", exact: true });
+    const accounts = page.getByRole("button", { name: /^Accounts: / });
     let option = "";
     if (await accounts.count()) {
       await accounts.click();
-      option = norm((await page.getByRole("option").allInnerTexts()).find((o) => o.includes(`(${DISCONNECTED})`)) ?? "");
-      if (option !== `${name} (${DISCONNECTED}) — as of ${expAsOf}`) problems.push(`Accounts option "${option}", want "${name} (${DISCONNECTED}) — as of ${expAsOf}"`);
+      option = norm((await page.getByRole("option").allInnerTexts()).find((o) => o.includes(DISCONNECTED)) ?? "");
+      if (option !== `${name} ${DISCONNECTED}`) problems.push(`Accounts option "${option}", want "${name} ${DISCONNECTED}"`);
       await page.keyboard.press("Escape");
     }
     const changesShot = await shot(page, viewport, theme, `disconnected${tag}`);
@@ -2038,10 +2082,11 @@ for (const run of DISCONNECTED_RUNS) {
     if (settingsDisc !== expDisc) problems.push(`same instant reads "${settingsDisc}" in Settings and "${expDisc}" in Changes`);
     const settingsShot = await shot(page, viewport, theme, `disconnected-settings${tag}`);
 
-    // Click Reconnect where a user would: the card's warning line.
+    // Click Reconnect where a user would: the warning behind the top-bar icon.
     await page.goto("/aws/changes");
     await settled(page);
-    await page.locator("[data-warning-line] [data-reconnect]").click();
+    await openPageWarnings(page);
+    await page.locator("[data-page-warnings-panel] [data-warning-line] [data-reconnect]").click();
     await page.waitForURL(/\/aws\/settings/, { timeout: 10_000 }).catch(() => problems.push(`Reconnect did not open Settings (at ${page.url()})`));
 
     record(`disconnected ${label}`, {
@@ -2137,7 +2182,7 @@ test("docs captures", async ({ browser }) => {
   const notes: Record<string, unknown> = {};
 
   if (DOCS.includes("overview")) {
-    for (const name of ["Accounts", "Regions"]) await expect(page.getByRole("button", { name, exact: true })).toBeVisible();
+    for (const name of ["Accounts", "Regions"]) await expect(pickerButton(page, name)).toBeVisible();
     await expect(page.locator("[data-services-filter]")).toBeVisible();
     // AWS_CHANGES_DOCS_ANY_CAUSE=1: a stack with no alarm shows no likely-cause line, and that is fine.
     if (process.env.AWS_CHANGES_DOCS_ANY_CAUSE !== "1") await expect(page.locator("[data-likely-cause]")).toBeVisible();
@@ -2149,15 +2194,15 @@ test("docs captures", async ({ browser }) => {
   }
 
   if (DOCS.includes("summary-warning")) {
-    const line = page.locator("[data-warning-line]");
+    const panel = await openPageWarnings(page);
+    const line = page.locator("[data-page-warnings-panel] [data-warning-line]");
     await expect(line).toBeVisible();
-    const text = norm(await line.innerText());
+    const text = norm(await line.locator("[data-warning-text]").innerText());
     if (!/^Data not complete/.test(text)) problems.push(`warning line "${text}"`);
-    await line.locator('button[aria-haspopup="dialog"]').first().click();
     const pop = page.locator("[data-warning-popover]");
     await expect(pop).toBeVisible({ timeout: 5_000 });
     notes.warning = { line: text, popover: norm(await pop.innerText()).slice(0, 600) };
-    await save("summary-warning", await clipOf([card, pop]));
+    await save("summary-warning", await clipOf([pageWarningsButton(page), panel ?? line]));
     await page.keyboard.press("Escape");
     await page.mouse.move(1, 1);
   }

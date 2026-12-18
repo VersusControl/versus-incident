@@ -187,8 +187,8 @@ func (store *Store) purge(account, region string) error {
 	}
 	err := store.inventory.PurgeAWSAccount(context.Background(), store.scope, account, region)
 	store.mu.Lock()
-	store.views = make(map[string]cachedView)
-	store.viewOrder = nil
+	store.views, store.viewOrder = make(map[string]cachedView), nil
+	store.latestViews, store.cachedResources = make(map[string]string), 0
 	store.mu.Unlock()
 	if errors.Is(err, storage.ErrInvalidAWSInventory) {
 		return ErrInvalidUnit

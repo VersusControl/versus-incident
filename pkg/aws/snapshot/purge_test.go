@@ -203,13 +203,20 @@ func TestViewCacheIsKeyedByGenerationAndCopied(t *testing.T) {
 		if second.Resources[0].Tags["app"] != "shop" || second.Resources[0].Name != "i-1" {
 			t.Fatalf("caller mutation reached the cache: %+v", second.Resources[0])
 		}
-		for index := 0; index < 3*viewCacheSize; index++ {
+		for index := 0; index < 24; index++ {
 			c.Advance(time.Minute)
 			store.Commit(unit("ec2"), candidate("i-1", "i-"+string(rune('a'+index))))
 			store.Resources(ctx, Query{Account: account})
 		}
-		if len(store.views) > viewCacheSize || len(store.viewOrder) != len(store.views) {
-			t.Fatalf("cache holds %d views (%d ordered), bound %d", len(store.views), len(store.viewOrder), viewCacheSize)
+		// A newer generation replaces the account's latest view: the as-of
+		// view and one latest view stay.
+		held := 0
+		for _, cached := range store.views {
+			held += len(cached.view.resources)
+		}
+		if len(store.views) > 2 || len(store.viewOrder) != len(store.views) || len(store.latestViews) != 1 || store.cachedResources != held {
+			t.Fatalf("cache holds %d views (%d ordered, %d latest, %d resources counted of %d)", len(store.views), len(store.viewOrder),
+				len(store.latestViews), store.cachedResources, held)
 		}
 	})
 }

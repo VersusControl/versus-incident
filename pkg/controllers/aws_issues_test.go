@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -459,5 +461,69 @@ func TestIssueListFiltersAndPlaces(t *testing.T) {
 	res, body = awsTestRequest(t, app, http.MethodGet, "/api/admin/aws/issues/"+ids[0], "")
 	if detail := decodeBody[struct{ Issue item }](t, body); res.StatusCode != http.StatusOK || detail.Issue.Where != "bucket bucket-0" {
 		t.Fatalf("detail = %d %s", res.StatusCode, body)
+	}
+}
+
+// The issue list's owner filter keeps exactly one resource's issues,
+// never another whose ARN starts with it; it combines with the other
+// filters, and an owner past 2048 bytes is refused without being echoed.
+func TestAWSIssuesListFiltersByExactOwner(t *testing.T) {
+	provider := storage.NewMemory()
+	store, _ := storage.AWSIssuesOf(provider)
+	api := "arn:aws:lambda:eu-west-1:" + issuesAccount + ":function:api"
+	for index, owner := range []string{api, api + "-v2", api + "-v2"} {
+		issue := issues.Issue{ID: issues.IssueID(fmt.Sprintf("rule-%d", index), owner), Rule: fmt.Sprintf("rule-%d", index), Kind: issues.KindSecurity,
+			Severity: issues.SeverityHigh, Tier: issues.TierActNow, Account: issuesAccount, Region: "eu-west-1", Owner: owner, Title: "issue",
+			State: issues.StateOpen, Confirm: issues.Confirmed, FirstSeen: issuesNow, OpenedAt: issuesNow, Version: 1, UpdatedAt: issuesNow}
+		record, err := issues.Record(issue)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.WriteAWSIssues(context.Background(), tenancy.DefaultOrgScope(), storage.AWSIssueBatch{AccountID: issuesAccount,
+			Writes: []storage.AWSIssueWrite{{Issue: record}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	app := issuesApp(t, issuesViewer, provider)
+	get := func(query string) (int, string) {
+		t.Helper()
+		response, err := app.Test(httptest.NewRequest(http.MethodGet, "/api/admin/aws/issues?"+query, nil), -1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		body, _ := io.ReadAll(response.Body)
+		return response.StatusCode, string(body)
+	}
+	for query, want := range map[string]int{
+		"owner=" + url.QueryEscape(api):                                       1,
+		"owner=" + url.QueryEscape(api+"-v2"):                                 2,
+		"owner=" + url.QueryEscape(api) + "&account=" + issuesAccount:         1,
+		"owner=" + url.QueryEscape(api) + "&severity=low":                     0,
+		"owner=" + url.QueryEscape(api+"-v2") + "&limit=1":                    2,
+		"q=" + url.QueryEscape(api):                                           3,
+		"owner=" + url.QueryEscape("arn:aws:lambda:eu-west-1:"+issuesAccount): 0,
+	} {
+		status, body := get(query)
+		page := decodeBody[issues.Page](t, []byte(body))
+		if status != http.StatusOK || page.Total != want {
+			t.Errorf("%s = %d total %d; want %d", query, status, page.Total, want)
+		}
+	}
+	long := "arn:aws:s3:::" + strings.Repeat("x", 2048)
+	status, body := get("owner=" + url.QueryEscape(long))
+	if status != http.StatusBadRequest || strings.Contains(body, "xxxx") || !strings.Contains(body, `"code":"invalid_owner"`) {
+		t.Errorf("long owner = %d %s; want 400 invalid_owner without the value", status, body)
+	}
+	status, body = get("owner=" + url.QueryEscape("arn:aws:s3:::bad\x00owner"))
+	if status != http.StatusBadRequest || !strings.Contains(body, `"code":"invalid_owner"`) {
+		t.Errorf("owner with a NUL = %d %s; want 400 invalid_owner", status, body)
+	}
+	status, body = get("owner=")
+	if status != http.StatusBadRequest || !strings.Contains(body, `"code":"invalid_owner"`) {
+		t.Errorf("empty owner = %d %s; want 400 invalid_owner, not the whole queue", status, body)
+	}
+	if status, body = get("severity=urgent"); !strings.Contains(body, `"code":"invalid_filter"`) {
+		t.Errorf("another bad filter = %d %s; want invalid_filter", status, body)
 	}
 }

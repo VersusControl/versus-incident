@@ -6,7 +6,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { ApiError, api, type FinOpsReportView } from "@/lib/api";
+import { ApiError, api, type FinOpsBridgeRow, type FinOpsReportView } from "@/lib/api";
 import { FinOpsReportPage } from "./FinOpsReportPage";
 import { coverageView } from "../shared/estateFixtures";
 import { finopsReportFixture } from "../../../../../tests/ui/finops/fixtures";
@@ -109,8 +109,9 @@ describe("FinOps report print route", () => {
     ]) {
       expect(p2, s).toContain(s);
     }
-    // One sentence under each of the top three drivers only.
-    expect(page1.querySelectorAll("tbody tr td[colspan]")).toHaveLength(3);
+    // The sentences sit in the list under the waterfall, not inside it.
+    expect(page1.querySelectorAll("td[colspan]")).toHaveLength(0);
+    expect(within(page1).getByRole("region", { name: "Why the cost moved" }).querySelectorAll("li")).toHaveLength(3);
   });
 
   it("is quiet: no ⓘ buttons, no AWS actions", async () => {
@@ -262,5 +263,307 @@ describe("FinOps report print route", () => {
     const print = css.slice(css.indexOf("@media print"));
     expect(print).toMatch(/\.finops-report \{ position: static; overflow: visible;/);
     expect(print).toContain("height: calc(279mm - 20mm)");
+  });
+});
+
+const usd = (n: number) => n * 1_000_000;
+
+function driver(id: string, label: string, amount: number, sentence?: string, extra: Partial<FinOpsBridgeRow> = {}): FinOpsBridgeRow {
+  return {
+    id, cause: "usage_up", label, amount_micros: usd(amount), account: "111122223333", account_name: "Production",
+    service: `svc.${id}`, service_label: `Service ${id}`, status: "open",
+    ...(sentence ? { sentence, increase_id: `inc-${id}` } : {}),
+    ...extra,
+  };
+}
+
+function whyReport(rows: FinOpsBridgeRow[]): FinOpsReportView {
+  const r = structuredClone(fixture.report);
+  const other: FinOpsBridgeRow = { id: "drv-other", cause: "other", label: "Everything else", amount_micros: usd(114), lines: 9 };
+  const base = usd(3903);
+  const total = base + rows.reduce((t, x) => t + x.amount_micros, 0) + other.amount_micros;
+  r.bridge = { ...r.bridge, rows, other, base_micros: base, total_micros: total, steady: false, resource_note: undefined };
+  return r;
+}
+
+const NAT_LABEL = "Used more: network traffic (NAT) through nat-0a1b2c3d";
+const NAT_SENTENCE = "Network traffic (NAT) in Production went up $392 this month. It started on Dec 2.";
+const S3_TEXT = "Object storage in Production went up $126 this month.";
+const S3_NOTE = "This row: $90 against the same days of November, from a higher unit price.";
+const DOWN_NOTE = "This row: down $300 against the same days of November.";
+
+function fourRows(): FinOpsBridgeRow[] {
+  return [
+    driver("nat", NAT_LABEL, 392, NAT_SENTENCE, { resource_id: "nat-0a1b2c3d" }),
+    driver("s3", "Price changed: object storage", 90, `${S3_TEXT} ${S3_NOTE}`, { cause: "price_change" }),
+    driver("sqs", "Used more: queues", 40),
+    driver("fn", "Discount covered less: functions", -300, `Functions in Production went up $40 this month. ${DOWN_NOTE}`, { cause: "discount_change" }),
+  ];
+}
+
+const waterfall = (card: HTMLElement) => card.querySelector("table")!;
+const rowLabels = (table: HTMLElement) => Array.from(table.querySelectorAll("tbody th[scope=row] [data-label]")).map((e) => e.textContent);
+const rowMarker = (table: HTMLElement, label: string) => {
+  const th = Array.from(table.querySelectorAll("tbody th[scope=row]")).find((x) => x.querySelector("[data-label]")?.textContent === label);
+  return th?.querySelector("[data-marker]")?.textContent ?? null;
+};
+const entries = (list: HTMLElement) => Array.from(list.querySelectorAll<HTMLElement>("li[data-entry]"));
+
+describe("FinOps report: what moved the cost and why the cost moved", () => {
+  it("keeps the waterfall one line per row, with no sentence inside the table", async () => {
+    renderReport(whyReport(fourRows()));
+    const card = await screen.findByRole("region", { name: "What moved the cost" });
+    const table = waterfall(card);
+    expect(table.querySelectorAll("td[colspan]")).toHaveLength(0);
+    expect(table.querySelectorAll("tbody tr")).toHaveLength(7);
+    const t = table.textContent ?? "";
+    for (const s of ["went up", "This row", "It started"]) expect(t, s).not.toContain(s);
+  });
+
+  it("lists one entry per row with a sentence, in waterfall order, keyed by the same marker", async () => {
+    renderReport(whyReport(fourRows()));
+    const card = await screen.findByRole("region", { name: "What moved the cost" });
+    const table = waterfall(card);
+    const list = await screen.findByRole("region", { name: "Why the cost moved" });
+    const es = entries(list);
+    expect(es.map((e) => e.querySelector("[data-label]")?.textContent)).toEqual([NAT_LABEL, "Price changed: object storage", "Discount covered less: functions"]);
+    expect(es.map((e) => e.querySelector("[data-marker]")?.textContent)).toEqual(["1", "2", "3"]);
+    expect(rowMarker(table, "Used more: network traffic (NAT)")).toBe("1");
+    expect(rowMarker(table, "Price changed: object storage")).toBe("2");
+    expect(rowMarker(table, "Discount covered less: functions")).toBe("3");
+    // No sentence, no marker and no entry.
+    expect(rowMarker(table, "Used more: queues")).toBeNull();
+    expect(rowMarker(table, "Everything else")).toBeNull();
+    expect(list.textContent).not.toContain("queues");
+    expect(table.querySelectorAll("[data-marker]")).toHaveLength(3);
+  });
+
+  it("shows the short label in the waterfall and the full label in the list", async () => {
+    renderReport(whyReport(fourRows()));
+    const card = await screen.findByRole("region", { name: "What moved the cost" });
+    const table = waterfall(card);
+    expect(rowLabels(table)).toContain("Used more: network traffic (NAT)");
+    expect(table.textContent).not.toContain("nat-0a1b2c3d");
+    const list = screen.getByRole("region", { name: "Why the cost moved" });
+    expect(entries(list)[0].querySelector("[data-label]")?.textContent).toBe(NAT_LABEL);
+    expect(entries(list)[0].querySelector("[data-sentence]")?.textContent).toBe(NAT_SENTENCE);
+    expect(entries(list)[0].querySelector("[data-row-note]")).toBeNull();
+  });
+
+  it("puts the row note on its own line with the figure in mono", async () => {
+    renderReport(whyReport(fourRows()));
+    const list = await screen.findByRole("region", { name: "Why the cost moved" });
+    const e = entries(list)[1];
+    expect(e.querySelector("[data-sentence]")?.textContent).toBe(S3_TEXT);
+    const note = e.querySelector<HTMLElement>("[data-row-note]")!;
+    expect(note.textContent).toBe(S3_NOTE);
+    expect(note.querySelector(".font-mono")?.textContent).toBe("$90");
+  });
+
+  it("keeps the wording of a decrease row note", async () => {
+    renderReport(whyReport(fourRows()));
+    const list = await screen.findByRole("region", { name: "Why the cost moved" });
+    const note = entries(list)[2].querySelector<HTMLElement>("[data-row-note]")!;
+    expect(note.textContent).toBe(DOWN_NOTE);
+    expect(note.querySelector(".font-mono")?.textContent).toBe("$300");
+  });
+
+  it("names the list for both directions when it holds a decrease row", async () => {
+    const down = driver("ec2", "Used less: compute", -60, "Compute in Production cost $60 less than in the same days of November.", { cause: "usage_down" });
+    renderReport(whyReport([driver("nat", NAT_LABEL, 392, NAT_SENTENCE), down]));
+    const list = await screen.findByRole("region", { name: "Why the cost moved" });
+    expect(entries(list).map((e) => e.querySelector("[data-label]")?.textContent)).toEqual([NAT_LABEL, "Used less: compute"]);
+    expect(list.querySelector("h2")?.textContent).toBe("Why the cost moved");
+    expect(text()).not.toMatch(/why each increase/i);
+  });
+
+  it("lists all twelve increases of a full bridge", async () => {
+    const rows = Array.from({ length: 12 }, (_, i) => driver(`d${i + 1}`, `Used more: service ${i + 1}`, 100 - i, `Service ${i + 1} went up this month.`));
+    renderReport(whyReport(rows));
+    const list = await screen.findByRole("region", { name: "Why the cost moved" });
+    const es = entries(list);
+    expect(es).toHaveLength(12);
+    expect(es.map((e) => e.querySelector("[data-marker]")?.textContent)).toEqual(rows.map((_, i) => String(i + 1)));
+    expect(es.map((e) => e.querySelector("[data-label]")?.textContent)).toEqual(rows.map((r) => r.label));
+  });
+
+  it("has no list when no row has a sentence", async () => {
+    renderReport(whyReport([driver("sqs", "Used more: queues", 40)]));
+    await screen.findByRole("region", { name: "What moved the cost" });
+    expect(screen.queryByRole("region", { name: "Why the cost moved" })).toBeNull();
+    expect(document.querySelectorAll("[data-marker]")).toHaveLength(0);
+  });
+
+  it("prints no why sentence for a row whose change history is incomplete, and keeps its row note", async () => {
+    const incomplete = { state: "history_incomplete", text: "Change history incomplete" } as const;
+    renderReport(
+      whyReport([
+        driver("nat", NAT_LABEL, 392, NAT_SENTENCE, { resource_id: "nat-0a1b2c3d", why: incomplete }),
+        driver("s3", "Price changed: object storage", 90, `${S3_TEXT} ${S3_NOTE}`, { cause: "price_change", why: incomplete }),
+        driver("sqs", "Used more: queues", 40),
+      ]),
+    );
+    const card = await screen.findByRole("region", { name: "What moved the cost" });
+    const list = await screen.findByRole("region", { name: "Why the cost moved" });
+    const es = entries(list);
+    // The row with only a sentence has no entry and no marker; the one with a note keeps the note alone.
+    expect(es.map((e) => e.querySelector("[data-label]")?.textContent)).toEqual(["Price changed: object storage"]);
+    expect(es[0].querySelector("[data-sentence]")).toBeNull();
+    expect(es[0].querySelector("[data-row-note]")?.textContent).toBe(S3_NOTE);
+    expect(rowMarker(waterfall(card), "Used more: network traffic (NAT)")).toBeNull();
+    expect(rowMarker(waterfall(card), "Price changed: object storage")).toBe("1");
+    expect(list.textContent).not.toContain("went up");
+    expect(text()).not.toContain("Change history incomplete");
+  });
+
+  it("separates no text with a dot", async () => {
+    renderReport(whyReport(fourRows()));
+    await screen.findByRole("region", { name: "Why the cost moved" });
+    expect(text()).not.toMatch(/[·•∙]/);
+  });
+
+  it("moves the entries that do not fit page 1 to the top of page 2, before spend by service", async () => {
+    const rows = Array.from({ length: 6 }, (_, i) => driver(`d${i + 1}`, `Used more: service ${i + 1}`, 100 - i, `Service ${i + 1} went up this month.`));
+    // Each entry ends 500px further down page 1; a printed page holds 259mm (about 979px).
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      // Only page 1 has a layout here; the rest measures as fitting one sheet.
+      const n = this.closest('[data-page="1"]') ? Number(this.getAttribute("data-entry") ?? 0) : 0;
+      return { top: 0, left: 0, right: 0, width: 0, x: 0, y: 0, height: 0, bottom: n * 500, toJSON: () => ({}) } as DOMRect;
+    });
+    try {
+      renderReport(whyReport(rows));
+      const page1 = await screen.findByRole("region", { name: "Page 1" });
+      const page2 = screen.getByRole("region", { name: "Page 2" });
+      await waitFor(() => expect(page1.querySelectorAll("li[data-entry]")).toHaveLength(1));
+      const rest = Array.from(page2.querySelectorAll("li[data-entry]")).map((e) => e.getAttribute("data-entry"));
+      expect(rest).toEqual(["2", "3", "4", "5", "6"]);
+      // The whole waterfall stays on page 1.
+      expect(page1.querySelector("table")?.querySelectorAll("tbody tr")).toHaveLength(9);
+      const list2 = page2.querySelector("li[data-entry]")!;
+      const spend = within(page2).getByRole("region", { name: "Spend by service" });
+      expect(list2.compareDocumentPosition(spend) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      for (const li of document.querySelectorAll("li[data-entry]")) expect(li.className).toContain("finops-block");
+    } finally {
+      rect.mockRestore();
+    }
+  });
+});
+
+describe("FinOps report: labels and page fit", () => {
+  it("flows past page 2 onto as many sheets as it needs, each with its header and a true Page N of M", async () => {
+    const rows = Array.from({ length: 12 }, (_, i) => driver(`d${i + 1}`, `Used more: service ${i + 1}`, 100 - i, `Service ${i + 1} went up this month.`));
+    // Page 1 holds entry 1; on the later sheet every block (entry or section) is 300px tall, one under the other.
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const zero = { top: 0, left: 0, right: 0, width: 0, x: 0, y: 0, height: 0, bottom: 0, toJSON: () => ({}) };
+      const sheet = this.closest<HTMLElement>("[data-page]");
+      if (!sheet) return zero as DOMRect;
+      if (sheet.dataset.page === "1") return { ...zero, bottom: Number(this.getAttribute("data-entry") ?? 0) * 500 } as DOMRect;
+      const blocks = Array.from(sheet.querySelectorAll<HTMLElement>("[data-entry], [data-block]"));
+      const i = blocks.indexOf(this);
+      if (i < 0) return zero as DOMRect;
+      return { ...zero, top: 100 + i * 300, bottom: 400 + i * 300 } as DOMRect;
+    });
+    try {
+      renderReport(whyReport(rows));
+      await screen.findByRole("region", { name: "Page 1" });
+      await waitFor(() => expect(document.querySelectorAll("section[data-page]").length).toBeGreaterThan(2));
+      const sheets = Array.from(document.querySelectorAll<HTMLElement>("section[data-page]"));
+      const m = sheets.length;
+      sheets.forEach((sheet, i) => {
+        expect(sheet.getAttribute("data-page")).toBe(String(i + 1));
+        expect(sheet.querySelector("footer")?.textContent).toBe(`Page ${i + 1} of ${m}`);
+        expect(sheet.textContent).toContain("AWS cost report");
+      });
+      // Every entry once, whole, in order, and all before Spend by service.
+      const entries = Array.from(document.querySelectorAll("li[data-entry]")).map((e) => e.getAttribute("data-entry"));
+      expect(entries).toEqual(rows.map((_, i) => String(i + 1)));
+      const spend = screen.getByRole("region", { name: "Spend by service" });
+      const last = document.querySelectorAll("li[data-entry]")[11];
+      expect(last.compareDocumentPosition(spend) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      // The measured sheet is put back to its own size.
+      for (const sheet of sheets) expect(sheet.style.width).toBe("");
+    } finally {
+      rect.mockRestore();
+    }
+  });
+
+  it("keeps the full label, resource included, on a waterfall row with no marker", async () => {
+    renderReport(
+      whyReport([
+        driver("nat", NAT_LABEL, 392, NAT_SENTENCE, { resource_id: "nat-0a1b2c3d", short_label: "Used more: network traffic (NAT)" }),
+        driver("ec2a", "Used less: EC2 compute through i-0aaa", -50, undefined, { resource_id: "i-0aaa", short_label: "Used less: EC2 compute" }),
+        driver("ec2b", "Used less: EC2 compute through i-0bbb", -40, undefined, { resource_id: "i-0bbb", short_label: "Used less: EC2 compute" }),
+      ]),
+    );
+    const card = await screen.findByRole("region", { name: "What moved the cost" });
+    const labels = rowLabels(waterfall(card));
+    // The marked row's resource is named in its list entry; the others keep theirs in the table.
+    expect(labels).toContain("Used more: network traffic (NAT)");
+    expect(labels).toContain("Used less: EC2 compute through i-0aaa");
+    expect(labels).toContain("Used less: EC2 compute through i-0bbb");
+  });
+
+  it("measures page 1 at the printed sheet's width, whatever the window, and puts the sheet back", async () => {
+    const rows = Array.from({ length: 6 }, (_, i) => driver(`d${i + 1}`, `Used more: service ${i + 1}`, 100 - i, `Service ${i + 1} went up this month.`));
+    // Text wraps more on the 210mm sheet than in a wider window: each entry ends 500px down at 210mm, 200px otherwise.
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const n = Number(this.getAttribute("data-entry") ?? 0);
+      const sheet = this.closest<HTMLElement>("[data-page]");
+      const step = sheet?.style.width === "210mm" ? 500 : 200;
+      return { top: 0, left: 0, right: 0, width: 0, x: 0, y: 0, height: 0, bottom: n * step, toJSON: () => ({}) } as DOMRect;
+    });
+    try {
+      renderReport(whyReport(rows));
+      const page1 = await screen.findByRole("region", { name: "Page 1" });
+      await waitFor(() => expect(page1.querySelectorAll("li[data-entry]")).toHaveLength(1));
+      expect(page1.style.width).toBe("");
+      expect(page1.style.padding).toBe("");
+    } finally {
+      rect.mockRestore();
+    }
+  });
+});
+
+describe("FinOps report: short label and row note fields", () => {
+  function fieldRows(): FinOpsBridgeRow[] {
+    return [
+      driver("nat", NAT_LABEL, 392, NAT_SENTENCE, { resource_id: "nat-0a1b2c3d", short_label: "Used more: network traffic (NAT)" }),
+      driver("s3", "Price changed: object storage", 90, S3_TEXT, { cause: "price_change", short_label: "Price changed: object storage", row_note: S3_NOTE }),
+      driver("db", "New: databases through db-1 (from Oct 20)", 75, "Databases went up $75 this month.", { cause: "new_resource", resource_id: "db-1", short_label: "New: databases (from Oct 20)" }),
+      driver("fn", "Discount covered less: functions", -300, undefined, { cause: "discount_change", short_label: "Discount covered less: functions", row_note: DOWN_NOTE }),
+    ];
+  }
+
+  it("reads short_label and row_note when the report has them", async () => {
+    renderReport(whyReport(fieldRows()));
+    const card = await screen.findByRole("region", { name: "What moved the cost" });
+    expect(rowLabels(waterfall(card))).toEqual(expect.arrayContaining(["Used more: network traffic (NAT)", "New: databases (from Oct 20)"]));
+    expect(waterfall(card).textContent).not.toMatch(/nat-0a1b2c3d|db-1/);
+    const es = entries(screen.getByRole("region", { name: "Why the cost moved" }));
+    expect(es.map((e) => e.querySelector("[data-marker]")?.textContent)).toEqual(["1", "2", "3", "4"]);
+    expect(es[1].querySelector("[data-sentence]")?.textContent).toBe(S3_TEXT);
+    expect(es[1].querySelector("[data-row-note]")?.textContent).toBe(S3_NOTE);
+    expect(es[2].querySelector("[data-label]")?.textContent).toBe("New: databases through db-1 (from Oct 20)");
+    expect(es[2].querySelector("[data-row-note]")).toBeNull();
+    // A row note with no sentence still gets its entry, wording kept.
+    expect(es[3].querySelector("[data-sentence]")).toBeNull();
+    expect(es[3].querySelector("[data-row-note]")?.textContent).toBe(DOWN_NOTE);
+  });
+
+  it("derives the same label and note from an older report's text", async () => {
+    const legacy = fieldRows().map((f) => {
+      const r: FinOpsBridgeRow = { ...f };
+      delete r.short_label;
+      delete r.row_note;
+      return f.row_note ? { ...r, sentence: r.sentence ? `${r.sentence} ${f.row_note}` : f.row_note } : r;
+    });
+    renderReport(whyReport(legacy));
+    const card = await screen.findByRole("region", { name: "What moved the cost" });
+    expect(rowLabels(waterfall(card))).toEqual(expect.arrayContaining(["Used more: network traffic (NAT)", "New: databases (from Oct 20)"]));
+    const es = entries(screen.getByRole("region", { name: "Why the cost moved" }));
+    expect(es).toHaveLength(4);
+    expect(es[1].querySelector("[data-sentence]")?.textContent).toBe(S3_TEXT);
+    expect(es[1].querySelector("[data-row-note]")?.textContent).toBe(S3_NOTE);
+    expect(es[3].querySelector("[data-row-note]")?.textContent).toBe(DOWN_NOTE);
   });
 });

@@ -172,8 +172,18 @@ func (collector *Collector) pollChanges(ctx context.Context, c *call, options Op
 	if reduced {
 		report.ReadEvery = every
 	}
+	report.PairEvery = pair.PollEvery
 	if !pair.PolledAt.IsZero() {
+		// The interval the change list judges the pair on now.
+		judged := max(pair.PollEvery, base)
 		switch since := c.now.Sub(pair.PolledAt); {
+		case c.changeSwitch && (judged >= c.changeEvery || since < judged-base/2):
+			// Due only to store a longer interval: the record already
+			// holds it, as another replica's poll left it, or the pair
+			// was polled on its stored interval since. Nothing is read
+			// and the poll waits from the last one.
+			report.Outcome, report.Waiting, report.PolledAt = OutcomeSkipped, true, pair.PolledAt
+			return report
 		case reduced && since < every-base/2:
 			report.Outcome, report.Waiting, report.PolledAt = OutcomeSkipped, true, pair.PolledAt
 			return report
@@ -227,7 +237,10 @@ func (collector *Collector) pollChanges(ctx context.Context, c *call, options Op
 	var wanted, bands []changes.Interval
 	settling := false
 	for index, region := range pairs {
-		one := &pairPoll{region: region, poll: snapshot.ChangePoll{FailureKeep: options.FailureKeep},
+		// The pair's own poll interval, stored for the change list: a quiet
+		// Region's cadence or a reduced reading polls less often than the
+		// base interval, and its sweeps land that much later.
+		one := &pairPoll{region: region, poll: snapshot.ChangePoll{FailureKeep: options.FailureKeep, PollEvery: max(every, c.changeEvery)},
 			events: newPollEvents(c.unit.Account, region, options.RoutineEvents)}
 		newest, _ := collector.newestEvents.Load(c.unit.Account + "/" + region)
 		newestAt, _ := newest.(time.Time)
@@ -467,6 +480,9 @@ func (collector *Collector) pollChanges(ctx context.Context, c *call, options Op
 			squeeze: c.changeSqueeze == c.unit.Region || c.changeSqueezeAll, headroom: c.changeHeadroom, recovering: c.changeBusy, release: c.changeRelease, paced: c.changePaced, governed: c.changeGoverned})
 		polls[0].poll.Reading = &reading
 		after = readingEvery(reading, base)
+		for _, one := range polls {
+			one.poll.PollEvery = max(after, c.changeEvery)
+		}
 		if capped && (reduced || after > base || c.changeHeld) {
 			cause, advice = readingCause(c.unit.Region, c.unit.Account, polls[0].events)
 			key := c.unit.Account + "/" + c.unit.Region
@@ -498,6 +514,9 @@ func (collector *Collector) pollChanges(ctx context.Context, c *call, options Op
 			report.ErrorCode = CodeStorage
 			collector.fail(ctx, c, report.ErrorCode, nil)
 			return report
+		}
+		if one.region == c.unit.Region && one.poll.PollEvery > 0 {
+			report.PairEvery = one.poll.PollEvery
 		}
 		key := c.unit.Account + "/" + one.region
 		if !one.newest.IsZero() {
@@ -723,7 +742,7 @@ func (result windowRead) within(window changes.Interval) (windowRead, bool) {
 const (
 	changeSteadyLead = 5 * time.Minute
 	changeLateness   = 35 * time.Minute
-	changeSweepEvery = 3
+	changeSweepEvery = changes.SweepEvery
 )
 
 // changeSpan is one pair's poll plan: its windows, and whether it is a
@@ -745,7 +764,7 @@ func planChangeSpan(checkpoint changes.Checkpoint, now time.Time, lookback time.
 	windows := checkpoint.Windows(now, lookback, options.ChangeOverlap)
 	covered := checkpoint.CoveredUntil()
 	floor := now.Add(-lookback)
-	sweep := covered.IsZero() || now.Sub(covered) >= options.ChangeOverlap+changeSweepEvery*interval-interval/2
+	sweep := covered.IsZero() || now.Sub(covered) >= changes.SweepDue(options.ChangeOverlap, interval)
 	if readEnd.After(newest) {
 		newest = readEnd
 	}
@@ -823,7 +842,7 @@ func (collector *Collector) failChanges(ctx context.Context, c *call, code strin
 	}
 	for _, region := range regions {
 		checkpoint, readErr := collector.store.Checkpoint(c.unit.Account, region)
-		poll := snapshot.ChangePoll{ErrorCode: code}
+		poll := snapshot.ChangePoll{ErrorCode: code, PollEvery: c.changeEvery}
 		if readErr == nil {
 			lookback := options.ChangeLookback
 			if retention := collector.store.ChangeRetention(); retention > 0 && retention < lookback {

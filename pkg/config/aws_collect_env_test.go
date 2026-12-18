@@ -159,3 +159,39 @@ func TestAWSIssuesCriticalPageCap(t *testing.T) {
 		}
 	}
 }
+
+// TestAWSCountDefaultResources: connectors.aws.collect.count_default_resources
+// is false when unset, so the default VPC network does not make a Region
+// count in the Region selectors, and takes the file's false or true.
+func TestAWSCountDefaultResources(t *testing.T) {
+	for _, c := range []struct {
+		name, collect string
+		want          bool
+	}{
+		{"unset", "      enable: true\n", false},
+		{"false", "      count_default_resources: false\n", false},
+		{"true", "      count_default_resources: true\n", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			directory := t.TempDir()
+			main := filepath.Join(directory, "config.yaml")
+			if err := os.WriteFile(main, []byte("{}\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			file := "connectors:\n  aws:\n    enable: true\n    collect:\n" + c.collect
+			if err := os.WriteFile(filepath.Join(directory, "connectors.yaml"), []byte(file), 0600); err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := loadConfigFromPath(main)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := loaded.Connectors.AWS.Collect.CountDefaultResources; got != c.want {
+				t.Errorf("count_default_resources = %v; want %v", got, c.want)
+			}
+			if got := cloneConfig(loaded).Connectors.AWS.Collect.CountDefaultResources; got != c.want {
+				t.Errorf("cloned count_default_resources = %v; want %v", got, c.want)
+			}
+		})
+	}
+}

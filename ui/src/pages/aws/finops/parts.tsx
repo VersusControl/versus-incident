@@ -201,7 +201,8 @@ export function ChangeBadge({ direction, word }: { direction?: string; word: str
 /** The Why cell: the change found, or the named gap with its action. */
 export function WhyCell({ why, mono = true }: { why?: FinOpsWhy; mono?: boolean }) {
   const kind = whyKind(why);
-  if (!kind) return null;
+  // Missing change history names nothing, so the cell stays empty.
+  if (!kind || kind === "incomplete") return null;
   const text = whyText(why);
   if (kind === "found") {
     return <span className={clsx("text-ink-200", mono && "font-mono text-2xs")}>{text}</span>;
@@ -214,15 +215,6 @@ export function WhyCell({ why, mono = true }: { why?: FinOpsWhy; mono?: boolean 
         <Link to="/aws/settings" className="text-link hover:underline" onClick={(e) => e.stopPropagation()}>
           Connect ›
         </Link>
-      </span>
-    );
-  }
-  if (kind === "incomplete") {
-    return (
-      <span className="inline-flex items-center gap-1.5 text-xs text-ink-300">
-        <CircleSlash size={12} aria-hidden="true" />
-        {text}
-        <InfoTip label="About change history">Some change history for that window is missing, so no change is named.</InfoTip>
       </span>
     );
   }
@@ -321,5 +313,18 @@ export function Card({
       </div>
       <div className="px-4 pb-4 pt-3">{children}</div>
     </section>
+  );
+}
+
+/** The title row of a FinOps card built on ListTable: the same title and aside as Card. */
+export function CardHead({ title, aside }: { title: React.ReactNode; aside?: React.ReactNode }) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 px-4 pb-2 pt-3">
+      {/* Focus lands here when the row that held it leaves the table. */}
+      <h2 tabIndex={-1} className="card-title outline-none">
+        {title}
+      </h2>
+      {aside}
+    </div>
   );
 }

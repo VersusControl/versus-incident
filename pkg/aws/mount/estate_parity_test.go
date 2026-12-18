@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -112,8 +113,10 @@ func TestSummaryCountsCappedWhileAnAccountIsNotRead(t *testing.T) {
 
 // With one account never read (its role could not be assumed from the
 // start), Changes, Overview, Topology and Coverage agree on accounts read
-// of total, the Regions read and each account's state; Changes names the
-// account's failure, never "disconnected".
+// of total and each account's state; Changes names the account's failure,
+// never "disconnected". The Changes coverage block counts every Region
+// read; the Region choices of Overview and Topology are the Regions with a
+// resource, and those of Coverage add the Regions with a gap.
 func TestAccountsRegionsAndStatesAgreeAcrossPages(t *testing.T) {
 	store := storage.NewMemory()
 	app, mounted, config := estateApp(t, store, tenancy.OrgScope{}, estateRead, estateFailed)
@@ -187,11 +190,15 @@ func TestAccountsRegionsAndStatesAgreeAcrossPages(t *testing.T) {
 	}
 	got["changes"] = numbers{block.AccountsRead, block.AccountsTotal, block.Regions, states}
 
-	want := asJSON(map[string]any{"read": 1, "total": 2, "regions": []string{"eu-south-2", "eu-west-1", "us-east-1"},
-		"states": map[string]string{estateRead: estate.ReadFull, estateFailed: estate.ReadNone}})
+	want := asJSON(map[string]any{"read": 1, "total": 2, "states": map[string]string{estateRead: estate.ReadFull, estateFailed: estate.ReadNone}})
+	every := []string{estateRegion, "eu-west-1", "us-east-1"}
+	wantRegions := map[string][]string{"overview": {estateRegion}, "topology": {estateRegion}, "coverage": every, "changes": every}
 	for page, numbers := range got {
-		if have := asJSON(map[string]any{"read": numbers.read, "total": numbers.total, "regions": numbers.regions, "states": numbers.states}); have != want {
+		if have := asJSON(map[string]any{"read": numbers.read, "total": numbers.total, "states": numbers.states}); have != want {
 			t.Errorf("%s = %s; want %s", page, have, want)
+		}
+		if !slices.Equal(numbers.regions, wantRegions[page]) {
+			t.Errorf("%s regions = %v; want %v", page, numbers.regions, wantRegions[page])
 		}
 	}
 

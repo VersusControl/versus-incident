@@ -45,7 +45,7 @@ function Health({ h }: { h: NodeHealth }) {
   return (
     <span data-health={h.state}>
       <span className={HEALTH_TONE[h.state]}>{words}</span>
-      {since && <span className="text-ink-300"> · since {since}</span>}
+      {since && <span className="text-ink-300"> since {since}</span>}
     </span>
   );
 }

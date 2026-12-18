@@ -3,12 +3,14 @@ package snapshot
 import (
 	"context"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/aws/catalog"
 	"github.com/VersusControl/versus-incident/pkg/aws/model"
+	"github.com/VersusControl/versus-incident/pkg/storage"
 )
 
 // regionDisabledCode is the unit error code for a Region the account has not
@@ -172,6 +174,12 @@ type CoverageAccount struct {
 	Account string `json:"account"`
 	Read    string `json:"read"`
 	Reason  string `json:"reason,omitempty"`
+	// InventoryComplete says every resource of the account was listed:
+	// each unit's latest read committed and no source was missed whole.
+	// An account partial only through detail reads (a capped or denied
+	// per-resource call) has it set, so its resource counts are exact
+	// while its findings may not be.
+	InventoryComplete bool `json:"-"`
 }
 
 // CoverageView is what the stored reads cover: the gaps grouped by outcome
@@ -273,13 +281,215 @@ type WarningLine struct {
 // attempted is still on its first read and is not listed on its own; an
 // account with nothing attempted yet is one account row.
 func (store *Store) Coverage(ctx context.Context, scope CoverageScope) (CoverageView, error) {
-	view := CoverageView{NotRead: []CoverageRow{}, Capped: []CoverageRow{}, OffInAWS: []CoverageRow{}, Notes: []CoverageNote{},
-		Accounts: []CoverageAccount{}, Regions: []string{}}
 	filter := store.inherited(ctx)
 	units, err := store.units(filter, scope.Account, "", "", time.Time{})
 	if err != nil {
+		return CoverageView{NotRead: []CoverageRow{}, Capped: []CoverageRow{}, OffInAWS: []CoverageRow{}, Notes: []CoverageNote{},
+			Accounts: []CoverageAccount{}, Regions: []string{}}, err
+	}
+	view, expected, configuredRegions := coverageFromUnits(scope, units)
+	// Counting reads the shared views: no resource is copied, and a not
+	// read mark is no tag value, so no redaction applies.
+	views, err := store.sharedViews(filter, Query{Account: scope.Account})
+	if err != nil {
 		return view, err
 	}
+	query := Query{Account: scope.Account, Region: scope.Region, PolicyEntries: true}
+	for _, shared := range views {
+		for _, resource := range shared.resources {
+			if matchResource(query, resource) && len(model.NotReadOperations(resource)) > 0 {
+				view.Summary.ResourcesNotRead++
+			}
+		}
+	}
+	notes, err := store.keptNotes(filter, scope, expected, configuredRegions)
+	if err != nil {
+		return view, err
+	}
+	view.Notes = notes
+	return view, nil
+}
+
+// RegionCoverage reads, for each Region, the read state of the accounts
+// that select it, as Coverage scoped to that Region would answer, from one
+// read of the units. An account none of whose units in the Region has
+// read inventory is not read there, whatever its global reads say: a read
+// that only learned a service is off in AWS reads nothing. expected are the
+// configured accounts. A Region no account selects is left out, and so is
+// an account in a Region it has not turned on (RegionsOff): such a Region
+// has nothing to read, so it is never a not read Region of its own.
+func (store *Store) RegionCoverage(ctx context.Context, expected []ScopeAccount) (map[string][]CoverageAccount, error) {
+	out := map[string][]CoverageAccount{}
+	if len(expected) == 0 {
+		return out, nil
+	}
+	units, err := store.units(store.inherited(ctx), "", "", "", time.Time{})
+	if err != nil {
+		return nil, err
+	}
+	return regionCoverage(expected, units), nil
+}
+
+// RegionsWithOwnGaps lists the Regions where an account of expected has a
+// gap of that Region's own: a unit of the Region not read, capped or
+// refused there, or nothing read there yet. The units read once for the
+// whole account (the global bucket: AWS Health, the credential report,
+// Organizations, IAM) serve every Region, so their gaps add no Region;
+// Coverage still shows them unscoped. Off Regions are left out, as in
+// RegionCoverage. Sorted, never null.
+func (store *Store) RegionsWithOwnGaps(ctx context.Context, expected []ScopeAccount) ([]string, error) {
+	out := []string{}
+	if len(expected) == 0 {
+		return out, nil
+	}
+	units, err := store.units(store.inherited(ctx), "", "", "", time.Time{})
+	if err != nil {
+		return nil, err
+	}
+	regional := make([]storage.AWSUnitStatus, 0, len(units))
+	for _, unit := range units {
+		if unit.Unit.Region != model.GlobalRegion {
+			regional = append(regional, unit)
+		}
+	}
+	for region, accounts := range regionCoverage(expected, regional) {
+		for _, account := range accounts {
+			if account.Read != AccountRead {
+				out = append(out, region)
+				break
+			}
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// regionCoverage is RegionCoverage over units already read.
+func regionCoverage(expected []ScopeAccount, units []storage.AWSUnitStatus) map[string][]CoverageAccount {
+	out := map[string][]CoverageAccount{}
+	off := RegionsOff(expected, units)
+	perRegion := map[string][]ScopeAccount{}
+	for _, entry := range expected {
+		for _, region := range entry.Regions {
+			if !off[entry.Account][region] {
+				perRegion[region] = append(perRegion[region], entry)
+			}
+		}
+	}
+	if len(perRegion) == 0 {
+		return out
+	}
+	// readIn holds, per account, the Regions where a unit of its own has
+	// read: the global reads serve every Region but read nothing in one.
+	readIn := map[string]map[string]bool{}
+	for _, unit := range units {
+		status, gaps := statusAt(unit, time.Time{})
+		if status.Sync.LastGoodAt.IsZero() && !status.HasData || !readsInventory(status, gaps) {
+			continue
+		}
+		if readIn[status.Unit.Account] == nil {
+			readIn[status.Unit.Account] = map[string]bool{}
+		}
+		readIn[status.Unit.Account][status.Unit.Region] = true
+	}
+	for region, accounts := range perRegion {
+		view, _, _ := coverageFromUnits(CoverageScope{Region: region, Expected: accounts, ExpectedKnown: true}, units)
+		for index := range view.Accounts {
+			state := &view.Accounts[index]
+			if state.Read != AccountNotRead && !readIn[state.Account][region] {
+				state.Read, state.InventoryComplete = AccountNotRead, false
+				if state.Reason == "" {
+					state.Reason = AccountNotReadYet
+				}
+			}
+		}
+		out[region] = view.Accounts
+	}
+	return out
+}
+
+// RegionsOff is, per account, the Regions it has not turned on: those
+// Settings confirmed not enabled (ScopeAccount.NotEnabled), and those where
+// every unit that has been attempted was refused as a Region not enabled.
+// AWS gives that refusal (OptInRequired) in a Region that is on too, for
+// example to EC2 on an account not yet activated, so one refused unit does
+// not make a Region off: a unit there that read, or whose read failed for
+// any other reason (denied, throttled), keeps it on and its gaps real. A
+// unit not attempted yet, or one that asked AWS nothing or was only told
+// a service is off or not offered there, neither keeps the Region on nor
+// turns it off. It is the one rule for which Regions are off: an off
+// Region has nothing to read, so it is never a gap, never makes a read
+// partial, is never counted among the Regions read, and no Region picker
+// offers it. A Region never read is not in it: unknown is not off, and it
+// stays a Region not read yet.
+func RegionsOff(expected []ScopeAccount, units []storage.AWSUnitStatus) map[string]map[string]bool {
+	out := map[string]map[string]bool{}
+	mark := func(account, region string) {
+		if out[account] == nil {
+			out[account] = map[string]bool{}
+		}
+		out[account][region] = true
+	}
+	for _, entry := range expected {
+		for _, region := range entry.NotEnabled {
+			mark(entry.Account, region)
+		}
+	}
+	refused := map[string]map[string]bool{}
+	on := map[string]map[string]bool{}
+	set := func(into map[string]map[string]bool, account, region string) {
+		if into[account] == nil {
+			into[account] = map[string]bool{}
+		}
+		into[account][region] = true
+	}
+	for _, unit := range units {
+		status, gaps := statusAt(unit, time.Time{})
+		account, region := status.Unit.Account, status.Unit.Region
+		if region == model.GlobalRegion {
+			continue
+		}
+		attempted := !status.Sync.AttemptedAt.IsZero() || !status.Sync.LastGoodAt.IsZero() || status.HasData
+		switch {
+		case regionOff(status):
+			set(refused, account, region)
+		case status.Sync.ErrorCode != "":
+			set(on, account, region)
+		case !attempted || status.ReadNothing:
+		case readsInventory(status, gaps):
+			set(on, account, region)
+		}
+	}
+	for account, regions := range refused {
+		for region := range regions {
+			if !on[account][region] {
+				mark(account, region)
+			}
+		}
+	}
+	return out
+}
+
+// regionsOff applies RegionsOff to every unit of account and region (all
+// of them when empty), inventory and change reads alike, so the change
+// list and the change reads behind suspects and rules judge a Region off
+// on the same evidence: a CloudTrail refusal alone, beside inventory that
+// read or failed otherwise, never hides that Region's gaps.
+func (store *Store) regionsOff(filter inheritedFilter, expected []ScopeAccount, account, region string) (map[string]map[string]bool, error) {
+	units, err := store.units(filter, account, region, "", time.Time{})
+	if err != nil {
+		return nil, err
+	}
+	return RegionsOff(expected, units), nil
+}
+
+// coverageFromUnits groups the gaps of units over scope and decides each
+// account's read state: everything of Coverage that the units alone
+// answer. It also returns the expected accounts and their configured
+// Regions, by account.
+func coverageFromUnits(scope CoverageScope, units []storage.AWSUnitStatus) (CoverageView, map[string]ScopeAccount, map[string]map[string]bool) {
+	view := CoverageView{NotRead: []CoverageRow{}, Capped: []CoverageRow{}, OffInAWS: []CoverageRow{}, Notes: []CoverageNote{},
+		Accounts: []CoverageAccount{}, Regions: []string{}}
 
 	type rowKey struct {
 		source, operation, detail string
@@ -356,6 +566,14 @@ func (store *Store) Coverage(ctx context.Context, scope CoverageScope) (Coverage
 		}
 	}
 
+	// A Region an account has not turned on has nothing to read: its
+	// units are no gap, no pending first read and no partial read, only a
+	// Region off.
+	off := RegionsOff(scope.Expected, units)
+
+	// inventoryMissing holds the accounts with a unit whose resources are
+	// not all listed: never attempted, failing, or missed whole.
+	inventoryMissing := make(map[string]bool)
 	for _, unit := range units {
 		status, gaps := statusAt(unit, time.Time{})
 		account, unitRegion := status.Unit.Account, status.Unit.Region
@@ -370,7 +588,14 @@ func (store *Store) Coverage(ctx context.Context, scope CoverageScope) (Coverage
 				continue
 			}
 		}
+		if off[account][unitRegion] {
+			regionsOff[unitRegion] = true
+			continue
+		}
 		accounts[account] = true
+		if missesInventory(status, gaps) {
+			inventoryMissing[account] = true
+		}
 		unitRead := !status.Sync.LastGoodAt.IsZero() || status.HasData
 		if unitRead {
 			readAccounts[account] = true
@@ -449,7 +674,7 @@ func (store *Store) Coverage(ctx context.Context, scope CoverageScope) (Coverage
 				detail = string(entry.Outage)
 			case entry.Disconnected:
 				detail = string(GapAccountDisconnected)
-			case !attempted[account] && len(entry.Regions) == 0 && len(entry.NotEnabled) > 0:
+			case !attempted[account] && len(entry.Regions)+len(entry.NotEnabled) > 0 && !slices.ContainsFunc(entry.Regions, func(region string) bool { return !off[account][region] }):
 				// Every selected Region is off, so nothing is read there:
 				// Regions that are off are not gaps.
 				continue
@@ -550,31 +775,24 @@ func (store *Store) Coverage(ctx context.Context, scope CoverageScope) (Coverage
 		}
 	}
 	view.Accounts = accountStates(accounts, everRead, view)
-	view.Regions = scopeRegions(scope)
+	for index := range view.Accounts {
+		state := &view.Accounts[index]
+		state.InventoryComplete = state.Read != AccountNotRead && !inventoryMissing[state.Account] &&
+			!slices.ContainsFunc(view.NotRead, func(row CoverageRow) bool {
+				return row.Source == AccountSource && slices.Contains(row.Accounts, state.Account)
+			})
+	}
+	view.Regions = scopeRegions(scope, off)
 	view.Summary.AccountsTotal = len(accounts)
 	view.Summary.NotRead = len(view.NotRead)
 	view.Summary.Capped = len(view.Capped)
 	view.Summary.OffInAWS = len(view.OffInAWS)
-	resources, err := store.resources(filter, Query{Account: scope.Account, Region: scope.Region, PolicyEntries: true}, false)
-	if err != nil {
-		return view, err
-	}
-	for _, resource := range resources.Resources {
-		if len(model.NotReadOperations(resource)) > 0 {
-			view.Summary.ResourcesNotRead++
-		}
-	}
 	view.NotGaps.ServicesNotOffered = len(notOffered)
 	view.NotGaps.RegionsNotEnabled = len(regionsOff)
 	if notSetCounted > 0 && !notSetUnknown {
 		view.NotGaps.NotSet = &notSet
 	}
-	notes, err := store.keptNotes(filter, scope, expected, configuredRegions)
-	if err != nil {
-		return view, err
-	}
-	view.Notes = notes
-	return view, nil
+	return view, expected, configuredRegions
 }
 
 // keptNotes groups the kept judgements in scope per source and reason,
@@ -582,7 +800,7 @@ func (store *Store) Coverage(ctx context.Context, scope CoverageScope) (Coverage
 // latest read succeeded has a note.
 func (store *Store) keptNotes(filter inheritedFilter, scope CoverageScope, expected map[string]ScopeAccount,
 	configuredRegions map[string]map[string]bool) ([]CoverageNote, error) {
-	views, err := store.accountViews(filter, Query{Account: scope.Account})
+	views, err := store.sharedViews(filter, Query{Account: scope.Account})
 	if err != nil {
 		return nil, err
 	}
@@ -681,6 +899,67 @@ func sortCoverageRows(rows []CoverageRow) {
 	})
 }
 
+// regionOff reports whether a unit's read found its Region off in AWS:
+// the Region refused the call as not enabled. A service that is off in a
+// Region that is on says nothing about the Region.
+func regionOff(status UnitStatus) bool {
+	return status.Sync.ErrorCode == regionDisabledCode
+}
+
+// readsInventory reports whether a unit's read listed anything in its
+// Region. A unit that asked AWS nothing (its optional read off) did not,
+// whatever it holds. A read that listed resources did. A read that listed none and
+// was told something is off in AWS (not enabled or not offered, for the
+// whole service or for any one call, as Service Quotas answers in a Region
+// that is off) read nothing there; an empty read with no such answer is a
+// Region read and found empty.
+func readsInventory(status UnitStatus, gaps []model.Gap) bool {
+	if status.Sync.ErrorCode == regionDisabledCode || status.ReadNothing {
+		return false
+	}
+	if status.Count > 0 {
+		return true
+	}
+	for _, gap := range gaps {
+		switch gap.Outcome() {
+		case model.OutcomeOffInAWS, model.OutcomeNotOffered:
+			return false
+		}
+	}
+	return true
+}
+
+// missesInventory reports whether a unit's resources may not all be
+// listed: it was never attempted, its latest read failed (other than in a
+// Region AWS has off), or a gap missed the source whole or a call that
+// can leave resources out. Only a unit or call the catalog declares
+// enrichment-only (catalog.EnrichmentOnly) leaves the list complete; an
+// undeclared one counts as missing.
+func missesInventory(status UnitStatus, gaps []model.Gap) bool {
+	service := status.Unit.Service
+	if catalog.EnrichmentOnly(service, "") {
+		return false
+	}
+	switch status.Sync.State {
+	case model.SyncPending, "":
+		return true
+	case model.SyncFailed:
+		if status.Sync.ErrorCode == regionDisabledCode {
+			return false
+		}
+		return true
+	}
+	for _, gap := range gaps {
+		switch gap.Outcome() {
+		case model.OutcomeNotRead, model.OutcomeCapped:
+			if !catalog.EnrichmentOnly(service, gap.Operation) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // accountStates is each account's read state from one coverage read.
 func accountStates(accounts, everRead map[string]bool, view CoverageView) []CoverageAccount {
 	detail := map[string]string{}
@@ -727,23 +1006,22 @@ func accountStates(accounts, everRead map[string]bool, view CoverageView) []Cove
 }
 
 // scopeRegions lists the Regions the scope reads: each expected account's
-// selected Regions, those AWS reports as not enabled included, within the
-// Region filter. The global Region is not one.
-func scopeRegions(scope CoverageScope) []string {
+// selected Regions that it has turned on, within the Region filter. A
+// Region off (RegionsOff) in every account is left out; a Region not read
+// yet stays. The global Region is not one.
+func scopeRegions(scope CoverageScope, off map[string]map[string]bool) []string {
 	seen := map[string]bool{}
 	out := []string{}
 	for _, entry := range scope.Expected {
 		if scope.Account != "" && entry.Account != scope.Account {
 			continue
 		}
-		for _, list := range [][]string{entry.Regions, entry.NotEnabled} {
-			for _, region := range list {
-				if region == model.GlobalRegion || seen[region] || scope.Region != "" && region != scope.Region {
-					continue
-				}
-				seen[region] = true
-				out = append(out, region)
+		for _, region := range entry.Regions {
+			if region == model.GlobalRegion || seen[region] || off[entry.Account][region] || scope.Region != "" && region != scope.Region {
+				continue
 			}
+			seen[region] = true
+			out = append(out, region)
 		}
 	}
 	sort.Strings(out)

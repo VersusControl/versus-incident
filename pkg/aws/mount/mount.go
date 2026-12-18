@@ -248,6 +248,7 @@ func mountConnector(deps Deps) *Mounted {
 	var service *awssettings.Service
 	written := &writeHook{}
 	accountsChanged := &changeHook{}
+	regionSettings := awssettings.NewStore(store, scope)
 	snapshots := awssnapshot.New(store, scope, awssnapshot.WithAfterWrite(written.notify), awssnapshot.WithConnectedAccounts(func(ctx context.Context) (map[string]bool, bool) {
 		// What an inherited organization keeps for an account that is no
 		// longer connected stays hidden; an unknown list hides nothing.
@@ -255,6 +256,15 @@ func mountConnector(deps Deps) *Mounted {
 			return nil, false
 		}
 		return service.ConnectedAccountSet(ctx)
+	}), awssnapshot.WithRegionScope(func(context.Context) ([]awssnapshot.ScopeAccount, bool, error) {
+		// The change list's Settings scope, so the change reads behind
+		// suspects drop the Regions Settings found not enabled as the
+		// change list does.
+		conn := current()
+		if service == nil || !conn.Enable {
+			return nil, false, nil
+		}
+		return changeScope((&Mounted{Settings: service}).accounts(regionSettings), scope.Write, conn)
 	}), awssnapshot.WithTagAllowlist(func() []string {
 		// The same effective allowlist the collectors redact with at write.
 		if service == nil {
@@ -501,6 +511,13 @@ func mountCoverage(deps Deps, mounted *Mounted) {
 			return nil
 		}
 		return mounted.Collectors.SlowedReads(ctx)
+	}), controllers.WithRegionsWithResources(func(ctx context.Context) ([]string, error) {
+		// The estate service is mounted after this route; it is read at
+		// request time.
+		if mounted.Estate == nil {
+			return []string{}, nil
+		}
+		return mounted.Estate.RegionsWithResources(ctx)
 	})).Register(deps.Router)
 }
 
@@ -514,7 +531,8 @@ func mountEstate(deps Deps, mounted *Mounted) {
 	if clock == nil {
 		clock = time.Now
 	}
-	options := []estate.Option{estate.WithIssues(mounted.IssueActions), estate.WithChangeFeed(mounted.Changes), estate.WithClock(clock)}
+	options := []estate.Option{estate.WithIssues(mounted.IssueActions), estate.WithChangeFeed(mounted.Changes), estate.WithClock(clock),
+		estate.WithDefaultResourcesCounted(func() bool { return current().Collect.CountDefaultResources })}
 	if labels, ok := storage.AWSAccountLabelsOf(deps.Store); ok {
 		options = append(options, estate.WithAccountLabels(labels))
 	}

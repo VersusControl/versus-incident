@@ -199,6 +199,10 @@ type AWSIssueQuery struct {
 	Accounts []string
 	GroupID  string
 	IDs      []string
+	// Owners keeps the issues on any of these resources: an owner equal
+	// to one, or an EKS insight on one (the cluster's ARN followed by
+	// AWSIssueInsightOwnerSep and the insight ID).
+	Owners []string
 	// QueueOrder orders the issues as the queue lists them: most severe
 	// first, then the newest opened, then by ID. Otherwise they come in
 	// account and ID order.
@@ -213,10 +217,36 @@ type AWSIssueQuery struct {
 	// name holds it). At most MaxAWSIssueSearch characters.
 	Search         string
 	SearchAccounts []string
+	// ByRegion makes AWSIssueCounts count per Region as well, each count
+	// carrying its Region.
+	ByRegion bool
 }
 
 // MaxAWSIssueSearch bounds a search, in characters.
 const MaxAWSIssueSearch = 128
+
+// Owner filter bounds: how many owners one query names, and how long each
+// may be.
+const (
+	MaxAWSIssueOwners     = 50
+	MaxAWSIssueOwnerBytes = 2048
+)
+
+// AWSIssueInsightOwnerSep joins an EKS cluster's ARN and an insight ID in
+// the owner of an insight issue, which is on the cluster.
+const AWSIssueInsightOwnerSep = "/insight/"
+
+// prefixEnd is the least string greater than every string starting with
+// prefix, which must end in a byte below 0xff: the separator's "/".
+func prefixEnd(prefix string) string {
+	return prefix[:len(prefix)-1] + string(rune(prefix[len(prefix)-1]+1))
+}
+
+// ownerMatches reports whether an issue owner is on resource: the owner
+// itself, or an insight on it.
+func ownerMatches(owner, resource string) bool {
+	return owner == resource || strings.HasPrefix(owner, resource+AWSIssueInsightOwnerSep)
+}
 
 // AWSIssueCount is how many issues a query selects in one state, severity
 // and tier.
@@ -224,7 +254,10 @@ type AWSIssueCount struct {
 	State    string `json:"state"`
 	Severity string `json:"severity"`
 	Tier     string `json:"tier"`
-	Count    int    `json:"count"`
+	// Region is set when the query counts by Region; empty for an issue
+	// with no Region.
+	Region string `json:"region,omitempty"`
+	Count  int    `json:"count"`
 }
 
 // DefaultAWSIssueRetention is how long a resolved issue and its events are
@@ -601,6 +634,14 @@ func validAWSIssueQuery(query AWSIssueQuery) bool {
 			return false
 		}
 	}
+	if len(query.Owners) > MaxAWSIssueOwners {
+		return false
+	}
+	for _, owner := range query.Owners {
+		if owner == "" || len(owner) > MaxAWSIssueOwnerBytes || !validTableStrings(owner) {
+			return false
+		}
+	}
 	if utf8.RuneCountInString(query.Search) > MaxAWSIssueSearch || !validTableStrings(query.Search) || len(query.SearchAccounts) > maxAWSIssueAccounts {
 		return false
 	}
@@ -642,6 +683,9 @@ func (query AWSIssueQuery) matches(record AWSIssueRecord) bool {
 		return false
 	}
 	if query.Accounts != nil && !slices.Contains(query.Accounts, record.AccountID) {
+		return false
+	}
+	if len(query.Owners) > 0 && !slices.ContainsFunc(query.Owners, func(owner string) bool { return ownerMatches(record.Owner, owner) }) {
 		return false
 	}
 	if query.Search != "" {
@@ -694,16 +738,20 @@ func sortAWSIssuesQueue(records []AWSIssueRecord) {
 }
 
 // countAWSIssues folds records into counts per state, severity and tier,
-// in a fixed order.
-func countAWSIssues(records []AWSIssueRecord) []AWSIssueCount {
-	type key struct{ state, severity, tier string }
+// and per Region when byRegion, in a fixed order.
+func countAWSIssues(records []AWSIssueRecord, byRegion bool) []AWSIssueCount {
+	type key struct{ state, severity, tier, region string }
 	counts := map[key]int{}
 	for _, record := range records {
-		counts[key{record.State, record.Severity, record.Tier}]++
+		k := key{state: record.State, severity: record.Severity, tier: record.Tier}
+		if byRegion {
+			k.region = record.Region
+		}
+		counts[k]++
 	}
 	out := make([]AWSIssueCount, 0, len(counts))
 	for k, count := range counts {
-		out = append(out, AWSIssueCount{State: k.state, Severity: k.severity, Tier: k.tier, Count: count})
+		out = append(out, AWSIssueCount{State: k.state, Severity: k.severity, Tier: k.tier, Region: k.region, Count: count})
 	}
 	sortAWSIssueCounts(out)
 	return out
@@ -718,7 +766,10 @@ func sortAWSIssueCounts(counts []AWSIssueCount) {
 		if a.Severity != b.Severity {
 			return a.Severity < b.Severity
 		}
-		return a.Tier < b.Tier
+		if a.Tier != b.Tier {
+			return a.Tier < b.Tier
+		}
+		return a.Region < b.Region
 	})
 }
 
@@ -914,6 +965,21 @@ func awsIssueWhere(scope tenancy.OrgScope, query AWSIssueQuery) sqlWhere {
 	}
 	where.equal("i.group_id", query.GroupID)
 	where.in("i.id", query.IDs)
+	if len(query.Owners) > 0 {
+		// An insight's owner starts with its cluster's ARN and the
+		// separator: the owners in [prefix, prefix with its last byte
+		// raised). Both ranges and the equal match compare bytes (the
+		// column is COLLATE "C" on Postgres, BINARY on SQLite), so the
+		// match is case-exact on every backend and uses the owner index.
+		terms := make([]string, 0, len(query.Owners))
+		args := make([]any, 0, 3*len(query.Owners))
+		for _, owner := range query.Owners {
+			prefix := owner + AWSIssueInsightOwnerSep
+			terms = append(terms, `i.owner = ? OR (i.owner >= ? AND i.owner < ?)`)
+			args = append(args, owner, prefix, prefixEnd(prefix))
+		}
+		where.add("("+strings.Join(terms, " OR ")+")", args...)
+	}
 	if query.Search != "" {
 		// Both sides go through the database's own LOWER, so a search in
 		// the exact case of the text always matches. Postgres's LOWER, like
@@ -947,8 +1013,12 @@ func (t *sqlTables) AWSIssueCounts(ctx context.Context, scope tenancy.OrgScope, 
 		return nil, err
 	}
 	where := awsIssueWhere(inventoryScope(scope), query)
-	rows, err := db.QueryContext(ctx, t.q(`SELECT i.state, i.severity, i.tier, COUNT(*) FROM aws_issues i WHERE `+where.String()+
-		` GROUP BY i.state, i.severity, i.tier`), where.args...)
+	region, groupRegion := "''", ""
+	if query.ByRegion {
+		region, groupRegion = "i.region", ", i.region"
+	}
+	rows, err := db.QueryContext(ctx, t.q(`SELECT i.state, i.severity, i.tier, `+region+`, COUNT(*) FROM aws_issues i WHERE `+where.String()+
+		` GROUP BY i.state, i.severity, i.tier`+groupRegion), where.args...)
 	if err != nil {
 		return nil, err
 	}
@@ -956,7 +1026,7 @@ func (t *sqlTables) AWSIssueCounts(ctx context.Context, scope tenancy.OrgScope, 
 	out := make([]AWSIssueCount, 0)
 	for rows.Next() {
 		var count AWSIssueCount
-		if err := rows.Scan(&count.State, &count.Severity, &count.Tier, &count.Count); err != nil {
+		if err := rows.Scan(&count.State, &count.Severity, &count.Tier, &count.Region, &count.Count); err != nil {
 			return nil, err
 		}
 		out = append(out, count)
@@ -1404,7 +1474,7 @@ func (t *memoryTables) AWSIssueCounts(_ context.Context, scope tenancy.OrgScope,
 	if !validAWSIssueQuery(query) {
 		return nil, ErrInvalidAWSIssue
 	}
-	return countAWSIssues(t.matchingAWSIssues(inventoryScope(scope), query, false)), nil
+	return countAWSIssues(t.matchingAWSIssues(inventoryScope(scope), query, false), query.ByRegion), nil
 }
 
 // matchingAWSIssues lists the visible issues a query selects, unordered;

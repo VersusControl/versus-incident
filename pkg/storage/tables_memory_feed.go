@@ -261,6 +261,9 @@ func (op *memoryChangePoll) upsertPair(poll AWSChangePoll, late, dropped int64) 
 	if poll.Reading != nil {
 		op.pair.Reading = AWSChangeReading{Every: poll.Reading.Every.Truncate(time.Millisecond), Run: poll.Reading.Run}
 	}
+	if poll.PollEvery > 0 {
+		op.pair.PollEvery = poll.PollEvery.Truncate(time.Millisecond)
+	}
 	return nil
 }
 
@@ -409,6 +412,8 @@ func (m *memoryTables) AWSChangeFeed(_ context.Context, scope tenancy.OrgScope, 
 	actors := map[AWSChangeActorCount]int64{}
 	services := map[string]int64{}
 	serviceQuery := serviceCountQuery(query)
+	regions := map[AWSChangeRegionCount]int64{}
+	regionQuery := regionCountQuery(query)
 	var rows []AWSChange
 	before := query
 	before.Since, before.Until = time.Time{}, query.Since
@@ -418,6 +423,9 @@ func (m *memoryTables) AWSChangeFeed(_ context.Context, scope tenancy.OrgScope, 
 		}
 		if query.ServiceCounts && change.ErrorCode == "" && m.rowMatches(serviceQuery, change) {
 			services[change.Service]++
+		}
+		if query.RegionCounts && m.rowMatches(regionQuery, change) {
+			regions[AWSChangeRegionCount{Account: change.Account, Region: change.Region}]++
 		}
 		if !m.rowMatches(query, change) {
 			continue
@@ -471,6 +479,14 @@ func (m *memoryTables) AWSChangeFeed(_ context.Context, scope tenancy.OrgScope, 
 			feed.ServiceCounts = append(feed.ServiceCounts, AWSChangeServiceCount{Service: service, Events: events})
 		}
 		sortServiceCounts(feed.ServiceCounts)
+	}
+	if query.RegionCounts {
+		feed.RegionCounts = make([]AWSChangeRegionCount, 0, len(regions))
+		for item, events := range regions {
+			item.Events = events
+			feed.RegionCounts = append(feed.RegionCounts, item)
+		}
+		sortRegionCounts(feed.RegionCounts)
 	}
 	for item, events := range actors {
 		item.Events = events

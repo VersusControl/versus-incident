@@ -33,15 +33,16 @@ export function originLabel(o: IncidentOrigin): string {
   return o === "webhook" ? "Webhook / Alerts" : "AI Detected";
 }
 
-// formatOriginCounts renders the separated open-incident badge in the header
-// so the two feeds are never lumped into one total. Returns undefined while
-// the counts are still loading, so the badge stays blank rather than flashing
-// "AI: 0 · Webhook: 0".
+// formatOriginCounts gives the parts of the open-incident badge in the
+// header, ["AI: 1", "Webhook: 0"], so the two feeds are never lumped into
+// one total; the badge sets them apart by spacing. Returns undefined while
+// the counts are still loading, so the badge stays blank rather than
+// flashing zeros.
 export function formatOriginCounts(
   counts: OriginCounts | undefined,
-): string | undefined {
+): string[] | undefined {
   if (!counts) return undefined;
-  return `AI: ${counts.ai_detect} · Webhook: ${counts.webhook}`;
+  return [`AI: ${counts.ai_detect}`, `Webhook: ${counts.webhook}`];
 }
 
 // incidentOrigin classifies a loaded incident into one of the two feeds.

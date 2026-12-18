@@ -14,6 +14,7 @@ import {
   readState,
   notReadBadge,
   ROLE_LABEL,
+  scopeQueryString,
   SEVERITY_LABEL,
   sharePercent,
   type IssueSeverity,
@@ -23,14 +24,18 @@ import {
   type OverviewView,
 } from "@/lib/awsEstate";
 import { AwsOff, AwsPage, NoAccounts, PageError, ScopeBar } from "../shared/AwsPage";
+import { MetaParts } from "../shared/MetaParts";
 import { ResourceSearch } from "../shared/ResourceSearch";
 import { useAwsAccounts } from "../shared/useAwsAccounts";
-import { CountFigure, CoverageWarningLine, SummaryCard, SummaryNumber } from "../shared/SummaryCard";
+import { useHeldRegions } from "../shared/useHeldRegions";
+import { CountFigure, SummaryCard, SummaryNumber } from "../shared/SummaryCard";
+import { coverageWarning, pageWarnings } from "../shared/coverageWarning";
 
 // AWS / Overview: summary data only. One summary card holds the numbers,
-// each linking to the page that owns it; then the issues that need
-// attention, the accounts, and the changes by people that touched exposure
-// or identity. A count the server did not read is a dash, never a zero.
+// each linking to the page that owns it; then two rows of two cards of equal
+// height: the issues that need attention beside the resources by type, and
+// the accounts beside the changes by people that touched exposure or
+// identity. A count the server did not read is a dash, never a zero.
 
 function SeverityPill({ severity }: { severity: IssueSeverity }) {
   return (
@@ -96,14 +101,13 @@ function Summary({ view }: { view: OverviewView }) {
           />
         </dl>
       </div>
-      <CoverageWarningLine warning={view.warning} />
     </SummaryCard>
   );
 }
 
 function IssueRow({ issue, accountName }: { issue: OverviewIssue; accountName: (id: string) => string }) {
   const since = issue.since_known ? clock(issue.since) : null;
-  const where = [issue.account_name || accountName(issue.account), issue.region, issue.where, since && `since ${since}`].filter(Boolean).join(" · ");
+  const where = [issue.account_name || accountName(issue.account), issue.region, issue.where, since && `since ${since}`];
   return (
     <li className="border-b border-ink-500/40 last:border-b-0" data-issue={issue.id}>
       <Link to={`/aws/issues?id=${encodeURIComponent(issue.id)}`} className="flex min-w-0 items-start gap-3 px-4 py-2.5 hover:bg-ink-600/30">
@@ -112,23 +116,96 @@ function IssueRow({ issue, accountName }: { issue: OverviewIssue; accountName: (
           <span className="block truncate text-sm text-ink-50" title={issue.title}>
             {issue.title}
           </span>
-          <span className="block truncate text-xs text-ink-300">{where}</span>
+          <MetaParts parts={where} />
         </span>
       </Link>
     </li>
   );
 }
 
-function CardHead({ id, title, link }: { id: string; title: string; link: { to: string; label: string } }) {
+function CardHead({ id, title, link }: { id: string; title: string; link?: { to: string; label: string } }) {
   return (
     <div className="card-header">
       <h2 id={id} className="card-title">
         {title}
       </h2>
-      <Link to={link.to} className="text-xs text-link hover:underline">
-        {link.label} ›
-      </Link>
+      {link && (
+        <Link to={link.to} className="text-xs text-link hover:underline">
+          {link.label} ›
+        </Link>
+      )}
     </div>
+  );
+}
+
+/** A card's last line: a link across the card, pinned to the bottom so cards of one row line up. */
+function CardFooterLink({ to, children, data, title, attrs }: { to: string; children: React.ReactNode; data: string; title?: string; attrs?: Record<string, string> }) {
+  return (
+    <Link
+      to={to}
+      title={title}
+      className="mt-auto flex items-center justify-between border-t border-ink-500/40 px-4 py-3 text-xs text-ink-300 hover:bg-ink-600/30"
+      {...{ [data]: "" }}
+      {...attrs}
+    >
+      <span>{children}</span>
+      <ChevronRight size={14} aria-hidden="true" />
+    </Link>
+  );
+}
+
+const RESOURCE_TYPES_SHOWN = 6;
+
+/** Resources by type: a plain list, the most first, linking to the Resources page over the same scope. */
+function ResourcesCard({ view, scope }: { view: OverviewView; scope: { account: string; region: string } }) {
+  const types = view.resource_types;
+  const to = `/aws/resources${scopeQueryString(scope)}`;
+  const capped = view.summary.resources_capped;
+  const rest = (types?.length ?? 0) - RESOURCE_TYPES_SHOWN;
+  // The resources in the types past the six shown: with the rows, they make the summary's Resources figure.
+  const restResources = (types ?? []).slice(RESOURCE_TYPES_SHOWN).reduce((n, t) => n + t.count, 0);
+  return (
+    <section className="card flex min-w-0 flex-col" aria-labelledby="overview-resources" data-section="resources">
+      <CardHead id="overview-resources" title="Resources" link={{ to, label: "All resources" }} />
+      {types == null ? (
+        <NotReadNote text="Not read: no account was read" />
+      ) : types.length === 0 ? (
+        <p className="px-4 py-4 text-sm text-ink-200" data-clear>
+          No resources
+        </p>
+      ) : (
+        <>
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="text-2xs uppercase tracking-wider text-ink-300">
+                <th className="py-2 pl-4 pr-2 text-left font-medium">Type</th>
+                <th className="py-2 pl-2 pr-4 text-right font-medium">Resources</th>
+              </tr>
+            </thead>
+            <tbody>
+              {types.slice(0, RESOURCE_TYPES_SHOWN).map((t) => (
+                <tr key={t.type} className="border-b border-ink-500/40 last:border-b-0" data-resource-type={t.type}>
+                  <td className="truncate py-2 pl-4 pr-2 text-ink-100">{t.label || t.type}</td>
+                  <td className="py-2 pl-2 pr-4 text-right font-mono text-xs tabular-nums text-ink-100">
+                    <CountFigure words={countWords(t.count, capped ? "capped" : "read")} />
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {rest > 0 && (
+            <CardFooterLink
+              to={to}
+              data="data-more-types"
+              title={`${fmtNumber(restResources)}${capped ? "+" : ""} resources in ${fmtNumber(rest)} more ${rest === 1 ? "type" : "types"}`}
+              attrs={{ "data-rest-resources": String(restResources) }}
+            >
+              + {fmtNumber(rest)} more {rest === 1 ? "type" : "types"}
+            </CardFooterLink>
+          )}
+        </>
+      )}
+    </section>
   );
 }
 
@@ -137,7 +214,7 @@ function NeedsAttention({ view, accountName }: { view: OverviewView; accountName
   // "Nothing needs attention" needs both tiers read as zero; a tier not read is not assessed.
   const notAssessed = view.summary.act_now == null || view.summary.worth_a_look == null;
   return (
-    <section className="card min-w-0" aria-labelledby="needs-attention" data-section="needs-attention">
+    <section className="card flex min-w-0 flex-col" aria-labelledby="needs-attention" data-section="needs-attention">
       <CardHead id="needs-attention" title="Needs attention" link={{ to: "/aws/issues", label: "All issues" }} />
       {list.length > 0 ? (
         <ul>
@@ -167,26 +244,34 @@ function roleText(a: OverviewAccount): string {
   return [ROLE_LABEL[a.role], a.role_detail].filter(Boolean).join(", ");
 }
 
+/** "Hub" or "Spoke" as a chip; the long detail stays in its tooltip. */
+function RoleChip({ a }: { a: OverviewAccount }) {
+  const label = ROLE_LABEL[a.role];
+  if (!label) return null;
+  return (
+    <span className="inline-flex rounded-full border border-ink-500 px-2 py-0.5 text-2xs text-ink-200" title={roleText(a)} data-role-chip>
+      {label}
+    </span>
+  );
+}
+
 function AccountRow({ a }: { a: OverviewAccount }) {
   const notRead = a.read === "not_read" || a.resources == null;
   const reason = a.not_read_reason;
-  const role = roleText(a);
   return (
     <tr className={clsx("border-b border-ink-500/40 align-top", notRead && "text-ink-300")} data-account={a.id} data-state={notRead ? "not_read" : a.read}>
       <td className="py-2.5 pl-4 pr-2">
         <Link to={`/aws/topology?level=groups&account=${a.id}`} className="block break-words font-medium text-ink-50 hover:underline" title={`${a.name} (${a.id})`}>
           {a.name || a.id}
         </Link>
-        {/* On a phone the role sits under the name; wider screens give it a column. */}
-        {role && <span className="mt-0.5 block text-xs text-ink-300 sm:hidden">{role}</span>}
         {!notRead && reason && (
           <span className="mt-0.5 block text-xs text-ink-300" data-partial-reason>
             {notReadBadge(reason)}
           </span>
         )}
       </td>
-      <td className="hidden px-2 py-2.5 text-xs text-ink-300 sm:table-cell" data-role>
-        {role}
+      <td className="px-2 py-2" data-role>
+        <RoleChip a={a} />
       </td>
       {notRead ? (
         <td colSpan={2} className="py-2 pr-4 text-right">
@@ -219,23 +304,21 @@ function AccountRow({ a }: { a: OverviewAccount }) {
 function Accounts({ view }: { view: OverviewView }) {
   const other = view.other_accounts;
   return (
-    <section className="card min-w-0" aria-labelledby="overview-accounts" data-section="accounts">
+    <section className="card flex min-w-0 flex-col" aria-labelledby="overview-accounts" data-section="accounts">
       <CardHead id="overview-accounts" title="Accounts" link={{ to: "/aws/topology", label: "Topology" }} />
       {/* On a phone the card grows with its rows; wider screens cap it and scroll inside. */}
       <div className="sm:max-h-[26rem] sm:overflow-auto" data-accounts-scroll>
         <table className="w-full table-fixed text-sm">
           <colgroup>
             <col className="w-[30%]" />
-            <col className="w-0 sm:w-auto" />
+            <col className="w-[5rem]" />
             <col className="w-[6.5rem]" />
             <col className="w-[4rem]" />
           </colgroup>
           <thead className="sticky top-0 bg-surface">
             <tr className="text-2xs uppercase tracking-wider text-ink-300">
               <th className="py-2 pl-4 pr-2 text-left font-medium">Account</th>
-              <th className="hidden px-2 py-2 text-left font-medium sm:table-cell">
-                <span className="sr-only">Role</span>
-              </th>
+              <th className="px-2 py-2 text-left font-medium">Role</th>
               <th className="px-2 py-2 text-right font-medium">Resources</th>
               <th className="py-2 pl-2 pr-4 text-right font-medium">Issues</th>
             </tr>
@@ -248,13 +331,10 @@ function Accounts({ view }: { view: OverviewView }) {
         </table>
       </div>
       {other.count > 0 && (
-        <Link to="/aws/topology" className="flex items-center justify-between px-4 py-3 text-xs text-ink-300 hover:bg-ink-600/30" data-other-accounts>
-          <span>
-            Other accounts: {fmtNumber(other.count)}
-            {other.unknown > 0 ? ` (${fmtNumber(other.unknown)} unknown)` : ""}
-          </span>
-          <ChevronRight size={14} aria-hidden="true" />
-        </Link>
+        <CardFooterLink to="/aws/topology" data="data-other-accounts">
+          Other accounts: {fmtNumber(other.count)}
+          {other.unknown > 0 ? ` (${fmtNumber(other.unknown)} unknown)` : ""}
+        </CardFooterLink>
       )}
     </section>
   );
@@ -281,11 +361,11 @@ function ChangeSummary({ c }: { c: OverviewPeopleChange }) {
 }
 
 function PeopleChanges({ view, accountName }: { view: OverviewView; accountName: (id: string) => string }) {
-  const list = view.people_changes.slice(0, 3);
+  const list = view.people_changes.slice(0, 4);
   const notRead = view.summary.people_changes_24h == null;
   return (
-    <section className="card min-w-0" aria-labelledby="people-changes" data-section="people-changes">
-      <CardHead id="people-changes" title="Changes by people" link={{ to: "/aws/changes", label: "All changes" }} />
+    <section className="card flex min-w-0 flex-col" aria-labelledby="people-changes" data-section="people-changes">
+      <CardHead id="people-changes" title="Changes by people" />
       {list.length > 0 ? (
         <ul>
           {list.map((c) => (
@@ -298,9 +378,7 @@ function PeopleChanges({ view, accountName }: { view: OverviewView; accountName:
                 <span className="block break-words text-sm text-ink-100">
                   <ChangeSummary c={c} />
                 </span>
-                <span className="block truncate text-xs text-ink-300">
-                  {[c.account_name || accountName(c.account), c.concern === "exposure" ? "Exposure" : "Identity", c.actor].join(" · ")}
-                </span>
+                <MetaParts parts={[c.account_name || accountName(c.account), c.concern === "exposure" ? "Exposure" : "Identity", c.actor]} />
               </span>
             </li>
           ))}
@@ -312,6 +390,9 @@ function PeopleChanges({ view, accountName }: { view: OverviewView; accountName:
           No changes by people to exposure or identity
         </p>
       )}
+      <CardFooterLink to="/aws/changes" data="data-all-changes">
+        All changes
+      </CardFooterLink>
     </section>
   );
 }
@@ -336,8 +417,23 @@ export function AwsOverviewPage() {
     refetchIntervalInBackground: false,
   });
   const view = overview.data;
+  // The selector lists the Regions holding resources, not every Region Settings reads.
+  const { regions, known: regionsKnown } = useHeldRegions(view?.regions, region, { buckets: false });
   const nameById = new Map((view?.accounts ?? []).map((a) => [a.id, a.name]));
   const accountName = (id: string) => nameById.get(id) || known.name(id);
+
+  // Partial data is said once, behind the warnings icon in the top bar.
+  const shown = Boolean(view?.enabled) && (view?.summary.accounts_total ?? 0) > 0;
+  const warnings = shown && view
+    ? pageWarnings(
+        coverageWarning(view.warning),
+        view.summary.resources_capped && (view.resource_types?.length ?? 0) > 0 && {
+          key: "resource-types",
+          text: "Resource counts: accounts not all read",
+          attrs: { "data-partial": "" },
+        },
+      )
+    : [];
 
   let body: React.ReactNode;
   if (overview.isPending) {
@@ -357,20 +453,24 @@ export function AwsOverviewPage() {
     body = (
       <>
         <Summary view={view} />
-        <div className="grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
+        <div className="grid min-w-0 items-stretch gap-4 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]" data-overview-row="attention">
           <NeedsAttention view={view} accountName={accountName} />
-          <Accounts view={view} />
+          <ResourcesCard view={view} scope={{ account, region }} />
         </div>
-        <PeopleChanges view={view} accountName={accountName} />
+        <div className="grid min-w-0 items-stretch gap-4 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]" data-overview-row="accounts">
+          <Accounts view={view} />
+          <PeopleChanges view={view} accountName={accountName} />
+        </div>
       </>
     );
   }
 
   return (
-    <AwsPage title="Overview" crumbs={[{ label: "Overview" }]}>
+    <AwsPage title="Overview" crumbs={[{ label: "Overview" }]} warnings={warnings}>
       <ScopeBar
         accounts={known.accounts.map((a) => ({ id: a.account_id, name: a.display_name || a.account_id }))}
-        regions={view?.regions ?? known.regions}
+        regions={regions}
+        regionsKnown={regionsKnown}
         account={account}
         region={region}
         onAccount={(v) => set("account", v)}

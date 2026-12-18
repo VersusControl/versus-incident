@@ -108,6 +108,10 @@ func (resolver storeFields) Fields(ctx context.Context, change model.Change) []F
 	if !found {
 		permission = resolver.missingPermission(ctx, arn, asOf)
 	}
+	// The changes since the snapshot are read once for every field.
+	var earlier []model.Change
+	var earlierErr error
+	earlierRead := false
 	for index := range out {
 		field := &out[index]
 		attribute, mapped := fieldAttributes[field.Field]
@@ -119,7 +123,11 @@ func (resolver storeFields) Fields(ctx context.Context, change model.Change) []F
 			continue
 		}
 		before := shortValue(field.Field, resource.Attributes[attribute])
-		previous, ok, err := resolver.previousValue(ctx, arn, field.Field, status.CommittedAt, change)
+		if !earlierRead {
+			earlier, earlierErr = resolver.earlierChanges(ctx, arn, status.CommittedAt, change)
+			earlierRead = true
+		}
+		previous, ok, err := previousValue(earlier, earlierErr, field.Field, change)
 		if err != nil {
 			// The changes since the snapshot could not be read: an earlier
 			// change may sit between, so the snapshot value is not known
@@ -144,27 +152,38 @@ func (resolver storeFields) Fields(ctx context.Context, change model.Change) []F
 	return out
 }
 
-// previousValue is the after value of the newest earlier change to the
-// same resource and field made after the snapshot was taken.
-func (resolver storeFields) previousValue(ctx context.Context, arn, field string, snapshotAt time.Time, change model.Change) (string, bool, error) {
+// earlierChanges reads the changes to the resource made after the
+// snapshot was taken and up to the change, without their coverage: a
+// before value needs the changes only. None are read when the snapshot is
+// not before the change.
+func (resolver storeFields) earlierChanges(ctx context.Context, arn string, snapshotAt time.Time, change model.Change) ([]model.Change, error) {
 	if snapshotAt.IsZero() || !snapshotAt.Before(change.Time) {
-		return "", false, nil
+		return nil, nil
 	}
 	_, _, account, ok := arnParts(arn)
 	if !ok {
 		account = change.Account
 	}
-	result, err := resolver.store.Changes(ctx, Query{Account: account, ARN: arn}, snapshotAt, change.Time.Add(time.Microsecond))
+	result, err := resolver.store.ChangeList(ctx, Query{Account: account, ARN: arn}, snapshotAt, change.Time.Add(time.Microsecond))
 	if err != nil {
-		return "", false, err
+		return nil, err
+	}
+	return result.Changes, nil
+}
+
+// previousValue is the after value of the newest earlier change to the
+// same resource and field, among the changes made after the snapshot.
+func previousValue(earlier []model.Change, readErr error, field string, change model.Change) (string, bool, error) {
+	if readErr != nil {
+		return "", false, readErr
 	}
 	value, found := "", false
-	for _, earlier := range result.Changes {
-		if earlier.ID == change.ID || earlier.ErrorCode != "" || earlier.Time.After(change.Time) ||
-			earlier.Time.Equal(change.Time) && earlier.ID > change.ID {
+	for _, entry := range earlier {
+		if entry.ID == change.ID || entry.ErrorCode != "" || entry.Time.After(change.Time) ||
+			entry.Time.Equal(change.Time) && entry.ID > change.ID {
 			continue
 		}
-		if after := earlier.Fields[field]; after != "" {
+		if after := entry.Fields[field]; after != "" {
 			value, found = shortValue(field, after), true
 		}
 	}

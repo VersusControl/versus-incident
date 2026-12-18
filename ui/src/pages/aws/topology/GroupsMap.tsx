@@ -83,7 +83,7 @@ function GroupCard({
 }) {
   const changed = changesText(g, changesCounted);
   const tier = tierText(g);
-  const line = [resourcesText(g), tier?.text, changed].filter(Boolean).join(" · ");
+  const line = [resourcesText(g), tier?.text, changed].filter(Boolean).join(", ");
   return (
     <NodeShell
       icon={nodeIcon(g)}
@@ -109,11 +109,11 @@ function GroupCard({
           {resourcesText(g)}
           {tier && (
             <>
-              {" · "}
+              {", "}
               <TierLine n={g} />
             </>
           )}
-          {changed && <span> · {changed}</span>}
+          {changed && <span>, {changed}</span>}
         </>
       }
       subtitleText={line}
@@ -147,7 +147,7 @@ function UngroupedCard({ g, total, selected, onSelect }: { g: TopologyNode; tota
           {types}
           {tier && (
             <>
-              {" · "}
+              {", "}
               <TierLine n={g} />
             </>
           )}
@@ -176,7 +176,7 @@ function issuesText(n: TopologyNode): string | null {
 function MemberCard({ n, onFocus }: { n: TopologyNode; onFocus: (id: string) => void }) {
   const dashed = n.dangling || (n.not_read?.length ?? 0) > 0;
   const type = resourceTypeWords(n.type ?? "", n.service);
-  const line = dashed ? `${type} · not read: ${n.not_read?.join(", ") ?? ""}` : [type, issuesText(n)].filter(Boolean).join(" · ");
+  const line = dashed ? `${type}, not read: ${n.not_read?.join(", ") ?? ""}` : [type, issuesText(n)].filter(Boolean).join(", ");
   return (
     <NodeShell
       as="button"
@@ -277,7 +277,7 @@ export function GroupsMap({
         return { title: w.title, subtitle: w.line, dashed: n.dangling || n.kind === "other" };
       }
       if (n.kind === "resource") return { title: n.name, subtitle: resourceTypeWords(n.type ?? "", n.service), dashed: n.dangling || (n.not_read?.length ?? 0) > 0 };
-      return { title: n.group === UNGROUPED_ID ? "Ungrouped" : n.name, subtitle: [resourcesText(n), tierText(n)?.text].filter(Boolean).join(" · "), accent: selected === n.id };
+      return { title: n.group === UNGROUPED_ID ? "Ungrouped" : n.name, subtitle: [resourcesText(n), tierText(n)?.text].filter(Boolean).join(", "), accent: selected === n.id };
     },
     [byId, cardIds, accountName, selected],
   );

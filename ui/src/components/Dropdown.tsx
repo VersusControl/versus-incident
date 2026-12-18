@@ -5,6 +5,22 @@ import clsx from "clsx";
 export interface DropdownOption {
   value: string;
   label: string;
+  /** A muted second part after the label ("Singapore" after "ap-southeast-1"), set apart by space. */
+  detail?: string;
+}
+
+// The label, then the detail after a real space (so the accessible name reads
+// "ap-southeast-1 Singapore") and a little margin, muted.
+function OptionText({ option }: { option: DropdownOption }) {
+  if (!option.detail) return <>{option.label}</>;
+  return (
+    <>
+      {option.label}{" "}
+      <span className="ml-0.5 text-ink-300" data-option-detail>
+        {option.detail}
+      </span>
+    </>
+  );
 }
 
 // Dropdown is a custom, accessible replacement for the native <select> — the
@@ -24,7 +40,9 @@ export function Dropdown({
   className,
   wrapOptions = false,
   listClassName,
+  keepDetailWhole = false,
   "aria-label": ariaLabel,
+  listLabel,
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -37,7 +55,13 @@ export function Dropdown({
   wrapOptions?: boolean;
   /** Width of the open list; defaults to the button's width. */
   listClassName?: string;
+  /** In the closed button, shorten the label but never the detail (an account
+   * name may shorten, its ID always shows whole). */
+  keepDetailWhole?: boolean;
   "aria-label"?: string;
+  /** The open list's name, when the button's name also holds its value
+   * ("Regions" for a button named "Regions: 3 regions"); defaults to aria-label. */
+  listLabel?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
@@ -157,9 +181,20 @@ export function Dropdown({
         onClick={() => !disabled && setOpen((o) => !o)}
         onKeyDown={onButtonKeyDown}
       >
-        <span className={clsx("truncate", !selected && "text-ink-400")}>
-          {selected ? selected.label : placeholder}
-        </span>
+        {selected?.detail && keepDetailWhole ? (
+          <span className="flex min-w-0 items-baseline gap-1">
+            <span className="truncate" data-option-label>
+              {selected.label}
+            </span>{" "}
+            <span className="shrink-0 text-ink-300" data-option-detail>
+              {selected.detail}
+            </span>
+          </span>
+        ) : (
+          <span className={clsx("truncate", !selected && "text-ink-400")}>
+            {selected ? <OptionText option={selected} /> : placeholder}
+          </span>
+        )}
         <ChevronDown
           size={14}
           className={clsx(
@@ -176,7 +211,7 @@ export function Dropdown({
           id={listId}
           role="listbox"
           tabIndex={-1}
-          aria-label={ariaLabel}
+          aria-label={listLabel ?? ariaLabel}
           aria-activedescendant={`${listId}-${active}`}
           className={clsx("absolute z-overlay mt-1 max-h-60 overflow-auto rounded-control border border-ink-500 bg-surface-raised p-1 shadow-overlay focus:outline-none", listClassName ?? "w-full")}
           onKeyDown={onListKeyDown}
@@ -202,7 +237,9 @@ export function Dropdown({
                   commit(i);
                 }}
               >
-                <span className={wrapOptions ? "min-w-0 break-words" : "truncate"}>{opt.label}</span>
+                <span className={wrapOptions ? "min-w-0 break-words" : "truncate"}>
+                  <OptionText option={opt} />
+                </span>
                 {isSelected && (
                   <Check size={13} className="shrink-0 text-link" aria-hidden />
                 )}

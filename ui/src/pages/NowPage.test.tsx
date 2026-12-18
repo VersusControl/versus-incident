@@ -400,6 +400,15 @@ describe("NowPage count availability", () => {
   const countedAt = "2026-11-27T09:41:00Z";
   const countedHint = `Counted at ${format(new Date(countedAt), "HH:mm")}`;
 
+  // The header badge shows each origin count in its own element, with no dot
+  // separator in its text or tooltip.
+  function expectOriginBadge(badge: HTMLElement) {
+    expect(within(badge).getByText("AI: 1")).toBeTruthy();
+    expect(within(badge).getByText("Webhook: 2")).toBeTruthy();
+    expect(badge.textContent).not.toMatch(/[·•∙]/);
+    expect(badge.getAttribute("title")).not.toMatch(/[·•∙]/);
+  }
+
   function knownCounts(extra: Partial<IncidentCounts> = {}): IncidentCounts {
     return {
       count_window: "30d",
@@ -482,8 +491,8 @@ describe("NowPage count availability", () => {
     // server never said stale.
     const value = await within(await openTile()).findByText("1");
     expect(value.closest("[title]")?.getAttribute("title")).toBe(countedHint);
-    const header = screen.getByTitle(new RegExp(`3 open in .* · ${countedHint}$`));
-    expect(within(header).getByText("AI: 1 · Webhook: 2")).toBeTruthy();
+    const header = screen.getByTitle(new RegExp(`3 open in .*, ${countedHint}$`));
+    expectOriginBadge(header);
     expect(screen.queryByText("Count unavailable")).toBeNull();
     expectNoZeroCount();
   });
@@ -551,8 +560,8 @@ describe("NowPage count availability", () => {
     const value = await within(tile).findByText("1");
     expect(value.closest("[title]")?.getAttribute("title")).toBe(countedHint);
     // The header badge keeps its number and carries the same hint.
-    const header = screen.getByTitle(new RegExp(`3 open in .* · ${countedHint}$`));
-    expect(within(header).getByText("AI: 1 · Webhook: 2")).toBeTruthy();
+    const header = screen.getByTitle(new RegExp(`3 open in .*, ${countedHint}$`));
+    expectOriginBadge(header);
     // The origin tab badges carry it too.
     const aiTab = screen.getByRole("tab", { name: /^AI Detected 1$/ });
     expect(within(aiTab).getByTitle(countedHint)).toBeTruthy();
@@ -565,7 +574,7 @@ describe("NowPage count availability", () => {
 
     const tile = await openTile();
     await within(tile).findByText("1");
-    expect(screen.getByText("AI: 1 · Webhook: 2")).toBeTruthy();
+    expectOriginBadge(screen.getByTitle(/^3 open in /));
     expect(screen.queryByText("Count unavailable")).toBeNull();
     expect(screen.queryByTitle(/Counted at/)).toBeNull();
   });

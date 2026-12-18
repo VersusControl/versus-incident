@@ -97,17 +97,21 @@ func TestChangesFixtureStates(t *testing.T) {
 		// A config account lists its Regions in the order written, so its
 		// home Region (where STS is signed) is the enabled us-east-1.
 		r, _ := e.boot(t, "notenabled", fakeaws.ScenarioRegionNotEnabled, options{changesInterval: "30s", accounts: configAccount(prodAccount, "us-east-1", fakeaws.NotEnabledRegion)}, nil)
+		// Once Settings has recorded the Region off, every answer leaves it
+		// out: it is no gap and no Region, so it never makes the answer
+		// incomplete. Wait for the record and for every pair to have polled,
+		// then check that answer and the one after another poll cycle.
 		var view map[string]any
-		poll(150*time.Second, func() bool {
-			// The claim holds once Settings has recorded the Region off, so
-			// read the changes answer only after that.
+		eventually(t, "Settings records "+fakeaws.NotEnabledRegion+" off and every pair has polled", 150*time.Second, func() bool {
 			if !settingsNotEnabled(r, prodAccount, fakeaws.NotEnabledRegion) {
 				return false
 			}
 			view = r.changes("?window=24h")
-			// Every pair has recorded a poll, not only the refused one.
-			return gapReasons(view)["region_not_enabled"] > 0 && pairsPolled(view)
+			return pairsPolled(view)
 		})
+		notEnabledRegionChecks(t, "after Settings recorded the Region off", view)
+		after := r.waitPolls(1, 30*time.Second)
+		notEnabledRegionChecks(t, "one poll cycle later", after)
 		// What the wizard's region discovery says about the same Region.
 		created := r.call(http.MethodPost, "/api/admin/aws/connect/drafts", `{"method":"cloudformation"}`)
 		draft, _ := created.json()["draft_id"].(string)
@@ -124,28 +128,8 @@ func TestChangesFixtureStates(t *testing.T) {
 				prodRegions = path(account, "regions")
 			}
 		}
-		var regionGaps []any
-		for _, gap := range list(view, "gaps") {
-			if text(gap, "region") == fakeaws.NotEnabledRegion {
-				regionGaps = append(regionGaps, map[string]any{"reason": path(gap, "reason"), "from": path(gap, "from"), "to": path(gap, "to")})
-			}
-		}
-		e.out.put("region_not_enabled", map[string]any{"complete": view["complete"], "regions": view["regions"], "accounts": view["accounts"],
-			"region_gaps": regionGaps, "settings_regions": prodRegions, "wizard_discovery_status": discovered.status, "wizard_discovery": firstChars(string(discovered.body), 900)})
-		notEnabledRegionChecks(t, view, regionGaps)
-		if len(regionGaps) == 0 {
-			t.Fatalf("no gap for %s: %v", fakeaws.NotEnabledRegion, view["gaps"])
-		}
-		for _, gap := range regionGaps {
-			if text(gap, "reason") != "region_not_enabled" {
-				t.Errorf("%s gap reason %v, want region_not_enabled", fakeaws.NotEnabledRegion, path(gap, "reason"))
-			}
-		}
-		for _, gap := range list(view, "gaps") {
-			if text(gap, "region") == "us-east-1" && text(gap, "reason") != "arriving" {
-				t.Errorf("the enabled Region has a gap: %v", gap)
-			}
-		}
+		e.out.put("region_not_enabled", map[string]any{"complete": after["complete"], "regions": after["regions"], "accounts": after["accounts"],
+			"gap_reasons": gapReasons(after), "settings_regions": prodRegions, "wizard_discovery_status": discovered.status, "wizard_discovery": firstChars(string(discovered.body), 900)})
 		if !strings.Contains(string(discovered.body), fakeaws.NotEnabledRegion) {
 			t.Errorf("wizard discovery does not list %s: %.300s", fakeaws.NotEnabledRegion, discovered.body)
 		}
@@ -157,20 +141,11 @@ func TestChangesFixtureStates(t *testing.T) {
 		// before us-east-1 and becomes the home Region.
 		r, _ := e.boot(t, "notenabledfirst", fakeaws.ScenarioRegionNotEnabled, options{changesInterval: "30s"},
 			map[string][]string{prodAccount: {"us-east-1", fakeaws.NotEnabledRegion}})
-		poll(120*time.Second, func() bool {
-			return text(r.changes("?window=24h"), "sync", "last_poll_at") != ""
+		eventually(t, "every pair has polled", 120*time.Second, func() bool {
+			return pairsPolled(r.changes("?window=24h"))
 		})
 		// One more poll cycle, so both Regions have been polled again.
-		r.waitPolls(1, 30*time.Second)
-		view := r.changes("?window=24h")
-		byRegion := map[string]map[string]int{}
-		for _, gap := range list(view, "gaps") {
-			region := text(gap, "region")
-			if byRegion[region] == nil {
-				byRegion[region] = map[string]int{}
-			}
-			byRegion[region][text(gap, "reason")]++
-		}
+		view := r.waitPolls(1, 30*time.Second)
 		settings := r.call(http.MethodGet, "/api/admin/aws/settings", "").json()
 		var account any
 		for _, item := range list(settings, "accounts") {
@@ -178,37 +153,41 @@ func TestChangesFixtureStates(t *testing.T) {
 				account = map[string]any{"status": path(item, "status"), "error_code": path(item, "error_code"), "regions": path(item, "regions")}
 			}
 		}
-		e.out.put("region_not_enabled_sorts_first", map[string]any{"gap_reasons_by_region": byRegion, "accounts": view["accounts"], "regions": view["regions"],
+		e.out.put("region_not_enabled_sorts_first", map[string]any{"gap_reasons": gapReasons(view), "accounts": view["accounts"], "regions": view["regions"],
 			"complete": view["complete"], "settings_account": account})
-		if usEast := byRegion["us-east-1"]; len(usEast) > 0 && usEast["arriving"] != len(usEast) {
-			t.Errorf("a not-enabled Region that sorts first takes the enabled us-east-1 down with it: gaps by Region %v", byRegion)
-		}
 		if text(account, "status") != "connected" {
 			t.Errorf("Settings account = %v, want connected", account)
 		}
-		var regionGaps []any
-		for _, gap := range list(view, "gaps") {
-			if text(gap, "region") == fakeaws.NotEnabledRegion {
-				regionGaps = append(regionGaps, gap)
-			}
-		}
-		if len(regionGaps) == 0 {
-			t.Errorf("no gap for %s: %v", fakeaws.NotEnabledRegion, view["gaps"])
-		}
-		notEnabledRegionChecks(t, view, regionGaps)
+		// The off Region that sorts first neither takes the enabled
+		// us-east-1 down with it nor shows up itself.
+		notEnabledRegionChecks(t, "after a further poll cycle", view)
 	})
 
 	t.Run("region_not_enabled_unrecorded", func(t *testing.T) {
 		e := stateEnv(t)
 		// Settings never learns the Region is off (DescribeRegions does not
-		// list it): its refusals come only from the polls, so they are a
-		// real gap.
+		// list it): its refusals come only from the reads. Every read there
+		// is refused as a Region not enabled, so the Region is off, as the
+		// Coverage page counts it: no gap and no Region of the answer.
 		r, _ := e.boot(t, "unrecorded", fakeaws.ScenarioRegionOptInUnrecorded, options{changesInterval: "30s", accounts: configAccount(prodAccount, "us-east-1", fakeaws.NotEnabledRegion)}, nil)
 		var view map[string]any
+		regionListed := func() bool {
+			for _, gap := range list(view, "gaps") {
+				if text(gap, "region") == fakeaws.NotEnabledRegion {
+					return true
+				}
+			}
+			for _, region := range list(view, "regions") {
+				if text(region, "region") == fakeaws.NotEnabledRegion {
+					return true
+				}
+			}
+			return false
+		}
 		poll(150*time.Second, func() bool {
 			view = r.changes("?window=24h")
-			// Every pair has recorded a poll, not only the refused one.
-			return gapReasons(view)["region_not_enabled"] > 0 && pairsPolled(view)
+			// Every pair has recorded a poll, the refused one included.
+			return pairsPolled(view) && !regionListed()
 		})
 		settings := r.call(http.MethodGet, "/api/admin/aws/settings", "").json()
 		var settingsAccount any
@@ -217,30 +196,16 @@ func TestChangesFixtureStates(t *testing.T) {
 				settingsAccount = map[string]any{"status": path(item, "status"), "regions": path(item, "regions")}
 			}
 		}
-		state := ""
-		for _, region := range list(view, "regions") {
-			if text(region, "region") == fakeaws.NotEnabledRegion {
-				state = text(region, "state")
-			}
-		}
 		e.out.put("region_not_enabled_unrecorded", map[string]any{"complete": view["complete"], "lower_bound": path(view, "summary", "total_is_lower_bound"),
 			"accounts": view["accounts"], "regions": view["regions"], "gap_reasons": gapReasons(view), "settings_account": settingsAccount})
-		if gapReasons(view)["region_not_enabled"] == 0 {
-			t.Fatalf("no region_not_enabled gap: %v", view["gaps"])
-		}
 		if notEnabled := list(settingsAccount, "regions", "not_enabled"); len(notEnabled) != 0 {
 			t.Fatalf("Settings recorded the Region (%v): the run does not test an unrecorded Region", notEnabled)
 		}
-		if truth(view, "complete") || !truth(view, "summary", "total_is_lower_bound") {
-			t.Errorf("poll-derived region_not_enabled: complete %v, lower bound %v; want incomplete and a lower bound", view["complete"], path(view, "summary", "total_is_lower_bound"))
+		if regionListed() {
+			t.Fatalf("a Region every read found off is listed: gaps %v regions %v", view["gaps"], view["regions"])
 		}
-		for _, account := range list(view, "accounts") {
-			if truth(account, "complete") {
-				t.Errorf("account %v complete over an unread Region", account)
-			}
-		}
-		if state == "not_enabled" {
-			t.Errorf("an unrecorded Region is listed as confirmed not enabled")
+		if !truth(view, "complete") || truth(view, "summary", "total_is_lower_bound") {
+			t.Errorf("a Region every read found off: complete %v, lower bound %v; want complete and an exact total", view["complete"], path(view, "summary", "total_is_lower_bound"))
 		}
 		for _, gap := range list(view, "gaps") {
 			if text(gap, "region") == "us-east-1" && text(gap, "reason") != "arriving" {
@@ -529,25 +494,27 @@ func settingsNotEnabled(r *replica, account, region string) bool {
 	return false
 }
 
-// notEnabledRegionChecks: the not-enabled Region is listed as such, its
-// gaps say region_not_enabled, and it never makes the answer incomplete.
-func notEnabledRegionChecks(t *testing.T, view map[string]any, regionGaps []any) {
+// notEnabledRegionChecks: a Region that is not enabled has nothing to read,
+// so the answer lists it neither as a gap nor as a Region, the enabled
+// us-east-1 has no gap but the arriving tail, and the answer is complete with
+// an exact total.
+func notEnabledRegionChecks(t *testing.T, when string, view map[string]any) {
 	t.Helper()
-	state := ""
+	for _, gap := range list(view, "gaps") {
+		if text(gap, "region") == fakeaws.NotEnabledRegion {
+			t.Errorf("%s: the off Region %s has a gap: %v", when, fakeaws.NotEnabledRegion, gap)
+		}
+		if text(gap, "region") == "us-east-1" && text(gap, "reason") != "arriving" {
+			t.Errorf("%s: the enabled Region has a gap: %v", when, gap)
+		}
+	}
 	for _, region := range list(view, "regions") {
 		if text(region, "region") == fakeaws.NotEnabledRegion {
-			state = text(region, "state")
+			t.Errorf("%s: the off Region %s is listed: %v", when, fakeaws.NotEnabledRegion, region)
 		}
 	}
-	if state != "not_enabled" {
-		t.Errorf("regions[%s].state = %q, want not_enabled: %v", fakeaws.NotEnabledRegion, state, view["regions"])
-	}
-	for _, gap := range regionGaps {
-		if text(gap, "reason") != "region_not_enabled" {
-			t.Errorf("%s gap reason %v, want region_not_enabled", fakeaws.NotEnabledRegion, path(gap, "reason"))
-		}
-	}
-	if !truth(view, "complete") {
-		t.Errorf("the not-enabled Region makes the answer incomplete: accounts %v gaps %v", view["accounts"], view["gaps"])
+	if !truth(view, "complete") || truth(view, "summary", "total_is_lower_bound") {
+		t.Errorf("%s: the off Region makes the answer incomplete (complete %v, lower bound %v): accounts %v gaps %v",
+			when, view["complete"], path(view, "summary", "total_is_lower_bound"), view["accounts"], view["gaps"])
 	}
 }

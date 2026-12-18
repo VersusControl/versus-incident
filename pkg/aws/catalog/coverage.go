@@ -444,3 +444,51 @@ func ImpactFor(unitService, operation string) Impact {
 	}
 	return specific
 }
+
+// enrichmentReads are the per-resource detail calls that only add facts
+// to resources a list already returned: when one is denied, fails or is
+// capped, every resource is still stored, with less known about it. A
+// gap on any other call may leave resources out (a list, a page cap, a
+// call whose answers are resources), so resource counts are lower bounds
+// until the call is added here, after checking that the collector stores
+// each resource whether or not the call answers.
+var enrichmentReads = map[string]bool{
+	"DescribeCertificate":  true, // certificate renewal and use; every certificate is stored
+	"DescribeKey":          true, // key state and rotation; every key is stored
+	"DescribeListeners":    true, // listener settings of public load balancers; settings are not listed resources
+	"DescribeTargetHealth": true, // target health; every target group is stored
+	"GetBucketAcl":         true, // bucket grants; every bucket is stored
+	"GetBucketEncryption":  true, // default encryption; every bucket is stored
+	"GetKeyPolicy":         true, // key policy grants; every key is stored
+	"GetPublicAccessBlock": true, // bucket public access block; every bucket is stored
+	"GetQueueAttributes":   true, // queue settings; every queue is stored
+	"GetRepositoryPolicy":  true, // repository policy; every repository is stored
+	"ListTargetsByRule":    true, // rule targets, as links; every rule is stored
+}
+
+// enrichmentUnits are the unit services that list no resources of their
+// own: what they read is stored as setting records or health events
+// beside resources other units list, and no resource count includes
+// either. When one is not read, in whole or in part, every resource is
+// still listed. A unit belongs here only after checking that its collector
+// stores nothing a resource count includes.
+var enrichmentUnits = map[string]bool{
+	// AWS events, kept as health items and health-event records; most
+	// accounts are not on a support plan that offers the API.
+	"aws-health": true,
+	// One setting record per user and the root user; the iam unit lists
+	// the users themselves.
+	unitCredentialReport: true,
+	// One setting record per function URL; the lambda unit lists the
+	// functions.
+	unitFunctionURLs: true,
+}
+
+// EnrichmentOnly reports whether a gap on operation of a unit service
+// leaves every resource stored: the unit lists no resources of its own, or
+// the call only adds facts to resources already listed. An empty operation
+// is the whole unit (never read, failed, or denied whole). An unknown unit
+// or operation is not one.
+func EnrichmentOnly(unitService, operation string) bool {
+	return enrichmentUnits[unitService] || operation != "" && enrichmentReads[operation]
+}

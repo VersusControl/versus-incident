@@ -40,11 +40,12 @@ vi.mock("@/lib/api", async (importActual) => {
 });
 
 vi.mock("@/components/TopBar", () => ({
-  TopBar: ({ title, subtitle, actions }: { title: string; subtitle?: string; actions?: React.ReactNode }) => (
+  TopBar: ({ title, subtitle, actions, titleAside }: { title: string; subtitle?: string; actions?: React.ReactNode; titleAside?: React.ReactNode }) => (
     <header>
       <span>
         {title} {subtitle}
       </span>
+      {titleAside}
       {actions}
     </header>
   ),
@@ -114,6 +115,17 @@ async function settle() {
 
 const text = () => document.body.textContent ?? "";
 
+/** Opens the top-bar warning panel; null when the page has no warning. */
+function openWarnings(): HTMLElement | null {
+  const icon = document.querySelector<HTMLElement>("[data-page-warnings]");
+  if (!icon) return null;
+  fireEvent.click(icon);
+  return screen.getByRole("region", { name: "Warnings" });
+}
+
+/** The bridge table, where the hero columns live. */
+const bridgeTable = () => screen.findByRole("table", { name: /one row per driver/ });
+
 afterEach(cleanup);
 beforeEach(() => {
   vi.clearAllMocks();
@@ -125,7 +137,7 @@ beforeEach(() => {
 describe("every state renders from its fixture", () => {
   const expectations: Record<string, { has: string[]; not?: string[] }> = {
     "09-finops": {
-      has: ["up to $610 a month, before other savings", "or: Stop reporting-db outside working hours $90", "list price", "AWS estimate", "What moved the cost", "$43,520", "+$3,640", "+9.1%", "Up", "$44,900", "Over budget by $2,900", "Network traffic", "Spend by service", "Savings found", "$1,890/mo"],
+      has: ["before other savings", "or: Stop reporting-db outside working hours $90", "List price", "AWS estimate", "What moved the cost", "$43,520", "+$3,640", "+9.1%", "Up", "$44,900", "Over budget by $2,900", "Network traffic", "Spend by service", "Savings found", "$1,890/mo"],
     },
     "09e-01-cost-off": { has: ["What FinOps answers", "What it reads", "≤ $0.20 a day", "Copy policy", "Cost Explorer reads: off", "Turn on"], not: ["$0 ", "Export"] },
     "09e-02-account-not-readable": { has: ["2 of 3 accounts", "Staging: access denied", "Copy fix", "September, 2 accounts", "October, 2 accounts", "$38,140"] },
@@ -133,11 +145,11 @@ describe("every state renders from its fixture", () => {
     "09e-04-request-cap": { has: ["Request cap reached: forecast and coverage skipped", "Raise cap in Settings ›", "Skipped today", "November to date"] },
     "09e-05-no-team-tags": { has: ["Owner: no team tag", "Set up tags ›", "no tag"] },
     "09e-06-cost-down": { has: ["Down", "−$2,310", "−5.8%", "Smaller functions"], not: ["Over budget"] },
-    "09e-07-new-account": { has: ["Not checked: discount coverage — AWS recommendations off", "1 check not run ›", "No previous month", "7 days", "Estimate", "Needs a full previous month", "Production", "none yet", "Learning until Nov 8", "Daily cost"], not: ["not collected"] },
-    "09e-08-no-change-found": { has: ["No change found", "No collector", "Collectors ›", "Change history incomplete"] },
+    "09e-07-new-account": { has: ["Not checked: discount coverage — AWS recommendations off", "2 savings checks not run", "No previous month", "7 days", "Estimate", "Needs a full previous month", "Production", "none yet", "Learning until Nov 8", "Daily cost"] },
+    "09e-08-no-change-found": { has: ["No change found", "No collector", "Collectors ›"], not: ["Change history incomplete"] },
     "09e-10-credits-fees": { has: ["Includes $2,400 one-time", "One-time charge", "Credits applied", "−$500"] },
     "09e-11-bill-not-closed": { has: ["Not final", "$43,520"] },
-    "09e-12-partial-day": { has: ["November to date", "Partial", "$4,440"] },
+    "09e-12-partial-day": { has: ["November to date", "partial: $", "so far, not in the total", "$4,440"] },
     "09e-13-cost-flat": { has: ["About the same", "+0.4%", "Ups and downs offset (+$2,230 / −$2,060)"] },
     "09e-14-same-tag": { has: ["Owner hidden: all cost is team=platform", "platform"] },
     "09e-15-forecast-unavailable": { has: ["No full October", "$44,100", "Estimate", "Compare from December (first full month)", "Daily cost"] },
@@ -162,8 +174,9 @@ describe("every state renders from its fixture", () => {
   for (const [name, exp] of Object.entries(expectations)) {
     it(name, async () => {
       renderState(name);
-      await waitFor(() => expect(text()).toContain(exp.has[0]));
       await settle();
+      openWarnings();
+      await waitFor(() => expect(text()).toContain(exp.has[0]));
       for (const s of exp.has) expect(text(), s).toContain(s);
       for (const s of exp.not ?? []) expect(text(), s).not.toContain(s);
       // Versus never runs anything in AWS from this page.
@@ -176,12 +189,13 @@ describe("every state renders from its fixture", () => {
 describe("hero columns", () => {
   it("shows Owner only when tags name two or more owners", async () => {
     renderState("09-finops");
-    await screen.findByRole("columnheader", { name: "Owner" });
+    within(await bridgeTable()).getByRole("columnheader", { name: "Owner" });
     cleanup();
     for (const name of ["09e-05-no-team-tags", "09e-14-same-tag", "09e-18-single-region"]) {
       renderState(name);
-      await screen.findByRole("columnheader", { name: "Service" });
-      expect(screen.queryByRole("columnheader", { name: "Owner" }), name).toBeNull();
+      const table = await bridgeTable();
+      within(table).getByRole("columnheader", { name: "Service" });
+      expect(within(table).queryByRole("columnheader", { name: "Owner" }), name).toBeNull();
       cleanup();
     }
   });
@@ -191,8 +205,9 @@ describe("hero columns", () => {
     await screen.findByRole("columnheader", { name: "Account" });
     cleanup();
     renderState("09-finops");
-    await screen.findByRole("columnheader", { name: "Service" });
-    expect(screen.queryByRole("columnheader", { name: "Account" })).toBeNull();
+    const table = await bridgeTable();
+    within(table).getByRole("columnheader", { name: "Service" });
+    expect(within(table).queryByRole("columnheader", { name: "Account" })).toBeNull();
   });
 
   it("gives every bar a spoken label and a keyboard path to its detail", async () => {
@@ -250,7 +265,8 @@ describe("spend by", () => {
 
   it("names a missing account where its row would be, never $0", async () => {
     renderState("09e-02-account-not-readable");
-    await screen.findByText("Staging: access denied");
+    await settle();
+    expect(openWarnings()!.textContent).toContain("Staging: access denied");
     expect(text()).toContain("access denied");
     expect(text()).not.toMatch(/Staging\$0/);
   });
@@ -415,20 +431,58 @@ describe("scope bar, regions, cost-only rows and drill-down", () => {
     // jsdom has no layout; the listbox scrolls its active option into view.
     Element.prototype.scrollIntoView = vi.fn();
     renderState("09-finops");
-    fireEvent.click(await screen.findByRole("button", { name: "Accounts" }));
+    fireEvent.click(await screen.findByRole("button", { name: /^Accounts: / }));
     const list = await screen.findByRole("listbox");
-    expect(within(list).getAllByRole("option").map((o) => o.textContent)).toEqual(["All 3", "Production", "Shared services", "Staging"]);
-    fireEvent.mouseDown(within(list).getByRole("option", { name: "Staging" }));
+    // With 2 or more accounts each option shows the name, then the whole ID muted.
+    expect(within(list).getAllByRole("option").map((o) => o.textContent)).toEqual([
+      "All 3",
+      "Production 111122223333",
+      "Shared services 777788889999",
+      "Staging 444455556666",
+    ]);
+    const staging = within(list).getByRole("option", { name: "Staging 444455556666" });
+    expect(staging.querySelector("[data-option-detail]")?.textContent).toBe("444455556666");
+    expect(list.className).toContain("w-max");
+    fireEvent.mouseDown(staging);
     await waitFor(() =>
       expect(vi.mocked(api.finopsSummary).mock.calls.some(([q]) => q?.accounts?.join(",") === "444455556666")).toBe(true),
     );
   });
 
+  it("counts only real Regions: the global and unknown cost buckets stay choices, listed last", async () => {
+    Element.prototype.scrollIntoView = vi.fn();
+    const f = structuredClone(fixtures.get("09-finops")!);
+    f.summary.scope_options = { ...f.summary.scope_options!, regions: ["unknown", "us-east-1", "global", "eu-west-1"] };
+    fixtures.set("09-region-buckets", { ...f, state: "09-region-buckets" });
+    renderState("09-region-buckets");
+    const button = await screen.findByRole("button", { name: "Regions: 2 regions" });
+    expect(button.textContent).toContain("2 regions");
+    fireEvent.click(button);
+    const list = await screen.findByRole("listbox");
+    expect(within(list).getAllByRole("option").map((o) => o.textContent)).toEqual(["2 regions", "eu-west-1 Ireland", "us-east-1 N. Virginia", "Global", "Unknown region"]);
+    expect(list.textContent).not.toMatch(/[·•∙]| — |complete|partly unknown/);
+  });
+
+  it("lists the Regions with cost and keeps a selected Region outside them listed, so it can be cleared", async () => {
+    Element.prototype.scrollIntoView = vi.fn();
+    const f = structuredClone(fixtures.get("09-finops")!);
+    f.summary.scope_options = { ...f.summary.scope_options!, regions: ["us-east-1"] };
+    fixtures.set("09-region-selected", { ...f, state: "09-region-selected" });
+    renderState("09-region-selected", "/aws/finops?period=2026-10&regions=ap-south-1");
+    // The button's name holds the value it shows; the list is named for what it holds.
+    const button = await screen.findByRole("button", { name: "Regions: ap-south-1 Mumbai" });
+    expect(screen.queryByText("Region: us-east-1")).toBeNull();
+    fireEvent.click(button);
+    const list = await screen.findByRole("listbox", { name: "Regions" });
+    expect(within(list).getAllByRole("option").map((o) => o.textContent)).toEqual(["2 regions", "ap-south-1 Mumbai", "us-east-1 N. Virginia"]);
+    expect(list.textContent).not.toMatch(/[·•∙]| — |complete|partly unknown/);
+  });
+
   it("shows only one region as a label", async () => {
     renderState("09e-19-single-region-tagged");
     await screen.findByText("Spend by team");
-    expect(screen.queryByRole("button", { name: "Regions" })).toBeNull();
-    expect(text()).toContain("Region: us-east-1");
+    expect(screen.queryByRole("button", { name: /^Regions/ })).toBeNull();
+    expect(text()).toContain("Region: us-east-1 N. Virginia");
   });
 
   it("marks cost-only rows from account_kind", async () => {
@@ -550,17 +604,20 @@ describe("suspect changes, savings and dismissals", () => {
     expect(text()).not.toContain("No change found");
   });
 
-  it("names savings gaps and never shows $0 when nothing could be checked", async () => {
+  it("names savings gaps behind the warning icon and never shows $0 when nothing could be checked", async () => {
     const f = structuredClone(fixtures.get("09-finops")!);
     f.savings = { ...f.savings, items: [], total: { monthly_micros: 0, count: 0, commitment_monthly_micros: 0, commitment_count: 0 }, gaps: [{ check: "unattached_volume", reason: "not_collected" }] };
     fixtures.set("09-no-savings", { ...f, state: "09-no-savings" });
     renderState("09-no-savings");
     const card = await screen.findByRole("region", { name: "Savings found" });
-    expect(card.textContent).toContain("1 check not run ›");
+    await settle();
     expect(card.textContent).not.toMatch(/\$0/);
-    expect(card.textContent).not.toContain("None found");
-    fireEvent.click(within(card).getByRole("button", { name: "1 check not run ›" }));
-    expect(card.textContent).toContain("Not checked: unattached volumes — not collected");
+    expect(card.textContent).toContain("None found in the checks run");
+    expect(card.textContent).not.toContain("not run");
+    const panel = openWarnings()!;
+    const item = panel.querySelector('[data-warning="savings-gaps"]') as HTMLElement;
+    expect(item.textContent).toContain("1 savings check not run");
+    expect(item.textContent).toContain("Not checked: unattached volumes — not collected");
   });
 
   function withGaps(state: string, gaps: Array<{ check: string; reason: string }>) {
@@ -576,40 +633,101 @@ describe("suspect changes, savings and dismissals", () => {
     { check: "storage_class", reason: "not_collected" },
   ];
 
-  it("folds checks Versus does not run under one collapsed line", async () => {
-    withGaps("09-folded-gaps", uncollected);
+  it("keeps checks not run off the card: no sub-text line and no toggle", async () => {
+    withGaps("09-folded-gaps", [...uncollected, { check: "network_path", reason: "needs_usage_detail" }]);
     const card = await screen.findByRole("region", { name: "Savings found" });
-    const toggle = within(card).getByRole("button", { name: "3 checks not run ›" });
-    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    await settle();
     expect(card.textContent).not.toContain("Not checked:");
+    expect(card.textContent).not.toContain("not run");
     expect(within(card).queryByRole("list", { name: "Savings checks not run" })).toBeNull();
+    expect(within(card).queryByRole("button", { name: /checks? not run/ })).toBeNull();
   });
 
-  it("keeps a gap the user can fix in view while the rest fold", async () => {
-    withGaps("09-usage-detail-gap", [...uncollected, { check: "network_path", reason: "needs_usage_detail" }]);
-    const card = await screen.findByRole("region", { name: "Savings found" });
-    const list = within(card).getByRole("list", { name: "Savings checks not run" });
-    expect(list.textContent).toBe("Not checked: private endpoints — needs usage detail (Organization)");
-    expect(within(card).getByRole("button", { name: "3 checks not run ›" })).toBeTruthy();
-  });
-
-  it("shows every check not run once the line is expanded", async () => {
-    const user = userEvent.setup();
+  it("lists every check not run in the warning panel, a gap the user can fix first", async () => {
     withGaps("09-expanded-gaps", [...uncollected, { check: "network_path", reason: "needs_usage_detail" }]);
-    const card = await screen.findByRole("region", { name: "Savings found" });
-    const toggle = within(card).getByRole("button", { name: "3 checks not run ›" });
-    toggle.focus();
-    await user.keyboard("{Enter}");
-    expect(toggle.getAttribute("aria-expanded")).toBe("true");
-    const lines = within(within(card).getByRole("list", { name: "Savings checks not run" })).getAllByRole("listitem").map((li) => li.textContent);
+    await screen.findByRole("region", { name: "Savings found" });
+    await settle();
+    expect(document.querySelector("[data-page-warnings]")?.getAttribute("aria-label")).toMatch(/warning/);
+    const panel = openWarnings()!;
+    const item = panel.querySelector('[data-warning="savings-gaps"]') as HTMLElement;
+    expect(item.textContent).toContain("4 savings checks not run");
+    const lines = within(within(item).getByRole("list", { name: "Savings checks not run" })).getAllByRole("listitem").map((li) => li.textContent);
     expect(lines).toEqual([
       "Not checked: private endpoints — needs usage detail (Organization)",
       "Not checked: old snapshots — not collected",
       "Not checked: disks of stopped machines — not collected",
       "Not checked: storage classes — not collected",
     ]);
-    await user.keyboard("{Enter}");
-    expect(card.textContent).not.toContain("not collected");
+  });
+});
+
+describe("spend by service and savings as tables", () => {
+  it("draws both cards as list tables with their columns, a long title cut with its full text in title", async () => {
+    const f = structuredClone(fixtures.get("09-finops")!);
+    const long = "Add private endpoints for S3, DynamoDB and ECR in vpc-prod so NAT data processing stops billing for that traffic";
+    f.savings.items = (f.savings.items ?? []).map((i) => (i.id === "sav-vpce" ? { ...i, title: long } : i));
+    renderFixture(f);
+    await settle();
+    const spend = screen.getByRole("region", { name: "Spend by service" });
+    expect(within(within(spend).getByRole("table")).getAllByRole("columnheader").map((h) => h.textContent)).toEqual(["Service", "Cost", "Share"]);
+    expect(spend.querySelector("svg rect")).toBeNull();
+    const savingsCard = screen.getByRole("region", { name: "Savings found" });
+    const heads = within(within(savingsCard).getByRole("table")).getAllByRole("columnheader").map((h) => h.textContent);
+    expect(heads).toEqual(["Saving", "Up to $/mo", "Effort", "Risk", "Source", "Actions"]);
+    const row = savingsCard.querySelector('[data-saving="sav-vpce"]') as HTMLElement;
+    const title = within(row).getByText(long);
+    expect(title.className).toContain("truncate");
+    expect(title.getAttribute("title")).toBe(long);
+    const cells = Array.from(row.querySelectorAll("td")).map((td) => td.textContent);
+    expect(cells.slice(1, 5)).toEqual(["$1,520", "Hours", "Low risk", "Bill"]);
+    expect(within(row).getByRole("link", { name: `Guide: ${long}` })).toBeTruthy();
+    for (const card of [spend, savingsCard]) expect(card.textContent).not.toMatch(/[·•∙]/);
+  });
+});
+
+describe("warnings behind the top-bar icon", () => {
+  it("shows no warning sub-text on the page and lists each warning, with its link, behind the icon", async () => {
+    const f = structuredClone(fixtures.get("09e-05-no-team-tags")!);
+    f.savings = { ...f.savings, gaps: [{ check: "old_snapshot", reason: "not_collected" }, { check: "storage_class", reason: "not_collected" }, { check: "network_path", reason: "needs_usage_detail" }] };
+    renderFixture(f);
+    await settle();
+    const main = document.querySelector("main") as HTMLElement;
+    expect(main.textContent).not.toContain("Owner: no team tag");
+    expect(main.textContent).not.toContain("Set up tags");
+    expect(main.textContent).not.toContain("not run");
+    expect(main.querySelector("[data-gap]")).toBeNull();
+    const icon = document.querySelector("[data-page-warnings]") as HTMLElement;
+    expect(icon.getAttribute("aria-label")).toBe("2 warnings");
+    const panel = openWarnings()!;
+    const owner = panel.querySelector('[data-gap="owner"]') as HTMLElement;
+    expect(owner.textContent).toContain("Owner: no team tag");
+    expect(within(owner).getByRole("link", { name: "Set up tags ›" }).getAttribute("href")).toBe("/aws/settings");
+    expect(panel.querySelector('[data-warning="savings-gaps"]')!.textContent).toContain("3 savings checks not run");
+    expect(panel.textContent).not.toMatch(/[·•∙]/);
+  });
+
+  it("moves the request cap, missing account and partial day lines behind the icon", async () => {
+    for (const [name, want] of [
+      ["09e-04-request-cap", "Raise cap in Settings ›"],
+      ["09e-02-account-not-readable", "Copy fix"],
+      ["09e-12-partial-day", "so far, not in the total"],
+    ] as const) {
+      renderState(name);
+      await settle();
+      const main = document.querySelector("main") as HTMLElement;
+      expect(main.textContent, name).not.toContain(want);
+      expect(main.textContent, name).not.toMatch(/\bPartial\b/);
+      expect(openWarnings()!.textContent, name).toContain(want);
+      cleanup();
+    }
+  });
+
+  it("shows no icon when nothing is missing", async () => {
+    const f = structuredClone(fixtures.get("09-finops")!);
+    f.savings = { ...f.savings, gaps: [] };
+    renderFixture(f);
+    await settle();
+    expect(document.querySelector("[data-page-warnings]")).toBeNull();
   });
 });
 
@@ -690,6 +808,10 @@ describe("savings totals", () => {
     expect(card.textContent).toContain("$1,890/mo");
     expect(card.textContent).not.toContain("$2,500");
     expect(card.textContent).not.toContain("$2,590");
+    // The parts under a title stand apart with a gap, never joined by a dot.
+    const meta = card.querySelector('[data-saving="sav-rds"] [data-saving-meta]') as HTMLElement;
+    expect(meta.children.length).toBeGreaterThan(1);
+    expect(card.textContent).not.toMatch(/[·•∙]/);
   });
 });
 
@@ -802,21 +924,22 @@ describe("resource detail too large", () => {
     expect(screen.queryByRole("button", { name: "About resource data" })).toBeNull();
   });
 
-  it("bridge with too-large resource detail shows a status word and the note behind an info tip", async () => {
+  it("bridge with too-large resource detail puts the note behind the top-bar warning icon", async () => {
     const f = fixtures.get("09-finops")!;
     renderFixture({ ...f, bridge: { ...f.bridge, resource_note: NOTE } });
     await screen.findByText("What moved the cost");
     await settle();
     const card = screen.getByRole("region", { name: "What moved the cost" });
-    expect(within(card).getByText("Resources not named")).toBeTruthy();
-    // The note is behind the info tip, not a sentence on the card.
+    // No sub-text line in the card header.
+    expect(within(card).queryByText("Resources not named")).toBeNull();
     expect(text()).not.toContain(NOTE);
     // The drivers and amounts still render: the amounts are complete.
     expect(text()).toContain("+$3,640");
     expect(text()).toContain("Network traffic");
     expectNoEmptyOrZero(card);
-    await userEvent.click(within(card).getByRole("button", { name: "About resource data" }));
-    expect(within(card).getByRole("note").textContent).toBe(NOTE);
+    const item = openWarnings()!.querySelector('[data-gap="resources-not-named"]') as HTMLElement;
+    expect(item.textContent).toContain("Resources not named");
+    expect(item.textContent).toContain(NOTE);
   });
 
   it("bridge marks only the row whose resource detail was too large", async () => {
@@ -830,9 +953,8 @@ describe("resource detail too large", () => {
     const normal = within(card).getByText("More servers").closest("tr")!;
     expect(marked.textContent).toContain("Resources not named");
     expect(normal.textContent).not.toContain("Resources not named");
-    // The row word carries no ⓘ of its own: the header keeps the single one.
-    expect(within(marked).queryByRole("button", { name: "About resource data" })).toBeNull();
-    expect(within(card).getAllByRole("button", { name: "About resource data" })).toHaveLength(1);
+    // The row word carries no ⓘ of its own: the note is behind the warning icon.
+    expect(within(card).queryByRole("button", { name: "About resource data" })).toBeNull();
     for (const tr of [marked, normal]) {
       const t = tr.textContent ?? "";
       expect(t).not.toMatch(/no resources?/i);
@@ -1021,23 +1143,40 @@ describe("real account shapes", () => {
     expect(note).not.toContain("October total");
   });
 
-  it("keeps the change-history note out of the row link on a phone, and opening it stays on the page", async () => {
-    setViewport(true);
+  // Every driver row with its change history missing: the Why cell names nothing.
+  function allHistoryIncomplete() {
     const f = structuredClone(fixtures.get("09-finops")!);
-    const rows = f.bridge.rows ?? [];
-    rows[0].why = { state: "history_incomplete", text: "Change history incomplete" };
-    renderFixture(f);
+    for (const r of f.bridge.rows ?? []) r.why = { state: "history_incomplete", text: "Change history incomplete" };
+    return f;
+  }
+
+  for (const [depth, route] of [["Summary", "/aws/finops"], ["Details", "/aws/finops?depth=details"]] as const) {
+    it(`leaves the Why cell empty, with no text and no icon, when change history is incomplete (${depth})`, async () => {
+      renderFixture(allHistoryIncomplete(), route);
+      const table = await bridgeTable();
+      await settle();
+      const heads = within(table).getAllByRole("columnheader");
+      const whyAt = heads.findIndex((h) => h.textContent === "Why");
+      expect(whyAt).toBeGreaterThan(-1);
+      const drivers = Array.from(table.querySelectorAll<HTMLTableRowElement>("tbody tr[data-row-kind=driver]"));
+      expect(drivers.length).toBeGreaterThan(0);
+      for (const tr of drivers) {
+        const cell = tr.cells[whyAt];
+        expect(cell.textContent).toBe("");
+        expect(cell.children).toHaveLength(0);
+      }
+      expect(text()).not.toContain("Change history incomplete");
+      expect(screen.queryByRole("button", { name: "About change history" })).toBeNull();
+    });
+  }
+
+  it("leaves the Why empty on a phone when change history is incomplete", async () => {
+    setViewport(true);
+    renderFixture(allHistoryIncomplete());
     const list = await screen.findByRole("list", { name: "What moved the cost" });
-    const info = within(list).getByRole("button", { name: "About change history" });
-    expect(info.closest("a")).toBeNull();
-    for (const a of within(list).getAllByRole("link")) {
-      expect(a.querySelector("button, a")).toBeNull();
-    }
-    info.focus();
-    await userEvent.keyboard("{Enter}");
-    expect(screen.getByRole("note").textContent).toContain("Some change history");
-    expect(screen.queryByText(/went up/)).toBeNull();
-    expect(screen.getByRole("list", { name: "What moved the cost" })).toBeTruthy();
+    await settle();
+    expect(list.textContent).not.toContain("Change history");
+    expect(within(list).queryByRole("button", { name: "About change history" })).toBeNull();
   });
 
   it("shows no total over only a commitment saving, never a green $0", async () => {
@@ -1051,7 +1190,9 @@ describe("real account shapes", () => {
     };
     renderFixture(f);
     const card = await screen.findByRole("region", { name: "Savings found" });
-    expect(card.textContent).toContain("up to $441 a month, before other savings");
+    const row = card.querySelector('[data-saving="sav-commit"]') as HTMLElement;
+    expect(row.textContent).toContain("$441");
+    expect(row.textContent).toContain("before other savings");
     expect(card.textContent).not.toMatch(/\$0\/mo/);
   });
 
@@ -1081,13 +1222,13 @@ describe("real account shapes", () => {
     f.bridge = { ...f.bridge, sync };
     renderFixture(f);
     await settle();
-    const line = document.querySelector('[data-gap="stale-access"]') as HTMLElement;
+    // The cause and the fix sit behind the top-bar warning icon, not on the page.
+    expect(document.querySelector('main [data-gap="stale-access"]')).toBeNull();
+    expect(text()).not.toContain("AWS identity");
+    const line = openWarnings()!.querySelector('[data-gap="stale-access"]') as HTMLElement;
     expect(line.textContent).toContain("Stale since Nov 11 05:18 UTC");
     expect(within(line).getByRole("link", { name: "AWS settings ›" }).getAttribute("href")).toBe("/aws/settings");
-    // The cause sits behind the ⓘ, not on the page.
-    expect(line.textContent).not.toContain("AWS identity");
-    await userEvent.click(within(line).getByRole("button", { name: "About stale cost" }));
-    expect(screen.getByRole("note").textContent).toContain("The Versus server has no AWS identity");
+    expect(line.textContent).toContain("The Versus server has no AWS identity");
     // The stored numbers stay.
     expect(screen.getByRole("region", { name: "What moved the cost" })).toBeTruthy();
     expect(text()).not.toContain("No account ready to read cost yet");

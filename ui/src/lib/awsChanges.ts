@@ -1,4 +1,4 @@
-import { notReadBadge } from "@/lib/awsEstate";
+import { GLOBAL_REGION, notReadBadge } from "@/lib/awsEstate";
 import { format } from "date-fns";
 
 // AWS Changes (/api/admin/aws/changes): the wire types, field for field, and
@@ -537,9 +537,13 @@ export function routineText(n: number): string {
   return `${fmtCount(n)} routine ${n === 1 ? "update" : "updates"}`;
 }
 
-/** True when the scope reads more than one Region, so a row names its Region. */
-export function multiRegion(view: Pick<ChangesView, "regions">): boolean {
-  return (view.regions ?? []).filter((r) => r.state === "selected").length > 1;
+/**
+ * True when the listed changes sit in more than one place, so each row names
+ * its Region. "global" counts as a place of its own: one Region plus global
+ * changes still names them, so an IAM row reads apart from a regional one.
+ */
+export function multiRegion(items: ReadonlyArray<Pick<ChangeItem, "region">>): boolean {
+  return new Set(items.map((i) => i.region).filter(Boolean)).size > 1;
 }
 
 /** True when Settings records the account as disconnected. */
@@ -629,7 +633,7 @@ export function topActorLabels(
   });
   const withAccount = withClass.map(({ key, a, label }) => {
     const repeats = withClass.filter((t) => t.label === label).length > 1;
-    return { key, label: repeats && a.account ? `${label} · ${accountName(view, a.account)}` : label, count: a.count };
+    return { key, label: repeats && a.account ? `${label}, ${accountName(view, a.account)}` : label, count: a.count };
   });
   // Masking can still fold two names into one (j…@example.com): number the
   // later ones so two different actors never share a label.
@@ -900,16 +904,6 @@ export function missingStretches(view: ChangesView): MissingStretch[] {
   return out;
 }
 
-/** Regions in scope that are not enabled in AWS, from `regions[]` and the server's gaps. */
-export function notEnabledRegions(view: Pick<ChangesView, "regions" | "gaps">): string[] {
-  return [
-    ...new Set([
-      ...(view.regions ?? []).filter((r) => r.state === "not_enabled").map((r) => r.region),
-      ...view.gaps.filter((g) => g.reason === "region_not_enabled").map((g) => g.region),
-    ]),
-  ];
-}
-
 /** "16:19–now", "02:10–03:40": a stretch's span, open-ended at the window end. */
 export function stretchSpan(view: Pick<ChangesView, "window">, from: string, to: string): string {
   if (Date.parse(to) >= Date.parse(view.window.until)) return `${fmtClockOrDay(from, view.window.until)}–now`;
@@ -924,9 +918,6 @@ function whenText(view: Pick<ChangesView, "window">, from: string, to: string): 
   if (startsAtStart) return ` before ${fmtClockOrDay(to, view.window.until)}`;
   return ` from ${fmtSpanOrDay(from, to, view.window.until, " to ")}`;
 }
-
-/** The pseudo-Region the server files global changes (IAM, Route 53, …) under. */
-const GLOBAL_REGION = "global";
 
 /** " in eu-west-1 and us-east-1", " in 3 Regions"; global changes are not a Region and never counted as one. */
 function regionPhrase(regions: string[]): string {

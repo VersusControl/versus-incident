@@ -115,6 +115,11 @@ func deniedKey(key, family string) bool {
 	return false
 }
 
+// familySeparators drops the separators Family ignores. A Replacer is
+// safe for concurrent use and builds its tables once: Family runs for every
+// tag key of every resource on each read.
+var familySeparators = strings.NewReplacer("-", "", "_", "", " ", "", ":", "")
+
 // Family is the form a tag key is compared in: lower case, without
 // separators, a trailing "name" and synonyms folded. A key with a path or a
 // domain (app.kubernetes.io/name) is only lower-cased.
@@ -123,7 +128,7 @@ func Family(key string) string {
 	if strings.ContainsAny(family, "/.") {
 		return family
 	}
-	family = strings.NewReplacer("-", "", "_", "", " ", "", ":", "").Replace(family)
+	family = familySeparators.Replace(family)
 	if len(family) > len("name") && strings.HasSuffix(family, "name") {
 		family = strings.TrimSuffix(family, "name")
 	}

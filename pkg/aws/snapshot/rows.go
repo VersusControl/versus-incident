@@ -155,21 +155,53 @@ func encodeGaps(gaps []model.Gap) json.RawMessage {
 	return marshalDetail(gaps)
 }
 
+// readNothingMark is the entry a stored coverage document carries for a
+// commit that asked AWS nothing. It is the store's own encoding of
+// Generation.ReadNothing: reads turn it back into UnitStatus.ReadNothing
+// and never return it as a gap.
+const readNothingMark model.GapReason = "read_nothing"
+
+// encodeDetail is the stored coverage document of a commit: its detail
+// gaps, plus the mark when the commit asked AWS nothing.
+func encodeDetail(gaps []model.Gap, readNothing bool) json.RawMessage {
+	if readNothing {
+		gaps = append(append([]model.Gap(nil), gaps...), model.Gap{Reason: readNothingMark})
+	}
+	return encodeGaps(gaps)
+}
+
 // decodeGaps reads a stored coverage document. An empty document means no
 // gaps; a document that cannot be decoded is an error, never an empty list,
-// because a gap is never rendered as zero.
+// because a gap is never rendered as zero. The read-nothing mark is not a
+// gap and is left out.
 func decodeGaps(data json.RawMessage) ([]model.Gap, error) {
+	gaps, _, err := decodeDetail(data)
+	return gaps, err
+}
+
+// decodeDetail reads a stored coverage document into its gaps and whether
+// the commit asked AWS nothing.
+func decodeDetail(data json.RawMessage) ([]model.Gap, bool, error) {
 	if len(data) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	var gaps []model.Gap
 	if err := json.Unmarshal(data, &gaps); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	if len(gaps) == 0 {
-		return nil, nil
+	readNothing := false
+	kept := gaps[:0]
+	for _, gap := range gaps {
+		if gap.Reason == readNothingMark {
+			readNothing = true
+			continue
+		}
+		kept = append(kept, gap)
 	}
-	return gaps, nil
+	if len(kept) == 0 {
+		return nil, readNothing, nil
+	}
+	return kept, readNothing, nil
 }
 
 // unreadableGaps represents a stored coverage document the store cannot
@@ -179,17 +211,20 @@ func unreadableGaps(unit model.Unit, lastGoodAt time.Time) []model.Gap {
 	return []model.Gap{{Account: unit.Account, Region: unit.Region, Service: unit.Service, Reason: model.GapDenied, LastGoodAt: lastGoodAt}}
 }
 
-// generationGaps is the committed detail of one unit's generation. An
-// unreadable document becomes a denied gap; it is never silently dropped.
-func generationGaps(unit storage.AWSUnitStatus) []model.Gap {
+// generationGaps is the committed detail of one unit's generation and
+// whether that commit asked AWS nothing. An unreadable document becomes a
+// denied gap; it is never silently dropped.
+func generationGaps(unit storage.AWSUnitStatus) ([]model.Gap, bool) {
 	if unit.Generation == nil {
-		return nil
+		return nil, false
 	}
-	gaps, err := decodeGaps(unit.Generation.Gaps)
+	gaps, readNothing, err := decodeDetail(unit.Generation.Gaps)
 	if err != nil {
-		return unreadableGaps(modelUnit(unit.Unit), unit.Generation.CommittedAt)
+		// Whether the commit read AWS is unknown too: it is not counted
+		// as a read.
+		return unreadableGaps(modelUnit(unit.Unit), unit.Generation.CommittedAt), true
 	}
-	return gaps
+	return gaps, readNothing
 }
 
 // syncOf reads a unit's sync state and reports whether its coverage

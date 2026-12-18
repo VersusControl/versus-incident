@@ -34,7 +34,7 @@ describe("access from the session whoami", () => {
     for (const p of ["/now", "/incidents", "/agent", "/agent/metrics", "/people", "/admin", "/settings"]) {
       expect(canOpen(pathArea(p), perms)).toBe(false);
     }
-    for (const p of ["/aws/changes", "/aws/settings", "/agent/kubernetes"]) {
+    for (const p of ["/aws/changes", "/aws/resources", "/aws/settings", "/agent/kubernetes"]) {
       expect(canOpen(pathArea(p), perms)).toBe(false);
     }
   });

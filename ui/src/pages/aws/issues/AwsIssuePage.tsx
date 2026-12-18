@@ -17,7 +17,7 @@ import { TargetHealthStrip } from "./TargetHealthStrip";
 import { isTargetItem } from "./targetHealth";
 import { RegionWords, SeverityPill, StateBadge } from "./parts";
 import { useIssuesWrite } from "./useIssuesWrite";
-import { actorWords, causeEmptyText, causeFound, dayOf, eventWords, evidenceSourceWords, staleWrite, whenWords, whereLine } from "./issueWords";
+import { actorWords, causeEmptyText, causeFound, dayOf, eventWords, evidenceSourceWords, staleWrite, whenWords, whereParts } from "./issueWords";
 
 // AWS / Issues / one issue: the title and one muted line of where and
 // since; the evidence chain (proven, assumed, not read); the likely cause;
@@ -470,8 +470,12 @@ export function AwsIssuePage() {
               </span>
             )}
           </div>
-          <p className="text-xs text-ink-300" data-where>
-            <RegionWords text={whereLine(issue, known.name, { firstRead: true })} />
+          <p className="flex flex-wrap gap-x-3 text-xs text-ink-300" data-where>
+            {whereParts(issue, known.name, { firstRead: true }).map((part, i) => (
+              <span key={i}>
+                <RegionWords text={part} />
+              </span>
+            ))}
           </p>
           {issue.state === "rejected" && r && (
             <p className="rounded border border-ink-500/60 px-3 py-2 text-xs text-ink-200" data-rejection>
@@ -479,7 +483,14 @@ export function AwsIssuePage() {
                 Rejected by {actorWords(r.by)} on {dayOf(r.at)}:
               </span>{" "}
               <span className="whitespace-pre-line break-words">{r.reason}</span>
-              {r.review_on && <span className="text-ink-300"> · review on {r.review_on}</span>}
+              {r.review_on && (
+                <>
+                  {" "}
+                  <span className="ml-3 text-ink-300" data-review-on>
+                    Review on {r.review_on}
+                  </span>
+                </>
+              )}
             </p>
           )}
           {issue.confirm === "cant_confirm" && (

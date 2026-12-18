@@ -3,11 +3,15 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { cleanup, render } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { ToastProvider } from "@/components/Toast";
+import { PageWarnings } from "@/components/PageWarnings";
+import { openPageWarnings } from "@/test-utils/pageWarnings";
 import { ChangesSummaryCard } from "./SummaryCard";
+import { changesWarning } from "./changesWarning";
 import { amendmentStates, browserPassStates, changesStates, NOW } from "./changesFixtures";
 
-// The Changes warning line links to Coverage like every other warning
-// line, except while the first read is still running: that is not a gap.
+// The Changes warning, behind the top-bar warnings icon, links to Coverage
+// like every other warning, except while the first read is still running:
+// that is not a gap. The summary card itself carries no warning line.
 
 beforeAll(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
@@ -17,18 +21,24 @@ afterAll(() => vi.useRealTimers());
 
 const states = { ...changesStates(), ...amendmentStates(), ...browserPassStates() };
 
-describe("Changes warning line", () => {
-  it.each(Object.keys(states))("%s: Details opens Coverage on a gap, and only there", (name) => {
-    const { container } = render(
+describe("Changes warning", () => {
+  const renderWarning = (name: string) => {
+    const warning = changesWarning(states[name].view, "24h", false);
+    render(
       <ToastProvider>
         <MemoryRouter>
-          <ChangesSummaryCard view={states[name].view} window="24h" custom={false} locked={false} onWindow={() => {}} onShow={() => {}} />
+          <PageWarnings warnings={warning ? [warning] : []} />
         </MemoryRouter>
       </ToastProvider>,
     );
-    const lines = container.querySelectorAll("[data-warning-line]");
+    return openPageWarnings();
+  };
+
+  it.each(Object.keys(states))("%s: Details opens Coverage on a gap, and only there", (name) => {
+    const panel = renderWarning(name);
+    const lines = panel?.querySelectorAll("[data-warning-line]") ?? [];
     expect(lines.length).toBeLessThanOrEqual(1);
-    const details = container.querySelectorAll('a[href="/aws/coverage"]');
+    const details = panel?.querySelectorAll('a[href="/aws/coverage"]') ?? [];
     const line = lines[0];
     if (!line || line.textContent?.includes("Reading")) {
       expect(details).toHaveLength(0);
@@ -40,17 +50,22 @@ describe("Changes warning line", () => {
     cleanup();
   });
 
-  it("covers both kinds of warning line in the fixtures", () => {
+  it.each(Object.keys(states))("%s: the summary card draws no warning line under its numbers", (name) => {
+    const { container } = render(
+      <ToastProvider>
+        <MemoryRouter>
+          <ChangesSummaryCard view={states[name].view} window="24h" custom={false} locked={false} onWindow={() => {}} onShow={() => {}} />
+        </MemoryRouter>
+      </ToastProvider>,
+    );
+    expect(container.querySelector("[data-warning-line], [data-warning-text]")).toBeNull();
+    cleanup();
+  });
+
+  it("covers both kinds of warning in the fixtures", () => {
     const kinds = new Set<string>();
     for (const name of Object.keys(states)) {
-      const { container } = render(
-        <ToastProvider>
-          <MemoryRouter>
-            <ChangesSummaryCard view={states[name].view} window="24h" custom={false} locked={false} onWindow={() => {}} onShow={() => {}} />
-          </MemoryRouter>
-        </ToastProvider>,
-      );
-      const line = container.querySelector("[data-warning-line]");
+      const line = renderWarning(name)?.querySelector("[data-warning-line]");
       if (line) kinds.add(line.textContent?.includes("Reading") ? "reading" : "gap");
       cleanup();
     }
