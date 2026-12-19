@@ -65,7 +65,8 @@ describe("AWS issues report", () => {
     render(issuesReport());
     await screen.findByRole("heading", { name: "AWS issues" });
     const rows = section("Rejected")?.querySelectorAll("[data-row]") ?? [];
-    expect(rows[1].textContent).toContain("rejected by admin@local on 2026-11-21 · review on 2027-01-15");
+    const parts = [...rows[1].querySelectorAll("[data-row-where] > span")].map((e) => e.textContent);
+    expect(parts.slice(-2)).toEqual(["rejected by admin@local on 2026-11-21", "review on 2027-01-15"]);
     expect(rows[1].querySelector("[data-reason]")?.textContent).toBe(
       "Reason: <b>Access</b> limited by the VPN allowlist at the company edge, which every engineer has to pass through first",
     );
@@ -136,7 +137,16 @@ describe("AWS issues report", () => {
     const base = issuesReport();
     render({ ...base, sections: { ...base.sections, act_now: [{ ...base.sections.act_now[0], where: "cluster ci-eks", account_name: "platform" }] } });
     await screen.findByRole("heading", { name: "AWS issues" });
-    expect(section("Act now")?.textContent).toContain("platform · eu-west-1 · cluster ci-eks · existed when first read");
+    const where = section("Act now")?.querySelector("[data-row-where]") as HTMLElement;
+    expect([...where.querySelectorAll(":scope > span")].map((e) => e.textContent)).toEqual(["platform", "eu-west-1", "cluster ci-eks", "existed when first read"]);
+    // Laid out with a gap; the text still reads with spaces when copied.
+    expect(where.textContent).toBe("platform eu-west-1 cluster ci-eks existed when first read");
+  });
+
+  it("separates a row's parts with spacing, never a dot", async () => {
+    render(issuesReport());
+    await screen.findByRole("heading", { name: "AWS issues" });
+    for (const row of document.querySelectorAll("[data-row]")) expect(row.textContent).not.toMatch(/[·•∙]/);
   });
 
   it("prints each command whole on its own line, and an administrator for the open-source caller", async () => {

@@ -1155,6 +1155,8 @@ test("docs captures (desktop, dark)", async ({ browser }) => {
     await page.goto("/aws/issues/report");
     await expect(page.locator("[data-summary]")).toBeVisible({ timeout: 30_000 });
     await steady(page, "[data-summary]");
+    // A report taken before the first full read shows only "not read yet" rows: wait for the rows.
+    await expect(page.locator("[data-row]").first()).toBeVisible({ timeout: 120_000 });
     // The report is one long sheet: show its head and the first rows, cut between two rows.
     const rows = page.locator("[data-row]");
     const n = Math.min(await rows.count(), Number(process.env.AWS_ISSUES_DOCS_REPORT_ROWS || "5"));

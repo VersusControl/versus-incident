@@ -515,10 +515,10 @@ export function gapDetail(g: Pick<ChangesGap, "reason" | "events_per_hour">): st
  */
 export const TOO_BUSY_LIMIT = "more than the Changes budget per cycle reads";
 
-/** "N late events caught; …", or null when none were. */
+/** "N late events caught", or null when none were. */
 export function lateArrivalsText(n: number | null | undefined): string | null {
   if (!n || n <= 0) return null;
-  return `${fmtCount(n)} late ${n === 1 ? "event" : "events"} caught; raise connectors.aws.collect.changes.overlap if this keeps growing`;
+  return `${fmtCount(n)} late ${n === 1 ? "event" : "events"} caught`;
 }
 
 /** Skew under 60 s is within CloudTrail's own jitter and not worth a note. */
