@@ -7,6 +7,7 @@
     { "path": "agent/aws/configuration.md", "sidebar": { "group": "AWS", "title": "Configuration" } },
     { "path": "agent/aws/overview.md", "sidebar": { "group": "AWS", "title": "Estate Overview" } },
     { "path": "agent/aws/topology.md", "sidebar": { "group": "AWS", "title": "Topology" } },
+    { "path": "agent/aws/resources.md", "sidebar": { "group": "AWS", "title": "Resources" } },
     { "path": "agent/aws/coverage.md", "sidebar": { "group": "AWS", "title": "Coverage" } },
     { "path": "agent/aws/issues.md", "sidebar": { "group": "AWS", "title": "Issues" } },
     { "path": "agent/aws/changes.md", "sidebar": { "group": "AWS", "title": "Changes" } },
