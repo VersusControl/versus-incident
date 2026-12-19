@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { Fragment, useEffect, useRef } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { Printer } from "lucide-react";
@@ -66,7 +66,15 @@ function Row({ row, accountName }: { row: AwsIssueReportRow; accountName: (id: s
       </span>
       <span className="min-w-0">
         <span className="block break-words text-xs font-medium text-ink-50">{row.title}</span>
-        <span className="block break-words text-ink-300">{muted.filter(Boolean).join(" · ")}</span>
+        {/* Parts sit apart by a gap; the spaces between them keep copied text readable. */}
+        <span className="flex flex-wrap gap-x-3 break-words text-ink-300" data-row-where>
+          {muted.filter(Boolean).map((part, i) => (
+            <Fragment key={i}>
+              {i > 0 && " "}
+              <span>{part}</span>
+            </Fragment>
+          ))}
+        </span>
         {row.likely_cause && (
           <span className="block break-words text-ink-200">
             <span className="font-semibold">Likely cause:</span> {row.likely_cause}

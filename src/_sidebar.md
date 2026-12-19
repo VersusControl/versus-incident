@@ -16,6 +16,7 @@
   - [Configuration](/agent/aws/configuration)
   - [Estate Overview](/agent/aws/overview)
   - [Topology](/agent/aws/topology)
+  - [Resources](/agent/aws/resources)
   - [Coverage](/agent/aws/coverage)
   - [Issues](/agent/aws/issues)
   - [Changes](/agent/aws/changes)

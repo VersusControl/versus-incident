@@ -8,13 +8,11 @@ import {
   accountName,
   ACTOR_LABEL,
   accountsFraction,
-  clockSkewText,
   droppedText,
   fmtClockOrDay,
   fmtCount,
   gapReasonText,
   lastChangeBeforeText,
-  lateArrivalsText,
   likelyCause,
   missingStretches,
   noChangesText,
@@ -166,24 +164,6 @@ function TopActors({ view }: { view: ChangesView }) {
         </span>
       ))}
     </p>
-  );
-}
-
-/** Late arrivals and clock skew: collector health, shown only when there is something to say. */
-function SyncNotes({ view }: { view: ChangesView }) {
-  const notes = [
-    ["late", lateArrivalsText(view.sync.late_arrivals)],
-    ["skew", clockSkewText(view.sync.clock_skew_seconds)],
-  ].filter((n): n is [string, string] => Boolean(n[1]));
-  if (notes.length === 0) return null;
-  return (
-    <ul className="mx-4 mt-2 space-y-0.5 text-2xs text-ink-300" data-sync-notes>
-      {notes.map(([k, text]) => (
-        <li key={k} data-sync-note={k}>
-          {text}
-        </li>
-      ))}
-    </ul>
   );
 }
 
@@ -349,7 +329,6 @@ export function ChangesSummaryCard({
       </div>
       {!stale && <LikelyCauseRow view={view} onShow={onShow} onShowOutside={onShowOutside} />}
       {!blank && <TopActors view={view} />}
-      <SyncNotes view={view} />
     </SummaryCard>
   );
 }

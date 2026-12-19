@@ -2111,8 +2111,8 @@ for (const run of DISCONNECTED_RUNS) {
 // ---------------------------------------------------------------------------
 // Docs captures (src/in-development/aws-changes.md): desktop 1440 dark, each
 // cropped to its card after the state it shows is asserted. AWS_CHANGES_DOCS
-// lists the shots (overview, summary-warning, grid-gap, services-filter,
-// compare); run with AWS_CHANGES_CAPTURE_SCALE=2 for docs images. Each PNG's
+// lists the shots (overview, summary-warning, page-warnings, grid-gap,
+// services-filter, compare); run with AWS_CHANGES_CAPTURE_SCALE=3 for docs images. Each PNG's
 // pixel size is checked against its CSS size x scale. AWS_CHANGES_DOCS_QUERY
 // is appended to /aws/changes (for example ?from=<ISO> for Compare).
 
@@ -2203,6 +2203,18 @@ test("docs captures", async ({ browser }) => {
     await expect(pop).toBeVisible({ timeout: 5_000 });
     notes.warning = { line: text, popover: norm(await pop.innerText()).slice(0, 600) };
     await save("summary-warning", await clipOf([pageWarningsButton(page), panel ?? line]));
+    await page.keyboard.press("Escape");
+    await page.mouse.move(1, 1);
+  }
+
+  if (DOCS.includes("page-warnings")) {
+    // The top of the page with the top-bar warning icon's panel open over it.
+    await page.locator("main").evaluate((m) => m.scrollTo({ top: 0 }));
+    const panel = await openPageWarnings(page);
+    expect(panel, "the page has a warning icon").not.toBeNull();
+    await expect(page.locator("[data-page-warnings-panel] [data-warning-line]").first()).toBeVisible();
+    notes.pageWarnings = norm(await panel!.innerText()).slice(0, 600);
+    await save("page-warnings", { x: 0, y: 0, width: viewport.width, height: DESKTOP.height });
     await page.keyboard.press("Escape");
     await page.mouse.move(1, 1);
   }

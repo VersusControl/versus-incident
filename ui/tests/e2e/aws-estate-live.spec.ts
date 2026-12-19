@@ -909,9 +909,9 @@ test("groups line words never cover a card", async ({ browser }) => {
 });
 
 // ---------------------------------------------------------------------------
-// Docs captures: desktop 1440, dark, deviceScaleFactor AWS_ESTATE_SCALE (2 for
+// Docs captures: desktop 1440, dark, deviceScaleFactor AWS_ESTATE_SCALE (3 for
 // the docs). AWS_ESTATE_DOCS lists the shots: settings, add-account, overview,
-// topology, coverage. Each is taken after the state it shows is asserted, and
+// resources, resources-filtered, resources-regions, topology, coverage. Each is taken after the state it shows is asserted, and
 // each PNG's pixel size is checked against its CSS size x scale.
 
 const ESTATE_DOCS = (process.env.AWS_ESTATE_DOCS ?? "").split(",").map((v) => v.trim()).filter(Boolean);
@@ -1027,8 +1027,55 @@ test("docs captures (desktop, dark)", async ({ browser }) => {
   if (ESTATE_DOCS.includes("overview")) {
     await page.goto("/aws/overview");
     await expect(page.locator("[data-summary-card] [data-number]").first()).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator('[data-section="resources"] [data-resource-type]').first()).toBeVisible({ timeout: 30_000 });
     await settle(page);
     await full("overview");
+  }
+
+  // Resources: the default list, one type filter with its chip, and the Regions selector open.
+  const resourceRows = page.locator("[data-resource-table] tbody tr");
+  const openResourcesPage = async () => {
+    await page.goto("/aws/resources");
+    await expect(resourceRows.first()).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator("[data-filter-card]")).toBeVisible();
+    await settle(page);
+  };
+  if (ESTATE_DOCS.includes("resources")) {
+    await openResourcesPage();
+    await expect(page.locator("[data-count]")).toContainText(/\d resources/);
+    await expect(page.locator("[data-filter-chip]")).toHaveCount(0);
+    await page.mouse.move(1, 1);
+    await view("resources");
+  }
+
+  if (ESTATE_DOCS.includes("resources-filtered")) {
+    await openResourcesPage();
+    const type = page.locator('[data-facet="type"] [data-facet-value]').first();
+    const label = ((await type.innerText()).split("\n")[0] ?? "").trim();
+    // The box follows the URL, so it turns checked once the filter lands.
+    await type.locator("input").click();
+    await expect(page).toHaveURL(/[?&]type=/);
+    await expect(type.locator("input")).toBeChecked();
+    await settle(page);
+    await expect(page.locator("[data-filter-chip]")).toHaveCount(1);
+    await expect(page.locator("[data-count]")).toContainText(/ of [\d,]+ resources/);
+    files.resourcesFilter = { label, chip: await page.locator("[data-filter-chip]").innerText() };
+    await page.mouse.move(1, 1);
+    await view("resources-filtered");
+  }
+
+  if (ESTATE_DOCS.includes("resources-regions")) {
+    await openResourcesPage();
+    await page.getByRole("button", { name: /^Regions: / }).click();
+    const list = page.getByRole("listbox", { name: "Regions" });
+    await expect(list).toBeVisible();
+    // Each Region reads its code and its place name ("us-east-1 N. Virginia").
+    const options = (await list.getByRole("option").allInnerTexts()).map((t) => t.replace(/\s+/g, " ").trim());
+    files.regionOptions = options;
+    const named = options.filter((o) => /^[a-z]{2}(-[a-z]+)+-\d \S/.test(o));
+    if (named.length === 0) problems.push(`resources-regions: no Region with a place name: ${options.join(" | ")}`);
+    await view("resources-regions");
+    await page.keyboard.press("Escape");
   }
 
   if (ESTATE_DOCS.includes("topology")) {

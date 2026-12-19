@@ -1,7 +1,7 @@
 import { Link } from "react-router-dom";
 import type { PageWarning } from "@/components/PageWarnings";
 import { CALLS_PER_DAY_SETTING } from "@/lib/awsEstate";
-import { warningLine, type ChangesView, type ChangesWindow } from "@/lib/awsChanges";
+import { clockSkewText, lateArrivalsText, warningLine, type ChangesView, type ChangesWindow } from "@/lib/awsChanges";
 import { WarningDetails } from "./SummaryCard";
 
 /**
@@ -46,4 +46,36 @@ export function changesWarning(view: ChangesView, window: ChangesWindow, custom:
       ) : undefined,
     attrs: { "data-warning-line": "" },
   };
+}
+
+/**
+ * Collector health for the warnings icon: events CloudTrail delivered after
+ * they were first read, and a server clock far off AWS time. Each says what
+ * to do; none appears when there is nothing to say.
+ */
+export function syncWarnings(view: ChangesView): PageWarning[] {
+  const out: PageWarning[] = [];
+  const late = lateArrivalsText(view.sync.late_arrivals);
+  if (late) {
+    out.push({
+      key: "sync-late",
+      text: <span data-warning-text>{late}</span>,
+      details: (
+        <p className="text-2xs text-ink-200">
+          If the count keeps growing, raise <code className="font-mono">collect.changes.overlap</code>.
+        </p>
+      ),
+      attrs: { "data-sync-note": "late" },
+    });
+  }
+  const skew = clockSkewText(view.sync.clock_skew_seconds);
+  if (skew) {
+    out.push({
+      key: "sync-skew",
+      text: <span data-warning-text>{skew}</span>,
+      details: <p className="text-2xs text-ink-200">Sync this server's clock with NTP.</p>,
+      attrs: { "data-sync-note": "skew" },
+    });
+  }
+  return out;
 }

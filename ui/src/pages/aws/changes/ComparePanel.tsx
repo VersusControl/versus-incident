@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { CheckCircle2, Info } from "lucide-react";
@@ -50,7 +50,16 @@ function Where({ r, view }: { r: CompareResource; view: ChangesView }) {
           {hint}
         </span>
       )}
-      {parts.length > 0 && <span className="text-ink-300">{parts.join(" · ")}</span>}
+      {parts.length > 0 && (
+        <span className="inline-flex flex-wrap gap-x-2 text-ink-300" data-where>
+          {parts.map((p, i) => (
+            <Fragment key={i}>
+              {i > 0 && " "}
+              <span>{p}</span>
+            </Fragment>
+          ))}
+        </span>
+      )}
     </>
   );
 }
@@ -102,10 +111,10 @@ function ChangesBetween({ c, view, scope, toLabel }: { c: CompareView; view: Cha
           <li key={i.id} className="flex gap-2 text-2xs text-ink-200">
             {/* Fixed width that fits "MMM d HH:mm", so summaries line up whether or not a row carries a date. */}
             <span className="w-[5.25rem] shrink-0 whitespace-nowrap tabular-nums text-ink-300" data-compare-time>{fmtClockOrDay(i.time, view.window.until)}</span>
-            <span className="min-w-0 flex-1">
-              {i.summary}
-              {i.actor ? <span className="text-ink-300"> · {maskActor(i.actor)}</span> : null}
-              {view.accounts.length > 1 && <span className="text-ink-300"> · {accountName(view, i.account)}</span>}
+            <span className="flex min-w-0 flex-1 flex-wrap gap-x-2">
+              <span>{i.summary}</span>{" "}
+              {i.actor ? <span className="text-ink-300">{maskActor(i.actor)}</span> : null}{" "}
+              {view.accounts.length > 1 && <span className="text-ink-300">{accountName(view, i.account)}</span>}
             </span>
           </li>
         ))}

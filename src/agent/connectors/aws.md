@@ -1,83 +1,59 @@
 # AWS Connector
 
-See your AWS accounts in one place: what needs attention, how your resources
-connect, who changed what, what Versus could not read, and what your AWS bill
+See your AWS accounts in one place: what needs attention, what you run, how it
+connects, who changed what, what Versus could not read, and what your AWS bill
 is doing.
 
-Versus reads your accounts through a read-only role and never changes
-anything in them. The same AWS context is available to the AI agent: click
-**Ask AI** at the top of any AWS page to ask about it in plain words.
+Versus only reads your accounts and never changes anything in them. Click
+**Ask AI** at the top of any AWS page to ask about your accounts in plain words.
 
 ## Get started
 
-New to the connector? The [AWS Quickstart](/agent/aws/quickstart) connects one
-account with a read-only access key, on Docker Compose or Helm. For
-production, [AWS with an IAM role](/examples/aws-connect-role) connects
-accounts from **AWS > Settings** with a read-only role. For config files,
-several accounts and every setting, see
-[AWS Configuration](/agent/aws/configuration).
+To try it, connect one account with a read-only access key, on Docker Compose
+or Helm. Start with the [AWS Quickstart](/agent/aws/quickstart).
 
-## AWS pages
+For production, connect your accounts with a read-only IAM role instead. Next:
+[AWS with an IAM role](/examples/aws-connect-role).
 
-Open **Connectors > AWS** in the sidebar. Every page has the same scope bar:
-pick **Accounts** and **Regions** to narrow what it shows.
+## Every AWS page
 
-### Overview
+Open Connectors > AWS in the sidebar. Each page has the same scope bar at the
+top:
 
-One summary card with the numbers that matter, each linking to the page that
-owns it: accounts read, issues to **Act now** and **Worth a look**, resources,
-how many are grouped, and changes by people in the last 24 hours. Below it,
-**Needs attention**, your **Accounts**, and **Changes by people** to exposure
-or identity. See [Estate Overview](/agent/aws/overview).
+| Control | What it lists |
+| --- | --- |
+| Accounts | Each account by name, with its account ID beside it |
+| Regions | Only the Regions where this page has data, each with its place name, for example `ap-southeast-1` Singapore |
 
-![AWS Overview with the summary card, Needs attention, the Accounts table and Changes by people](../../docs/images/aws-overview-dark.png)
+A Region you selected stays in the list, so you can switch back to all.
 
-### Issues
+![The Regions list open on the Resources page: each Region code with its place name](../../docs/images/aws-resources-regions-dark.png)
 
-The problems Versus found in your accounts, most urgent first. Filter by kind,
-severity and state, open an issue for its evidence, likely cause and steps to
-fix it, and reject what does not apply. **Export > PDF** prints the list as a
-report. See [AWS Issues](/agent/aws/issues).
+When a page is missing data or could not read something, a warning icon shows
+next to its title. Hover or focus the icon to see each warning and the link
+that fixes it. No icon means the page has everything.
 
-![AWS Issues with the summary card, Kind, Severity and State filters, and the Open and Rejected tabs](../../docs/images/aws-issues-dark.png)
+![The warning icon next to the page title, open on its list of warnings with a Details link](../../docs/images/aws-page-warnings-dark.png)
 
-### Topology
+## The pages
 
-A map of your accounts, the groups inside each account, and what one resource
-connects to. Choose which links to draw with **Lens**, or switch to **List**.
-See [AWS Topology](/agent/aws/topology).
+| Page | What it answers |
+| --- | --- |
+| [Overview](/agent/aws/overview) | What needs attention now, across every account |
+| [Topology](/agent/aws/topology) | How your accounts, groups and resources connect |
+| [Resources](/agent/aws/resources) | What you run, filtered by account, Region, type, VPC and tag |
+| [Coverage](/agent/aws/coverage) | What Versus could not read, and how to fix it |
+| [Issues](/agent/aws/issues) | What is wrong, why, and the steps to fix it |
+| [Changes](/agent/aws/changes) | Who changed what, and which change likely started an alarm |
+| [FinOps](/agent/aws/finops) | Why the bill moved, who owns each part, and where you can save |
 
-![AWS Topology map of the groups in one account, with their links](../../docs/images/aws-topology-dark.png)
-
-### Coverage
-
-What Versus could not read, why, and how to fix it: missing permissions,
-reads that hit a limit, and features that are off in AWS. Open it from
-**Accounts** on the Overview or Issues summary card, or from **Coverage ›** in
-Settings. See [AWS Coverage](/agent/aws/coverage).
-
-![AWS Coverage with Not read, Capped and Off in AWS counts and a Read again button](../../docs/images/aws-coverage-dark.png)
-
-### Changes
-
-Who changed what, which change most likely started an alarm, and how your
-resources differ from an earlier time. See [AWS Changes](/agent/aws/changes).
-
-![AWS Changes with the summary card, the activity grid, and the Changes and Compare cards](../../docs/images/aws-changes-overview-dark.png)
-
-### FinOps
-
-This month's spend, what moved it and why, who owns each part, and where you
-can save. Cost is off until you turn it on. See [AWS FinOps](/agent/aws/finops).
-
-![AWS FinOps with the cost, change and forecast cards and What moved the cost](../../docs/images/aws-finops-overview-dark.png)
+![AWS Overview with the summary card, Needs attention, Resources, the Accounts table and Changes by people](../../docs/images/aws-overview-dark.png)
 
 ## Settings
 
-**AWS > Settings** lists your accounts with their status, readable services,
-regions and request rate. Use it to add, recheck, reconnect or remove an
-account, see what Versus calls cost in **Collection cost**, and turn on
-optional data such as cost in **Advanced**.
+AWS > Settings lists your accounts with their status, readable services,
+Regions and request rate. Admins add, recheck, reconnect or remove accounts
+there, and turn on cost reads under **Advanced**.
 
 ![AWS Settings with the Accounts list, Collection cost and the Privacy card](../../docs/images/aws-settings-dark.png)
 

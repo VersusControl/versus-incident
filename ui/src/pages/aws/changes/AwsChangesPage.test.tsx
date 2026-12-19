@@ -910,19 +910,45 @@ describe("Changes page — docs-pass fixes", () => {
     return f;
   }
 
-  it("late arrivals and clock skew sit in the summary card; small skew and zero late stay quiet", async () => {
+  it("late arrivals and clock skew are warnings behind the top-bar icon, not lines in the card; small skew and zero late stay quiet", async () => {
     serveAmend("sync-health");
     renderPage();
     await summary();
-    expect(document.querySelector('[data-summary-card] [data-sync-note="late"]')?.textContent).toBe(
-      "12 late events caught; raise connectors.aws.collect.changes.overlap if this keeps growing",
-    );
-    expect(document.querySelector('[data-sync-note="skew"]')?.textContent).toBe("This server's clock is 75 s off AWS time");
+    expect(document.querySelector("[data-summary-card]")?.textContent).not.toMatch(/late event|off AWS time|overlap/);
+    expect(document.querySelector("[data-sync-notes], [data-sync-note]:not([data-page-warnings-panel] *)")).toBeNull();
+    const panel = openPageWarnings() as HTMLElement;
+    const late = panel.querySelector('[data-sync-note="late"]') as HTMLElement;
+    expect(late.querySelector("[data-warning-text]")?.textContent).toBe("12 late events caught");
+    expect(late.textContent).toContain("If the count keeps growing, raise collect.changes.overlap.");
+    // The setting is named once, in code style, and never inside the sentence as a raw key.
+    expect(late.querySelectorAll("code")).toHaveLength(1);
+    expect(late.querySelector("code")?.textContent).toBe("collect.changes.overlap");
+    expect(late.textContent).not.toContain("connectors.aws");
+    expect(panel.querySelector('[data-sync-note="skew"] [data-warning-text]')?.textContent).toBe("This server's clock is 75 s off AWS time");
     cleanup();
     serve(usualView({ sync: { ...usualView().sync, clock_skew_seconds: 59 } }));
     renderPage();
     await summary();
-    expect(document.querySelector("[data-sync-notes]")).toBeNull();
+    expect(openPageWarnings()?.querySelector("[data-sync-note]") ?? null).toBeNull();
+  });
+
+  it("Compare rows lay out region, account and actor with spacing, never a dot separator", async () => {
+    serve(
+      usualView(),
+      usualCompare({
+        added: [{ resource_arn: "arn:i-1", type: "EC2 instance", name: "i-0c51e9a2", account: PROD, region: "eu-west-1", id_hint: "10.0.1.4" }],
+        changes_between: [item({ id: "cb1", time: utc(12, 0), summary: "Between", account: STAGING })],
+        changes_between_total: 1,
+      }),
+    );
+    renderPage();
+    const box = await compareBox();
+    await waitFor(() => expect(box.querySelector("[data-changes-between]")).toBeTruthy());
+    expect(box.textContent).toContain("eu-west-1");
+    expect(box.textContent).toContain("GitHub Actions");
+    expect(box.textContent).not.toMatch(/[·•∙]/);
+    const where = box.querySelector("[data-where]") as HTMLElement;
+    expect([...where.children].map((c) => c.textContent)).toEqual(["eu-west-1", "Prod"]);
   });
 
   it("the burst caption names no fixed minute gap", async () => {
@@ -1156,8 +1182,8 @@ describe("Changes page — docs-review fixes", () => {
     expect(clockSkewText(-90)).toBe("This server's clock is 90 s off AWS time");
   });
 
-  it("the late-events note names the full config key", () => {
-    expect(lateArrivalsText(1)).toBe("1 late event caught; raise connectors.aws.collect.changes.overlap if this keeps growing");
+  it("the late-events note is the count only", () => {
+    expect(lateArrivalsText(1)).toBe("1 late event caught");
     expect(lateArrivalsText(0)).toBeNull();
   });
 });
@@ -1339,8 +1365,8 @@ describe("Changes page — second browser pass", () => {
     });
     const lines = [...document.querySelectorAll("[data-compare-line]")];
     expect(lines.map((l) => l.querySelector("[data-id-hint]"))).toEqual([null, null]);
-    expect(lines[0].textContent).toBe("Added stack versus-web eu-west-1 · Prod");
-    expect(lines[1].textContent).toBe("Removed stack versus-web us-east-1 · Prod");
+    expect(lines[0].textContent).toBe("Added stack versus-web eu-west-1 Prod");
+    expect(lines[1].textContent).toBe("Removed stack versus-web us-east-1 Prod");
   });
 
   it("an account disconnected in Settings tells one story: disconnected, with Reconnect; only rows past its coverage carry the as-of chip", async () => {

@@ -34,7 +34,7 @@ import { ActivityGrid } from "./ActivityGrid";
 import { ChangeList } from "./ChangeList";
 import { ComparePanel } from "./ComparePanel";
 import { ChangesSummaryCard } from "./SummaryCard";
-import { changesWarning } from "./changesWarning";
+import { changesWarning, syncWarnings } from "./changesWarning";
 import { ServiceFilterChips, ServiceFilterPanel } from "./ServiceFilter";
 import { useServiceFilter } from "./useServiceFilter";
 import { AwsOff, NoAccounts, ScopeBar as SharedScopeBar } from "../shared/AwsPage";
@@ -377,6 +377,7 @@ export function AwsChangesPage() {
   } else if (view) {
     const warning = changesWarning(view, window, custom);
     if (warning) warnings = [warning];
+    warnings.push(...syncWarnings(view));
     // An account whose change history was read in full but whose shared
     // coverage read failed: the change warning says nothing of it, so it gets
     // its own item naming the account and the reason.
