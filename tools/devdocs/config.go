@@ -28,11 +28,12 @@ type Page struct {
 	Sidebar *Sidebar `json:"sidebar,omitempty"`
 }
 
-// Sidebar names the sidebar group, and optionally the link text. Dev's
-// sidebar link text comes first; without either, the page's first heading is
-// used.
+// Sidebar names the sidebar group, or sets Top for a link at the top level
+// outside any group, and optionally the link text. Dev's sidebar link text
+// comes first; without either, the page's first heading is used.
 type Sidebar struct {
-	Group string `json:"group"`
+	Group string `json:"group,omitempty"`
+	Top   bool   `json:"top,omitempty"`
 	Title string `json:"title,omitempty"`
 }
 
@@ -84,8 +85,12 @@ func parseConfig(data []byte, strict bool) (*Config, error) {
 			return nil, fmt.Errorf("page %q is listed twice", p.Path)
 		}
 		seen[p.Path] = true
-		if p.Sidebar != nil && strings.TrimSpace(p.Sidebar.Group) == "" {
-			return nil, fmt.Errorf("page %q: sidebar needs a group", p.Path)
+		if p.Sidebar == nil {
+			continue
+		}
+		hasGroup := strings.TrimSpace(p.Sidebar.Group) != ""
+		if hasGroup == p.Sidebar.Top {
+			return nil, fmt.Errorf("page %q: sidebar needs either a group or \"top\": true", p.Path)
 		}
 	}
 	return &cfg, nil
@@ -243,7 +248,7 @@ func unknownKeys(data []byte) []string {
 		known(p, fmt.Sprintf("pages[%d].", i), "path", "sidebar")
 		var sb map[string]json.RawMessage
 		if raw, ok := p["sidebar"]; ok && json.Unmarshal(raw, &sb) == nil {
-			known(sb, fmt.Sprintf("pages[%d].sidebar.", i), "group", "title")
+			known(sb, fmt.Sprintf("pages[%d].sidebar.", i), "group", "top", "title")
 		}
 	}
 	return out
