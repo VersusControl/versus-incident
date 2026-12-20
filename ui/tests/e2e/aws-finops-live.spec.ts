@@ -396,7 +396,7 @@ for (const viewport of VIEWPORTS) {
       const accounts = page.locator('section[aria-labelledby="aws-accounts-title"]');
       await expect(accounts).toBeVisible();
       await expect(accounts.getByText("Harness account").first()).toBeVisible();
-      await expect(accounts.getByText("From config").first()).toBeVisible();
+      await expect(accounts.getByText("From config")).toHaveCount(0);
       // A first sync shows "First sync" with services filling in; a settled one shows the status word.
       const firstSync = page.locator('[role="status"][aria-label*="first sync"]');
       const state = (await firstSync.count()) > 0 ? "first-sync" : "connected";

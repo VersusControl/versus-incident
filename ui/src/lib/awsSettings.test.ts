@@ -279,7 +279,6 @@ describe("account rows", () => {
     expect(row.regionsDetail).toBe("1 not enabled");
     expect(row.apiLabel).toBe("3 of 4 req/s");
     expect(row.apiFraction).toBeCloseTo(0.75);
-    expect(row.fromConfig).toBe(false);
   });
 
   it("names the denied service only when one is denied", () => {
@@ -332,10 +331,6 @@ describe("account rows", () => {
       NOW,
     );
     expect(words.detail).toBe("reconnect to check again");
-  });
-
-  it("marks config accounts read-only to the row", () => {
-    expect(accountRow(account({ source: "config" }), NOW).fromConfig).toBe(true);
   });
 
   it("shows all-enabled regions without a false gap", () => {

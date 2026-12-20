@@ -463,7 +463,6 @@ export interface AwsAccountRow {
   accountId: string;
   name: string;
   roleArn: string;
-  fromConfig: boolean;
   connected: boolean;
   statusLabel: string;
   statusDetail: string;
@@ -665,7 +664,6 @@ export function accountRow(account: AwsAccount, now: Date = new Date()): AwsAcco
     accountId: account.account_id,
     name: account.display_name,
     roleArn: account.role_arn,
-    fromConfig: account.source === "config",
     connected: status.connected,
     statusLabel: status.label,
     statusDetail: status.detail,

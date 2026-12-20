@@ -476,6 +476,32 @@ describe("AWS settings failure states", () => {
   });
 });
 
+describe("AWS account from the config file", () => {
+  it("shows no source chip by the name and offers no rename or remove", async () => {
+    vi.mocked(api.awsSettings).mockResolvedValue(
+      awsSettings({
+        accounts: [
+          awsAccount({ account_id: "111122223333", display_name: "Config account", source: "config" }),
+          stagingAccount({ display_name: "Wizard account", source: "wizard" }),
+        ],
+      }),
+    );
+    renderPage();
+    const configRow = await screen.findByRole("listitem", { name: "Config account 111122223333" });
+    const wizardRow = screen.getByRole("listitem", { name: "Wizard account 444455556666" });
+
+    expect(configRow.textContent).not.toContain("From config");
+    expect(wizardRow.textContent).not.toContain("From config");
+
+    expect(within(configRow).queryByRole("button", { name: "Rename Config account" })).toBeNull();
+    expect(within(configRow).queryByRole("button", { name: "Remove Config account" })).toBeNull();
+    expect(within(configRow).getByRole("button", { name: "Recheck Config account" })).toBeTruthy();
+
+    expect(within(wizardRow).getByRole("button", { name: "Rename Wizard account" })).toBeTruthy();
+    expect(within(wizardRow).getByRole("button", { name: "Remove Wizard account" })).toBeTruthy();
+  });
+});
+
 describe("AWS account removal", () => {
   async function removeFirstAccount() {
     renderPage();
