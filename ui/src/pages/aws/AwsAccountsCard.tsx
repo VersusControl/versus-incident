@@ -13,7 +13,6 @@ import {
   XCircle,
 } from "lucide-react";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
-import { Pill } from "@/components/Pill";
 import { useToast } from "@/components/toastContext";
 import {
   api,
@@ -287,7 +286,6 @@ function AccountRow({
                 <span className="truncate text-xs font-medium text-ink-50">
                   {row.name}
                 </span>
-                {row.fromConfig && <Pill>From config</Pill>}
                 {canWrite && account.source === "wizard" && (
                   <>
                     <button
