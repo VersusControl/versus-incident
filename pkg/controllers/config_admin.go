@@ -337,6 +337,7 @@ func (c *ConfigAdminController) agent(ctx *fiber.Ctx) error {
 			"provider":           effectiveAIProvider,
 			"model":              a.AI.Model,
 			"temperature":        a.AI.Temperature,
+			"reasoning_effort":   a.AI.ReasoningEffort,
 			"max_tokens":         a.AI.MaxTokens,
 			"max_calls_per_hour": a.AI.MaxCallsPerHour,
 			"cache_ttl":          a.AI.CacheTTL,

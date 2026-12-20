@@ -1,6 +1,10 @@
 package eino
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/VersusControl/versus-incident/pkg/config"
+)
 
 // TestIsFixedSamplingModel is the truth table for the OpenAI beta-limited /
 // reasoning family detector. It pins the matched families (o1/o3/o4 + gpt-5),
@@ -46,6 +50,65 @@ func TestIsFixedSamplingModel(t *testing.T) {
 	for _, m := range notFixed {
 		if isFixedSamplingModel(m) {
 			t.Errorf("isFixedSamplingModel(%q) = true, want false", m)
+		}
+	}
+}
+
+// TestOmitsOpenAITemperature pins when the OpenAI builder leaves temperature
+// out: always for the fixed-sampling families, and for gpt-6-luna and its
+// dated snapshots unless reasoning_effort is "none". Other gpt-6 models keep
+// the configured temperature. The effort arrives lowercased from the config
+// loader.
+func TestOmitsOpenAITemperature(t *testing.T) {
+	cases := []struct {
+		model, effort string
+		want          bool
+	}{
+		{"gpt-6-luna", "", true},
+		{"gpt-6-luna", "medium", true},
+		{"gpt-6-luna", "none", false},
+		{"GPT-6-LUNA", "none", false},
+		{"gpt-6-luna-2026-12-01", "", true},
+		{"gpt-6-luna-2026-12-01", "none", false},
+		{"gpt-6-luna-mini", "", false},
+		{"gpt-6-lunar", "", false},
+		{"gpt-6", "", false},
+		{"gpt-6.1-terra", "", false},
+		{"gpt-6.2-sol", "low", false},
+		{"gpt-5.4-mini", "none", true},
+		{"o3-mini", "", true},
+		{"gpt-4o-mini", "", false},
+		{"gpt-4o-mini", "none", false},
+	}
+	for _, c := range cases {
+		if got := omitsOpenAITemperature(c.model, c.effort); got != c.want {
+			t.Errorf("omitsOpenAITemperature(%q, %q) = %v, want %v", c.model, c.effort, got, c.want)
+		}
+	}
+}
+
+// TestOpenAIReasoningEffort pins the reasoning_effort the OpenAI builder
+// sends: a configured value as it is, "none" for gpt-6-luna on OpenAI's own
+// API when none is configured, and nothing otherwise, including for any
+// base_url endpoint.
+func TestOpenAIReasoningEffort(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  config.AgentAIConfig
+		want string
+	}{
+		{"luna on openai", config.AgentAIConfig{Model: "gpt-6-luna"}, "none"},
+		{"luna snapshot on openai", config.AgentAIConfig{Provider: "OpenAI", Model: "gpt-6-luna-2026-12-01"}, "none"},
+		{"luna configured", config.AgentAIConfig{Model: "gpt-6-luna", ReasoningEffort: "high"}, "high"},
+		{"luna on base_url", config.AgentAIConfig{BaseURL: "https://models.example/v1", Model: "gpt-6-luna"}, ""},
+		{"base_url configured", config.AgentAIConfig{BaseURL: "https://models.example/v1", Model: "custom-model", ReasoningEffort: "low"}, "low"},
+		{"other gpt-6", config.AgentAIConfig{Model: "gpt-6.1-terra"}, ""},
+		{"other model", config.AgentAIConfig{Model: "gpt-4o-mini"}, ""},
+		{"other provider", config.AgentAIConfig{Provider: "deepseek", Model: "gpt-6-luna"}, ""},
+	}
+	for _, c := range cases {
+		if got := openAIReasoningEffort(c.cfg); got != c.want {
+			t.Errorf("%s: openAIReasoningEffort = %q, want %q", c.name, got, c.want)
 		}
 	}
 }

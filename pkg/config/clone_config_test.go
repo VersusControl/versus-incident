@@ -137,6 +137,15 @@ func TestCloneConfigCarriesChatKnobs(t *testing.T) {
 	}
 }
 
+func TestCloneConfigCarriesReasoningEffort(t *testing.T) {
+	src := &Config{}
+	src.Agent.AI.ReasoningEffort = "none"
+	dst := cloneConfig(src)
+	if dst.Agent.AI.ReasoningEffort != "none" {
+		t.Fatalf("reasoning_effort = %q, want %q", dst.Agent.AI.ReasoningEffort, "none")
+	}
+}
+
 func TestCloneConfigCarriesSplunkNamespace(t *testing.T) {
 	src := &Config{}
 	src.Agent.Sources = []AgentSourceConfig{{Name: "logs", Type: "splunk", Splunk: AgentSplunkSourceConfig{Owner: "admin", App: "ops"}}}

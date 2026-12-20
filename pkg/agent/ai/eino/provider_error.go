@@ -31,6 +31,12 @@ func emptyModelConfigError(embedding bool) *ConfigError {
 	return &ConfigError{message: "eino: model is empty"}
 }
 
+// toolCallingReasoningEffortConfigError is the tool-calling path's error for
+// gpt-6-luna with a reasoning_effort other than "none".
+func toolCallingReasoningEffortConfigError(model, reasoningEffort string) *ConfigError {
+	return &ConfigError{message: fmt.Sprintf("eino: model %q takes function tools in Chat Completions only with reasoning_effort \"none\", not %q; set agent.ai.reasoning_effort to none or leave it empty", safeProviderIdentifier(model, "gpt-6-luna"), safeProviderIdentifier(reasoningEffort, "invalid value"))}
+}
+
 func unsupportedProviderConfigError(provider string, embedding bool, supported []string) *ConfigError {
 	provider = safeProviderIdentifier(provider, "invalid value")
 	if embedding {

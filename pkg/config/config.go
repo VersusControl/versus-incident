@@ -499,6 +499,14 @@ func loadConfigFromPath(path string) (*Config, error) {
 	if m := os.Getenv("AGENT_AI_MODEL"); m != "" {
 		loaded.Agent.AI.Model = m
 	}
+	if effort, ok := os.LookupEnv("AGENT_AI_REASONING_EFFORT"); ok {
+		loaded.Agent.AI.ReasoningEffort = effort
+	}
+	effort, err := normalizeReasoningEffort(loaded.Agent.AI.ReasoningEffort)
+	if err != nil {
+		return nil, err
+	}
+	loaded.Agent.AI.ReasoningEffort = effort
 
 	// Always load the sibling `agent_sources.yaml` file (same directory
 	// as the main config). The file is optional — a missing file means
@@ -816,6 +824,19 @@ func applyParamsOverwrite(clonedCfg *Config, paramsOverwrite *map[string]string)
 			}
 		}
 	}
+}
+
+// normalizeReasoningEffort lowercases agent.ai.reasoning_effort and fails the
+// load unless it is empty or one of none, low, medium, high, xhigh and max, so
+// a typo stops the process with one clear line instead of reaching the model
+// API on every call. Surrounding spaces are not trimmed: "max " fails too.
+func normalizeReasoningEffort(value string) (string, error) {
+	effort := strings.ToLower(value)
+	switch effort {
+	case "", "none", "low", "medium", "high", "xhigh", "max":
+		return effort, nil
+	}
+	return "", fmt.Errorf("agent.ai.reasoning_effort (AGENT_AI_REASONING_EFFORT) must be empty or one of none, low, medium, high, xhigh, max")
 }
 
 // requireGatewaySecret fails the load when GATEWAY_SECRET_REQUIRED is on and

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -39,6 +40,9 @@ type chatModelRequest struct {
 	timeout     time.Duration
 	maxTokens   int
 	temperature *float32
+	// reasoningEffort is OpenAI's reasoning_effort (see openAIReasoningEffort);
+	// empty sends no reasoning_effort. Other providers ignore it.
+	reasoningEffort string
 	// jsonMode forces structured JSON output. detect (NewChatModel) sets it;
 	// the tool-calling analyze path (NewToolCallingChatModel) does not, because
 	// JSON-mode and tool_calls are mutually exclusive on most providers.
@@ -149,6 +153,19 @@ func chatCredentialPolicy(provider string) credentialPolicy {
 // same beta-limitation; nothing else needs to change.
 var openAIFixedSamplingPrefixes = []string{"o1", "o3", "o4", "gpt-5"}
 
+// gpt6LunaModel matches gpt-6-luna and its dated snapshots
+// (gpt-6-luna-YYYY-MM-DD) in a lower-cased model id. The OpenAI builder's
+// gpt-6-luna rules (reasoning_effort "none" when none is configured, and
+// temperature only with "none") apply to these ids alone; other gpt-6 models
+// are sent as configured.
+var gpt6LunaModel = regexp.MustCompile(`^gpt-6-luna(-\d{4}-\d{2}-\d{2})?$`)
+
+// isGPT6LunaModel reports whether model is gpt-6-luna or one of its dated
+// snapshots, case-insensitively.
+func isGPT6LunaModel(model string) bool {
+	return gpt6LunaModel.MatchString(strings.ToLower(strings.TrimSpace(model)))
+}
+
 // isFixedSamplingModel reports whether the given OpenAI model id belongs to a
 // beta-limited / reasoning family that fixes the sampling parameters and
 // rejects an explicit temperature (see openAIFixedSamplingPrefixes). When it
@@ -177,6 +194,20 @@ func isFixedSamplingModel(model string) bool {
 	return false
 }
 
+// omitsOpenAITemperature reports whether the OpenAI builder must leave
+// temperature out: always for the fixed-sampling families, and for gpt-6-luna
+// unless reasoning_effort is "none". At its default effort gpt-6-luna answers a
+// temperature other than 1 with HTTP 400 ("Unsupported value: 'temperature'
+// does not support 0.7 with this model. Only the default (1) value is
+// supported."). reasoningEffort is the value the builder sends, lowercased by
+// the config loader.
+func omitsOpenAITemperature(model, reasoningEffort string) bool {
+	if isFixedSamplingModel(model) {
+		return true
+	}
+	return isGPT6LunaModel(model) && reasoningEffort != "none"
+}
+
 // buildOpenAIChatModel is the default path. It preserves the historical OpenAI
 // wiring — JSON-mode response format, MaxCompletionTokens (the reasoning-safe
 // field), the configured temperature, the test-only BaseURL, and the
@@ -189,7 +220,7 @@ func isFixedSamplingModel(model string) bool {
 func buildOpenAIChatModel(ctx context.Context, req chatModelRequest) (model.ToolCallingChatModel, error) {
 	maxCompletionTokens := req.maxTokens
 	temperature := req.temperature
-	if isFixedSamplingModel(req.model) {
+	if omitsOpenAITemperature(req.model, req.reasoningEffort) {
 		// Beta-limited / reasoning model: send no explicit temperature so the
 		// provider uses its fixed default (the negative sentinel already does
 		// this for everyone else; this makes the omission automatic so an
@@ -204,6 +235,9 @@ func buildOpenAIChatModel(ctx context.Context, req chatModelRequest) (model.Tool
 		Model:               req.model,
 		MaxCompletionTokens: &maxCompletionTokens,
 		Temperature:         temperature,
+	}
+	if req.reasoningEffort != "" {
+		conf.ReasoningEffort = einoopenai.ReasoningEffortLevel(req.reasoningEffort)
 	}
 	if req.jsonMode {
 		conf.ResponseFormat = &einoopenai.ChatCompletionResponseFormat{

@@ -354,6 +354,7 @@ func cloneAgentConfig(src AgentConfig) AgentConfig {
 			APIKey:          src.AI.APIKey,
 			Model:           src.AI.Model,
 			Temperature:     src.AI.Temperature,
+			ReasoningEffort: src.AI.ReasoningEffort,
 			MaxTokens:       src.AI.MaxTokens,
 			MaxCallsPerHour: src.AI.MaxCallsPerHour,
 			CacheTTL:        src.AI.CacheTTL,

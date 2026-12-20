@@ -472,6 +472,12 @@ type AgentAIConfig struct {
 	Model string `mapstructure:"model"`
 	// Temperature controls randomness (0.0–2.0). Default 0.2.
 	Temperature float64 `mapstructure:"temperature"`
+	// ReasoningEffort is sent to OpenAI as reasoning_effort: none, low,
+	// medium, high, xhigh or max. The loader lowercases it and rejects any
+	// other value. Empty sends nothing, except that gpt-6-luna on OpenAI's own
+	// API (no base_url) gets "none": it takes tools in Chat Completions only
+	// with "none". Other providers ignore it.
+	ReasoningEffort string `mapstructure:"reasoning_effort"`
 	// MaxTokens caps the response length. Default 512.
 	MaxTokens int `mapstructure:"max_tokens"`
 	// MaxCallsPerHour is a sliding-window rate limit. 0 = unlimited.
