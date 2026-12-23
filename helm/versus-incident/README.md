@@ -156,7 +156,7 @@ alert:
 | `config.publicHost` | Canonical external HTTP(S) origin for links, secure cookies, and exact-origin CSRF behind rewriting or TLS-terminating proxies | `""` |
 | `gatewaySecret` | Sign-in secret for the UI and `/api/admin/*`, `/api/agent/*`. Empty generates a random 32-byte secret on first install and keeps it on upgrades; the install notes print how to read it. | `""` |
 | `gatewaySecretExistingSecret` / `gatewaySecretExistingSecretKey` | Read the sign-in secret from a Secret you create; the app refuses to start until it exists. | `""` / `gateway_secret` |
-| `connectors.kubernetes.enabled` | Kubernetes connector on or off. On by default with `auth.mode: in_cluster`. | `true` |
+| `connectors.kubernetes.enabled` | Kubernetes connector on or off. When on, it reads the cluster Versus runs in unless you set another `auth.mode`. | `false` |
 | `kubernetesReaderRBAC.enabled` | Empty creates the read-only reader ClusterRole when the connector uses `in_cluster`. `false` with `in_cluster` fails the install unless `external: true`. | empty |
 | `kubernetesReaderRBAC.external` | You bind the connector identity to your own role; the chart creates none. | `false` |
 | `kubernetesReaderRBAC.optionalKinds` | Read Gateway API, Argo CD Applications, Argo Rollouts and Flux Kustomizations/HelmReleases. | `true` |

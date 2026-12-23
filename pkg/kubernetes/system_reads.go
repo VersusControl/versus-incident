@@ -64,9 +64,20 @@ const (
 	// systemReadCallTimeout bounds one whole call, every namespace included.
 	// The caller's context may end it sooner, never later.
 	systemReadCallTimeout = 60 * time.Second
-	// systemEventRequests bounds the requests one namespace's event list may
-	// make; the list itself is capped by listAllEvents.
-	systemEventRequests = 8
+	// systemEventItems is the most Warning events one WarningEvents call
+	// reads: the total across its cluster-wide list or all of its
+	// per-namespace lists, not a limit for each list.
+	systemEventItems = 2500
+	// systemEventRequests bounds the event list requests of one call: its
+	// cluster-wide list, or all of its per-namespace lists together. At the
+	// event page size of 200, systemEventItems take 13 pages in one list, or
+	// at most 62 requests over systemReadNamespacesPerCall namespace lists
+	// (one request a namespace, and 12 more full pages); the rest is room for
+	// a server that answers short pages.
+	systemEventRequests = 96
+	// systemEventBytes bounds the response bytes of one call's event lists
+	// together, the cluster-wide list or every namespace list.
+	systemEventBytes = defaultOperationBytes
 )
 
 const (
@@ -82,8 +93,12 @@ var systemEventsDefinition = ResourceDefinition{ID: systemEventsResource, Versio
 // SystemReadLane names the learning toggle that admits a system read.
 type SystemReadLane string
 
+// SystemReadLaneEvents is admitted by the saved Learning.Events toggle. It
+// covers the Warning event read.
+const SystemReadLaneEvents SystemReadLane = "events"
+
 // SystemReadLaneMetrics is admitted by the saved Learning.Metrics toggle. It
-// covers the Pod metrics and the Warning event reads.
+// covers the Pod metrics read.
 const SystemReadLaneMetrics SystemReadLane = "metrics"
 
 // SystemReadPolicy is the program's own say over a system read. It is asked
@@ -91,7 +106,9 @@ const SystemReadLaneMetrics SystemReadLane = "metrics"
 // refuse: first with an empty namespace, for the cluster as a whole before
 // any request is made, then once for each namespace the saved scope allows.
 // It is never asked about a namespace the saved scope refuses. Returning
-// false, or panicking, refuses.
+// false, or panicking, refuses. A policy that does not answer within the
+// call's time limit fails the read as a timeout, and until that call returns
+// the handle asks the policy nothing more for the cluster.
 type SystemReadPolicy func(ctx context.Context, clusterID string, lane SystemReadLane, namespace string) bool
 
 // SystemReadsOptions configures EnableSystemReads. Registry, Scrubber and
@@ -120,8 +137,15 @@ const (
 	SystemReadRefusedLaneOff       = "lane_off"
 	SystemReadRefusedOutOfScope    = "namespace_out_of_scope"
 	SystemReadRefusedPolicy        = "policy"
-	SystemReadRefusedExcluded      = "resource_excluded"
-	SystemReadRefusedCredential    = "credential"
+	// SystemReadPolicyTimeout is a read whose policy did not answer within
+	// the call's time limit. Its class is timeout, never refused.
+	SystemReadPolicyTimeout = "policy_timeout"
+	// SystemReadPolicyBusy is a read refused at once, with class timeout,
+	// because an earlier policy call for the cluster outlived its own time
+	// limit and has not returned yet.
+	SystemReadPolicyBusy        = "policy_busy"
+	SystemReadRefusedExcluded   = "resource_excluded"
+	SystemReadRefusedCredential = "credential"
 	// SystemReadRefusedScrubberFailed is a read whose scrubber panicked; no
 	// text from it is returned.
 	SystemReadRefusedScrubberFailed = "scrubber_failed"
@@ -250,8 +274,9 @@ type PodMetricsList struct {
 }
 
 // WarningEvent is one Warning event. Every text field has been checked or
-// scrubbed: reference fields are valid Kubernetes values passed through the
-// scrubber, and Reason and Message are scrubbed. The reference fields are
+// scrubbed: UIDs are canonical UUIDs returned as read, the other reference
+// fields are valid Kubernetes values passed through the scrubber, and Reason
+// and Message are scrubbed. The reference fields are
 // display text for status, findings and prompts. They must not drive another
 // read or an access decision: the scrubber may have changed them, and anyone
 // allowed to create events in a namespace can write them.
@@ -310,14 +335,24 @@ type SystemReads struct {
 	logLimits systemLogLimits
 	// newLogPace makes one stream's byte rate limiter; tests replace it.
 	newLogPace func() systemLogPace
+	// newLogPaceAt makes one stream's byte rate limiter at a rate and burst
+	// a caller lowered; tests replace it.
+	newLogPaceAt func(bytesPerSecond, burst int) systemLogPace
 
 	// settingsWait bounds how long a read waits for the saved setting.
 	settingsWait time.Duration
+	// policyStarted, when set, is called each time a policy call starts its
+	// goroutine; tests count goroutines with it.
+	policyStarted func()
 
 	mu         sync.Mutex
 	logStreams systemLogStreams
 	settings   map[string]systemReadSettings
 	loading    map[string]*systemSettingsLoad
+	// policyHung counts, by cluster, the policy calls that outlived their
+	// time limit and are still running. While a cluster has one, a policy
+	// call for it is refused without starting another goroutine.
+	policyHung map[string]int
 	rotation   map[systemReadKey]int
 	counters   map[systemReadKey]*SystemReadCounters
 }
@@ -380,6 +415,7 @@ func EnableSystemReads(options SystemReadsOptions) (*SystemReads, error) {
 		},
 		logLimits:    defaultSystemLogLimits(),
 		newLogPace:   newSystemLogPace,
+		newLogPaceAt: newSystemLogPaceAt,
 		logStreams:   systemLogStreams{perCluster: map[string]int{}},
 		settings:     map[string]systemReadSettings{},
 		loading:      map[string]*systemSettingsLoad{},
@@ -445,6 +481,10 @@ type systemAdmission struct {
 	service *Service
 	scope   breaklogs.Scope
 	policy  map[string]bool
+	// policyFailure is set when a policy call for this read timed out or
+	// was refused because an earlier one is still running; the read then
+	// fails with class timeout and this reason.
+	policyFailure string
 }
 
 // systemTally collects what one call did, for the counters.
@@ -509,8 +549,11 @@ func (reads *SystemReads) admit(ctx context.Context, clusterID string, lane Syst
 	if !laneEnabled(learning, lane) {
 		return nil, reads.refuse(key, SystemReadRefusedLaneOff)
 	}
-	if !reads.askPolicy(ctx, clusterID, lane, "") {
-		return nil, reads.refuse(key, SystemReadRefusedPolicy)
+	if allowed, reason := reads.askPolicy(ctx, clusterID, lane, ""); !allowed {
+		if policyTimedOut(reason) {
+			return nil, reads.timedOut(key, reason)
+		}
+		return nil, reads.refuse(key, reason)
 	}
 	if err := service.validateCredential(ctx); err != nil {
 		return nil, reads.unavailable(key, SystemReadRefusedCredential)
@@ -520,6 +563,8 @@ func (reads *SystemReads) admit(ctx context.Context, clusterID string, lane Syst
 
 func laneEnabled(learning breaklogs.Learning, lane SystemReadLane) bool {
 	switch lane {
+	case SystemReadLaneEvents:
+		return learning.Events
 	case SystemReadLaneMetrics:
 		return learning.Metrics
 	case SystemReadLaneLogs:
@@ -618,26 +663,72 @@ func (reads *SystemReads) loadSettings(clusterID string, provider storage.Provid
 	close(load.done)
 }
 
-func (reads *SystemReads) askPolicy(ctx context.Context, clusterID string, lane SystemReadLane, namespace string) bool {
+// askPolicy asks the policy about one read and returns whether it allows it,
+// or the reason it does not: policy for a refusal or a panic,
+// policy_timeout when the policy did not answer before ctx ended, and
+// policy_busy when an earlier call for the cluster outlived its time limit
+// and is still running. A busy cluster starts no goroutine, so a policy that
+// hangs holds at most the calls that were waiting on it when it hung.
+func (reads *SystemReads) askPolicy(ctx context.Context, clusterID string, lane SystemReadLane, namespace string) (bool, string) {
 	if ctx.Err() != nil {
-		return false
+		return false, SystemReadPolicyTimeout
 	}
+	reads.mu.Lock()
+	if reads.policyHung[clusterID] > 0 {
+		reads.mu.Unlock()
+		return false, SystemReadPolicyBusy
+	}
+	reads.mu.Unlock()
+	// answer is sent under reads.mu, so a caller that gives up holds the
+	// same lock to decide whether the call is still running.
 	answer := make(chan bool, 1)
+	abandoned := false
+	if reads.policyStarted != nil {
+		reads.policyStarted()
+	}
 	go func() {
 		allowed := false
 		defer func() {
 			_ = recover()
+			reads.mu.Lock()
+			defer reads.mu.Unlock()
 			answer <- allowed
+			if abandoned {
+				reads.policyHung[clusterID]--
+				if reads.policyHung[clusterID] <= 0 {
+					delete(reads.policyHung, clusterID)
+				}
+			}
 		}()
 		allowed = reads.policy(ctx, clusterID, lane, namespace)
 	}()
-	// A policy that does not answer before the call's time limit refuses.
 	select {
 	case allowed := <-answer:
-		return allowed
+		if !allowed {
+			return false, SystemReadRefusedPolicy
+		}
+		return true, ""
 	case <-ctx.Done():
-		return false
 	}
+	reads.mu.Lock()
+	defer reads.mu.Unlock()
+	select {
+	case <-answer:
+		// It answered as the time ran out; nothing is left running.
+	default:
+		abandoned = true
+		if reads.policyHung == nil {
+			reads.policyHung = map[string]int{}
+		}
+		reads.policyHung[clusterID]++
+	}
+	return false, SystemReadPolicyTimeout
+}
+
+// policyTimedOut reports a policy answer that fails the read as a timeout
+// rather than refusing it.
+func policyTimedOut(reason string) bool {
+	return reason == SystemReadPolicyTimeout || reason == SystemReadPolicyBusy
 }
 
 // allowNamespace decides one namespace for an admitted read: the saved scope
@@ -651,9 +742,17 @@ func (reads *SystemReads) allowNamespace(ctx context.Context, admission *systemA
 		}
 		return false, SystemReadRefusedOutOfScope
 	}
+	if admission.policyFailure != "" {
+		return false, admission.policyFailure
+	}
 	allowed, asked := admission.policy[namespace]
 	if !asked {
-		allowed = reads.askPolicy(ctx, admission.key.cluster, admission.key.lane, namespace)
+		var reason string
+		allowed, reason = reads.askPolicy(ctx, admission.key.cluster, admission.key.lane, namespace)
+		if policyTimedOut(reason) {
+			admission.policyFailure = reason
+			return false, reason
+		}
 		admission.policy[namespace] = allowed
 	}
 	if !allowed {
@@ -677,6 +776,14 @@ func (reads *SystemReads) refuse(key systemReadKey, reason string) error {
 	return &SystemReadError{Class: SystemReadRefused, Reason: reason}
 }
 
+// timedOut counts a read that failed because its policy did not answer in
+// time, and returns its error.
+func (reads *SystemReads) timedOut(key systemReadKey, reason string) error {
+	reads.countRefusal(key, reason)
+	logging.Debugf("kubernetes: cluster %s system read %s not made (%s)", key.cluster, key.read, reason)
+	return &SystemReadError{Class: SystemReadTimeout, Reason: reason}
+}
+
 func (reads *SystemReads) unavailable(key systemReadKey, reason string) error {
 	reads.countRefusal(key, reason)
 	logging.Debugf("kubernetes: cluster %s system read %s not made (%s)", key.cluster, key.read, reason)
@@ -694,7 +801,12 @@ func (reads *SystemReads) countRefusal(key systemReadKey, reason string) {
 }
 
 // finish records an admitted call. err is the call's own failure, if any.
+// A call whose policy timed out fails as a timeout whatever it read.
 func (reads *SystemReads) finish(admission *systemAdmission, tally systemTally, err error) error {
+	if admission.policyFailure != "" {
+		err = &SystemReadError{Class: SystemReadTimeout, Reason: admission.policyFailure}
+		tally.cause = SystemReadTimeout
+	}
 	reads.mu.Lock()
 	counter := reads.counterLocked(admission.key)
 	counter.Reads++
@@ -729,7 +841,7 @@ func (reads *SystemReads) finish(admission *systemAdmission, tally systemTally, 
 	if err != nil {
 		class := systemReadCause(err)
 		logging.Debugf("kubernetes: cluster %s system read %s failed (%s)", admission.key.cluster, admission.key.read, class)
-		return &SystemReadError{Class: class}
+		return &SystemReadError{Class: class, Reason: admission.policyFailure}
 	}
 	logging.Debugf("kubernetes: cluster %s system read %s requests=%d bytes=%d dropped=%d", admission.key.cluster, admission.key.read, tally.requests, tally.bytes, tally.droppedByScope+tally.droppedByPolicy)
 	return nil
@@ -781,8 +893,8 @@ type systemNamespacePlan struct {
 	// stopped.
 	start, size int
 	// known are the cluster's namespaces from the published inventory, used
-	// when a cluster-wide answer is too large and the read is repeated per
-	// namespace.
+	// when a cluster-wide metrics answer is too large and the read is
+	// repeated per namespace.
 	known []string
 }
 
@@ -825,6 +937,10 @@ func (reads *SystemReads) perNamespace(ctx context.Context, admission *systemAdm
 			allowed = append(allowed, namespace)
 		}
 	}
+	if admission.policyFailure != "" {
+		// The read fails at finish; it asks the cluster nothing more.
+		return systemNamespacePlan{namespaces: []string{}}
+	}
 	sort.Strings(allowed)
 	if len(allowed) == 0 {
 		return systemNamespacePlan{namespaces: allowed}
@@ -843,7 +959,8 @@ func (reads *SystemReads) perNamespace(ctx context.Context, admission *systemAdm
 
 // resumeAfter makes the next call start after the namespace at position in
 // plan, the one that stopped this call: it is then asked last, so one
-// namespace that always times out cannot starve the others.
+// namespace that always times out cannot starve the others. Position -1
+// makes the next call start where this one did.
 func (reads *SystemReads) resumeAfter(admission *systemAdmission, plan systemNamespacePlan, position int) {
 	if plan.size == 0 {
 		return
@@ -921,7 +1038,10 @@ func (reads *SystemReads) PodMetrics(ctx context.Context, clusterID string) (Pod
 			result.Invalid += invalid
 			reads.keepPodMetrics(ctx, admission, "", samples, &result, &tally)
 			result.ObservedAt = reads.now().UTC()
-			return result, reads.finish(admission, tally, nil)
+			if err := reads.finish(admission, tally, nil); err != nil {
+				return PodMetricsList{}, err
+			}
+			return result, nil
 		}
 		if err != nil && !errors.Is(err, ErrResponseTooLarge) {
 			tally.fail(err)
@@ -973,7 +1093,10 @@ func (reads *SystemReads) PodMetrics(ctx context.Context, clusterID string) (Pod
 		return PodMetricsList{}, reads.finish(admission, tally, lastErr)
 	}
 	result.ObservedAt = reads.now().UTC()
-	return result, reads.finish(admission, tally, nil)
+	if err := reads.finish(admission, tally, nil); err != nil {
+		return PodMetricsList{}, err
+	}
+	return result, nil
 }
 
 // keepPodMetrics adds the samples from allowed namespaces, up to the Pod
@@ -1011,6 +1134,10 @@ func stopSkipping(tally *systemTally, remaining int) int {
 }
 
 func countDropped(tally *systemTally, reason string) {
+	if policyTimedOut(reason) {
+		// The read fails as a whole; nothing was dropped by a decision.
+		return
+	}
 	if reason == SystemReadRefusedPolicy {
 		tally.droppedByPolicy++
 		return
@@ -1307,7 +1434,7 @@ func (reads *SystemReads) WarningEvents(ctx context.Context, clusterID string) (
 	// settings load, the policy and the credential check.
 	ctx, cancel := context.WithTimeout(ctx, reads.callTimeout)
 	defer cancel()
-	admission, err := reads.admit(ctx, clusterID, SystemReadLaneMetrics, systemReadWarningEvents)
+	admission, err := reads.admit(ctx, clusterID, SystemReadLaneEvents, systemReadWarningEvents)
 	if err != nil {
 		return WarningEventList{}, err
 	}
@@ -1316,47 +1443,70 @@ func (reads *SystemReads) WarningEvents(ctx context.Context, clusterID string) (
 	}
 	var tally systemTally
 	result := WarningEventList{Events: []WarningEvent{}}
+	// One allowance covers every list of the call, in items, requests and
+	// bytes: the limits are a total, so many namespaces cannot read many
+	// times the limit.
+	allowance := newEventAllowance()
 	plan := reads.plan(ctx, admission)
 	if plan.clusterWide {
-		page, err := reads.fetchWarningEvents(ctx, admission, "", &tally)
+		page, err := reads.fetchWarningEvents(ctx, admission, "", &tally, &allowance)
 		if err != nil {
 			tally.fail(err)
 			return WarningEventList{}, reads.finish(admission, tally, err)
 		}
+		// A list cut at its limit is the read's result; the namespaces are
+		// not listed again after it, so one call never reads more than the
+		// limit. The API server answers in a stable order, so a cut list
+		// holds the same events on every call.
 		if page.Truncated {
 			tally.cutShort++
 		}
-		fallback := systemNamespacePlan{}
-		if page.Truncated {
-			// The list stops at its item limit before the scope filter, and
-			// the API server answers in namespace order: events from
-			// excluded namespaces could hide every allowed one. List the
-			// allowed namespaces one by one instead.
-			fallback = reads.perNamespace(ctx, admission, plan.known)
+		result.Truncated = page.Truncated
+		if err := reads.keepWarningEvents(ctx, admission, "", page.Items, &result, &tally); err != nil {
+			return WarningEventList{}, reads.scrubberFailed(admission, tally)
 		}
-		if len(fallback.namespaces) == 0 {
-			result.Truncated = page.Truncated
-			if err := reads.keepWarningEvents(ctx, admission, "", page.Items, &result, &tally); err != nil {
-				return WarningEventList{}, reads.scrubberFailed(admission, tally)
-			}
-			result.ObservedAt = reads.now().UTC()
-			return result, reads.finish(admission, tally, nil)
+		result.ObservedAt = reads.now().UTC()
+		if err := reads.finish(admission, tally, nil); err != nil {
+			return WarningEventList{}, err
 		}
-		plan = fallback
+		return result, nil
 	}
 	result.PerNamespace = true
 	result.NamespacesSkipped = plan.skipped
 	var lastErr error
 	attempted := 0
+	// stopped says the call ended on a timeout or a failed namespace, which
+	// set where the next call starts.
+	stopped := false
 	for position, namespace := range plan.namespaces {
+		if allowance.spent() {
+			if !result.Truncated {
+				tally.cutShort++
+			}
+			result.Truncated = true
+			result.NamespacesSkipped += len(plan.namespaces) - position
+			break
+		}
 		if ctx.Err() != nil {
 			result.Partial = true
 			result.NamespacesSkipped += stopSkipping(&tally, len(plan.namespaces)-position)
 			reads.resumeAfter(admission, plan, position-1)
+			stopped = true
 			break
 		}
 		attempted++
-		page, err := reads.fetchWarningEvents(ctx, admission, namespace, &tally)
+		page, err := reads.fetchWarningEvents(ctx, admission, namespace, &tally, &allowance)
+		if err != nil && errors.Is(err, ErrOperationBudget) && allowance.spent() && ctx.Err() == nil {
+			// The call's shared allowance ended before this namespace's
+			// first page: the read reached its limit, the namespace did
+			// not fail. It is read first again next call.
+			if !result.Truncated {
+				tally.cutShort++
+			}
+			result.Truncated = true
+			result.NamespacesSkipped += len(plan.namespaces) - position
+			break
+		}
 		if err != nil {
 			result.NamespacesFailed++
 			lastErr = err
@@ -1365,6 +1515,7 @@ func (reads *SystemReads) WarningEvents(ctx context.Context, clusterID string) (
 				result.Partial = true
 				result.NamespacesSkipped += stopSkipping(&tally, len(plan.namespaces)-position-1)
 				reads.resumeAfter(admission, plan, position)
+				stopped = true
 				break
 			}
 			continue
@@ -1377,17 +1528,47 @@ func (reads *SystemReads) WarningEvents(ctx context.Context, clusterID string) (
 			return WarningEventList{}, reads.scrubberFailed(admission, tally)
 		}
 	}
+	if allowance.spent() && !stopped {
+		// A cluster with more events than one call reads gets the same
+		// namespaces, in the same order, on every call. The caller counts how
+		// an event's count rises between two reads, so it has to see the same
+		// events again; starting further on each time would show it a
+		// different part of the cluster every call and none of it twice.
+		reads.resumeAfter(admission, plan, -1)
+	}
 	if lastErr != nil && result.NamespacesFailed == attempted {
 		return WarningEventList{}, reads.finish(admission, tally, lastErr)
 	}
 	result.ObservedAt = reads.now().UTC()
-	return result, reads.finish(admission, tally, nil)
+	if err := reads.finish(admission, tally, nil); err != nil {
+		return WarningEventList{}, err
+	}
+	return result, nil
+}
+
+// eventAllowance is what the event lists of one WarningEvents call may still
+// read: items is the events left of systemEventItems, requests the list
+// requests left of systemEventRequests, and bytes the response bytes left of
+// systemEventBytes.
+type eventAllowance struct {
+	items, requests int
+	bytes           int64
+}
+
+func newEventAllowance() eventAllowance {
+	return eventAllowance{items: systemEventItems, requests: systemEventRequests, bytes: systemEventBytes}
+}
+
+func (allowance eventAllowance) spent() bool {
+	return allowance.items <= 0 || allowance.requests <= 0 || allowance.bytes <= 0
 }
 
 // fetchWarningEvents lists one namespace's Warning events (the whole cluster
 // for an empty namespace) through listAllEvents, against the pinned event
-// resource and under its own budget.
-func (reads *SystemReads) fetchWarningEvents(ctx context.Context, admission *systemAdmission, namespace string, tally *systemTally) (ResourcePage, error) {
+// resource. It reads at most what allowance has left and takes what it read
+// from it. When the budget ends the list partway, the events read so far are
+// returned with Truncated set.
+func (reads *SystemReads) fetchWarningEvents(ctx context.Context, admission *systemAdmission, namespace string, tally *systemTally, allowance *eventAllowance) (ResourcePage, error) {
 	if namespace != "" && !validPodLogName(namespace, 63, false) {
 		return ResourcePage{}, ErrInvalidArguments
 	}
@@ -1400,16 +1581,26 @@ func (reads *SystemReads) fetchWarningEvents(ctx context.Context, admission *sys
 		return ResourcePage{}, err
 	}
 	bound := context.WithValue(systemRead(ctx, 0), discoveryContextKey{}, Discovery{Resources: []ResourceDefinition{systemEventsDefinition}})
-	bound, cancel := withOperationBudget(bound, systemReadTimeout, systemEventRequests, defaultOperationBytes, defaultOperationItems)
+	granted, grantedBytes := allowance.requests, allowance.bytes
+	bound, cancel := withOperationBudget(bound, systemReadTimeout, granted, grantedBytes, defaultOperationItems)
 	defer cancel()
 	budget := operationBudgetFrom(bound)
-	page, err := admission.service.listAllEvents(bound, EventOptions{Namespace: namespace, Type: "Warning"})
+	page, err := admission.service.listAllEvents(bound, EventOptions{Namespace: namespace, Type: "Warning"}, allowance.items)
 	budget.mu.Lock()
-	tally.bytes += defaultOperationBytes - budget.bytes
-	tally.requests += uint64(systemEventRequests - budget.requests)
+	tally.bytes += grantedBytes - budget.bytes
+	tally.requests += uint64(granted - budget.requests)
+	allowance.requests, allowance.bytes = budget.requests, budget.bytes
 	budget.mu.Unlock()
+	allowance.items -= len(page.Items)
 	if err != nil {
-		return ResourcePage{}, err
+		// A list that ran out of its own bytes, requests or time after it
+		// read events keeps them, marked as cut: on a large or slow cluster
+		// the read still returns what it reached. Any other failure, and a
+		// stop before the first page, fails the read.
+		if len(page.Items) == 0 || ctx.Err() != nil || systemReadCause(err) != SystemReadTimeout {
+			return ResourcePage{}, err
+		}
+		page.Truncated = true
 	}
 	tally.listed = true
 	return page, nil
@@ -1453,8 +1644,11 @@ func (reads *SystemReads) keepWarningEvents(ctx context.Context, admission *syst
 			return errSystemScrubberFailed
 		}
 		// Reference fields pass through the scrubber too, as reason and
-		// message do: a valid name can still carry a secret.
-		fields := []string{item.Namespace, item.Name, item.UID, involved.APIVersion, involved.Kind, involved.Namespace, involved.Name, involved.UID, source}
+		// message do: a valid name can still carry a secret. Object UIDs do
+		// not: they were checked above to be canonical UUIDs, which carry no
+		// secret, and a redactor that rewrites UUIDs would give every event
+		// the same UID.
+		fields := []string{item.Namespace, item.Name, involved.APIVersion, involved.Kind, involved.Namespace, involved.Name, source}
 		for position, field := range fields {
 			scrubbed, ok := reads.scrub(field)
 			if !ok {
@@ -1465,11 +1659,11 @@ func (reads *SystemReads) keepWarningEvents(ctx context.Context, admission *syst
 		event := WarningEvent{
 			Namespace: fields[0],
 			Name:      fields[1],
-			UID:       fields[2],
+			UID:       item.UID,
 			Reason:    boundString(reason),
 			Message:   boundString(message),
-			Object:    ObjectRef{APIVersion: fields[3], Kind: fields[4], Namespace: fields[5], Name: fields[6], UID: fields[7]},
-			Source:    fields[8],
+			Object:    ObjectRef{APIVersion: fields[2], Kind: fields[3], Namespace: fields[4], Name: fields[5], UID: involved.UID},
+			Source:    fields[6],
 		}
 		if count, ok := item.Summary["count"].(float64); ok && count >= 0 && count < 1<<53 {
 			event.Count = int64(count)
@@ -1484,13 +1678,15 @@ func (reads *SystemReads) keepWarningEvents(ctx context.Context, admission *syst
 var (
 	eventKindPattern       = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]{0,62}$`)
 	eventAPIVersionPattern = regexp.MustCompile(`^([a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?/)?v[0-9]+((alpha|beta)[0-9]+)?$`)
-	eventUIDPattern        = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,127}$`)
+	eventUIDPattern        = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 )
 
 // validEventReferences checks an event's reference fields the way the
 // metrics read checks names: namespaces and names as Kubernetes names, kind
-// and API version against their patterns, UIDs short and plain, and the
-// reporting component as the event projection accepts it.
+// and API version against their patterns, and the reporting component as the
+// event projection accepts it. A UID, when present, must be a canonical UUID
+// (8-4-4-4-12 hex digits, either case); any other shape makes the event
+// invalid. Only in that shape is a UID returned without scrubbing.
 func validEventReferences(item ProjectedResource, involved ObjectRef, source string) bool {
 	if !validPodLogName(item.Namespace, 63, false) || !validPodLogName(item.Name, 253, true) {
 		return false

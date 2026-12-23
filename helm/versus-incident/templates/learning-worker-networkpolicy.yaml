@@ -1,0 +1,31 @@
+{{- if and (include "versus-incident.learningWorkerEnabled" .) (include "versus-incident.learningWorkerNetworkPolicyEnabled" .) }}
+# The learning worker reaches the same places as the main pod (Postgres,
+# Redis, the cluster API servers, the AI provider, notification channels,
+# DNS), so its egress follows ha.networkPolicy. Nothing calls it: ingress is
+# open only on the port that serves /healthz and /readyz, for the kubelet
+# probes.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "versus-incident.learningWorkerFullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "versus-incident.learningWorkerLabels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "versus-incident.learningWorkerSelectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - port: {{ .Values.config.port }}
+          protocol: TCP
+  egress:
+    {{- if .Values.ha.networkPolicy.allowAllEgress }}
+    - {}
+    {{- else }}
+    {{- toYaml .Values.ha.networkPolicy.egress | nindent 4 }}
+    {{- end }}
+{{- end }}

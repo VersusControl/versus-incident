@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/url"
 	"strconv"
@@ -90,6 +91,10 @@ const (
 	// SystemReadRefusedStreamLimit is a follow refused because the most
 	// follows allowed for the cluster or the process are open.
 	SystemReadRefusedStreamLimit = "stream_limit"
+	// SystemReadRefusedInvalidLimiter is a log read given a byte limiter
+	// whose burst is below one byte, which could never admit a byte. No
+	// request is made.
+	SystemReadRefusedInvalidLimiter = "invalid_limiter"
 )
 
 // SystemReadNotFound is the cause class of a log read whose Pod, container or
@@ -156,6 +161,30 @@ type SystemLogStream struct {
 	mu     sync.Mutex
 	reason string
 	err    error
+
+	// admitted and throttled are the stream's Stats.
+	admitted  atomic.Uint64
+	throttled atomic.Int64
+}
+
+// SystemLogStreamStats is what a follow's byte budget did so far.
+type SystemLogStreamStats struct {
+	// AdmittedBytes is how many bytes read from the API server the budget
+	// admitted; only these reach the scrubber.
+	AdmittedBytes uint64
+	// Throttled is the total time the reader waited on its stream rate and
+	// on the shared limiter. A stream whose Throttled grows as fast as the
+	// time it is open reads as fast as its budget allows.
+	Throttled time.Duration
+}
+
+// Stats returns what the stream's byte budget did so far. It is safe to
+// call from any goroutine, while the stream is open and after it ended.
+func (stream *SystemLogStream) Stats() SystemLogStreamStats {
+	if stream == nil {
+		return SystemLogStreamStats{}
+	}
+	return SystemLogStreamStats{AdmittedBytes: stream.admitted.Load(), Throttled: time.Duration(stream.throttled.Load())}
 }
 
 // Lines returns the scrubbed lines. The channel is closed when the stream
@@ -280,6 +309,84 @@ func newSystemLogPace() systemLogPace {
 	return rate.NewLimiter(rate.Limit(systemLogBytesPerSecond), systemLogBytesPerSecond)
 }
 
+// newSystemLogPaceAt is one stream's byte rate limiter at a rate and burst a
+// caller lowered.
+func newSystemLogPaceAt(bytesPerSecond, burst int) systemLogPace {
+	return rate.NewLimiter(rate.Limit(bytesPerSecond), burst)
+}
+
+// SystemLogByteLimiter is a byte budget a caller shares between log reads; a
+// *rate.Limiter is one. WaitN blocks until n bytes are admitted or ctx ends.
+// A read never asks for more than Burst at once. Burst must be at least one:
+// a read given a limiter with a lower burst is refused with
+// SystemReadRefusedInvalidLimiter before any request is made.
+type SystemLogByteLimiter interface {
+	WaitN(ctx context.Context, n int) error
+	Burst() int
+}
+
+// invalidLogLimiter reports a limiter that could never admit a byte.
+func invalidLogLimiter(limiter SystemLogByteLimiter) bool {
+	return limiter != nil && limiter.Burst() < 1
+}
+
+// SystemLogFollowOptions lowers what one follow reads. The zero value is the
+// follow FollowPodLog opens.
+//
+// Both budgets apply to bytes as they are read from the API server, before
+// the scrubber and line shaping see them. Over budget the reader waits: no
+// line is dropped, and the API server's stream is not read further until the
+// budget admits it, so the scrubber only ever sees admitted bytes. At most one
+// read buffer (32 KiB) waits read but not yet admitted.
+type SystemLogFollowOptions struct {
+	// BytesPerSecond and Burst set the stream's own byte rate. Zero keeps
+	// the ceiling of 256 KiB a second; a value above it is held to it. A
+	// zero Burst is one second at the rate. Burst is held to the ceiling
+	// too, so one stream never reads more at once than a follow does
+	// without options.
+	BytesPerSecond int
+	Burst          int
+	// Shared, when set, is waited on for every byte too, after the
+	// stream's own rate, so the follows that share it read at most its rate
+	// together.
+	Shared SystemLogByteLimiter
+}
+
+// logPace makes a stream's own byte rate limiter for options, and the most
+// one wait may ask of it; zero means any chunk fits, as the default limiter's
+// burst is above the read buffer.
+func (reads *SystemReads) logPace(options SystemLogFollowOptions) (systemLogPace, int) {
+	if options.BytesPerSecond <= 0 && options.Burst <= 0 {
+		return reads.newLogPace(), 0
+	}
+	perSecond := options.BytesPerSecond
+	if perSecond <= 0 || perSecond > systemLogBytesPerSecond {
+		perSecond = systemLogBytesPerSecond
+	}
+	burst := options.Burst
+	if burst <= 0 {
+		burst = perSecond
+	}
+	burst = min(burst, systemLogBytesPerSecond)
+	return reads.newLogPaceAt(perSecond, burst), burst
+}
+
+// waitLogBytes waits for count bytes in pieces of at most burst, so a burst
+// smaller than one read chunk still admits it; burst zero waits in one piece.
+func waitLogBytes(ctx context.Context, pace systemLogPace, burst, count int) error {
+	if burst <= 0 {
+		return pace.WaitN(ctx, count)
+	}
+	for count > 0 {
+		piece := min(count, burst)
+		if err := pace.WaitN(ctx, piece); err != nil {
+			return err
+		}
+		count -= piece
+	}
+	return nil
+}
+
 // systemLogStreams counts the open follows; guarded by SystemReads.mu.
 type systemLogStreams struct {
 	total      int
@@ -335,6 +442,9 @@ func (reads *SystemReads) admitLog(ctx context.Context, clusterID, namespace, po
 		return nil, err
 	}
 	if ok, reason := reads.allowNamespace(ctx, admission, namespace, true); !ok {
+		if policyTimedOut(reason) {
+			return nil, reads.timedOut(admission.key, reason)
+		}
 		return nil, reads.refuse(admission.key, reason)
 	}
 	if admission.service.client == nil || admission.service.client.streamHTTP == nil {
@@ -403,8 +513,18 @@ func (body *systemLogBody) Close() error {
 // the policy refuses or the credential is retired. See SystemLogStream for the
 // reconnect contract.
 func (reads *SystemReads) FollowPodLog(ctx context.Context, clusterID, namespace, pod, container string, since time.Time) (*SystemLogStream, error) {
+	return reads.FollowPodLogWith(ctx, clusterID, namespace, pod, container, since, SystemLogFollowOptions{})
+}
+
+// FollowPodLogWith is FollowPodLog with a lower byte budget: a stream rate
+// and burst held to the ceiling, and a limiter shared with other follows.
+// Zero options open the same follow as FollowPodLog.
+func (reads *SystemReads) FollowPodLogWith(ctx context.Context, clusterID, namespace, pod, container string, since time.Time, options SystemLogFollowOptions) (*SystemLogStream, error) {
 	if reads == nil || !reads.enabled {
 		return nil, &SystemReadError{Class: SystemReadRefused, Reason: SystemReadRefusedNotEnabled}
+	}
+	if invalidLogLimiter(options.Shared) {
+		return nil, &SystemReadError{Class: SystemReadRefused, Reason: SystemReadRefusedInvalidLimiter}
 	}
 	gate, cancelGate := context.WithTimeout(ctx, reads.callTimeout)
 	defer cancelGate()
@@ -453,6 +573,7 @@ func (reads *SystemReads) FollowPodLog(ctx context.Context, clusterID, namespace
 		reads: reads, admission: admission, stream: stream,
 		cluster: clusterID, namespace: namespace,
 		parent: ctx, openedAt: now, admittedAt: admittedAt,
+		options: options,
 	}
 	run.lastRecheck.Store(admittedAt.UnixNano())
 	reads.countLogStream(admission.key, 1)
@@ -481,11 +602,28 @@ func (reads *SystemReads) FollowPodLog(ctx context.Context, clusterID, namespace
 // the run's last SystemPreviousLogLines lines, at most 4 MiB; the API server
 // reads those from their start, so when they are larger it stops before the
 // end of the run and the newest lines are the ones missing. Truncated reports
-// either loss: older lines dropped here, or newest lines never sent. The names must be valid Kubernetes names; the container is required.
-// A container with no previous run answers with class not_found.
+// either loss: older lines dropped here, or newest lines never sent. The
+// names must be valid Kubernetes names; the container is required. A
+// container with no previous run answers with class not_found.
+//
+// Only the lines kept are scrubbed: the newest ones within the kept bytes and
+// lines, counted on the text as read, are chosen first and scrubbed after the
+// read ends.
 func (reads *SystemReads) PreviousPodLog(ctx context.Context, clusterID, namespace, pod, container string, limits SystemPreviousLogLimits) (SystemPreviousLog, error) {
+	return reads.PreviousPodLogWith(ctx, clusterID, namespace, pod, container, limits, nil)
+}
+
+// PreviousPodLogWith is PreviousPodLog that also waits on limiter for every
+// byte read from the API server, before any of it is kept or scrubbed, as a
+// follow waits on its shared limiter. The wait counts against the read's
+// call timeout: a read the limiter holds past it fails with class timeout,
+// as does one whose ctx ends while it waits. A nil limiter is PreviousPodLog.
+func (reads *SystemReads) PreviousPodLogWith(ctx context.Context, clusterID, namespace, pod, container string, limits SystemPreviousLogLimits, limiter SystemLogByteLimiter) (SystemPreviousLog, error) {
 	if reads == nil || !reads.enabled {
 		return SystemPreviousLog{}, &SystemReadError{Class: SystemReadRefused, Reason: SystemReadRefusedNotEnabled}
+	}
+	if invalidLogLimiter(limiter) {
+		return SystemPreviousLog{}, &SystemReadError{Class: SystemReadRefused, Reason: SystemReadRefusedInvalidLimiter}
 	}
 	ctx, cancel := context.WithTimeout(ctx, reads.callTimeout)
 	defer cancel()
@@ -534,7 +672,31 @@ func (reads *SystemReads) PreviousPodLog(ctx context.Context, clusterID, namespa
 		if total > systemPreviousLogRequestBytes {
 			return errSystemLogBudget
 		}
+		if limiter == nil {
+			return nil
+		}
+		if err := waitLogBytes(ctx, limiter, limiter.Burst(), count); err != nil {
+			return fmt.Errorf("%w: %w", errSystemLogWait, err)
+		}
 		return nil
+	}
+	// tail holds the newest lines as read, within the kept bytes and lines
+	// counted on their text, each at most the line limit it is cut to; only
+	// these are scrubbed once the read ends.
+	type rawLine struct {
+		raw []byte
+		cut bool
+	}
+	var tail []rawLine
+	var tailBytes int64
+	hold := func(raw []byte, cut bool) {
+		tail = append(tail, rawLine{raw: raw, cut: cut})
+		tailBytes += int64(min(systemLogTextBytes(raw), reads.logLimits.lineBytes))
+		for len(tail) > 1 && (tailBytes > maxBytes || len(tail) > maxLines) {
+			tailBytes -= int64(min(systemLogTextBytes(tail[0].raw), reads.logLimits.lineBytes))
+			tail = tail[1:]
+			result.Truncated = true
+		}
 	}
 	// keep adds a line and drops the oldest ones beyond the kept bytes and
 	// lines, so the end of the run is what is returned.
@@ -566,7 +728,7 @@ func (reads *SystemReads) PreviousPodLog(ctx context.Context, clusterID, namespa
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			tally.bytes = total
 			class := systemLogCause(readErr)
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || errors.Is(readErr, errSystemLogWait) {
 				class = SystemReadTimeout
 			}
 			tally.cause = class
@@ -582,18 +744,21 @@ func (reads *SystemReads) PreviousPodLog(ctx context.Context, clusterID, namespa
 			result.Truncated = true
 		}
 		if len(raw) > 0 || cut {
-			line, ok := reads.shapeLogLine(raw, cut)
-			if !ok {
-				tally.bytes = total
-				tally.cause = SystemReadRefused
-				_ = reads.finish(admission, tally, nil)
-				return SystemPreviousLog{}, reads.refuse(admission.key, SystemReadRefusedScrubberFailed)
-			}
-			keep(line)
+			hold(raw, cut)
 		}
 		if readErr != nil {
 			break
 		}
+	}
+	for _, held := range tail {
+		line, ok := reads.shapeLogLine(held.raw, held.cut)
+		if !ok {
+			tally.bytes = total
+			tally.cause = SystemReadRefused
+			_ = reads.finish(admission, tally, nil)
+			return SystemPreviousLog{}, reads.refuse(admission.key, SystemReadRefusedScrubberFailed)
+		}
+		keep(line)
 	}
 	var truncatedLines uint64
 	for _, line := range result.Lines {
@@ -608,6 +773,22 @@ func (reads *SystemReads) PreviousPodLog(ctx context.Context, clusterID, namespa
 }
 
 var errSystemLogBudget = errors.New("kubernetes: system log byte budget reached")
+
+// errSystemLogWait is a read whose byte limiter did not admit its bytes.
+var errSystemLogWait = errors.New("kubernetes: system log byte limiter wait failed")
+
+// systemLogTextBytes is the length of a raw line's text without the runtime
+// timestamp shapeLogLine splits off.
+func systemLogTextBytes(raw []byte) int {
+	stamp, rest, found := bytes.Cut(raw, []byte(" "))
+	if _, err := time.Parse(time.RFC3339Nano, string(stamp)); err != nil {
+		return len(raw)
+	}
+	if !found {
+		return 0
+	}
+	return len(rest)
+}
 
 // readSystemLogLine reads one line. It keeps at most keep bytes of it,
 // without the line end, and reads and drops the rest; cut reports a dropped
@@ -707,22 +888,38 @@ type systemLogRun struct {
 	// lines, bytes and truncated are counted as the stream reads and moved
 	// into the counters at every recheck and at the close.
 	lines, bytes, truncated atomic.Uint64
+	// options lower the stream's byte budget.
+	options SystemLogFollowOptions
 }
 
 // follow reads the stream until it ends and returns the close reason.
 func (run *systemLogRun) follow(ctx context.Context, body io.Reader) (string, error) {
 	reads := run.reads
 	limits := reads.logLimits
-	pace := reads.newLogPace()
+	pace, paceBurst := reads.logPace(run.options)
+	shared := run.options.Shared
 	reader := bufio.NewReaderSize(body, systemLogReadBuffer)
 	var total, replay int64
+	// account admits each chunk before it is kept, so a line reaches the
+	// scrubber only once every byte of it was admitted.
 	account := func(count int) error {
 		total += int64(count)
 		run.bytes.Add(uint64(count))
 		if total > limits.streamBytes {
 			return errSystemLogBudget
 		}
-		return pace.WaitN(ctx, count)
+		started := reads.now()
+		err := waitLogBytes(ctx, pace, paceBurst, count)
+		if err == nil && shared != nil {
+			err = waitLogBytes(ctx, shared, shared.Burst(), count)
+		}
+		if waited := reads.now().Sub(started); waited > 0 {
+			run.stream.throttled.Add(int64(waited))
+		}
+		if err == nil {
+			run.stream.admitted.Add(uint64(count))
+		}
+		return err
 	}
 	for {
 		raw, consumed, cut, readErr := readSystemLogLine(reader, limits.rawLineCut, account)
@@ -877,8 +1074,11 @@ func (run *systemLogRun) recheck(ctx context.Context) string {
 		return SystemReadRefusedLaneOff
 	case !learning.Scope.Allows(run.namespace):
 		return SystemReadRefusedOutOfScope
-	case !reads.askPolicy(gate, run.cluster, SystemReadLaneLogs, ""), !reads.askPolicy(gate, run.cluster, SystemReadLaneLogs, run.namespace):
-		return SystemReadRefusedPolicy
+	}
+	for _, namespace := range []string{"", run.namespace} {
+		if allowed, reason := reads.askPolicy(gate, run.cluster, SystemReadLaneLogs, namespace); !allowed {
+			return reason
+		}
 	}
 	if service.validateCredential(gate) != nil {
 		return SystemReadRefusedCredential

@@ -529,9 +529,11 @@ func cloneConnectorsConfig(src ConnectorsConfig) ConnectorsConfig {
 	out.Kubernetes.ExcludeResources = append([]string(nil), src.Kubernetes.ExcludeResources...)
 	out.Kubernetes.Namespaces = append([]string(nil), src.Kubernetes.Namespaces...)
 	out.Kubernetes.AnomalyDetection = cloneAnyMap(src.Kubernetes.AnomalyDetection)
+	out.Kubernetes.AnomalyDetectionInvalid = cloneInvalidSettingsBlock(src.Kubernetes.AnomalyDetectionInvalid)
 	out.Kubernetes.Clusters = append([]KubernetesClusterConfig(nil), src.Kubernetes.Clusters...)
 	for index := range out.Kubernetes.Clusters {
 		out.Kubernetes.Clusters[index].AnomalyDetection = cloneAnyMap(src.Kubernetes.Clusters[index].AnomalyDetection)
+		out.Kubernetes.Clusters[index].AnomalyDetectionInvalid = cloneInvalidSettingsBlock(src.Kubernetes.Clusters[index].AnomalyDetectionInvalid)
 		out.Kubernetes.Clusters[index].ChangeCapture = src.Kubernetes.Clusters[index].ChangeCapture
 		out.Kubernetes.Clusters[index].EndpointCIDRs = append([]string(nil), src.Kubernetes.Clusters[index].EndpointCIDRs...)
 		out.Kubernetes.Clusters[index].ExcludeResources = append([]string(nil), src.Kubernetes.Clusters[index].ExcludeResources...)

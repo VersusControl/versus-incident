@@ -40,7 +40,7 @@ afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 describe("Kubernetes presentation", () => {
   it("keeps Workloads second without changing deep-link identifiers", () => {
-    expect(kubernetesExplorerTabs.map((tab) => tab.id)).toEqual(["overview", "resources", "issues", "timeline", "topology", "nodes", "releases", "gitops", "traffic", "agent"]);
+    expect(kubernetesExplorerTabs.map((tab) => tab.id)).toEqual(["overview", "resources", "issues", "timeline", "topology", "nodes", "releases", "gitops", "traffic", "agent", "settings"]);
   });
   it("hides size and paging reasons and keeps one neutral keyboard disclosure", () => {
     const warnings = failureWarnings([{ class: "item_limit" }, { class: "page_limit" }, { resource_id: "core~v1~secrets", class: "forbidden" }]);

@@ -1,0 +1,2 @@
+# EXPECT_FAIL
+connectors.kubernetes.clusters \(production\): anomalyDetection must be a map of settings

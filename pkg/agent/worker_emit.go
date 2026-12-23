@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 
+	"github.com/VersusControl/versus-incident/pkg/agent/detectemit"
 	"github.com/VersusControl/versus-incident/pkg/core"
 	"github.com/VersusControl/versus-incident/pkg/utils"
 )
@@ -71,59 +72,8 @@ type workerDetectAudit struct{ w *Worker }
 func (a workerDetectAudit) Record(event *DetectEvent) { a.w.detect.Record(event) }
 
 func (w *Worker) recordDetectEvent(event *DetectEvent, emission *core.DetectionEmissionResult) {
-	stampDetectEmission(event, emission)
+	event.StampEmission(emission)
 	w.detect.Record(event)
-}
-
-// stampDetectEmission copies the episode and notification result onto the
-// audit record.
-func stampDetectEmission(event *DetectEvent, emission *core.DetectionEmissionResult) {
-	if emission != nil {
-		event.EpisodeID = emission.EpisodeID
-		event.IncidentID = emission.IncidentID
-		event.OccurrenceDelta = emission.OccurrenceDelta
-		event.OccurrenceCount = emission.OccurrenceCount
-		event.EpisodeAction = emission.EpisodeAction
-		event.NotificationOutcome = emission.NotificationOutcome
-		event.EpisodeError = emission.EpisodeError
-	}
-}
-
-// sampleMessages returns up to `max` non-empty Message fields from
-// signals — used to attach a few representative log lines to the
-// detect audit log.
-func sampleMessages(signals []core.Signal, max int) []string {
-	if max <= 0 {
-		return nil
-	}
-	out := make([]string, 0, max)
-	for _, s := range signals {
-		if s.Message == "" {
-			continue
-		}
-		out = append(out, s.Message)
-		if len(out) == max {
-			break
-		}
-	}
-	return out
-}
-
-// strongestSeverity returns the highest-ranked operator-declared severity
-// carried by the grouped signals (the rule's `severity`), normalized to a
-// canonical value. Returns "" when no signal carries a recognised declared
-// severity (e.g. auto-discovered metric signals or log signals), so the
-// downstream floor is simply absent and the AI decides.
-func strongestSeverity(signals []core.Signal) string {
-	best := ""
-	bestRank := 0
-	for _, s := range signals {
-		if r := utils.SeverityRank(s.Severity); r > bestRank {
-			bestRank = r
-			best = utils.NormalizeSeverity(s.Severity)
-		}
-	}
-	return best
 }
 
 func observationSeverity(observation core.Observation) string {
@@ -133,14 +83,8 @@ func observationSeverity(observation core.Observation) string {
 	return strongestSeverity(observation.Samples)
 }
 
-// clampSeverityFloor raises finding.Severity up to floor when floor is a
-// recognised severity stronger than the AI's verdict. It never demotes — an
-// AI escalation above the floor is preserved. A no-op when floor is empty.
-func clampSeverityFloor(f *core.AIFinding, floor string) {
-	if f == nil || floor == "" {
-		return
-	}
-	if utils.SeverityRank(floor) > utils.SeverityRank(f.Severity) {
-		f.Severity = utils.NormalizeSeverity(floor)
-	}
+// strongestSeverity is the strongest declared severity among signals; see
+// detectemit.StrongestSeverity.
+func strongestSeverity(signals []core.Signal) string {
+	return detectemit.StrongestSeverity(signals)
 }

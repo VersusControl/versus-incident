@@ -2,7 +2,6 @@ package services
 
 import (
 	"errors"
-	"os"
 	"testing"
 	"time"
 
@@ -309,10 +308,7 @@ func TestCreateIncident_HandledEscalationPreservesInitialDeliveryAndOperatorStat
 }
 
 func TestCreateIncidentFromFinding_SuppressedInitialVisibleOnPostgres(t *testing.T) {
-	dsn := os.Getenv("TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("TEST_POSTGRES_DSN not set; skipping postgres tests")
-	}
+	dsn := isolatedPostgresDSN(t)
 	provider, err := storage.NewPostgres(storage.PostgresOptions{DSN: dsn})
 	if err != nil {
 		t.Fatalf("NewPostgres: %v", err)
@@ -348,10 +344,7 @@ func TestCreateIncidentFromFinding_SuppressedInitialVisibleOnPostgres(t *testing
 }
 
 func TestCreateIncident_HandledEscalationPreservesInitialStateOnPostgres(t *testing.T) {
-	dsn := os.Getenv("TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("TEST_POSTGRES_DSN not set; skipping postgres tests")
-	}
+	dsn := isolatedPostgresDSN(t)
 	provider, err := storage.NewPostgres(storage.PostgresOptions{DSN: dsn})
 	if err != nil {
 		t.Fatalf("NewPostgres: %v", err)

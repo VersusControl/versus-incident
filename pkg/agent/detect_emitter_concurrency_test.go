@@ -71,7 +71,7 @@ func TestDetectEmitterConcurrentEmitKeepsEachRequestsEvidence(t *testing.T) {
 			sent[f] = f.Subject.Name
 			return nil
 		},
-		logf: func(string, ...any) {},
+		Logf: func(string, ...any) {},
 	}
 	const goroutines, perGoroutine, keys = 32, 20, 4
 	var wg sync.WaitGroup
@@ -135,7 +135,7 @@ func TestDetectEmitterEvidenceDoesNotLeakThroughTheCache(t *testing.T) {
 	e := &DetectEmitter{
 		AI:      AIBundle{Detect: model, Cache: ai.NewResultCache(time.Hour, nil)},
 		Emitter: func(f *core.AIFinding, _ core.AgentResult, _, _ string) error { sent = append(sent, f); return nil },
-		logf:    func(string, ...any) {},
+		Logf:    func(string, ...any) {},
 	}
 	withEvidence := requestFor("cond-x", "pod-a")
 	plain := emitRequest()
@@ -191,7 +191,7 @@ func TestDetectEmitterLargeEvidenceKeepsTheSummaryBounded(t *testing.T) {
 	var sent []*core.AIFinding
 	e := &DetectEmitter{
 		Emitter: func(f *core.AIFinding, _ core.AgentResult, _, _ string) error { sent = append(sent, f); return nil },
-		logf:    func(string, ...any) {},
+		Logf:    func(string, ...any) {},
 	}
 	started := time.Now()
 	if got := e.Emit(context.Background(), r); got != "emitted_basic" {
@@ -275,7 +275,7 @@ func FuzzDetectEmitterRequestText(f *testing.F) {
 		for _, bundle := range []AIBundle{{}, {Detect: &freshFindingModel{}, Cache: ai.NewResultCache(time.Hour, nil)}} {
 			var sent *core.AIFinding
 			audit := &lockedAudit{}
-			e := &DetectEmitter{AI: bundle, Audit: audit, logf: func(string, ...any) {},
+			e := &DetectEmitter{AI: bundle, Audit: audit, Logf: func(string, ...any) {},
 				Emitter: func(f *core.AIFinding, _ core.AgentResult, _, _ string) error { sent = f; return nil }}
 			for range 2 { // the second call takes the cache path when AI is on
 				outcome := e.Emit(context.Background(), r)

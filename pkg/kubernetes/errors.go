@@ -560,6 +560,10 @@ func DiagnoseError(err error) ErrorDetail {
 	// before the general case: the client restarts the list at page 1.
 	case errors.Is(err, ErrCursorExpired):
 		return ErrorDetail{Code: "cursor_expired", Message: "The list changed since this page was loaded.", Action: "Reload the list from the first page.", Retryable: false}
+	// Refused metrics learning is an invalid argument too; it is named first
+	// so the client shows why the toggle cannot be turned on.
+	case errors.Is(err, ErrMetricsNotServed):
+		return ErrorDetail{Code: "metrics_not_served", Message: "Metrics learning cannot be turned on: " + MetricsNotServedMessage + ".", Action: "Install metrics-server in the cluster, then turn Metrics on.", Retryable: false}
 	case errors.Is(err, ErrInvalidArguments):
 		return ErrorDetail{Code: "invalid_arguments", Message: "The Kubernetes request is missing or has invalid parameters.", Action: "Check the namespace, resource ID, object name, container, and numeric limits.", Retryable: false}
 	case errors.Is(err, ErrRequestTooLarge):

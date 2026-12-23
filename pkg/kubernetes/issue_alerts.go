@@ -513,6 +513,11 @@ func (service *Service) logIssueAlertDelivery(err error) {
 		problems().Clear(key, "kubernetes: cluster %q issue alerts delivered again", service.scope.ClusterID)
 	case errors.Is(err, context.Canceled) || errors.Is(err, kubechanges.ErrLeaseLost) || service.identity.ctx.Err() != nil:
 		logging.Debugf("kubernetes: issue alert run for cluster %q ended early", service.scope.ClusterID)
+	case errors.Is(err, storage.ErrDetectionClaimInterrupted):
+		// The alert's detection-episode claim waited on the database past
+		// the run's deadline: nothing was sent, and the channel is not at
+		// fault.
+		problems().Fail(slog.LevelWarn, key, "detection claim wait", "kubernetes: cluster %q issue alerts waited on the database to record the alert and will retry next cycle; check the database's load and locks on the detection episodes table", service.scope.ClusterID)
 	case isHistoryStoreError(err):
 		problems().Fail(slog.LevelWarn, key, "storage unavailable", "kubernetes: cluster %q issue alerts paused (storage unavailable); they resume on the next cycle the history store answers; check that the storage backend is reachable", service.scope.ClusterID)
 	case errors.As(err, new(issueAlertStoreError)):

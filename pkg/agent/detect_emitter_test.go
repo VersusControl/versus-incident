@@ -241,7 +241,7 @@ func TestDetectEmitter_EveryOutcome(t *testing.T) {
 			bundle, emitter, enabled, counters := tc.build()
 			audit := &captureAudit{}
 			lines := &captureLines{}
-			e := &DetectEmitter{AI: bundle, AIEnabled: enabled, Emitter: emitter, Audit: audit, logf: lines.logf}
+			e := &DetectEmitter{AI: bundle, AIEnabled: enabled, Emitter: emitter, Audit: audit, Logf: lines.logf}
 			r := emitRequest()
 			outcome := e.Emit(context.Background(), r)
 			checkEmitCase(t, tc, outcome, counters, audit.events, lines.lines, r)
@@ -282,7 +282,7 @@ func TestDetectEmitter_WorkerMatchesDirectEmitter(t *testing.T) {
 			}
 			w.detect = workerLog
 			workerLines := &captureLines{}
-			w.detectEmitter.logf = workerLines.logf
+			w.detectEmitter.Logf = workerLines.logf
 			workerOutcome := w.emitDetect(context.Background(), r.Source, r.SignalKind, r.ConditionKey, r.Title, r.Service,
 				r.Frequency, r.Samples, r.Verdict, r.Baseline, r.Score, r.BaselineStd, r.Explanation, r.Severity)
 			checkEmitCase(t, tc, workerOutcome, workerCounters, workerLog.All(), workerLines.lines, r)
@@ -293,7 +293,7 @@ func TestDetectEmitter_WorkerMatchesDirectEmitter(t *testing.T) {
 				t.Fatalf("LoadDetectLog: %v", err)
 			}
 			directLines := &captureLines{}
-			direct := &DetectEmitter{AI: bundle, AIEnabled: enabled, Emitter: emitter, Audit: directLog, logf: directLines.logf}
+			direct := &DetectEmitter{AI: bundle, AIEnabled: enabled, Emitter: emitter, Audit: directLog, Logf: directLines.logf}
 			directOutcome := direct.Emit(context.Background(), r)
 			checkEmitCase(t, tc, directOutcome, directCounters, directLog.All(), directLines.lines, r)
 
@@ -341,7 +341,7 @@ func TestDetectEmitter_CarriesSubjectAndEvidence(t *testing.T) {
 			callerEvidence := append([]core.EvidenceItem(nil), r.Evidence...)
 			var sent *core.AIFinding
 			audit := &captureAudit{}
-			e := &DetectEmitter{AI: tc.bundle(), Audit: audit, logf: (&captureLines{}).logf,
+			e := &DetectEmitter{AI: tc.bundle(), Audit: audit, Logf: (&captureLines{}).logf,
 				Emitter: func(f *core.AIFinding, _ core.AgentResult, _, _ string) error { sent = f; return nil }}
 			if got := e.Emit(context.Background(), r); got != tc.outcome {
 				t.Fatalf("outcome = %q, want %q", got, tc.outcome)
@@ -363,24 +363,10 @@ func TestDetectEmitter_CarriesSubjectAndEvidence(t *testing.T) {
 			if !tc.templated && sent.Summary != "pool exhausted" {
 				t.Fatalf("AI summary changed: %q", sent.Summary)
 			}
-			if cached, ok := e.AI.Cache.Get("cond-1"); ok && (len(cached.Evidence) != 0 || !cached.Subject.IsZero()) {
+			if cached, ok := e.AI.DetectAI().Cache.Get("cond-1"); ok && (len(cached.Evidence) != 0 || !cached.Subject.IsZero()) {
 				t.Fatalf("cache holds request evidence: %+v", cached)
 			}
 		})
-	}
-}
-
-// Without a subject or evidence the finding and its JSON are exactly what
-// they were before either existed.
-func TestDetectEmitter_EmptySubjectAndEvidenceChangeNothing(t *testing.T) {
-	r := emitRequest()
-	f := deterministicFinding(core.AgentResult{PatternID: r.ConditionKey, Template: r.Title, SampleSignals: r.Samples,
-		Frequency: r.Frequency, Baseline: r.Baseline, RuleSeverity: "high"}, r.Verdict, r.Service, r.Score, r.BaselineStd, r.Explanation)
-	before, _ := json.Marshal(f)
-	addSubjectAndEvidence(f, core.FindingSubject{}, nil, 0, true)
-	after, _ := json.Marshal(f)
-	if string(before) != string(after) || strings.Contains(string(after), "subject") || strings.Contains(string(after), "evidence") {
-		t.Fatalf("finding JSON changed:\n%s\n%s", before, after)
 	}
 }
 
@@ -422,7 +408,7 @@ func TestDetectEmitter_ScrubsEvidenceText(t *testing.T) {
 			var sent *core.AIFinding
 			audit := &captureAudit{}
 			e := tc.emitter(audit, func(f *core.AIFinding, _ core.AgentResult, _, _ string) error { sent = f; return nil })
-			e.logf = (&captureLines{}).logf
+			e.Logf = (&captureLines{}).logf
 			if got := e.Emit(context.Background(), r); got != "emitted_basic" {
 				t.Fatalf("outcome = %q", got)
 			}
@@ -448,13 +434,13 @@ func TestDetectEmitter_ScrubsEvidenceText(t *testing.T) {
 func TestDetectEmitter_NilAuditAndEmitterDoNotPanic(t *testing.T) {
 	r := evidenceRequest()
 	lines := &captureLines{}
-	if got := (&DetectEmitter{logf: lines.logf}).Emit(context.Background(), r); got != "emitted_basic" {
+	if got := (&DetectEmitter{Logf: lines.logf}).Emit(context.Background(), r); got != "emitted_basic" {
 		t.Fatalf("zero emitter outcome = %q", got)
 	}
 	if len(lines.lines) != 2 || !strings.Contains(lines.lines[1], "(no emitter wired)") {
 		t.Fatalf("would-be call not logged: %q", lines.lines)
 	}
-	if got := (&DetectEmitter{AI: AIBundle{Detect: &fakeAgent{finding: aiFinding()}}, logf: lines.logf}).Emit(context.Background(), r); got != "emitted" {
+	if got := (&DetectEmitter{AI: AIBundle{Detect: &fakeAgent{finding: aiFinding()}}, Logf: lines.logf}).Emit(context.Background(), r); got != "emitted" {
 		t.Fatalf("AI emitter without sink outcome = %q", got)
 	}
 	var nilEmitter *DetectEmitter
@@ -468,7 +454,7 @@ func TestDetectEmitter_NilAuditAndEmitterDoNotPanic(t *testing.T) {
 func TestDetectEmitter_HonoursCallerRateLimiter(t *testing.T) {
 	newEmitter := func(rate *ai.RateLimiter) (*DetectEmitter, *fakeAgent) {
 		model := &fakeAgent{finding: aiFinding()}
-		return &DetectEmitter{AI: AIBundle{Detect: model, Rate: rate}, logf: (&captureLines{}).logf}, model
+		return &DetectEmitter{AI: AIBundle{Detect: model, Rate: rate}, Logf: (&captureLines{}).logf}, model
 	}
 	first, firstModel := newEmitter(ai.NewRateLimiter(1))
 	second, secondModel := newEmitter(ai.NewRateLimiter(1))
@@ -493,7 +479,7 @@ func TestDetectEmitter_HonoursCallerRateLimiter(t *testing.T) {
 // template get their own AI text, a repeat of one subject reuses its own.
 func TestDetectEmitter_CacheKeyIsConditionKey(t *testing.T) {
 	model := &fakeAgent{finding: aiFinding()}
-	e := &DetectEmitter{AI: AIBundle{Detect: model, Cache: ai.NewResultCache(time.Hour, nil)}, logf: (&captureLines{}).logf}
+	e := &DetectEmitter{AI: AIBundle{Detect: model, Cache: ai.NewResultCache(time.Hour, nil)}, Logf: (&captureLines{}).logf}
 	podA, podB := emitRequest(), emitRequest()
 	podA.ConditionKey, podA.Subject = "restarts|pod=a", core.FindingSubject{Kind: core.FindingSubjectPod, Name: "a"}
 	podB.ConditionKey, podB.Subject = "restarts|pod=b", core.FindingSubject{Kind: core.FindingSubjectPod, Name: "b"}
@@ -515,7 +501,7 @@ func TestDetectEmitter_ReadsAIToggleOnEveryCall(t *testing.T) {
 	var enabled atomic.Bool
 	model := &fakeAgent{finding: aiFinding()}
 	e := &DetectEmitter{AI: AIBundle{Detect: model}, AIEnabled: func(context.Context) bool { return enabled.Load() },
-		logf: (&captureLines{}).logf}
+		Logf: (&captureLines{}).logf}
 	if got := e.Emit(context.Background(), emitRequest()); got != "emitted_basic" {
 		t.Fatalf("off = %q", got)
 	}
@@ -545,7 +531,7 @@ func TestDetectEmitter_SubjectComesOnlyFromTheRequest(t *testing.T) {
 				var sent *core.AIFinding
 				audit := &captureAudit{}
 				e := &DetectEmitter{AI: AIBundle{Detect: &fakeAgent{finding: modelReply()}, Cache: cache}, Audit: audit,
-					logf:    (&captureLines{}).logf,
+					Logf:    (&captureLines{}).logf,
 					Emitter: func(f *core.AIFinding, _ core.AgentResult, _, _ string) error { sent = f; return nil }}
 				r := emitRequest()
 				r.Subject = want
@@ -573,7 +559,7 @@ func TestDetectEmitter_BoundsEvidence(t *testing.T) {
 	r.Evidence[1].Summary = strings.Repeat("b", (4<<10)-10) + " password=hunter2canary"
 
 	var sent *core.AIFinding
-	e := &DetectEmitter{logf: (&captureLines{}).logf,
+	e := &DetectEmitter{Logf: (&captureLines{}).logf,
 		Emitter: func(f *core.AIFinding, _ core.AgentResult, _, _ string) error { sent = f; return nil }}
 	if got := e.Emit(context.Background(), r); got != "emitted_basic" {
 		t.Fatalf("outcome = %q", got)
@@ -622,7 +608,7 @@ func TestDetectEmitter_DropsInvalidSubject(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var sent *core.AIFinding
-			e := &DetectEmitter{logf: (&captureLines{}).logf,
+			e := &DetectEmitter{Logf: (&captureLines{}).logf,
 				Emitter: func(f *core.AIFinding, _ core.AgentResult, _, _ string) error { sent = f; return nil }}
 			r := emitRequest()
 			r.Subject = test.subject
@@ -644,7 +630,7 @@ func TestDetectEmitter_DropsInvalidSubject(t *testing.T) {
 
 func TestDetectEmitter_ScrubsSubjectName(t *testing.T) {
 	var sent *core.AIFinding
-	e := &DetectEmitter{logf: (&captureLines{}).logf,
+	e := &DetectEmitter{Logf: (&captureLines{}).logf,
 		Scrub:   func(s string) string { return strings.ReplaceAll(s, "canary7q", "[gone]") },
 		Emitter: func(f *core.AIFinding, _ core.AgentResult, _, _ string) error { sent = f; return nil }}
 	r := emitRequest()

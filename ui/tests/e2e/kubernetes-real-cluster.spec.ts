@@ -3372,7 +3372,7 @@ test.describe("Read-only external cluster acceptance", () => {
           coverageTipDetails = await tipPopover.evaluate((el) => ({
             heading: el.querySelector("h4")?.textContent?.trim() ?? null,
             bodyText: el.querySelector("p")?.textContent?.trim() ?? null,
-            hasAgentLink: Boolean(el.querySelector(`a[href*="view=agent"]`)),
+            hasSettingsLink: Boolean(el.querySelector(`a[href*="view=settings"]`)),
           }));
           await page.keyboard.press("Escape");
         }
@@ -3570,11 +3570,11 @@ test.describe("Read-only external cluster acceptance", () => {
       await expect(agentSection).toBeVisible();
       const learningSection = agentSection.getByRole("region", { name: "Agent learning", exact: true });
       await expect(learningSection).toBeVisible();
-      await expect(learningSection.getByText("Preview", { exact: true })).toBeVisible();
+      await expect(learningSection.getByRole("table", { name: "Learning lanes", exact: true })).toBeVisible();
+      await expect(agentSection.getByRole("region", { name: "Findings", exact: true })).toBeVisible();
 
-      const captureSection = agentSection.getByRole("region", { name: "Log capture at break", exact: true });
-      await expect(captureSection).toBeVisible();
-      await expect(captureSection.getByText("Always on", { exact: true })).toBeVisible();
+      // Log capture lives in the cluster settings, behind the gear.
+      await expect(agentSection.getByRole("region", { name: "Log capture at break", exact: true })).toHaveCount(0);
 
       const agentUiState = await agentSection.evaluate((el) => {
         const switches = Array.from(el.querySelectorAll<HTMLInputElement>(`input[role="switch"]`)).map((s) => ({
@@ -3584,26 +3584,27 @@ test.describe("Read-only external cluster acceptance", () => {
         }));
         const text = el.textContent ?? "";
         const hasNoSourceEmptyState = text.includes("No log data source is configured");
-        const saveBtn = Array.from(el.querySelectorAll<HTMLButtonElement>("button")).find((b) =>
-          (b.textContent ?? "").includes("Save settings"),
-        );
-        const discardBtn = Array.from(el.querySelectorAll<HTMLButtonElement>("button")).find((b) =>
-          (b.textContent ?? "").includes("Discard changes"),
-        );
+        // The save bar shows only with unsaved changes.
+        const saveBar = el.querySelector('[role="region"][aria-label="Unsaved changes"]');
         return {
           switches,
           hasNoSourceEmptyState,
-          saveButtonDisabled: saveBtn ? saveBtn.disabled : null,
-          discardButtonDisabled: discardBtn ? discardBtn.disabled : null,
+          saveBarShown: saveBar !== null,
         };
       });
-      if (breakAndAgentProbe.agentSettings.canWrite) {
-        expect(agentUiState.saveButtonDisabled).toBe(true);
-        expect(agentUiState.discardButtonDisabled).toBe(true);
-      }
+      expect(agentUiState.saveBarShown).toBe(false);
 
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
       await captureRedacted("eks-agent", 1440, "readonly");
+
+      await page.getByRole("tab", { name: "Cluster settings" }).click();
+      const settingsSection = page.getByRole("region", { name: "Cluster settings", exact: true });
+      const captureSection = settingsSection.getByRole("region", { name: "Log capture at break", exact: true });
+      await expect(captureSection).toBeVisible();
+      await expect(captureSection.getByText("Always on", { exact: true })).toBeVisible();
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+      await captureRedacted("eks-cluster-settings", 1440, "readonly");
+      await page.getByRole("tab", { name: "Agent", exact: true }).click();
 
       // 8. Mobile viewport (390x844) responsive checks & captures
       await page.setViewportSize({ width: 390, height: 844 });

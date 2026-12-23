@@ -1,66 +1,230 @@
-import { useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Activity, FileText, Save, Waypoints } from "lucide-react";
-import { type KubernetesAgentSettings, type KubernetesAgentSettingsInput } from "@/lib/api";
+import { useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useMutation } from "@tanstack/react-query";
+import { Switch } from "@/components/settings/FormControls";
+import { ApiError, type KubernetesAgentSettings } from "@/lib/api";
+import { applyLearningEdits, emptiesInclude, excludeEdits, hasEdits, includeEdits, learningEditCount, pendingLearningEdits, type LearningEdits } from "@/lib/kubernetesSettingsEdits";
 import { useKubernetesCluster, useKubernetesQuery } from "@/lib/useKubernetesCluster";
-import { KubernetesLinkedSource } from "./KubernetesLinkedSource";
+import { LearningCard, LearningFindings, LearningWarnings, type LaneRowInput } from "./KubernetesAgentLearning";
+import { useLearningStatus } from "@/lib/useLearningStatus";
+import { useStoreAgentSettings } from "@/lib/useStoreAgentSettings";
+
+function namespaceList(text: string): string[] {
+  return text.split(/[\s,]+/).map((name) => name.trim()).filter(Boolean);
+}
+
+// The lines under the Traces row. A server without the toggle gate gets the
+// single preferred match it always sent; a disabled gate or a linked source
+// that answered shows the gate's message; detected backends show one line per
+// kind and namespace.
+function traceLines(detected: KubernetesAgentSettings["detected"]): string[] {
+  const gate = detected.trace_toggle;
+  if (!gate) return [detected.traces ? `${detected.traces.kind} found in ${detected.traces.namespace}` : "No tracing backend found"];
+  if (gate.state === "disabled" || gate.reason === "linked_source_answers") return [gate.message];
+  const lines = [...new Set((detected.trace_detection?.matches ?? []).map((match) => `${match.kind} found in ${match.namespace}`))];
+  return lines.length ? lines : [gate.message];
+}
+
+// The linked trace source's last answer, unless the gate's own line already
+// names the source that answered.
+function linkedTraceLine(detected: KubernetesAgentSettings["detected"]): string | undefined {
+  const gate = detected.trace_toggle;
+  const linked = gate?.linked_source;
+  if (!linked?.name || gate?.reason === "linked_source_answers") return undefined;
+  return linked.answered ? `Linked source ${linked.name} answered` : `Linked source ${linked.name} did not answer${linked.class ? `: ${linked.class}` : ""}`;
+}
+
+const learningLanes = ["logs", "events", "metrics", "traces"] as const;
+type LearningLane = typeof learningLanes[number];
+const laneLabels: Record<LearningLane, string> = { logs: "Logs learning", events: "Events learning", metrics: "Metrics learning", traces: "Traces learning" };
+
+/** The server's own words for a save it refused because the cluster does not serve metrics; undefined for any other failure. */
+function metricsRefusal(error: unknown): { error: string; action?: string } | undefined {
+  if (!(error instanceof ApiError) || !error.body || typeof error.body !== "object") return undefined;
+  const body = error.body as { code?: unknown; error?: unknown; action?: unknown };
+  if (body.code !== "metrics_not_served" || typeof body.error !== "string" || !body.error) return undefined;
+  return { error: body.error, action: typeof body.action === "string" && body.action ? body.action : undefined };
+}
 
 export function KubernetesAgentTab({ clusterName }: { clusterName?: string }) {
   const { client, cluster } = useKubernetesCluster();
   const settings = useKubernetesQuery({ queryKey: ["kubernetes-agent-settings"], queryFn: () => client.kubernetesAgentSettings(), retry: false, refetchInterval: false });
+  // The learning status is read once the settings are on screen; its
+  // warnings sit behind the one marker next to the title.
+  const status = useLearningStatus(settings.data !== undefined);
   return <section aria-label="Kubernetes Agent" className="min-w-0 p-1 text-xs sm:p-4">
-    <header className="mb-5"><div className="flex flex-wrap items-center gap-3"><h2 className="text-lg font-semibold text-ink-50">Agent</h2><span className="pill">cluster {cluster ?? clusterName ?? "Unavailable"}</span></div><p className="mt-2 text-ink-300">Log capture and linked sources for this cluster.</p></header>
+    <header className="mb-4 flex flex-wrap items-center gap-3">
+      <h2 className="text-lg font-semibold text-ink-50">Agent</h2>
+      <span className="pill">cluster {cluster ?? clusterName ?? "Unavailable"}</span>
+      {settings.data && !settings.data.can_write && <span className="pill">Read only</span>}
+      {(settings.data || !settings.isError) && <LearningWarnings warnings={status.data?.warnings} general={settings.isError ? ["Settings could not be refreshed"] : []} />}
+    </header>
     {settings.isPending && <p role="status">Loading Agent settings...</p>}
-    {settings.isError && <p role="alert" className="text-sev-warning">Agent settings unavailable.<button type="button" className="btn ml-2" onClick={() => void settings.refetch()}>Retry</button></p>}
-    {!settings.isError && settings.data && <AgentSettings key={cluster ?? "default"} settings={settings.data} />}
+    {settings.isError && !settings.data && <p role="alert" className="text-sev-warning-text">Agent settings unavailable.<button type="button" className="btn ml-2" onClick={() => void settings.refetch()}>Retry</button></p>}
+    {settings.data && <AgentSettings key={cluster ?? "default"} settings={settings.data} />}
   </section>;
 }
 
+/** Thrown instead of saving when merged removals would include all namespaces; the user confirms by saving again. */
+class IncludesAllNamespaces extends Error {}
+
+/**
+ * A namespace list as text. `stored` is the saved list and `names` the same
+ * list with the unsaved edits. What the user typed is compared with the list
+ * they were shown, so a name another admin changed since is not taken for
+ * their edit. The text follows a newer stored list once the input is left.
+ */
+function NamespaceInput({ label, placeholder, stored, names, disabled, onNames }: { label: string; placeholder?: string; stored: string[]; names: string[]; disabled: boolean; onNames: (shown: string[], typed: string[]) => void }) {
+  const [shown, setShown] = useState({ stored, text: names.join(", ") });
+  const [focused, setFocused] = useState(false);
+  if (!focused && shown.stored.join() !== stored.join()) setShown({ stored, text: names.join(", ") });
+  return <label className="flex flex-col gap-1 text-ink-300">{label}<input className="input w-56" placeholder={placeholder} value={shown.text} disabled={disabled} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
+    onChange={(event) => { setShown({ ...shown, text: event.target.value }); onNames(shown.stored, namespaceList(event.target.value)); }} /></label>;
+}
+
+// While the Save bar shows, the settings stretch to the bottom of the page's
+// scroll area, so the bar (pushed down with mt-auto) rests on the window
+// bottom even when the tab is shorter than the window. Long content is left
+// as it is: the bar's sticky bottom-0 already pins it there.
+function useFillScrollArea(ref: RefObject<HTMLDivElement | null>, active: boolean) {
+  useLayoutEffect(() => {
+    const root = ref.current;
+    const area = root?.closest("main");
+    if (!root || !area || !active) { if (root) root.style.minHeight = ""; return; }
+    const fit = () => {
+      // The space under the settings inside the scroll area: each enclosing
+      // box's bottom padding and border, and their bottom margins.
+      let below = parseFloat(getComputedStyle(root).marginBottom) || 0;
+      for (let el = root.parentElement; el; el = el.parentElement) {
+        const style = getComputedStyle(el);
+        below += (parseFloat(style.paddingBottom) || 0) + (parseFloat(style.borderBottomWidth) || 0);
+        if (el === area) break;
+        below += parseFloat(style.marginBottom) || 0;
+      }
+      const top = root.getBoundingClientRect().top - area.getBoundingClientRect().top - area.clientTop + area.scrollTop;
+      const fill = Math.floor(area.clientHeight - top - below);
+      root.style.minHeight = fill > 0 ? `${fill}px` : "";
+    };
+    fit();
+    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(fit);
+    observer?.observe(area);
+    window.addEventListener("resize", fit);
+    return () => { observer?.disconnect(); window.removeEventListener("resize", fit); root.style.minHeight = ""; };
+  }, [ref, active]);
+}
+
 function AgentSettings({ settings }: { settings: KubernetesAgentSettings }) {
-  const { client, key } = useKubernetesCluster();
-  const queryClient = useQueryClient();
-  const [draft, setDraft] = useState<KubernetesAgentSettingsInput | null>(null);
+  const { client } = useKubernetesCluster();
+  const storeSettings = useStoreAgentSettings();
+  const [edits, setEdits] = useState<LearningEdits>({});
   const [saved, setSaved] = useState(false);
-  const [delayInvalid, setDelayInvalid] = useState(false);
-  const [delayDraft, setDelayDraft] = useState<string>();
-  if (!settings.can_write && draft) setDraft(null);
-  const value = draft ?? settings;
-  const edit = (next: KubernetesAgentSettingsInput) => { setSaved(false); setDraft(next); };
-  const save = useMutation({ mutationFn: () => client.kubernetesSaveAgentSettings({ learning: settings.learning, break_logs: value.break_logs }), onSuccess: (result) => { queryClient.setQueryData(key("kubernetes-agent-settings"), result); setDraft(null); setDelayDraft(undefined); setDelayInvalid(false); setSaved(true); } });
-  const rows = [
-    { field: "logs" as const, title: "Logs", icon: FileText, description: "Kubernetes container logs, grouped by Deployment and StatefulSet.", status: `${settings.detected.workloads} workloads in ${settings.detected.namespaces} namespaces` },
-    { field: "metrics" as const, title: "Metrics", icon: Activity, description: "CPU and memory from metrics-server.", status: settings.detected.metrics_server ? "metrics-server found" : "metrics-server not found" },
-    { field: "traces" as const, title: "Traces", icon: Waypoints, description: "Auto-detect a tracing backend running in this cluster.", status: settings.detected.traces ? `${settings.detected.traces.kind} found in ${settings.detected.traces.namespace}` : "No tracing backend found" },
+  // An edit the settings now hold is no longer a change, so it is dropped.
+  const pending = settings.can_write ? pendingLearningEdits(settings.learning, edits) : {};
+  if (JSON.stringify(pending) !== JSON.stringify(edits)) setEdits(pending);
+  const learning = applyLearningEdits(settings.learning, pending);
+  const [scopeOpen, setScopeOpen] = useState(false);
+  // Status is read again about every 30 s; the read stops when the Agent tab
+  // unmounts.
+  const status = useLearningStatus();
+  const blocked = status.data?.state === "needs_enterprise";
+  // Until the status is known the build may not support learning, so a save
+  // could store settings that do nothing.
+  const learningLocked = !settings.can_write || status.data === undefined || blocked;
+  const anyLaneOn = learningLanes.some((name) => settings.learning[name]);
+  // A disabled gate locks only the Traces switch. The stored value is shown
+  // and saved as it is, never turned off for the caller.
+  const tracesGated = settings.detected.trace_toggle?.state === "disabled";
+  const tracesKept = tracesGated && settings.learning.traces;
+  const tracesStatusId = useId();
+  const tracesKeptId = useId();
+  // A cluster that does not serve metrics locks the Metrics switch only
+  // against turning it on: a saved on value stays usable, so it can be turned
+  // off, and so does an unsaved on. An unknown answer never locks it.
+  const metricsGate = settings.detected.metrics_toggle?.state === "disabled" ? settings.detected.metrics_toggle : undefined;
+  const metricsLocked = metricsGate !== undefined && !settings.learning.metrics && !learning.metrics;
+  const metricsStatusId = useId();
+  const edit = (next: LearningEdits) => { setSaved(false); setEdits({ ...pending, ...next }); };
+  // Log capture is saved in the cluster settings. This save sends learning
+  // only, so neither view can write the other's fields. It starts from the
+  // settings as they are now, so what another admin changed since this page
+  // was loaded is kept; without that read nothing is saved. A save that fails
+  // after it shows those settings, with the edits still unsaved.
+  const save = useMutation({
+    mutationFn: async () => {
+      const fresh = await client.kubernetesAgentSettings();
+      const changed = pendingLearningEdits(fresh.learning, pending);
+      if (!hasEdits(changed)) return fresh;
+      try {
+        if (emptiesInclude(fresh.learning, changed)) throw new IncludesAllNamespaces();
+        return await client.kubernetesSaveAgentSettings({ learning: applyLearningEdits(fresh.learning, changed) });
+      } catch (error) {
+        await storeSettings(fresh);
+        throw error;
+      }
+    },
+    onError: (error) => { if (error instanceof IncludesAllNamespaces) setEdits((current) => ({ ...current, include: { mode: "all", added: [], removed: [] } })); },
+    onSuccess: async (result) => { await storeSettings(result); setEdits({}); setScopeOpen(false); setSaved(true); },
+  });
+  const discard = () => { setEdits({}); setSaved(false); setScopeOpen(false); save.reset(); };
+  const changes = learningEditCount(pending);
+  const root = useRef<HTMLDivElement>(null);
+  useFillScrollArea(root, changes > 0);
+  const lane = (field: LearningLane): Pick<LaneRowInput, "on" | "control" | "unsaved" | "why"> => {
+    const unsaved = pending[field] !== undefined;
+    const gated = field === "traces" ? tracesGated : field === "metrics" && metricsLocked;
+    const describedBy = !gated ? undefined : field === "metrics" ? metricsStatusId : tracesKept ? `${tracesStatusId} ${tracesKeptId}` : tracesStatusId;
+    return {
+      on: learning[field],
+      unsaved,
+      why: unsaved ? (learning[field] ? "Starts learning when you save" : "Stops learning when you save") : undefined,
+      control: <Switch label={laneLabels[field]} checked={learning[field]} disabled={learningLocked || save.isPending || gated}
+        describedBy={describedBy}
+        onChange={(checked) => { if (!learningLocked && !gated) edit({ [field]: checked }); }} />,
+    };
+  };
+  const unsavedTag = <span className="pill pill-warn">Unsaved</span>;
+  const logs = lane("logs"), events = lane("events"), metrics = lane("metrics"), traces = lane("traces");
+  const scope = learning.scope;
+  const logsOffUnsaved = logs.unsaved && !learning.logs;
+  const linkedTrace = linkedTraceLine(settings.detected);
+  const refusal = metricsRefusal(save.error);
+  const tracesFound = <div id={tracesStatusId}>{traceLines(settings.detected).map((line) => <p key={line} className="break-words">{line}</p>)}</div>;
+  const metricsFound = metricsGate && <p id={metricsStatusId} className="break-words">{metricsGate.message}</p>;
+  const rows: LaneRowInput[] = [
+    {
+      lane: "logs", ...logs,
+      nameExtra: <>{logs.unsaved && unsavedTag}{!logsOffUnsaved && <button type="button" className="whitespace-nowrap text-link hover:underline disabled:cursor-not-allowed disabled:text-ink-400 disabled:no-underline" disabled={learningLocked} aria-expanded={scopeOpen} onClick={() => setScopeOpen((open) => !open)}>Edit scope</button>}</>,
+      after: scopeOpen && !learningLocked && !logsOffUnsaved && <div className="flex flex-wrap gap-3">
+        <NamespaceInput label="Include namespaces" placeholder="All namespaces" stored={settings.learning.scope.include} names={scope.include} disabled={save.isPending} onNames={(shown, typed) => edit({ include: includeEdits(shown, typed) })} />
+        <NamespaceInput label="Exclude namespaces" stored={settings.learning.scope.exclude} names={scope.exclude} disabled={save.isPending} onNames={(shown, typed) => edit({ exclude: excludeEdits(shown, typed) })} />
+      </div>,
+    },
+    { lane: "events", ...events, nameExtra: events.unsaved && unsavedTag },
+    {
+      lane: "metrics", ...metrics, nameExtra: metrics.unsaved && unsavedTag,
+      // As for Traces: a locked switch always shows the gate's line.
+      why: metrics.why ?? (metricsLocked ? metricsFound : undefined),
+      found: metricsFound,
+    },
+    {
+      lane: "traces", ...traces, nameExtra: traces.unsaved && unsavedTag,
+      // A locked switch is described by the gate's line, so that line always shows.
+      why: traces.why ?? (tracesGated ? tracesFound : undefined),
+      found: tracesFound,
+      below: (linkedTrace || tracesKept) && <>{linkedTrace && <p>{linkedTrace}</p>}{tracesKept && <p id={tracesKeptId}>Saved setting kept: on</p>}</>,
+    },
   ];
-  return <>
-    {!settings.can_write && <p role="status" className="mb-4 text-ink-300">Read only. An administrator can change these settings.</p>}
-    <KubernetesLinkedSource settings={settings} fields={value.break_logs.fields} selected={value.break_logs.linked_source} savedSource={settings.break_logs.linked_source} onSelect={(name) => edit({ ...value, break_logs: { ...value.break_logs, linked_source: name } })} onFields={(type, fields) => edit({ ...value, break_logs: { ...value.break_logs, fields: { ...value.break_logs.fields, [type]: fields } } })} onSave={() => { if (!delayInvalid) save.mutate(); }} saving={save.isPending} />
-    {value.break_logs.linked_source && <div className="mb-4 text-xs">
-      {settings.can_write ? <label className="flex flex-wrap items-center gap-2">Ingestion delay override (seconds)<input aria-label="Ingestion delay override (seconds)" type="number" min={0} max={3600} step={1} value={delayDraft ?? value.break_logs.ingest_delay ?? ""} placeholder="Source default" disabled={save.isPending} aria-invalid={delayInvalid} className="input w-36" onChange={event => {
-        const raw = event.target.value, number = Number(raw);
-        setDelayDraft(raw);
-        const invalid = event.target.validity.badInput || raw !== "" && (!Number.isInteger(number) || number < 0 || number > 3600);
-        setDelayInvalid(invalid);
-        if (invalid) return;
-        const breakLogs = { ...value.break_logs };
-        if (raw === "") delete breakLogs.ingest_delay; else breakLogs.ingest_delay = number;
-        edit({ ...value, break_logs: breakLogs });
-      }} /></label> : <p>Ingestion delay: {value.break_logs.ingest_delay === undefined ? "source default" : `${value.break_logs.ingest_delay} seconds`}</p>}
-      <p className="mt-2 text-ink-300">{delayInvalid ? "Enter a whole number from 0 to 3600, or leave empty for the source default." : "Optional. Leave empty to use the built-in source delay; no setup is required."}</p>
+  return <div ref={root} data-agent-settings className="flex flex-col gap-5">
+    <LearningCard status={status} anyLaneOn={anyLaneOn} rows={rows} />
+    <LearningFindings status={status} />
+    {saved && <p role="status" className="sr-only">Agent settings saved.</p>}
+    {/* mt-auto takes the free height of a short tab, so the bar starts at the bottom of the scroll area. The negative bottom margin reaches over the padding below the bar (this section's and the explorer column's), so at the end of the page the bar still rests on the window bottom. */}
+    {changes > 0 && <div role="region" aria-label="Unsaved changes" className="sticky bottom-0 z-sticky -mx-1 -mb-4 mt-auto flex flex-wrap items-center gap-3 border-t border-ink-600 bg-surface-raised px-4 py-3 shadow-overlay sm:-mx-4 sm:-mb-10">
+      <span className="inline-flex items-center gap-2 text-ink-100"><i aria-hidden="true" className="size-2 rounded-full bg-sev-warn" />{changes} unsaved {changes === 1 ? "change" : "changes"}</span>
+      {save.isError && <span role="alert" className="flex min-w-0 flex-wrap gap-x-3 text-sev-critical-text">{refusal ? <><span>{refusal.error}</span>{refusal.action && <span>{refusal.action}</span>}</> : save.error instanceof IncludesAllNamespaces ? "This includes all namespaces. Save again to confirm." : "Save failed"}</span>}
+      <span className="ml-auto flex gap-2">
+        <button type="button" className="btn" disabled={save.isPending} onClick={discard}>Discard</button>
+        <button type="button" className="btn btn-primary" disabled={save.isPending} onClick={() => save.mutate()}>{save.isPending ? "Saving..." : "Save changes"}</button>
+      </span>
     </div>}
-    {save.isError && <p role="alert" className="my-3 text-sev-critical">Settings could not be saved. Check your permission and mapping, then try again.</p>}
-    {saved && <p role="status" className="my-3 text-sev-ok">Agent settings saved.</p>}
-    {settings.can_write && <div className="flex justify-end gap-2 border-t border-ink-600 pt-4"><button type="button" className="btn" disabled={!draft && !delayInvalid || save.isPending} onClick={() => { setDraft(null); setDelayDraft(undefined); setSaved(false); setDelayInvalid(false); }}>Discard changes</button><button type="button" className="btn btn-primary" disabled={!draft || delayInvalid || save.isPending} onClick={() => save.mutate()}><Save size={14} />{save.isPending ? "Saving..." : "Save settings"}</button></div>}
-    <section aria-label="Agent learning" className="mt-6 border-t border-ink-600 pt-5">
-      <h3 className="text-sm font-semibold text-ink-100">Agent learning</h3>
-      <p className="mt-2 text-ink-300">Not available yet.</p>
-      <div className="mt-3 divide-y divide-ink-600">{rows.map((row) => <div key={row.field} className="flex min-w-0 items-center gap-3 py-3">
-        <row.icon size={18} className="shrink-0 text-ink-400" aria-hidden="true" />
-        <div className="min-w-0 flex-1"><h4 className="font-medium text-ink-200">{row.title}</h4><p className="mt-1 text-ink-400">{row.status}</p>
-          {row.field === "logs" && <div className="mt-2 flex flex-wrap gap-3"><span className="break-all text-ink-400">{settings.learning.scope.include?.length ? `Include: ${settings.learning.scope.include.join(", ")}` : "All namespaces"}{settings.learning.scope.exclude?.length ? `; exclude: ${settings.learning.scope.exclude.join(", ")}` : ""}</span><button type="button" className="text-ink-400 disabled:cursor-not-allowed" disabled>Edit scope</button></div>}
-        </div>
-        <input type="checkbox" role="switch" aria-label={`${row.title} learning`} className="size-4 shrink-0 accent-accent-bright" checked={settings.learning[row.field]} disabled />
-      </div>)}</div>
-    </section>
-  </>;
+  </div>;
 }

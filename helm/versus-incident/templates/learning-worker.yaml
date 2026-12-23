@@ -1,0 +1,140 @@
+{{- if include "versus-incident.learningWorkerEnabled" . }}
+{{- $worker := .Values.learningWorker }}
+{{- $replicas := int (include "versus-incident.learningWorkerReplicas" .) }}
+{{- $workersFile := include "versus-incident.learningWorkerFile" . }}
+# The Kubernetes learning worker: the Enterprise binary in the learning-worker
+# role. It serves no UI or API, only /healthz and /readyz on the config port,
+# so no Service points at it. Its image, environment, config files and
+# checksums come from the same helpers as the main pod's.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "versus-incident.learningWorkerFullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "versus-incident.learningWorkerLabels" . | nindent 4 }}
+spec:
+  replicas: {{ $replicas }}
+  {{- if eq $replicas 1 }}
+  # One replica: stop the old pod before the new one starts, so two versions
+  # never hold the same cluster leases.
+  strategy:
+    type: Recreate
+  {{- else }}
+  # Several replicas: a new pod joins before an old one stops, so the old one
+  # hands its clusters over instead of leaving them unowned.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "versus-incident.learningWorkerSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "versus-incident.learningWorkerSelectorLabels" . | nindent 8 }}
+      annotations:
+{{- include "versus-incident.appPodAnnotations" . }}
+        {{- if $workersFile }}
+        checksum/workers: {{ $workersFile | sha256sum }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "versus-incident.learningWorkerServiceAccountName" . }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds | default 30 }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $worker.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $worker.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $worker.affinity }}
+      affinity:
+        {{- toYaml $worker.affinity | nindent 8 }}
+      {{- else if ge $replicas 2 }}
+      # Spread the replicas across nodes, preferred so scheduling never blocks
+      # on a small cluster.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    {{- include "versus-incident.learningWorkerSelectorLabels" . | nindent 20 }}
+                topologyKey: kubernetes.io/hostname
+      {{- end }}
+{{- include "versus-incident.waitForRedisInitContainer" . }}
+      containers:
+        - name: learning-worker
+          image: "{{ .Values.image.repository }}:{{ include "versus-incident.imageTag" . }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.config.port }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          # Ready after the first tick with its stores answering.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            {{- toYaml $worker.resources | nindent 12 }}
+          env:
+            - name: VERSUS_ROLE
+              value: learning-worker
+            {{- if not .Values.ha.enabled }}
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- end }}
+            {{- /* The rollout this pod belongs to, written to the member
+                   list so replicas of different versions are told apart. */}}
+            - name: VERSUS_POD_TEMPLATE_HASH
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.labels['pod-template-hash']
+{{- include "versus-incident.appEnv" . }}
+
+          {{- /* The main pod's imports, then the worker's own. */}}
+          {{- with concat (.Values.extraEnvFrom | default list) ($worker.extraEnvFrom | default list) }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+{{- include "versus-incident.appVolumeMounts" . }}
+            {{- if $workersFile }}
+            - name: workers-volume
+              mountPath: /app/config/workers.yaml
+              subPath: workers.yaml
+              readOnly: true
+            {{- end }}
+      volumes:
+{{- include "versus-incident.appVolumes" . }}
+        {{- if $workersFile }}
+        - name: workers-volume
+          configMap:
+            name: {{ include "versus-incident.learningWorkerFullname" . }}-config
+        {{- end }}
+{{- end }}

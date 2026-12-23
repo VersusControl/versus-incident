@@ -2,6 +2,8 @@
 {{- include "versus-incident.validateStorage" . -}}
 {{- include "versus-incident.validateAgent" . -}}
 {{- include "versus-incident.validateHA" . -}}
+{{- include "versus-incident.validateLearningWorker" . -}}
+{{- include "versus-incident.validateLearningWorkerHistory" . -}}
 {{- include "versus-incident.validateKubernetesReaderRBAC" . -}}
 apiVersion: v1
 kind: ConfigMap
@@ -339,7 +341,7 @@ data:
         {{- end }}
     {{- end }}
 
-  {{- if .Values.agent.enable }}
+  {{- if include "versus-incident.agentSourcesFile" . }}
   agent_sources.yaml: |
     sources:
       {{- if .Values.agent.sources }}
@@ -363,6 +365,9 @@ data:
         {{- if $kubernetes.multiple }}
         {{- include "versus-incident.validateClusters" $kubernetes }}
         multiple: true
+        {{- with include "versus-incident.anomalyDetection" (dict "value" $kubernetes.anomalyDetection "path" "connectors.kubernetes.anomalyDetection") }}
+        {{- . | nindent 8 }}
+        {{- end }}
         clusters:
           {{- range $cluster := $kubernetes.clusters }}
           - {{ include "versus-incident.clusterConnector" $cluster | trim | nindent 12 | trim }}
@@ -393,6 +398,9 @@ data:
         {{- include "versus-incident.validateExcludeResources" $exclude }}
         exclude_resources: {{ $exclude | toJson }}
         namespaces: {{ $kubernetes.namespaces | default list | toJson }}
+        {{- with include "versus-incident.anomalyDetection" (dict "value" $kubernetes.anomalyDetection "path" "connectors.kubernetes.anomalyDetection") }}
+        {{- . | nindent 8 }}
+        {{- end }}
         auth:
           mode: {{ $kubernetesAuthMode | quote }}
           {{- if eq $kubernetesAuthMode "token" }}

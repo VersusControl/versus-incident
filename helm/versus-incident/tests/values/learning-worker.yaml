@@ -1,0 +1,23 @@
+# The learning worker turned on with what it needs: the Enterprise image, a
+# license and Postgres main storage. The Kubernetes connector reads the
+# cluster it runs in, so the chart creates the reader role.
+gatewaySecret: "test-secret-do-not-use-in-prod"
+
+image:
+  repository: ghcr.io/versuscontrol/versus-enterprise
+  tag: dev
+
+storage:
+  type: postgres
+  postgres:
+    dsn: "postgres://versus:pass@pg:5432/versus?sslmode=require"
+
+enterprise:
+  licenseKey: "PLACEHOLDER-NOT-A-REAL-KEY"
+
+connectors:
+  kubernetes:
+    enabled: true
+
+learningWorker:
+  enabled: true

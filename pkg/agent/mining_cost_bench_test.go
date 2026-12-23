@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/VersusControl/versus-incident/pkg/config"
+	"github.com/VersusControl/versus-incident/pkg/logtemplate"
 )
 
 // The benchmarks in this file measure what one log line costs on the learning
@@ -231,7 +232,7 @@ func runMiningBench(b *testing.B, lines []string, stage miningStage) {
 		case stageRedact:
 			sink += len(redactor.Scrub(line))
 		case stageTokenize:
-			sink += len(tokenize(line))
+			sink += len(logtemplate.Tokenize(line))
 		case stageMine:
 			id, _, _ := miner.Cluster(line)
 			sink += len(id)

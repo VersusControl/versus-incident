@@ -1,0 +1,2 @@
+# EXPECT_FAIL
+learningWorker\.history\.s3\.pathStyle must be true or false

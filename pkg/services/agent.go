@@ -32,7 +32,16 @@ func CreateIncidentFromFinding(f *core.AIFinding, r core.AgentResult, source, se
 	return createIncidentFromFindingWithLease(f, r, source, service, storage.DefaultDetectionNotificationLease)
 }
 
-func createIncidentFromFindingWithLease(f *core.AIFinding, r core.AgentResult, source, service string, claimLease time.Duration) error {
+// CreateIncidentFromFindingContext is CreateIncidentFromFinding under ctx:
+// the detection-episode claim, its guard and the send stop when ctx ends.
+// A claim that ctx ends returns an error matching ctx's error and leaves no
+// episode, incident or notification. Once the notification is sent, its
+// completion is still recorded (see detectionCompletionContext).
+func CreateIncidentFromFindingContext(ctx context.Context, f *core.AIFinding, r core.AgentResult, source, service string) error {
+	return createIncidentFromFindingWithLease(f, r, source, service, storage.DefaultDetectionNotificationLease, ctx)
+}
+
+func createIncidentFromFindingWithLease(f *core.AIFinding, r core.AgentResult, source, service string, claimLease time.Duration, contexts ...context.Context) error {
 	if f == nil {
 		return nil
 	}
@@ -96,9 +105,9 @@ func createIncidentFromFindingWithLease(f *core.AIFinding, r core.AgentResult, s
 	if signalKind == "" {
 		signalKind = "logs"
 	}
-	return emitDetection(content, storage.DetectionIdentity{
+	return emitGuardedDetection(r.ClaimGuard, 0, content, storage.DetectionIdentity{
 		AgentKind: agentKind, Source: source, Service: service, SignalKind: signalKind, ConditionKey: r.PatternID,
-	}, f.Severity, params, "", r.Frequency, r.DetectionEmission, claimLease)
+	}, f.Severity, params, "", r.Frequency, r.DetectionEmission, claimLease, contexts...)
 }
 
 // severeDetectionOnCallParams is the on-call routing for a critical or high
@@ -136,6 +145,17 @@ func emitDetection(content map[string]interface{}, identity storage.DetectionIde
 // occurrence within it of the last joins the same episode and incident.
 // Zero keeps the store's default.
 func emitDetectionQuiet(quiet time.Duration, content map[string]interface{}, identity storage.DetectionIdentity, severity string, params map[string]string, org string, frequency int, emission *core.DetectionEmissionResult, claimLease time.Duration, contexts ...context.Context) error {
+	return emitGuardedDetection(nil, quiet, content, identity, severity, params, org, frequency, emission, claimLease, contexts...)
+}
+
+// errUnguardedDetectionStore refuses a guarded emission the store cannot
+// fence: without an episode claim there is no write for the guard to run in.
+var errUnguardedDetectionStore = errors.New("detection claim guard needs a store that records detection episodes")
+
+// emitGuardedDetection is emitDetectionQuiet with a claim guard. A non-nil
+// guard runs inside the episode claim; when it refuses, or when there is
+// no claim for it to run in, nothing is notified and the error is returned.
+func emitGuardedDetection(guard storage.DetectionClaimGuard, quiet time.Duration, content map[string]interface{}, identity storage.DetectionIdentity, severity string, params map[string]string, org string, frequency int, emission *core.DetectionEmissionResult, claimLease time.Duration, contexts ...context.Context) error {
 	ctx := context.Background()
 	if len(contexts) > 0 && contexts[0] != nil {
 		ctx = contexts[0]
@@ -150,6 +170,10 @@ func emitDetectionQuiet(quiet time.Duration, content map[string]interface{}, ide
 		identity.OrgID = storage.NormalizeOrgID(org)
 	}
 	if !episodeCapable || strings.TrimSpace(identity.ConditionKey) == "" || frequency <= 0 {
+		if guard != nil {
+			setDetectionEmissionError(emission, errUnguardedDetectionStore)
+			return errUnguardedDetectionStore
+		}
 		if content["AlertKind"] == "kubernetes_issue" {
 			return storage.ErrUnsupported
 		}
@@ -161,18 +185,27 @@ func emitDetectionQuiet(quiet time.Duration, content map[string]interface{}, ide
 		}
 		return result.Err
 	}
-	decision, err := episodeStore.RecordDetectionOccurrence(storage.DetectionOccurrence{
+	decision, err := recordDetectionOccurrence(ctx, episodeStore, storage.DetectionOccurrence{
 		Identity:  identity,
 		Frequency: int64(frequency), Severity: severity, ReceivedAt: detectionNow().UTC(), ClaimLease: claimLease, QuietPeriod: quiet,
+		Guard: guard,
 	})
+	if err != nil && ctx.Err() != nil {
+		err = fmt.Errorf("%w: %w", storage.ErrDetectionClaimInterrupted, err)
+	}
 	if err != nil {
-		if content["AlertKind"] == "kubernetes_issue" {
+		// A guarded claim never falls back to an unclaimed send: the guard
+		// either refused or could not run.
+		if content["AlertKind"] == "kubernetes_issue" || guard != nil {
 			setDetectionEmissionError(emission, err)
 			return err
 		}
 		if !errors.Is(err, storage.ErrUnsupported) {
 			setDetectionEmissionError(emission, err)
-			logBoundedEpisodeError("record", err)
+			// The caller's own deadline or cancel is not a store fault.
+			if ctx.Err() == nil {
+				logBoundedEpisodeError("record", err)
+			}
 		}
 		result := createIncident("", &content, incidentCreateOptions{OrgID: org, Context: ctx}, &params)
 		if emission != nil {
@@ -212,7 +245,7 @@ func emitDetectionQuiet(quiet time.Duration, content map[string]interface{}, ide
 			emission.NotificationOutcome = "failed"
 		}
 		renewalErr := heartbeat.stop()
-		completionErr := episodeStore.CompleteDetectionNotification(storage.DetectionNotificationCompletion{
+		completionErr := completeDetectionNotification(ctx, claimLease, episodeStore, storage.DetectionNotificationCompletion{
 			EpisodeID: decision.EpisodeID, ClaimToken: decision.ClaimToken,
 			Outcome: "failed", CompletedAt: detectionNow().UTC(),
 		})
@@ -234,7 +267,7 @@ func emitDetectionQuiet(quiet time.Duration, content map[string]interface{}, ide
 	if renewalErr != nil {
 		logBoundedEpisodeError("renew", renewalErr)
 	}
-	completionErr := episodeStore.CompleteDetectionNotification(storage.DetectionNotificationCompletion{
+	completionErr := completeDetectionNotification(ctx, claimLease, episodeStore, storage.DetectionNotificationCompletion{
 		EpisodeID: decision.EpisodeID, ClaimToken: decision.ClaimToken,
 		Outcome: outcome, CompletedAt: detectionNow().UTC(),
 	})
@@ -245,6 +278,46 @@ func emitDetectionQuiet(quiet time.Duration, content map[string]interface{}, ide
 		return errors.Join(result.Err, renewalErr, completionErr)
 	}
 	return result.Err
+}
+
+// recordDetectionOccurrence claims under ctx when the store can, and
+// otherwise refuses an ended ctx before the store's own call.
+func recordDetectionOccurrence(ctx context.Context, store storage.DetectionEpisodeStore, occurrence storage.DetectionOccurrence) (storage.DetectionEpisodeDecision, error) {
+	if contextual, ok := store.(storage.DetectionEpisodeContextStore); ok {
+		return contextual.RecordDetectionOccurrenceContext(ctx, occurrence)
+	}
+	if err := ctx.Err(); err != nil {
+		return storage.DetectionEpisodeDecision{}, err
+	}
+	return store.RecordDetectionOccurrence(occurrence)
+}
+
+// completeDetectionNotification records how a claimed notification ended.
+// It runs under detectionCompletionContext, not ctx itself: a completion the
+// caller's deadline cut short would leave the claim to expire, and the
+// notification would be sent again.
+func completeDetectionNotification(ctx context.Context, claimLease time.Duration, store storage.DetectionEpisodeStore, completion storage.DetectionNotificationCompletion) error {
+	ctx, cancel := detectionCompletionContext(ctx, claimLease)
+	defer cancel()
+	if contextual, ok := store.(storage.DetectionEpisodeContextStore); ok {
+		return contextual.CompleteDetectionNotificationContext(ctx, completion)
+	}
+	return store.CompleteDetectionNotification(completion)
+}
+
+// detectionCompletionContext keeps ctx's values but not its end. A caller
+// with a deadline still gets a bounded call: the completion has the claim
+// lease, the time the claim stays its own. A caller without a deadline waits
+// as before.
+func detectionCompletionContext(ctx context.Context, claimLease time.Duration) (context.Context, context.CancelFunc) {
+	detached := context.WithoutCancel(ctx)
+	if _, bounded := ctx.Deadline(); !bounded {
+		return detached, func() {}
+	}
+	if claimLease <= 0 {
+		claimLease = storage.DefaultDetectionNotificationLease
+	}
+	return context.WithTimeout(detached, claimLease)
 }
 
 type detectionClaimHeartbeat struct {

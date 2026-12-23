@@ -1,0 +1,9 @@
+# workers.yaml with no endpoint, and the role on the worker ServiceAccount.
+^          bucket: "acme-versus-history"$
+^          region: "eu-west-1"$
+^        retention: "2160h"$
+^          path_style: false$
+!endpoint:
+eks\.amazonaws\.com/role-arn: arn:aws:iam::111111111111:role/versus-history$
+serviceAccountName: versus-test-versus-incident-learning-worker$
+mountPath: /app/config/workers\.yaml$

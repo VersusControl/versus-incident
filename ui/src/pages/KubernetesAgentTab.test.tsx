@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -9,7 +9,7 @@ import { KubernetesAgentTab } from "./KubernetesAgentTab";
 
 const types: KubernetesLogSourceType[] = ["loki", "elasticsearch", "cloudwatchlogs", "graylog", "splunk", "signoz"];
 const settings: KubernetesAgentSettings = {
-  learning: { logs: true, metrics: false, traces: true, scope: { include: [], exclude: [] } },
+  learning: { logs: true, events: true, metrics: false, traces: true, scope: { include: [], exclude: [] } },
   break_logs: { linked_source: "source-loki", fields: {
     loki: { namespace: "namespace", pod: "pod", container: "container" },
     elasticsearch: { namespace: "kubernetes.namespace_name", pod: "kubernetes.pod_name", container: "kubernetes.container_name", time: "@timestamp", message: "message" },
@@ -23,196 +23,376 @@ const settings: KubernetesAgentSettings = {
   can_write: true, linked_source_missing: false,
 };
 
-function mount(value = settings) {
+function mount(value = settings, container?: HTMLElement) {
   const get = vi.spyOn(api, "kubernetesAgentSettings").mockResolvedValue(value);
+  vi.spyOn(api, "kubernetesLearningStatus").mockResolvedValue({ state: "running", reason: "", workers: 1, clusters: [{ cluster: "east", owner: "worker-1", stale: false, updated_at: null, lanes: [] }], warnings: [], effective_settings: {}, observed_at: null });
+  vi.spyOn(api, "kubernetesLearningFindings").mockResolvedValue({ items: [], next_cursor: null });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-  render(<QueryClientProvider client={client}><KubernetesClusterContext.Provider value={{ client: api, cluster: "east", multiple: true, clusters: [], key: (...parts) => kubernetesKey("east", ...parts) }}><MemoryRouter><KubernetesAgentTab /></MemoryRouter></KubernetesClusterContext.Provider></QueryClientProvider>);
+  render(<QueryClientProvider client={client}><KubernetesClusterContext.Provider value={{ client: api, cluster: "east", multiple: true, clusters: [], key: (...parts) => kubernetesKey("east", ...parts) }}><MemoryRouter><KubernetesAgentTab /></MemoryRouter></KubernetesClusterContext.Provider></QueryClientProvider>, container ? { container } : undefined);
   return { get, client };
 }
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
-describe("Kubernetes Agent settings", () => {
-  it.each(types)("preserves absent defaults when saving a %s source and mapping without an override", async type => {
-    const save = vi.spyOn(api, "kubernetesSaveAgentSettings").mockImplementation(async input => ({ ...settings, ...input }));
-    mount();
-    fireEvent.click(await screen.findByRole("button", { name: /source-loki/ }));
-    fireEvent.click(within(screen.getByLabelText("Configured log sources")).getByRole("button", { name: new RegExp(`source-${type}`) }));
-    const mapping = screen.getAllByRole("textbox")[0];
-    fireEvent.change(mapping, { target: { value: "custom_namespace" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
-    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
-    expect(save.mock.calls[0][0].break_logs).not.toHaveProperty("ingest_delay");
-    expect(save.mock.calls[0][0].break_logs.linked_source).toBe(`source-${type}`);
-    expect((screen.getByRole("spinbutton") as HTMLInputElement).value).toBe("");
-  });
-
-  it.each([0, 3600])("saves the optional ingestion delay boundary %s and restores defaults by clearing", async seconds => {
-    const save = vi.spyOn(api, "kubernetesSaveAgentSettings").mockImplementation(async input => ({ ...settings, ...input }));
-    mount();
-    const input = await screen.findByRole("spinbutton", { name: "Ingestion delay override (seconds)" });
-    expect((input as HTMLInputElement).value).toBe("");
-    fireEvent.change(input, { target: { value: String(seconds) } });
-    fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
-    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
-    expect(save.mock.calls[0][0].break_logs.ingest_delay).toBe(seconds);
-    await screen.findByText("Agent settings saved.");
-    fireEvent.change(screen.getByRole("spinbutton"), { target: { value: "" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
-    await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
-    expect(save.mock.calls[1][0].break_logs).not.toHaveProperty("ingest_delay");
-  });
-
-  it.each(["-1", "3601", "0.5"])("blocks an invalid ingestion delay %s, including mapping saves", async value => {
-    const save = vi.spyOn(api, "kubernetesSaveAgentSettings");
-    mount();
-    fireEvent.change(await screen.findByRole("spinbutton"), { target: { value } });
-    expect(screen.getByRole("spinbutton").getAttribute("aria-invalid")).toBe("true");
-    expect((screen.getByRole("button", { name: "Save settings" }) as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.click(screen.getByRole("button", { name: "Save", exact: true }));
-    expect(save).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
-    expect((screen.getByRole("spinbutton") as HTMLInputElement).value).toBe("");
-  });
-
-  it("keeps the persisted override on mapping edits and displays it read-only without a new switch", async () => {
-    const save = vi.spyOn(api, "kubernetesSaveAgentSettings").mockImplementation(async input => ({ ...settings, ...input }));
-    mount({ ...settings, break_logs: { ...settings.break_logs, ingest_delay: 90 } });
-    fireEvent.change(await screen.findByLabelText("Namespace label"), { target: { value: "custom" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
-    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
-    expect(save.mock.calls[0][0].break_logs.ingest_delay).toBe(90);
-    cleanup();
-    mount({ ...settings, can_write: false, break_logs: { ...settings.break_logs, ingest_delay: 90 } });
-    await screen.findByText("Ingestion delay: 90 seconds");
-    expect(screen.queryByRole("spinbutton")).toBeNull();
-  });
-  it("locks learning and scope while preserving persisted values on log-source saves", async () => {
-    const persisted = { ...settings, learning: { ...settings.learning, scope: { include: ["shop"], exclude: ["sandbox"] } } };
-    const save = vi.spyOn(api, "kubernetesSaveAgentSettings").mockImplementation(async (input) => ({ ...settings, ...input }));
-    mount(persisted);
-    await screen.findByText("8 workloads in 2 namespaces");
-    expect(screen.getByText("Not available yet.")).toBeTruthy();
-    expect(screen.getByText("metrics-server found")).toBeTruthy();
-    expect(screen.getByText("tempo found in telemetry")).toBeTruthy();
-    for (const control of screen.getAllByRole("switch")) expect((control as HTMLInputElement).disabled).toBe(true);
-    expect((screen.getByRole("button", { name: "Edit scope" }) as HTMLButtonElement).disabled).toBe(true);
-    expect((screen.getByRole("button", { name: "Save settings" }) as HTMLButtonElement).disabled).toBe(true);
-    const learning = screen.getByRole("region", { name: "Agent learning" });
-    const capture = screen.getByRole("region", { name: "Log capture at break" });
-    expect(capture.compareDocumentPosition(learning) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(capture.textContent).not.toMatch(/KiB|MiB|500 lines|containers per pod/);
-    fireEvent.change(screen.getByLabelText("Namespace label"), { target: { value: "custom_namespace" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
-    await screen.findByText("Agent settings saved.");
-    expect(save.mock.calls[0][0].learning).toEqual(persisted.learning);
-    expect(save.mock.calls[0][0]).not.toHaveProperty("sources");
-    expect(save.mock.calls[0][0].break_logs.fields.loki.namespace).toBe("custom_namespace");
-  });
-
-  it("shows saved values without inputs or write/test requests for a read-only caller", async () => {
-    const save = vi.spyOn(api, "kubernetesSaveAgentSettings");
-    const test = vi.spyOn(api, "kubernetesTestLink");
-    mount({ ...settings, can_write: false });
-    await screen.findByText("Read only. An administrator can change these settings.");
-    expect(screen.getAllByRole("switch").every((control) => (control as HTMLInputElement).disabled)).toBe(true);
-    expect(screen.queryByRole("textbox")).toBeNull();
-    expect(screen.queryByRole("button", { name: "Test link" })).toBeNull();
-    expect(save).not.toHaveBeenCalled(); expect(test).not.toHaveBeenCalled();
-  });
-
-  it("puts each source's type hint and health status on one row, with the status in words and the dot hidden", async () => {
-    mount();
-    fireEvent.click(await screen.findByRole("button", { name: "source-loki" }));
-    const picker = screen.getByLabelText("Configured log sources");
-    const expected: Array<[string, string, string, string]> = [
-      ["source-loki", "labels", "healthy", "bg-sev-ok"],
-      ["source-elasticsearch", "fields", "not checked yet", "bg-ink-400"],
-      ["source-cloudwatchlogs", "log group", "failing", "bg-sev-critical"],
-      ["source-graylog", "stream", "slow", "bg-sev-warn"],
-    ];
-    for (const [name, hint, health, tone] of expected) {
-      const button = within(picker).getByRole("button", { name: new RegExp(`^${name}.*${health}$`) });
-      const hintText = within(button).getByText(hint, { exact: true });
-      const status = within(button).getByText(health, { exact: true });
-      expect(hintText.nextElementSibling).toBe(status);
-      expect(status.className).toContain("text-ink-300");
-      const dot = status.querySelector("i")!;
-      expect(dot.getAttribute("aria-hidden")).toBe("true");
-      expect(dot.className).toContain(tone);
-    }
-  });
-
-  it("keeps a long source name on the row's first line across both columns, cut with an ellipsis and whole in its title, never broken mid-word", async () => {
-    const long = "monitoring-elasticsearch-missing";
-    mount({ ...settings, sources: [...settings.sources, { name: long, type: "elasticsearch", scope: "logs-*", health: "not_checked" }] });
-    fireEvent.click(await screen.findByRole("button", { name: "source-loki" }));
-    const picker = screen.getByLabelText("Configured log sources");
-    const name = within(picker).getByText(long, { exact: true });
-    expect(name.getAttribute("title")).toBe(long);
-    expect(name.className.split(" ")).toContain("truncate");
-    expect(name.className).not.toMatch(/break-all/);
-    // The name's row spans the grid's two columns, so the health label below does not narrow it.
-    expect(name.parentElement?.className.split(" ")).toContain("col-span-2");
-    // The selected source keeps its check mark beside the name.
-    expect(within(picker).getByText("source-loki", { exact: true }).parentElement?.querySelector("svg")).toBeTruthy();
-  });
-
-  it.each(types)("renders and saves the %s mapping keyed by type", async (type) => {
-    const save = vi.spyOn(api, "kubernetesSaveAgentSettings").mockImplementation(async (input) => ({ ...settings, ...input }));
-    const test = vi.spyOn(api, "kubernetesTestLink").mockResolvedValue({ lines: 12, namespace: "shop", workload: "api", duration_ms: 4800, preview: JSON.stringify([{ type, scope: "configured", query: "actual bounded query", from: "2026-10-17T12:00:00Z", to: "2026-10-17T12:15:00Z", limit: 500 }]), truncated: true });
-    mount();
-    await screen.findByRole("button", { name: "source-loki" });
-    fireEvent.click(screen.getByRole("button", { name: "source-loki" }));
-    const picker = screen.getByLabelText("Configured log sources");
-    expect(within(picker).getAllByRole("region")).toHaveLength(6);
-    expect(within(picker).getByText("not checked yet")).toBeTruthy();
-    expect(within(picker).getAllByText("slow")).toHaveLength(3);
-    fireEvent.click(within(picker).getByRole("button", { name: new RegExp(`^source-${type}`) }));
-    const form = screen.getByRole("region", { name: new RegExp(" mapping$") });
-    expect(within(form).getAllByRole("textbox")).toHaveLength(type === "elasticsearch" ? 5 : type === "cloudwatchlogs" ? 4 : 3);
-    if (type === "cloudwatchlogs") expect(within(form).getByText(/FilterLogEvents preserves/)).toBeTruthy();
-    fireEvent.click(within(form).getByRole("button", { name: "Test link" }));
-    await within(form).findByText("Found 12 lines");
-    expect(test).toHaveBeenCalledWith(`source-${type}`, settings.break_logs.fields[type]);
-    expect(form.textContent).toContain("actual bounded query");
-    expect(form.textContent).toContain("results truncated, coverage remains incomplete");
-    fireEvent.change(within(form).getAllByRole("textbox")[0], { target: { value: "custom_namespace" } });
-    await waitFor(() => expect(form.textContent).not.toContain("actual bounded query"));
-    fireEvent.click(within(form).getByRole("button", { name: type === "loki" ? "Save" : "Use this source" }));
-    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
-    expect(save.mock.calls[0][0].break_logs.linked_source).toBe(`source-${type}`);
-    expect(save.mock.calls[0][0].break_logs.fields[type].namespace).toBe("custom_namespace");
-  });
-
-  it.each(["unauthorized", "not_found", "timeout", "invalid_mapping"])("renders a safe %s test-link result and Retry", async (code) => {
-    vi.spyOn(api, "kubernetesTestLink").mockRejectedValue(new ApiError(502, "private provider response", { error: code }));
-    mount(); await screen.findByRole("button", { name: "Test link" });
-    fireEvent.click(screen.getByRole("button", { name: "Test link" }));
-    await screen.findByRole("alert");
-    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
-    expect(document.body.textContent).not.toContain("private provider response");
-  });
-
-  it("keeps zero lines neutral and permits unlinking a missing source", async () => {
-    const test = vi.spyOn(api, "kubernetesTestLink").mockResolvedValue({ lines: 0, namespace: "shop", workload: "api", duration_ms: 20, preview: "[]", truncated: false });
-    const save = vi.spyOn(api, "kubernetesSaveAgentSettings").mockResolvedValue(settings);
+describe("Kubernetes Agent tab", () => {
+  it("holds learning and Findings only; Log capture lives in the cluster settings", async () => {
     mount({ ...settings, linked_source_missing: true });
-    fireEvent.click(await screen.findByRole("button", { name: "Test link" }));
-    await screen.findByText("Found 0 lines. Check the field names.");
-    expect(test).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByRole("button", { name: "source-loki" }));
-    fireEvent.click(screen.getByRole("button", { name: /None Kubernetes container logs only/ }));
-    fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
-    await waitFor(() => expect(save.mock.calls[0][0].break_logs.linked_source).toBe(""));
+    const agent = await screen.findByRole("region", { name: "Kubernetes Agent" });
+    await within(agent).findByRole("region", { name: "Agent learning" });
+    expect(within(agent).getByRole("region", { name: "Findings" })).toBeTruthy();
+    expect(within(agent).queryByRole("region", { name: "Log capture at break" })).toBeNull();
+    expect(within(agent).queryByRole("spinbutton")).toBeNull();
+    // The missing log source is a log capture warning, shown in the cluster settings.
+    expect(within(agent).queryByRole("button", { name: /^Warnings/ })).toBeNull();
   });
 
-  it("renders the no-source state without exposing an editable learning scope", async () => {
-    mount({ ...settings, sources: [], break_logs: { ...settings.break_logs, linked_source: "" } });
-    await screen.findByText("No log data source is configured");
-    expect(screen.getByRole("button", { name: "None available" }).hasAttribute("disabled")).toBe(true);
-    expect(screen.getByRole("link", { name: "Read the data sources guide" }).getAttribute("target")).toBe("_blank");
+  it("counts only lane and scope changes and saves learning alone", async () => {
+    const stored = { ...settings, break_logs: { ...settings.break_logs, ingest_delay: 45 } };
+    const save = vi.spyOn(api, "kubernetesSaveAgentSettings").mockImplementation(async (input) => ({ ...stored, ...input }));
+    mount(stored);
+    const metrics = await screen.findByRole("switch", { name: "Metrics learning" }) as HTMLInputElement;
+    await unlocked(metrics);
+    expect(screen.queryByRole("region", { name: "Unsaved changes" })).toBeNull();
+    fireEvent.click(metrics);
     fireEvent.click(screen.getByRole("button", { name: "Edit scope" }));
-    expect(screen.queryByRole("dialog")).toBeNull();
-    expect(screen.queryByLabelText("Include namespaces")).toBeNull();
+    fireEvent.change(screen.getByLabelText("Include namespaces"), { target: { value: "shop" } });
+    const bar = screen.getByRole("region", { name: "Unsaved changes" });
+    expect(bar.textContent).toContain("2 unsaved changes");
+    fireEvent.click(within(bar).getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(save.mock.calls[0][0].learning).toEqual({ ...settings.learning, metrics: true, scope: { include: ["shop"], exclude: [] } });
+    expect(save.mock.calls[0][0]).not.toHaveProperty("break_logs");
+    await screen.findByText("Agent settings saved.");
+  });
+
+  it("stretches a short tab to the bottom of the page's scroll area while the Save bar shows, so the bar rests on the window bottom", async () => {
+    const area = document.body.appendChild(document.createElement("main"));
+    Object.defineProperty(area, "clientHeight", { configurable: true, value: 900 });
+    mount(settings, area.appendChild(document.createElement("div")));
+    const metrics = await screen.findByRole("switch", { name: "Metrics learning" }) as HTMLInputElement;
+    await unlocked(metrics);
+    const root = area.querySelector<HTMLElement>("[data-agent-settings]")!;
+    expect(root.className.split(" ")).toEqual(expect.arrayContaining(["flex", "flex-col"]));
+    expect(root.style.minHeight).toBe("");
+    fireEvent.click(metrics);
+    const bar = screen.getByRole("region", { name: "Unsaved changes" });
+    // The bar is the last item and takes the free height above it; sticky keeps it on the window bottom in a long tab.
+    expect(root.lastElementChild).toBe(bar);
+    expect(bar.className.split(" ")).toEqual(expect.arrayContaining(["mt-auto", "sticky", "bottom-0"]));
+    expect(root.style.minHeight).toBe("900px");
+    fireEvent.click(within(bar).getByRole("button", { name: "Discard" }));
+    expect(screen.queryByRole("region", { name: "Unsaved changes" })).toBeNull();
+    expect(root.style.minHeight).toBe("");
+    area.remove();
+  });
+
+  it("saves learning while the saved log source is missing, and caches the log capture the server answers with", async () => {
+    const stored = { ...settings, linked_source_missing: true };
+    // The server answers with log capture another admin saved meanwhile.
+    const save = vi.spyOn(api, "kubernetesSaveAgentSettings").mockImplementation(async (input) => ({ ...stored, break_logs: { ...stored.break_logs, linked_source: "source-splunk" }, linked_source_missing: false, ...input }));
+    const { client } = mount(stored);
+    const metrics = await screen.findByRole("switch", { name: "Metrics learning" }) as HTMLInputElement;
+    await unlocked(metrics);
+    fireEvent.click(metrics);
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await screen.findByText("Agent settings saved.");
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(Object.keys(save.mock.calls[0][0])).toEqual(["learning"]);
+    expect(save.mock.calls[0][0].learning).toHaveProperty("events", true);
+    const cached = client.getQueryData<KubernetesAgentSettings>(kubernetesKey("east", "kubernetes-agent-settings"));
+    expect(cached?.learning.metrics).toBe(true);
+    expect(cached?.break_logs.linked_source).toBe("source-splunk");
+    expect(cached?.linked_source_missing).toBe(false);
+  });
+
+  describe("on a page loaded before another admin's change", () => {
+    const theirs = { ...settings, learning: { ...settings.learning, events: false, scope: { include: ["payments"], exclude: [] } } };
+    const change = async (name: string) => {
+      const input = await screen.findByRole("switch", { name }) as HTMLInputElement;
+      await unlocked(input);
+      fireEvent.click(input);
+      return input;
+    };
+
+    it("sends their value with only this user's change, and then shows it", async () => {
+      const save = vi.spyOn(api, "kubernetesSaveAgentSettings").mockImplementation(async (input) => ({ ...theirs, ...input }));
+      const { get } = mount();
+      await change("Metrics learning");
+      get.mockResolvedValue(theirs);
+      expect((screen.getByRole("switch", { name: "Events learning" }) as HTMLInputElement).checked).toBe(true);
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      await screen.findByText("Agent settings saved.");
+      expect(save.mock.calls).toEqual([[{ learning: { ...theirs.learning, metrics: true } }]]);
+      expect((screen.getByRole("switch", { name: "Events learning" }) as HTMLInputElement).checked).toBe(false);
+      expect(screen.queryByRole("region", { name: "Unsaved changes" })).toBeNull();
+    });
+
+    it("keeps their excluded namespaces when this user edits only the included ones", async () => {
+      const save = vi.spyOn(api, "kubernetesSaveAgentSettings").mockImplementation(async (input) => ({ ...theirs, ...input }));
+      const { get } = mount();
+      await unlocked(await screen.findByRole("switch", { name: "Logs learning" }) as HTMLInputElement);
+      fireEvent.click(screen.getByRole("button", { name: "Edit scope" }));
+      fireEvent.change(screen.getByLabelText("Include namespaces"), { target: { value: "shop" } });
+      get.mockResolvedValue({ ...theirs, learning: { ...theirs.learning, scope: { include: [], exclude: ["sandbox"] } } });
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+      expect(save.mock.calls[0][0].learning?.scope).toEqual({ include: ["shop"], exclude: ["sandbox"] });
+    });
+
+    const withScope = (include: string[], exclude: string[]) => ({ ...settings, learning: { ...settings.learning, scope: { include, exclude } } });
+    const openScope = async () => {
+      await unlocked(await screen.findByRole("switch", { name: "Logs learning" }) as HTMLInputElement);
+      fireEvent.click(screen.getByRole("button", { name: "Edit scope" }));
+    };
+
+    it("adds a namespace to the list they saved", async () => {
+      const save = vi.spyOn(api, "kubernetesSaveAgentSettings").mockImplementation(async (input) => ({ ...settings, ...input }));
+      const { get } = mount(withScope([], ["sandbox"]));
+      await openScope();
+      fireEvent.change(screen.getByLabelText("Exclude namespaces"), { target: { value: "sandbox, dev" } });
+      get.mockResolvedValue(withScope([], ["sandbox", "hr"]));
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+      expect(save.mock.calls[0][0].learning?.scope).toEqual({ include: [], exclude: ["sandbox", "hr", "dev"] });
+    });
+
+    it("does not add back a name they removed while this user was typing", async () => {
+      const save = vi.spyOn(api, "kubernetesSaveAgentSettings").mockImplementation(async (input) => ({ ...settings, ...input }));
+      const { get, client } = mount(withScope([], ["sandbox", "hr"]));
+      await openScope();
+      const exclude = screen.getByLabelText("Exclude namespaces") as HTMLInputElement;
+      fireEvent.focus(exclude);
+      fireEvent.change(exclude, { target: { value: "sandbox, hr, d" } });
+      const now = { ...withScope([], ["sandbox"]), learning: { ...theirs.learning, scope: { include: [], exclude: ["sandbox"] } } };
+      get.mockResolvedValue(now);
+      await act(async () => { client.setQueryData(kubernetesKey("east", "kubernetes-agent-settings"), now); });
+      await waitFor(() => expect((screen.getByRole("switch", { name: "Events learning" }) as HTMLInputElement).checked).toBe(false));
+      // The text is left alone under the cursor, and follows their list after.
+      expect(exclude.value).toBe("sandbox, hr, d");
+      fireEvent.change(exclude, { target: { value: "sandbox, hr, dev" } });
+      fireEvent.blur(exclude);
+      expect(exclude.value).toBe("sandbox, dev");
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+      expect(save.mock.calls[0][0].learning?.scope.exclude).toEqual(["sandbox", "dev"]);
+    });
+
+    it("asks before two removals together include all namespaces", async () => {
+      const save = vi.spyOn(api, "kubernetesSaveAgentSettings").mockImplementation(async (input) => ({ ...settings, ...input }));
+      const { get } = mount(withScope(["shop", "pay"], []));
+      await openScope();
+      fireEvent.change(screen.getByLabelText("Include namespaces"), { target: { value: "pay" } });
+      get.mockResolvedValue(withScope(["shop"], []));
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      expect((await screen.findByRole("alert")).textContent).toBe("This includes all namespaces. Save again to confirm.");
+      expect(save).not.toHaveBeenCalled();
+      expect((screen.getByLabelText("Include namespaces") as HTMLInputElement).value).toBe("");
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+      expect(save.mock.calls[0][0].learning?.scope.include).toEqual([]);
+    });
+
+    it("sends a merged list over the server's limit whole, and shows it with the edit kept when refused", async () => {
+      const save = vi.spyOn(api, "kubernetesSaveAgentSettings").mockRejectedValue(new ApiError(400, "invalid arguments"));
+      const { get } = mount(withScope([], ["sandbox"]));
+      await openScope();
+      fireEvent.change(screen.getByLabelText("Exclude namespaces"), { target: { value: "sandbox, dev" } });
+      const hundred = Array.from({ length: 100 }, (_, index) => `ns-${index}`);
+      get.mockResolvedValue(withScope([], hundred));
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      expect((await screen.findByRole("alert")).textContent).toBe("Save failed");
+      expect(save.mock.calls[0][0].learning?.scope.exclude).toEqual([...hundred, "dev"]);
+      await waitFor(() => expect((screen.getByLabelText("Exclude namespaces") as HTMLInputElement).value).toBe([...hundred, "dev"].join(", ")));
+      expect(screen.getByRole("region", { name: "Unsaved changes" }).textContent).toContain("1 unsaved change");
+    });
+
+    it("lets an unsaved Metrics on be turned off after the cluster stops serving metrics", async () => {
+      const metricsGone: KubernetesAgentSettings = { ...theirs, detected: { ...settings.detected, metrics_toggle: { state: "disabled", reason: "not_served", message: "metrics-server not found in this cluster" } } };
+      vi.spyOn(api, "kubernetesSaveAgentSettings").mockRejectedValue(new ApiError(400, "metrics-server not found in this cluster", { code: "metrics_not_served", error: "metrics-server not found in this cluster" }));
+      const { get } = mount();
+      const metrics = await change("Metrics learning");
+      await change("Logs learning");
+      get.mockResolvedValue(metricsGone);
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      await screen.findByRole("alert");
+      // The failed save shows what it read: their Events off, and the gate.
+      await waitFor(() => expect((screen.getByRole("switch", { name: "Events learning" }) as HTMLInputElement).checked).toBe(false));
+      expect(metrics.checked).toBe(true);
+      expect(metrics.disabled).toBe(false);
+      expect(metrics.hasAttribute("aria-describedby")).toBe(false);
+      fireEvent.click(metrics);
+      expect(metrics.checked).toBe(false);
+      // Off again, it is locked with its reason, and the other edit is still there.
+      expect(metrics.disabled).toBe(true);
+      expect(describedBy(metrics)).toBe("metrics-server not found in this cluster");
+      expect(screen.getByRole("region", { name: "Unsaved changes" }).textContent).toContain("1 unsaved change");
+      expect((screen.getByRole("switch", { name: "Logs learning" }) as HTMLInputElement).checked).toBe(false);
+    });
+
+    it("keeps the form and its edits when a background read fails, behind the warnings icon", async () => {
+      const { get, client } = mount();
+      const metrics = await change("Metrics learning");
+      get.mockRejectedValue(new Error("offline"));
+      await act(async () => { await client.refetchQueries({ queryKey: kubernetesKey("east", "kubernetes-agent-settings") }); });
+      fireEvent.focus(await screen.findByRole("button", { name: "Warnings 1" }));
+      expect((await screen.findByRole("list", { name: "Learning warnings" })).textContent).toContain("Settings could not be refreshed");
+      expect(screen.queryByText(/Agent settings unavailable/)).toBeNull();
+      expect(document.body.contains(metrics)).toBe(true);
+      expect(metrics.checked).toBe(true);
+      expect(screen.getByRole("region", { name: "Unsaved changes" }).textContent).toContain("1 unsaved change");
+    });
+
+    it("sends nothing when they already made the same change", async () => {
+      const save = vi.spyOn(api, "kubernetesSaveAgentSettings");
+      const { get } = mount();
+      const events = await change("Events learning");
+      get.mockResolvedValue(theirs);
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      await screen.findByText("Agent settings saved.");
+      expect(save).not.toHaveBeenCalled();
+      expect(events.checked).toBe(false);
+      expect(screen.queryByRole("region", { name: "Unsaved changes" })).toBeNull();
+    });
+
+    it("drops an edit once the settings read again hold it, and keeps the others", async () => {
+      const { client } = mount();
+      await change("Events learning");
+      await change("Metrics learning");
+      expect(screen.getByRole("region", { name: "Unsaved changes" }).textContent).toContain("2 unsaved changes");
+      const store = (value: KubernetesAgentSettings) => act(async () => { client.setQueryData(kubernetesKey("east", "kubernetes-agent-settings"), value); });
+      await store(theirs);
+      await waitFor(() => expect(screen.getByRole("region", { name: "Unsaved changes" }).textContent).toContain("1 unsaved change"));
+      // It was dropped, not hidden: a later change of theirs is not undone by it.
+      await store(settings);
+      await waitFor(() => expect((screen.getByRole("switch", { name: "Events learning" }) as HTMLInputElement).checked).toBe(true));
+      expect(screen.getByRole("region", { name: "Unsaved changes" }).textContent).toContain("1 unsaved change");
+    });
+
+    it("saves nothing and says so when the settings cannot be read first", async () => {
+      const save = vi.spyOn(api, "kubernetesSaveAgentSettings");
+      const { get } = mount();
+      const metrics = await change("Metrics learning");
+      get.mockRejectedValue(new Error("offline"));
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      expect((await screen.findByRole("alert")).textContent).toBe("Save failed");
+      expect(save).not.toHaveBeenCalled();
+      expect(metrics.checked).toBe(true);
+      expect(screen.getByRole("region", { name: "Unsaved changes" }).textContent).toContain("1 unsaved change");
+    });
+  });
+
+  it("reads the settings again when the save's answer has no log capture", async () => {
+    const saved = { ...settings, learning: { ...settings.learning, metrics: true }, break_logs: { ...settings.break_logs, linked_source: "source-splunk" } };
+    const { get, client } = mount();
+    vi.spyOn(api, "kubernetesSaveAgentSettings").mockImplementation(async (input) => { get.mockResolvedValue(saved); return { can_write: true, ...input } as KubernetesAgentSettings; });
+    const metrics = await screen.findByRole("switch", { name: "Metrics learning" }) as HTMLInputElement;
+    await unlocked(metrics);
+    const reads = get.mock.calls.length;
+    fireEvent.click(metrics);
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await screen.findByText("Agent settings saved.");
+    // One read before the save and one after it.
+    expect(get).toHaveBeenCalledTimes(reads + 2);
+    expect(client.getQueryData(kubernetesKey("east", "kubernetes-agent-settings"))).toEqual(saved);
+    expect(metrics.checked).toBe(true);
+  });
+});
+function traceSettings(detected: Partial<KubernetesAgentSettings["detected"]>, traces = false): KubernetesAgentSettings {
+  return { ...settings, learning: { ...settings.learning, traces }, detected: { ...settings.detected, ...detected } };
+}
+const tempo = { kind: "tempo", namespace: "telemetry", object_kind: "Service", object: "tempo", matched_on: "app.kubernetes.io/name", store: true };
+const tempoDeployment = { ...tempo, object_kind: "Deployment" };
+const collector = { kind: "otel-collector", namespace: "observability", object_kind: "DaemonSet", object: "otel-agent", matched_on: "app.kubernetes.io/component", store: false };
+const searched = { checked: ["DaemonSet", "Deployment", "Service", "StatefulSet"], searched_for: ["tempo", "jaeger", "zipkin", "signoz", "otel-collector"] };
+
+async function tracesSwitch() {
+  return await screen.findByRole("switch", { name: "Traces learning" }) as HTMLInputElement;
+}
+// The learning status arrives after the settings; switches unlock only then.
+async function unlocked(input: HTMLInputElement) {
+  await waitFor(() => expect(input.disabled).toBe(false));
+}
+function tracesRow() {
+  return document.querySelector('tr[data-lane="traces"]') as HTMLElement;
+}
+function describedBy(input: HTMLInputElement) {
+  return (input.getAttribute("aria-describedby") ?? "").split(" ").filter(Boolean).map((id) => document.getElementById(id)?.textContent).join(" ");
+}
+
+describe("Kubernetes Agent traces toggle", () => {
+  it.each([
+    ["none", { state: "none", trace_store_found: false, matches: [] }, { reason: "no_backend", message: "No tracing backend found in this cluster" }],
+    ["collector_only", { state: "collector_only", trace_store_found: false, matches: [collector] }, { reason: "collector_only", message: "collector found, no trace store" }],
+    ["cannot_check", { state: "cannot_check", reason: "permission", trace_store_found: false, matches: [], unreadable: ["Service: permission"] as string[] }, { reason: "cannot_check", message: "cannot check for a tracing backend: permission" }],
+  ] as const)("disables the switch with the reason when detection is %s", async (_, detection, gate) => {
+    mount(traceSettings({ traces: detection.matches[0] ? { kind: detection.matches[0].kind, namespace: detection.matches[0].namespace } : null, trace_detection: { ...searched, ...detection, matches: [...detection.matches] }, trace_toggle: { state: "disabled", ...gate } }));
+    const input = await tracesSwitch();
+    await waitFor(() => expect(screen.getByRole("switch", { name: "Logs learning" }).hasAttribute("disabled")).toBe(false));
+    expect(input.disabled).toBe(true);
+    expect(input.checked).toBe(false);
+    expect(within(tracesRow()).getByText(gate.message)).toBeTruthy();
+    expect(describedBy(input)).toBe(gate.message);
+    expect(within(tracesRow()).queryByText(/Saved setting kept/)).toBeNull();
+  });
+
+  it("lists every detected backend once per kind and namespace when enabled", async () => {
+    mount(traceSettings({ trace_detection: { ...searched, state: "store_found", trace_store_found: true, matches: [tempo, tempoDeployment, collector] }, trace_toggle: { state: "enabled", reason: "trace_store_found", message: "tracing backend tempo found in telemetry" } }));
+    const input = await tracesSwitch();
+    await unlocked(input);
+    expect(input.hasAttribute("aria-describedby")).toBe(false);
+    const lines = within(tracesRow()).getAllByText(/found in/).map((line) => line.textContent);
+    expect(lines).toEqual(["tempo found in telemetry", "otel-collector found in observability"]);
+  });
+
+  it("names the linked source that answered when nothing is detected", async () => {
+    const save = vi.spyOn(api, "kubernetesSaveAgentSettings").mockImplementation(async input => ({ ...settings, ...input }));
+    mount(traceSettings({ traces: { kind: "otel-collector", namespace: "observability" }, trace_detection: { ...searched, state: "collector_only", trace_store_found: false, matches: [collector] }, trace_toggle: { state: "enabled", reason: "linked_source_answers", message: "trace source tempo-prod answers" } }));
+    const input = await tracesSwitch();
+    await unlocked(input);
+    expect(within(tracesRow()).getByText("trace source tempo-prod answers")).toBeTruthy();
+    fireEvent.click(input);
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(save.mock.calls[0][0].learning?.traces).toBe(true);
+  });
+
+  it("keeps a stored on value when the gate is now disabled, and saves it unchanged", async () => {
+    const save = vi.spyOn(api, "kubernetesSaveAgentSettings").mockImplementation(async input => ({ ...settings, ...input }));
+    mount(traceSettings({ traces: null, trace_detection: { ...searched, state: "none", trace_store_found: false, matches: [] }, trace_toggle: { state: "disabled", reason: "no_backend", message: "No tracing backend found in this cluster" } }, true));
+    const input = await tracesSwitch();
+    const metrics = screen.getByRole("switch", { name: "Metrics learning" }) as HTMLInputElement;
+    await waitFor(() => expect(metrics.disabled).toBe(false));
+    expect(input.disabled).toBe(true);
+    expect(input.checked).toBe(true);
+    expect(within(tracesRow()).getByText("Saved setting kept: on")).toBeTruthy();
+    expect(describedBy(input)).toBe("No tracing backend found in this cluster Saved setting kept: on");
+    fireEvent.click(input);
+    expect(input.checked).toBe(true);
+    fireEvent.click(metrics);
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(save.mock.calls[0][0].learning).toMatchObject({ metrics: true, traces: true });
+  });
+
+  it.each([
+    ["a backend", { kind: "tempo", namespace: "telemetry" }, "tempo found in telemetry"],
+    ["no backend", null, "No tracing backend found"],
+  ] as const)("falls back to the single detected line and an open switch for an older server with %s", async (_, traces, line) => {
+    const older = traceSettings({ traces });
+    delete older.detected.trace_detection;
+    delete older.detected.trace_toggle;
+    expect(Object.keys(older.detected)).not.toContain("trace_toggle");
+    mount(older);
+    const input = await tracesSwitch();
+    await unlocked(input);
+    expect(input.hasAttribute("aria-describedby")).toBe(false);
+    expect(within(tracesRow()).getByText(line)).toBeTruthy();
+  });
+
+  it("separates trace lines without dot separators", async () => {
+    mount(traceSettings({ trace_detection: { ...searched, state: "store_found", trace_store_found: true, matches: [tempo, collector] }, trace_toggle: { state: "disabled", reason: "cannot_check", message: "cannot check for a tracing backend: permission" } }, true));
+    await tracesSwitch();
+    const text = screen.getByRole("region", { name: "Agent learning" }).textContent ?? "";
+    expect(text).toContain("Saved setting kept: on");
+    expect(text).not.toMatch(/[·•∙]| \. /);
   });
 });

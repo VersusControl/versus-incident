@@ -218,12 +218,21 @@ func decodeKubernetesSettings(ctx *fiber.Ctx, value any) error {
 	return nil
 }
 
+// agentSettingsRequest is the body of an agent settings save. Each view sends
+// only the section it edits; a section left out keeps its stored value.
+// Alerts are accepted for older clients and ignored: they have their own route.
+type agentSettingsRequest struct {
+	Learning  *breaklogs.Learning        `json:"learning"`
+	BreakLogs *breaklogs.CaptureSettings `json:"break_logs"`
+	Alerts    *breaklogs.Alerts          `json:"alerts"`
+}
+
 func (controller *KubernetesAdminController) saveAgentSettings(ctx *fiber.Ctx) error {
-	var settings breaklogs.Settings
-	if err := decodeKubernetesSettings(ctx, &settings); err != nil {
+	var request agentSettingsRequest
+	if err := decodeKubernetesSettings(ctx, &request); err != nil {
 		return writeKubernetes(ctx, nil, err)
 	}
-	changes, err := requestKubernetesService(ctx).SaveAgentSettingsChanges(ctx.UserContext(), settings)
+	changes, err := requestKubernetesService(ctx).SaveAgentSettingsUpdate(ctx.UserContext(), kubernetes.AgentSettingsUpdate{Learning: request.Learning, BreakLogs: request.BreakLogs})
 	if err != nil {
 		return writeKubernetes(ctx, nil, err)
 	}

@@ -25,6 +25,7 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/core"
 	"github.com/VersusControl/versus-incident/pkg/kubernetes/breaklogs"
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
+	"github.com/VersusControl/versus-incident/pkg/redaction"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 )
 
@@ -63,6 +64,13 @@ type systemReadsKube struct {
 	// replaces the built event items.
 	rawMetrics []byte
 	rawEvents  []map[string]any
+	// eventPadding adds bytes to every built event, and eventPageCap makes
+	// the server answer pages shorter than asked. onEventPage, when set, runs
+	// before an event page that starts at offset is answered; it reports true
+	// when it answered the request itself.
+	eventPadding int
+	eventPageCap int
+	onEventPage  func(writer http.ResponseWriter, request *http.Request, offset int) bool
 	// logs answers every Pod log request.
 	logs http.HandlerFunc
 }
@@ -110,9 +118,9 @@ func (kube *systemReadsKube) ServeHTTP(writer http.ResponseWriter, request *http
 	case strings.HasPrefix(path, "/apis/metrics.k8s.io/v1beta1/namespaces/") && strings.HasSuffix(path, "/pods"):
 		kube.writeMetrics(writer, request, strings.TrimSuffix(strings.TrimPrefix(path, "/apis/metrics.k8s.io/v1beta1/namespaces/"), "/pods"))
 	case path == "/api/v1/events":
-		kube.writeEvents(writer, "")
+		kube.writeEvents(writer, request, "")
 	case strings.HasPrefix(path, "/api/v1/namespaces/") && strings.HasSuffix(path, "/events"):
-		kube.writeEvents(writer, strings.TrimSuffix(strings.TrimPrefix(path, "/api/v1/namespaces/"), "/events"))
+		kube.writeEvents(writer, request, strings.TrimSuffix(strings.TrimPrefix(path, "/api/v1/namespaces/"), "/events"))
 	default:
 		writer.WriteHeader(http.StatusNotFound)
 	}
@@ -148,35 +156,67 @@ func (kube *systemReadsKube) writeMetrics(writer http.ResponseWriter, request *h
 	writeJSON(writer, map[string]any{"kind": "PodMetricsList", "apiVersion": "metrics.k8s.io/v1beta1", "metadata": metadata, "items": items})
 }
 
-func (kube *systemReadsKube) writeEvents(writer http.ResponseWriter, only string) {
+func (kube *systemReadsKube) writeEvents(writer http.ResponseWriter, request *http.Request, only string) {
+	query := request.URL.Query()
+	offset, _ := strconv.Atoi(query.Get("continue"))
+	kube.mu.Lock()
+	onPage := kube.onEventPage
+	kube.mu.Unlock()
+	if onPage != nil && onPage(writer, request, offset) {
+		return
+	}
 	kube.mu.Lock()
 	defer kube.mu.Unlock()
 	if kube.rawEvents != nil {
 		writeJSON(writer, map[string]any{"kind": "EventList", "apiVersion": "v1", "metadata": map[string]any{}, "items": kube.rawEvents})
 		return
 	}
-	items := []map[string]any{}
+	type listed struct {
+		namespace, message string
+		index              int
+	}
+	all := []listed{}
 	for _, namespace := range slices.Sorted(maps.Keys(kube.events)) {
-		messages := kube.events[namespace]
 		if only != "" && namespace != only {
 			continue
 		}
-		for index, message := range messages {
-			items = append(items, map[string]any{
-				"apiVersion":     "v1",
-				"kind":           "Event",
-				"metadata":       map[string]any{"namespace": namespace, "name": fmt.Sprintf("event-%d", index), "uid": fmt.Sprintf("%s-%d", namespace, index)},
-				"type":           "Warning",
-				"reason":         "BackOff",
-				"message":        message,
-				"count":          3,
-				"firstTimestamp": "2026-11-21T09:00:00Z",
-				"lastTimestamp":  "2026-11-21T10:00:00Z",
-				"involvedObject": map[string]any{"apiVersion": "v1", "kind": "Pod", "namespace": namespace, "name": "api-1"},
-			})
+		for index, message := range kube.events[namespace] {
+			all = append(all, listed{namespace: namespace, message: message, index: index})
 		}
 	}
-	writeJSON(writer, map[string]any{"kind": "EventList", "apiVersion": "v1", "metadata": map[string]any{}, "items": items})
+	// The list is paged the way the API server pages it: limit items a
+	// page, and a continue token while more are left.
+	end, metadata := len(all), map[string]any{}
+	offset = min(max(offset, 0), end)
+	limit, _ := strconv.Atoi(query.Get("limit"))
+	if kube.eventPageCap > 0 && (limit <= 0 || limit > kube.eventPageCap) {
+		limit = kube.eventPageCap
+	}
+	if limit > 0 && offset+limit < end {
+		end = offset + limit
+		metadata["continue"] = strconv.Itoa(end)
+	}
+	items := make([]map[string]any, 0, end-offset)
+	for position := offset; position < end; position++ {
+		event := all[position]
+		item := map[string]any{
+			"apiVersion":     "v1",
+			"kind":           "Event",
+			"metadata":       map[string]any{"namespace": event.namespace, "name": fmt.Sprintf("event-%d", event.index), "uid": fmt.Sprintf("00000000-0000-4000-8000-%012d", position)},
+			"type":           "Warning",
+			"reason":         "BackOff",
+			"message":        event.message,
+			"count":          3,
+			"firstTimestamp": "2026-11-21T09:00:00Z",
+			"lastTimestamp":  "2026-11-21T10:00:00Z",
+			"involvedObject": map[string]any{"apiVersion": "v1", "kind": "Pod", "namespace": event.namespace, "name": "api-1"},
+		}
+		if kube.eventPadding > 0 {
+			item["metadata"].(map[string]any)["annotations"] = map[string]any{"pad": strings.Repeat("x", kube.eventPadding)}
+		}
+		items = append(items, item)
+	}
+	writeJSON(writer, map[string]any{"kind": "EventList", "apiVersion": "v1", "metadata": metadata, "items": items})
 }
 
 func (kube *systemReadsKube) seen() []*http.Request {
@@ -263,7 +303,7 @@ func saveSystemReadLearning(t *testing.T, provider storage.Provider, learning br
 }
 
 func metricsOn(include, exclude []string) breaklogs.Learning {
-	return breaklogs.Learning{Metrics: true, Scope: breaklogs.Scope{Include: include, Exclude: exclude}}
+	return breaklogs.Learning{Events: true, Metrics: true, Scope: breaklogs.Scope{Include: include, Exclude: exclude}}
 }
 
 func requireRefusal(t *testing.T, err error, class, reason string) {
@@ -384,6 +424,22 @@ func TestSystemReadsLaneOffOrNoAllowedNamespaceMakesNoRequest(t *testing.T) {
 		if len(fixture.kube.seen()) != 0 || len(fixture.policy.questions()) != 0 {
 			t.Fatal("a read with its lane off reached the cluster or the policy")
 		}
+	})
+	t.Run("events on admits only the event read", func(t *testing.T) {
+		fixture := newSystemReadsFixture(t, breaklogs.Learning{Events: true}, nil)
+		if _, err := fixture.reads.WarningEvents(t.Context(), "prod"); err != nil {
+			t.Fatalf("the event read with events on: %v", err)
+		}
+		_, err := fixture.reads.PodMetrics(t.Context(), "prod")
+		requireRefusal(t, err, SystemReadRefused, SystemReadRefusedLaneOff)
+	})
+	t.Run("metrics on admits only the metrics read", func(t *testing.T) {
+		fixture := newSystemReadsFixture(t, breaklogs.Learning{Metrics: true}, nil)
+		if _, err := fixture.reads.PodMetrics(t.Context(), "prod"); err != nil {
+			t.Fatalf("the metrics read with metrics on: %v", err)
+		}
+		_, err := fixture.reads.WarningEvents(t.Context(), "prod")
+		requireRefusal(t, err, SystemReadRefused, SystemReadRefusedLaneOff)
 	})
 	t.Run("only namespace excluded", func(t *testing.T) {
 		fixture := newSystemReadsFixture(t, metricsOn([]string{"kube-system"}, []string{"kube-system"}), nil)
@@ -859,31 +915,33 @@ func TestSystemReadsAreNotNamedOutsideTheKubernetesPackage(t *testing.T) {
 	}
 }
 
-func TestSystemReadsListEventsPerNamespaceWhenTheClusterListIsCutShort(t *testing.T) {
+// A cluster-wide list cut at the item limit is the read's result, kept as it
+// is: the namespaces are not listed again after it, so one read never asks
+// for more than the limit. Events of an excluded namespace that fill the cut
+// list are dropped by the scope, and the read says it was cut.
+func TestSystemReadsKeepACutClusterWideEventListWithoutNamespaceReads(t *testing.T) {
 	fixture := newSystemReadsFixture(t, metricsOn(nil, []string{"alpha"}), func(kube *systemReadsKube, service *Service) {
-		noisy := make([]string, maxProjectionItems+20)
-		for index := range noisy {
-			noisy[index] = fmt.Sprintf("probe failed %d", index)
-		}
-		kube.events = map[string][]string{"alpha": noisy, "shop": {"Back-off restarting failed container"}}
+		kube.events = map[string][]string{"alpha": warningMessages(systemEventItems + 20), "shop": {"Back-off restarting failed container"}}
 		publishSystemReadInventory(service, "alpha", "shop")
 	})
-	events, err := fixture.reads.WarningEvents(t.Context(), "prod")
-	if err != nil {
-		t.Fatal(err)
+	for read := range 2 {
+		events, err := fixture.reads.WarningEvents(t.Context(), "prod")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(events.Events) != 0 || !events.Truncated || events.PerNamespace || events.Partial {
+			t.Fatalf("read %d: events = %d, truncated=%v, per_namespace=%v, partial=%v; want the cut cluster-wide list as is, with the excluded namespace's events dropped", read, len(events.Events), events.Truncated, events.PerNamespace, events.Partial)
+		}
 	}
-	if len(events.Events) != 1 || events.Events[0].Namespace != "shop" || !events.PerNamespace {
-		t.Fatalf("events = %d, per_namespace=%v; the allowed namespace's event was lost behind an excluded one", len(events.Events), events.PerNamespace)
+	if counter := fixture.counter(t, systemReadWarningEvents); counter.CutShort != 2 || counter.DroppedByScope != 2*systemEventItems {
+		t.Fatalf("counters = %+v, want each cut list counted once and every excluded event dropped", counter)
 	}
-	if counter := fixture.counter(t, systemReadWarningEvents); counter.CutShort != 1 {
-		t.Fatalf("counters = %+v, want the cut-short cluster list counted", counter)
+	if want := "/api/v1/events"; strings.Join(fixture.kube.eventListPaths(), " ") != want {
+		t.Fatalf("lists = %v, want only %s: no namespace is read after a cut cluster-wide list", fixture.kube.eventListPaths(), want)
 	}
-	paths := []string{}
-	for _, request := range fixture.kube.seen() {
-		paths = append(paths, request.URL.Path)
-	}
-	if want := "/api/v1/events /api/v1/namespaces/shop/events"; strings.Join(paths, " ") != want {
-		t.Fatalf("requests = %v, want %s", paths, want)
+	// 13 pages of 200 for each of the two reads.
+	if requests := fixture.kube.eventRequests(); requests != 26 {
+		t.Fatalf("event requests = %d, want 26", requests)
 	}
 }
 
@@ -1076,8 +1134,8 @@ func TestSystemReadsStopAtTheFirstThrottle(t *testing.T) {
 // is kept passes through the scrubber.
 func TestSystemReadsCheckAndScrubEveryEventField(t *testing.T) {
 	event := func(change func(item, involved map[string]any)) map[string]any {
-		involved := map[string]any{"apiVersion": "v1", "kind": "Pod", "namespace": "shop", "name": "api-1", "uid": "pod-uid-1"}
-		item := map[string]any{"apiVersion": "v1", "kind": "Event", "metadata": map[string]any{"namespace": "shop", "name": "api-1.181", "uid": "event-uid-1"}, "type": "Warning", "reason": "BackOff", "message": "restarting", "count": 1, "involvedObject": involved, "source": map[string]any{"component": "kubelet"}}
+		involved := map[string]any{"apiVersion": "v1", "kind": "Pod", "namespace": "shop", "name": "api-1", "uid": "a0b1c2d3-e4f5-4a6b-8c7d-9e0f1a2b3c4d"}
+		item := map[string]any{"apiVersion": "v1", "kind": "Event", "metadata": map[string]any{"namespace": "shop", "name": "api-1.181", "uid": "3f1c2e9a-7b4d-4c1e-9a2b-5d6e7f809a1b"}, "type": "Warning", "reason": "BackOff", "message": "restarting", "count": 1, "involvedObject": involved, "source": map[string]any{"component": "kubelet"}}
 		change(item, involved)
 		return item
 	}
@@ -1106,10 +1164,73 @@ func TestSystemReadsCheckAndScrubEveryEventField(t *testing.T) {
 	if strings.Contains(string(encoded), systemReadCanary) || strings.Contains(string(encoded), `\n`) || strings.Contains(string(encoded), "forged") {
 		t.Fatalf("an unchecked field left the package: %s", encoded)
 	}
-	// Four events carry values that are not valid Kubernetes values and are
-	// dropped; the other seven are kept with every field scrubbed.
-	if !strings.Contains(string(encoded), `"invalid":4`) || len(result.Events) != 7 || !strings.Contains(string(encoded), "[redacted]") {
-		t.Fatalf("result = %s, want seven scrubbed events kept and four dropped", encoded)
+	// Six events carry values that are not valid Kubernetes values (the two
+	// UIDs that are not UUIDs among them) and are dropped; the other five are
+	// kept with every text field scrubbed.
+	if !strings.Contains(string(encoded), `"invalid":6`) || len(result.Events) != 5 || !strings.Contains(string(encoded), "[redacted]") {
+		t.Fatalf("result = %s, want five scrubbed events kept and six dropped", encoded)
+	}
+}
+
+// Object UIDs are identifiers, not text: with the real default redactor,
+// whose uuid rule would rewrite every UID to the same marker, each event
+// keeps its own UID and its object's UID. A UID that is not a canonical UUID
+// makes the event invalid, and names are still scrubbed.
+func TestSystemReadsKeepEventUIDsThroughTheDefaultRedactor(t *testing.T) {
+	const (
+		firstEventUID  = "3f1c2e9a-7b4d-4c1e-9a2b-5d6e7f809a1b"
+		firstPodUID    = "a0b1c2d3-e4f5-4a6b-8c7d-9e0f1a2b3c4d"
+		secondEventUID = "6E1F0A2B-3C4D-4E5F-8A9B-0C1D2E3F4A5B"
+		secondPodUID   = "b1c2d3e4-f5a6-4b7c-9d8e-0f1a2b3c4d5e"
+		secretName     = "sk-" + "abcdefghijklmnopqrstuvwxyz0123"
+		uuidInName     = "job-c0ffee00-1234-4abc-8def-0123456789ab"
+	)
+	event := func(name, uid, podName, podUID string) map[string]any {
+		return map[string]any{
+			"apiVersion":     "v1",
+			"kind":           "Event",
+			"metadata":       map[string]any{"namespace": "shop", "name": name, "uid": uid},
+			"type":           "Warning",
+			"reason":         "BackOff",
+			"message":        "restarting",
+			"count":          1,
+			"involvedObject": map[string]any{"apiVersion": "v1", "kind": "Pod", "namespace": "shop", "name": podName, "uid": podUID},
+		}
+	}
+	redactor, errs := redaction.NewRedactor(false, nil)
+	if len(errs) > 0 {
+		t.Fatal(errs)
+	}
+	fixture := newSystemReadsFixture(t, metricsOn(nil, nil), func(kube *systemReadsKube, _ *Service) {
+		kube.rawEvents = []map[string]any{
+			event("api-1.181", firstEventUID, "api-1", firstPodUID),
+			event("api-2.182", secondEventUID, "api-2", secondPodUID),
+			event(uuidInName+".183", "c4d5e6f7-a8b9-4c0d-9e1f-2a3b4c5d6e7f", secretName, ""),
+			event("api-3.184", "event-uid-3", "api-3", ""),
+			event("api-4.185", "", "api-4", "pod-uid-4"),
+			event("api-5.186", "3f1c2e9a7b4d4c1e9a2b5d6e7f809a1b", "api-5", ""),
+		}
+	})
+	fixture.reads.scrubber = redactor
+	result, err := fixture.reads.WarningEvents(t.Context(), "prod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, _ := json.Marshal(result)
+	if result.Invalid != 3 || len(result.Events) != 3 {
+		t.Fatalf("result = %s, want three events kept and the three with a UID that is not a UUID invalid", encoded)
+	}
+	for index, want := range []struct{ uid, podUID string }{{firstEventUID, firstPodUID}, {secondEventUID, secondPodUID}} {
+		if got := result.Events[index]; got.UID != want.uid || got.Object.UID != want.podUID {
+			t.Fatalf("event %d UIDs = %q, %q; want %q, %q unchanged: %s", index, got.UID, got.Object.UID, want.uid, want.podUID, encoded)
+		}
+	}
+	scrubbed := result.Events[2]
+	if strings.Contains(string(encoded), secretName) || strings.Contains(string(encoded), uuidInName) || !strings.Contains(scrubbed.Object.Name, "<REDACTED:openai_key>") || !strings.Contains(scrubbed.Name, "<REDACTED:uuid>") {
+		t.Fatalf("names were not scrubbed: %s", encoded)
+	}
+	if scrubbed.UID != "c4d5e6f7-a8b9-4c0d-9e1f-2a3b4c5d6e7f" {
+		t.Fatalf("UID of an event with a scrubbed name = %q, want it unchanged", scrubbed.UID)
 	}
 }
 

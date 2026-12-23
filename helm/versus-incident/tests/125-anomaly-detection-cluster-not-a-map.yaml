@@ -1,0 +1,8 @@
+connectors:
+  kubernetes:
+    enabled: true
+    multiple: true
+    clusters:
+      - clusterId: production
+        auth: {mode: in_cluster}
+        anomalyDetection: true

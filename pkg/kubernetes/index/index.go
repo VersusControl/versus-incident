@@ -83,6 +83,28 @@ type ContainerState struct {
 	RestartCount       int32     `json:"restart_count"`
 }
 
+// MaxContainerLimits bounds the per-container limits one record keeps. The
+// limits sit outside the record's byte budget: that budget is filled with
+// labels, summary values and references first, so limits counted against it
+// would be lost on every wide Pod. This count and the bound on a container's
+// name are their own bound, about 6 KiB of stored JSON for a full list and
+// about 100 bytes for each container of a usual Pod.
+const MaxContainerLimits = 32
+
+// ContainerLimit is one container's own resource limits. A limit is known
+// only when the container sets it to a positive value; an unset limit reads
+// 0 and not known, which is not the same as a limit of zero. Sidecar marks a
+// native sidecar: an init container whose restart policy is Always, so it runs
+// beside the regular containers for the Pod's whole life.
+type ContainerLimit struct {
+	Name        string `json:"name"`
+	Sidecar     bool   `json:"sidecar,omitempty"`
+	CPUMilli    int64  `json:"cpu_milli,omitempty"`
+	CPUKnown    bool   `json:"cpu_known,omitempty"`
+	MemoryByte  int64  `json:"memory_byte,omitempty"`
+	MemoryKnown bool   `json:"memory_known,omitempty"`
+}
+
 // ReferencesProjection is the version of what References reads from an
 // object. Raise it whenever the projection starts or stops reading a source
 // (version 1 added the ConfigMaps and Secrets of projected volumes; version 2
@@ -118,21 +140,40 @@ type Record struct {
 	Owners              []OwnerRef
 	// OwnerObservedAt is the first load completion for these owner references.
 	// Re-lists preserve it; a new UID or changed owner references reset it.
-	OwnerObservedAt         time.Time
-	Target                  *OwnerRef
-	CreatedAt               time.Time
-	Phase                   string
-	EventType               string
-	NodeName                string
-	NodeReady               bool
-	Images                  []string
-	Summary                 map[string]string
-	Replicas                int32
-	Ready                   int32
-	Available               int32
-	ObservedGeneration      int64
-	RequestedCPUMilli       int64
-	RequestedMemoryByte     int64
+	OwnerObservedAt     time.Time
+	Target              *OwnerRef
+	CreatedAt           time.Time
+	Phase               string
+	EventType           string
+	NodeName            string
+	NodeReady           bool
+	Images              []string
+	Summary             map[string]string
+	Replicas            int32
+	Ready               int32
+	Available           int32
+	ObservedGeneration  int64
+	RequestedCPUMilli   int64
+	RequestedMemoryByte int64
+	// LimitCPUMilli and LimitMemoryByte are a Pod's resource limits summed
+	// over its regular (non-init) containers. Each is known only when every
+	// regular container sets that limit, which LimitCPUKnown and
+	// LimitMemoryKnown say; otherwise it reads 0 and is not known, never a
+	// partial sum. A record written by a build that did not read limits
+	// reads not known.
+	LimitCPUMilli    int64 `json:",omitempty"`
+	LimitCPUKnown    bool  `json:",omitempty"`
+	LimitMemoryByte  int64 `json:",omitempty"`
+	LimitMemoryKnown bool  `json:",omitempty"`
+	// ContainerLimits are a Pod's limits container by container: its regular
+	// containers in spec order, then its native sidecars in spec order. Other
+	// init containers are left out, since they have finished before the Pod
+	// runs. ContainerLimitsPartial says some containers are missing, because
+	// the Pod has more than MaxContainerLimits or one has no usable name. A
+	// record written by a build that did not read them has none and is not
+	// partial.
+	ContainerLimits         []ContainerLimit `json:",omitempty"`
+	ContainerLimitsPartial  bool             `json:",omitempty"`
 	AllocatableCPUMilli     int64
 	AllocatableMemory       int64
 	Health                  string
@@ -746,6 +787,14 @@ func validRecord(record Record) bool {
 	if len(record.Containers) > 8 || len(record.LogContainers) > 64 || !validOptionalText(record.MainContainer, 63) {
 		return false
 	}
+	if len(record.ContainerLimits) > MaxContainerLimits {
+		return false
+	}
+	for _, limit := range record.ContainerLimits {
+		if !validText(limit.Name, 63) || limit.CPUMilli < 0 || limit.MemoryByte < 0 || limit.CPUKnown != (limit.CPUMilli > 0) || limit.MemoryKnown != (limit.MemoryByte > 0) {
+			return false
+		}
+	}
 	for _, containers := range [][]ContainerState{record.Containers, record.LogContainers} {
 		for _, container := range containers {
 			if !validText(container.Name, 63) || !validOptionalText(container.WaitingReason, 64) || !validOptionalText(container.TerminatedReason, 64) || container.RestartCount < 0 || container.Signal < 0 || container.Signal > 64 {
@@ -806,8 +855,10 @@ func validRecord(record Record) bool {
 }
 
 // RecordWithinBudget reports whether a record fits the per-record byte budget,
-// including the allowance for container log metadata. A projection uses it to
-// bound itself, because a record the index refuses costs the whole kind.
+// including the allowance for container log metadata. The fields with a bound
+// of their own (ContainerLimits, ReferenceSet) are not counted. A projection
+// uses it to bound itself, because a record the index refuses costs the whole
+// kind.
 func RecordWithinBudget(record Record) bool {
 	limit := maxRecordBytes
 	if len(record.LogContainers) > 0 {
@@ -871,6 +922,9 @@ func kindRecordCount(records map[string]Record, kind string) int {
 func cloneRecord(record Record) Record {
 	record.Containers = append([]ContainerState(nil), record.Containers...)
 	record.LogContainers = append([]ContainerState(nil), record.LogContainers...)
+	if record.ContainerLimits != nil {
+		record.ContainerLimits = append([]ContainerLimit(nil), record.ContainerLimits...)
+	}
 	if record.Labels != nil {
 		labels := make(map[string]string, len(record.Labels))
 		for key, value := range record.Labels {

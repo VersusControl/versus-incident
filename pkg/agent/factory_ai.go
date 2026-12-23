@@ -19,7 +19,6 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/agent/ai"
 	"github.com/VersusControl/versus-incident/pkg/agent/ai/analyze"
 	chatagent "github.com/VersusControl/versus-incident/pkg/agent/ai/chat"
-	"github.com/VersusControl/versus-incident/pkg/agent/ai/detect"
 	einowrap "github.com/VersusControl/versus-incident/pkg/agent/ai/eino"
 	"github.com/VersusControl/versus-incident/pkg/agent/ai/router"
 	aitools "github.com/VersusControl/versus-incident/pkg/agent/ai/tools"
@@ -31,6 +30,7 @@ import (
 	signoztools "github.com/VersusControl/versus-incident/pkg/agent/ai/tools/signoz"
 	splunktools "github.com/VersusControl/versus-incident/pkg/agent/ai/tools/splunk"
 	versustools "github.com/VersusControl/versus-incident/pkg/agent/ai/tools/versus"
+	"github.com/VersusControl/versus-incident/pkg/agent/detectemit"
 	"github.com/VersusControl/versus-incident/pkg/agent/ledger"
 	"github.com/VersusControl/versus-incident/pkg/baseline"
 	"github.com/VersusControl/versus-incident/pkg/config"
@@ -218,7 +218,7 @@ func buildAIs(cfg config.AgentConfig, connectors config.ConnectorsConfig, catalo
 	aiRT := aiRuntime()
 
 	// Detect-task wiring -----------------------------------------------------
-	detectAgent, err := detect.New(context.Background(), detectCfg, detect.Options{
+	detectAI, err := detectemit.BuildDetectAI(detectCfg, store, detectemit.AIOptions{
 		HTTPClient:     httpClient,
 		RuntimeKeyFunc: authKeyFn,
 		Runtime:        aiRT,
@@ -227,9 +227,7 @@ func buildAIs(cfg config.AgentConfig, connectors config.ConnectorsConfig, catalo
 		logAIConstructionFailure("detect", detectCfg, err)
 		return AIBundle{ToolSettings: toolSettings, ToolSnapshot: toolSnapshot, ActionService: actionServiceFactory}
 	}
-
-	detectCache := ai.NewResultCache(parseDurationOr(detectCfg.CacheTTL, time.Hour), store)
-	detectRate := ai.NewRateLimiter(detectCfg.MaxCallsPerHour)
+	detectAgent, detectCache, detectRate := detectAI.Detect, detectAI.Cache, detectAI.Rate
 
 	// Analyze-task wiring ----------------------------------------------------
 	// Built whenever AI is enabled. Analyze is a tool-using path that

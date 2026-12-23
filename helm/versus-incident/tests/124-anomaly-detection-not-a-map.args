@@ -1,0 +1,5 @@
+# A list where the block belongs.
+--set
+connectors.kubernetes.enabled=true
+--set
+connectors.kubernetes.anomalyDetection={version,baseline}

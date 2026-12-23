@@ -407,7 +407,8 @@ func scrubbedBounded(message string, scrubber Scrubber, maxBytes int) string {
 		for maxBytes > 0 && !utf8.RuneStart(message[maxBytes]) {
 			maxBytes--
 		}
-		message = message[:maxBytes]
+		// Copied, so the cut text does not keep the whole message alive.
+		message = strings.Clone(message[:maxBytes])
 	}
 	return message
 }

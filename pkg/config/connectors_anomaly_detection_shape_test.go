@@ -7,9 +7,10 @@ import (
 	"testing"
 )
 
-// A block that is not a mapping stops the load, and the error names the key
-// at the level where it was written.
-func TestAnomalyDetectionBlockMustBeAMapping(t *testing.T) {
+// A block that is not a mapping does not stop the load: it is kept as an
+// unreadable block whose reason names the key at the level where it was
+// written.
+func TestAnomalyDetectionBlockThatIsNotAMappingIsKeptUnreadable(t *testing.T) {
 	values := map[string]string{
 		"list":           "[enabled, true]",
 		"string":         "enabled",
@@ -23,17 +24,27 @@ func TestAnomalyDetectionBlockMustBeAMapping(t *testing.T) {
 	for name, value := range values {
 		t.Run("connector level "+name, func(t *testing.T) {
 			content := "connectors:\n  kubernetes:\n    endpoint: https://single.example\n    anomaly_detection: " + value + "\n"
-			_, err := loadConfigFromPath(writeConfig(t, content, ""))
-			if err == nil || err.Error() != "connectors.kubernetes.anomaly_detection: invalid value" {
-				t.Fatalf("error = %v, want the connector-level key named", err)
+			loaded, err := loadConfigFromPath(writeConfig(t, content, ""))
+			if err != nil {
+				t.Fatalf("load stopped: %v", err)
+			}
+			kubernetes := loaded.Connectors.Kubernetes
+			if kubernetes.AnomalyDetection != nil || kubernetes.AnomalyDetectionInvalid == nil ||
+				kubernetes.AnomalyDetectionInvalid.Reason != "connectors.kubernetes.anomaly_detection: invalid value" {
+				t.Fatalf("block = %#v, unreadable = %#v; want the connector-level key named", kubernetes.AnomalyDetection, kubernetes.AnomalyDetectionInvalid)
 			}
 		})
 		t.Run("cluster level "+name, func(t *testing.T) {
 			indented := strings.ReplaceAll(value, "\n      ", "\n          ")
 			content := "connectors:\n  kubernetes:\n    multiple: true\n    clusters:\n      - cluster_id: prod\n        endpoint: https://prod.example\n        anomaly_detection: " + indented + "\n"
-			_, err := loadConfigFromPath(writeConfig(t, content, ""))
-			if err == nil || err.Error() != "connectors.kubernetes.clusters[0].anomaly_detection: invalid value" {
-				t.Fatalf("error = %v, want the cluster-level key named", err)
+			loaded, err := loadConfigFromPath(writeConfig(t, content, ""))
+			if err != nil {
+				t.Fatalf("load stopped: %v", err)
+			}
+			cluster := loaded.Connectors.Kubernetes.Clusters[0]
+			if cluster.AnomalyDetection != nil || cluster.AnomalyDetectionInvalid == nil ||
+				cluster.AnomalyDetectionInvalid.Reason != "connectors.kubernetes.clusters[0].anomaly_detection: invalid value" {
+				t.Fatalf("block = %#v, unreadable = %#v; want the cluster-level key named", cluster.AnomalyDetection, cluster.AnomalyDetectionInvalid)
 			}
 		})
 	}
@@ -179,9 +190,10 @@ func TestAnomalyDetectionLargeBlockClonesInFull(t *testing.T) {
 	}
 }
 
-// A numeric key written bare decodes as a non-text key; it is rejected at
-// load with the path that holds it, at any depth and at either level.
-func TestAnomalyDetectionBareNumericKeyIsRejectedWithItsPath(t *testing.T) {
+// A numeric key written bare decodes as a non-text key; the block is kept
+// unreadable, with the path that holds the key, at any depth and at either
+// level.
+func TestAnomalyDetectionBareNumericKeyMakesTheBlockUnreadable(t *testing.T) {
 	cases := []struct{ name, content, want string }{
 		{"nested mapping", "connectors:\n  kubernetes:\n    endpoint: https://single.example\n    anomaly_detection:\n      codes: {500: page, 404: ignore}\n",
 			"connectors.kubernetes.anomaly_detection.codes: key 404 must be text; quote it"},
@@ -194,9 +206,17 @@ func TestAnomalyDetectionBareNumericKeyIsRejectedWithItsPath(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := loadConfigFromPath(writeConfig(t, tc.content, ""))
-			if err == nil || err.Error() != tc.want {
-				t.Fatalf("error = %v, want %s", err, tc.want)
+			loaded, err := loadConfigFromPath(writeConfig(t, tc.content, ""))
+			if err != nil {
+				t.Fatalf("load stopped: %v", err)
+			}
+			blocks := loaded.Connectors.Kubernetes.AnomalyDetectionBlocks()
+			unreadable := blocks[0].ConnectorInvalid
+			if unreadable == nil {
+				unreadable = blocks[0].ClusterInvalid
+			}
+			if unreadable == nil || unreadable.Reason != tc.want || blocks[0].Connector != nil || blocks[0].Cluster != nil {
+				t.Fatalf("blocks = %#v, want the reason %s", blocks[0], tc.want)
 			}
 		})
 	}

@@ -50,13 +50,20 @@ export function useAnchoredPopover({ width = 320, bridgeFocus = false }: { width
       if (!trigger.current?.contains(target) && !panel.current?.contains(target)) setOpen(false);
     };
     const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") { trigger.current?.focus(); setOpen(false); }
+      // A drawer or dialog opened over the trigger owns Escape.
+      if (event.key !== "Escape" || trigger.current?.closest("[inert]")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      trigger.current?.focus();
+      setOpen(false);
     };
     document.addEventListener("pointerdown", outside);
-    document.addEventListener("keydown", escape);
+    // Before the drawer's own capture listener on the document, so Escape
+    // closes the popover first and the drawer only on the next press.
+    window.addEventListener("keydown", escape, true);
     return () => {
       document.removeEventListener("pointerdown", outside);
-      document.removeEventListener("keydown", escape);
+      window.removeEventListener("keydown", escape, true);
     };
   }, [open]);
 

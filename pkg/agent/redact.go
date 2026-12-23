@@ -11,7 +11,6 @@ package agent
 import (
 	"fmt"
 	"regexp"
-	"strings"
 
 	"github.com/VersusControl/versus-incident/pkg/redaction"
 )
@@ -64,18 +63,4 @@ func (r *Redactor) ScrubFields(fields map[string]interface{}) map[string]interfa
 		return fields
 	}
 	return r.inner.ScrubFields(fields)
-}
-
-// stripControlChars normalizes whitespace before pattern mining — collapses
-// runs of whitespace and removes common log noise so structurally-identical
-// messages don't end up in different clusters because of formatting.
-func stripControlChars(s string) string {
-	s = strings.ReplaceAll(s, "\r\n", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.ReplaceAll(s, "\t", " ")
-	// collapse runs of spaces
-	for strings.Contains(s, "  ") {
-		s = strings.ReplaceAll(s, "  ", " ")
-	}
-	return strings.TrimSpace(s)
 }

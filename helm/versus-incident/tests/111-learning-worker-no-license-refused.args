@@ -1,0 +1,5 @@
+# The learning worker without an Enterprise license.
+-f
+values/learning-worker.yaml
+--set
+enterprise.licenseKey=

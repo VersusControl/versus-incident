@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -35,6 +36,24 @@ func (p *postgresProvider) RecordDetectionOccurrence(occurrence DetectionOccurre
 }
 
 func (p *postgresProvider) RecordDetectionOccurrenceForOrg(orgID string, occurrence DetectionOccurrence) (DetectionEpisodeDecision, error) {
+	return p.RecordDetectionOccurrenceForOrgContext(context.Background(), orgID, occurrence)
+}
+
+// RecordDetectionOccurrenceContext implements DetectionEpisodeContextStore.
+func (p *postgresProvider) RecordDetectionOccurrenceContext(ctx context.Context, occurrence DetectionOccurrence) (DetectionEpisodeDecision, error) {
+	return p.RecordDetectionOccurrenceForOrgContext(ctx, DefaultOrgID, occurrence)
+}
+
+// RecordDetectionOccurrenceForOrgContext implements
+// ScopedDetectionEpisodeContextStore: every statement of the claim, the
+// write slot it waits for and its guard run under ctx, so a claim blocked on
+// a locked episode row ends with ctx and leaves nothing behind.
+func (p *postgresProvider) RecordDetectionOccurrenceForOrgContext(ctx context.Context, orgID string, occurrence DetectionOccurrence) (DetectionEpisodeDecision, error) {
+	decision, err := p.recordDetectionOccurrence(ctx, orgID, occurrence)
+	return decision, detectionContextError(ctx, err)
+}
+
+func (p *postgresProvider) recordDetectionOccurrence(ctx context.Context, orgID string, occurrence DetectionOccurrence) (DetectionEpisodeDecision, error) {
 	identity := normalizeDetectionIdentity(occurrence.Identity)
 	fingerprint, err := DetectionIdentityFingerprint(identity)
 	if err != nil || occurrence.Frequency <= 0 {
@@ -60,19 +79,35 @@ func (p *postgresProvider) RecordDetectionOccurrenceForOrg(orgID string, occurre
 	// transaction waiting for a slot would hold a shared connection the
 	// bound is there to keep free.
 	if occurrence.ExistingOnly {
-		release := p.holdIncidentWrite()
+		release, err := p.holdIncidentWriteContext(ctx)
+		if err != nil {
+			return DetectionEpisodeDecision{}, err
+		}
 		defer release()
 	}
-	tx, err := p.db.BeginTx(context.Background(), nil)
+	tx, err := p.db.BeginTx(ctx, nil)
 	if err != nil {
 		return DetectionEpisodeDecision{}, fmt.Errorf("storage: begin detection occurrence: %w", err)
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, orgID+":"+fingerprint); err != nil {
+	// commit runs the occurrence's guard in the transaction, after every
+	// write of it, so a refused guard leaves no trace of the occurrence.
+	commit := func(what string) error {
+		if occurrence.Guard != nil {
+			if err := occurrence.Guard(ctx, tx); err != nil {
+				return fmt.Errorf("%w: %w", ErrDetectionClaimFenced, err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("storage: commit %s: %w", what, err)
+		}
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, orgID+":"+fingerprint); err != nil {
 		return DetectionEpisodeDecision{}, fmt.Errorf("storage: lock detection identity: %w", err)
 	}
 
-	episode, err := scanPostgresDetectionEpisode(tx.QueryRow(`
+	episode, err := scanPostgresDetectionEpisode(tx.QueryRowContext(ctx, `
 		SELECT episode_id, fingerprint, incident_id, occurrence_count, first_seen, last_seen,
 		       highest_observed_severity, highest_handled_severity, highest_notified_severity,
 		       pending_kind, pending_severity, pending_token, pending_owner,
@@ -82,7 +117,7 @@ func (p *postgresProvider) RecordDetectionOccurrenceForOrg(orgID string, occurre
 		FOR UPDATE`, orgID, fingerprint))
 	legacyIdentity := false
 	if errors.Is(err, sql.ErrNoRows) {
-		episode, err = scanPostgresDetectionEpisode(tx.QueryRow(`
+		episode, err = scanPostgresDetectionEpisode(tx.QueryRowContext(ctx, `
 			SELECT episode_id, fingerprint, incident_id, occurrence_count, first_seen, last_seen,
 			       highest_observed_severity, highest_handled_severity, highest_notified_severity,
 			       pending_kind, pending_severity, pending_token, pending_owner,
@@ -102,7 +137,7 @@ func (p *postgresProvider) RecordDetectionOccurrenceForOrg(orgID string, occurre
 		if occurrence.ExistingOnly {
 			return DetectionEpisodeDecision{}, ErrNotFound
 		}
-		if err := tx.QueryRow(`SELECT EXISTS (
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
 			SELECT 1 FROM vs_detection_episodes WHERE org_id = $1 AND fingerprint = $2
 		)`, orgID, fingerprint).Scan(&reopened); err != nil {
 			return DetectionEpisodeDecision{}, fmt.Errorf("storage: inspect detection history: %w", err)
@@ -111,7 +146,7 @@ func (p *postgresProvider) RecordDetectionOccurrenceForOrg(orgID string, occurre
 		return DetectionEpisodeDecision{}, fmt.Errorf("storage: read detection episode: %w", err)
 	}
 	if legacyIdentity {
-		if _, err := tx.Exec(`UPDATE vs_detection_episodes SET
+		if _, err := tx.ExecContext(ctx, `UPDATE vs_detection_episodes SET
 			fingerprint = $3, agent_kind = $4, source = $5, service = $6, signal_kind = $7
 			WHERE org_id = $1 AND episode_id = $2`, orgID, episode.EpisodeID, fingerprint,
 			identity.AgentKind, identity.Source, identity.Service, identity.SignalKind); err != nil {
@@ -120,35 +155,35 @@ func (p *postgresProvider) RecordDetectionOccurrenceForOrg(orgID string, occurre
 		episode.Fingerprint = fingerprint
 	}
 	if episode != nil && !now.Before(episode.LastSeen.Add(quietPeriod)) {
-		if _, err := tx.Exec(`UPDATE vs_detection_episodes SET closed_at = $3
+		if _, err := tx.ExecContext(ctx, `UPDATE vs_detection_episodes SET closed_at = $3
 			WHERE org_id = $1 AND episode_id = $2`, orgID, episode.EpisodeID, now); err != nil {
 			return DetectionEpisodeDecision{}, fmt.Errorf("storage: close quiet detection episode: %w", err)
 		}
 		reopened = true
 		episode = nil
 		if occurrence.ExistingOnly {
-			if err := tx.Commit(); err != nil {
-				return DetectionEpisodeDecision{}, fmt.Errorf("storage: commit quiet detection close: %w", err)
+			if err := commit("quiet detection close"); err != nil {
+				return DetectionEpisodeDecision{}, err
 			}
 			return DetectionEpisodeDecision{}, ErrNotFound
 		}
 	}
 	if episode != nil {
 		var incidentResolved bool
-		incidentErr := tx.QueryRow(`SELECT resolved FROM vs_incidents WHERE org_id = $1 AND id = $2`, orgID, episode.IncidentID).Scan(&incidentResolved)
+		incidentErr := tx.QueryRowContext(ctx, `SELECT resolved FROM vs_incidents WHERE org_id = $1 AND id = $2`, orgID, episode.IncidentID).Scan(&incidentResolved)
 		if incidentErr != nil && !errors.Is(incidentErr, sql.ErrNoRows) {
 			return DetectionEpisodeDecision{}, fmt.Errorf("storage: inspect linked detection incident: %w", incidentErr)
 		}
 		orphaned := errors.Is(incidentErr, sql.ErrNoRows) && episode.PendingToken == "" && detectionNotificationDelivered(episode.LastNotificationOutcome)
 		if incidentResolved || orphaned {
-			if _, err := tx.Exec(`UPDATE vs_detection_episodes SET closed_at = $3 WHERE org_id = $1 AND episode_id = $2`, orgID, episode.EpisodeID, now); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE vs_detection_episodes SET closed_at = $3 WHERE org_id = $1 AND episode_id = $2`, orgID, episode.EpisodeID, now); err != nil {
 				return DetectionEpisodeDecision{}, fmt.Errorf("storage: close inactive detection episode: %w", err)
 			}
 			reopened = true
 			episode = nil
 			if occurrence.ExistingOnly {
-				if err := tx.Commit(); err != nil {
-					return DetectionEpisodeDecision{}, fmt.Errorf("storage: commit orphaned detection close: %w", err)
+				if err := commit("orphaned detection close"); err != nil {
+					return DetectionEpisodeDecision{}, err
 				}
 				return DetectionEpisodeDecision{}, ErrNotFound
 			}
@@ -166,7 +201,7 @@ func (p *postgresProvider) RecordDetectionOccurrenceForOrg(orgID string, occurre
 			PendingKind: DetectionNotificationInitial, PendingSeverity: severity,
 			PendingToken: uuid.NewString(), PendingOwner: owner, PendingExpiresAt: now.Add(lease),
 		}
-		_, err := tx.Exec(`INSERT INTO vs_detection_episodes (
+		_, err := tx.ExecContext(ctx, `INSERT INTO vs_detection_episodes (
 			episode_id, org_id, identity_version, agent_kind, source, service, signal_kind,
 			condition_key, fingerprint, incident_id, occurrence_count, first_seen, last_seen,
 			highest_observed_severity, pending_kind, pending_severity, pending_token,
@@ -191,8 +226,8 @@ func (p *postgresProvider) RecordDetectionOccurrenceForOrg(orgID string, occurre
 		decision.ClaimToken = episode.PendingToken
 		decision.ClaimExpiresAt = episode.PendingExpiresAt
 		decision.NotificationSequence = 1
-		if err := tx.Commit(); err != nil {
-			return DetectionEpisodeDecision{}, fmt.Errorf("storage: commit detection episode open: %w", err)
+		if err := commit("detection episode open"); err != nil {
+			return DetectionEpisodeDecision{}, err
 		}
 		return decision, nil
 	}
@@ -235,7 +270,7 @@ func (p *postgresProvider) RecordDetectionOccurrenceForOrg(orgID string, occurre
 		episode.PendingOwner = owner
 		episode.PendingExpiresAt = now.Add(lease)
 	}
-	_, err = tx.Exec(`UPDATE vs_detection_episodes SET
+	_, err = tx.ExecContext(ctx, `UPDATE vs_detection_episodes SET
 		occurrence_count = $3, last_seen = $4, highest_observed_severity = $5,
 		pending_kind = NULLIF($6, ''), pending_severity = NULLIF($7, ''),
 		pending_token = NULLIF($8, ''), pending_owner = NULLIF($9, ''),
@@ -248,7 +283,7 @@ func (p *postgresProvider) RecordDetectionOccurrenceForOrg(orgID string, occurre
 		return DetectionEpisodeDecision{}, fmt.Errorf("storage: update detection episode: %w", err)
 	}
 	if occurrence.ExistingOnly {
-		_, err = tx.Exec(`UPDATE vs_incidents SET
+		_, err = tx.ExecContext(ctx, `UPDATE vs_incidents SET
 			detection_fingerprint = $3, detection_episode_id = $2,
 			occurrence_count = $4, detection_first_seen = $5, detection_last_seen = $6,
 			highest_observed_severity = $7, highest_notified_severity = NULLIF($8, ''),
@@ -273,8 +308,8 @@ func (p *postgresProvider) RecordDetectionOccurrenceForOrg(orgID string, occurre
 		decision.ClaimExpiresAt = episode.PendingExpiresAt
 		decision.NotificationSequence = nextNotificationSequence(episode.HandledNotifications, episode.HighestHandledSeverity)
 	}
-	if err := tx.Commit(); err != nil {
-		return DetectionEpisodeDecision{}, fmt.Errorf("storage: commit detection occurrence: %w", err)
+	if err := commit("detection occurrence"); err != nil {
+		return DetectionEpisodeDecision{}, err
 	}
 	return decision, nil
 }
@@ -327,17 +362,35 @@ func (p *postgresProvider) CompleteDetectionNotification(completion DetectionNot
 }
 
 func (p *postgresProvider) CompleteDetectionNotificationForOrg(orgID string, completion DetectionNotificationCompletion) error {
+	return p.CompleteDetectionNotificationForOrgContext(context.Background(), orgID, completion)
+}
+
+// CompleteDetectionNotificationContext implements DetectionEpisodeContextStore.
+func (p *postgresProvider) CompleteDetectionNotificationContext(ctx context.Context, completion DetectionNotificationCompletion) error {
+	return p.CompleteDetectionNotificationForOrgContext(ctx, DefaultOrgID, completion)
+}
+
+// CompleteDetectionNotificationForOrgContext implements
+// ScopedDetectionEpisodeContextStore.
+func (p *postgresProvider) CompleteDetectionNotificationForOrgContext(ctx context.Context, orgID string, completion DetectionNotificationCompletion) error {
+	return detectionContextError(ctx, p.completeDetectionNotification(ctx, orgID, completion))
+}
+
+func (p *postgresProvider) completeDetectionNotification(ctx context.Context, orgID string, completion DetectionNotificationCompletion) error {
 	orgID = NormalizeOrgID(orgID)
 	// The completion updates the incident row: its incident write slot is
 	// taken before the transaction opens, never inside it.
-	release := p.holdIncidentWrite()
+	release, err := p.holdIncidentWriteContext(ctx)
+	if err != nil {
+		return err
+	}
 	defer release()
-	tx, err := p.db.BeginTx(context.Background(), nil)
+	tx, err := p.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("storage: begin detection completion: %w", err)
 	}
 	defer tx.Rollback()
-	episode, err := scanPostgresDetectionEpisode(tx.QueryRow(`
+	episode, err := scanPostgresDetectionEpisode(tx.QueryRowContext(ctx, `
 		SELECT episode_id, fingerprint, incident_id, occurrence_count, first_seen, last_seen,
 		       highest_observed_severity, highest_handled_severity, highest_notified_severity,
 		       pending_kind, pending_severity, pending_token, pending_owner,
@@ -368,7 +421,7 @@ func (p *postgresProvider) CompleteDetectionNotificationForOrg(orgID string, com
 	if detectionNotificationTerminal(completion.Outcome) {
 		attempted = ""
 	}
-	_, err = tx.Exec(`UPDATE vs_detection_episodes SET
+	_, err = tx.ExecContext(ctx, `UPDATE vs_detection_episodes SET
 		highest_handled_severity = NULLIF($3, ''), highest_notified_severity = NULLIF($4, ''),
 		last_completed_token = $5, last_notification_outcome = $6, pending_kind = NULL, pending_severity = NULLIF($8, ''),
 		pending_token = NULL, pending_owner = NULL, pending_expires_at = NULL, handled_notifications = $7
@@ -378,7 +431,7 @@ func (p *postgresProvider) CompleteDetectionNotificationForOrg(orgID string, com
 	if err != nil {
 		return fmt.Errorf("storage: update detection completion: %w", err)
 	}
-	_, err = tx.Exec(`UPDATE vs_incidents SET
+	_, err = tx.ExecContext(ctx, `UPDATE vs_incidents SET
 		detection_fingerprint = $3, detection_episode_id = $2,
 		occurrence_count = $4, detection_first_seen = $5, detection_last_seen = $6,
 		highest_observed_severity = $7, highest_notified_severity = NULLIF($8, ''),
@@ -462,4 +515,77 @@ func nullTime(value time.Time) any {
 		return nil
 	}
 	return value.UTC()
+}
+
+// ListOpenDetectionEpisodes implements OpenDetectionEpisodeReader. It is one
+// statement: a bitmap scan of the open-episode index over the orgs and the
+// Since range, then a sort of those rows, of which it returns at most the
+// query's limit. The Since range is what bounds the rows read.
+func (p *postgresProvider) ListOpenDetectionEpisodes(ctx context.Context, query OpenDetectionEpisodeQuery) ([]OpenDetectionEpisode, error) {
+	if err := validateOpenDetectionEpisodeQuery(query); err != nil {
+		return nil, err
+	}
+	statement, args := openDetectionEpisodeStatement(query)
+	rows, err := p.db.QueryContext(ctx, statement, args...)
+	if err != nil {
+		return nil, fmt.Errorf("storage: list open detection episodes: %w", err)
+	}
+	defer rows.Close()
+	var episodes []OpenDetectionEpisode
+	for rows.Next() {
+		var episode OpenDetectionEpisode
+		if err := rows.Scan(&episode.OrgID, &episode.EpisodeID, &episode.AgentKind, &episode.Source,
+			&episode.Service, &episode.SignalKind, &episode.ConditionKey, &episode.FirstSeen, &episode.LastSeen); err != nil {
+			return nil, fmt.Errorf("storage: scan open detection episode: %w", err)
+		}
+		episode.FirstSeen, episode.LastSeen = episode.FirstSeen.UTC(), episode.LastSeen.UTC()
+		episodes = append(episodes, episode)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("storage: list open detection episodes: %w", err)
+	}
+	return episodes, nil
+}
+
+// openDetectionEpisodeStatement is the read's statement and arguments. Only
+// the filters the query sets add a condition, so each variant plans on its
+// own.
+func openDetectionEpisodeStatement(query OpenDetectionEpisodeQuery) (string, []any) {
+	orgs := make([]string, 0, max(1, len(query.Orgs)))
+	for _, org := range query.Orgs {
+		orgs = append(orgs, NormalizeOrgID(org))
+	}
+	if len(orgs) == 0 {
+		orgs = append(orgs, DefaultOrgID)
+	}
+	statement := `SELECT org_id, episode_id, agent_kind, source, service, signal_kind, condition_key, first_seen, last_seen
+		FROM vs_detection_episodes
+		WHERE org_id = ANY($1::text[]) AND closed_at IS NULL`
+	args := []any{orgs}
+	arg := func(value any) string {
+		args = append(args, value)
+		return fmt.Sprintf("$%d", len(args))
+	}
+	statement += ` AND last_seen >= ` + arg(query.Since.UTC())
+	if kinds := normalizedKinds(query.AgentKinds); len(kinds) > 0 {
+		statement += ` AND agent_kind = ANY(` + arg(kinds) + `::text[])`
+	}
+	if kinds := normalizedKinds(query.SignalKinds); len(kinds) > 0 {
+		statement += ` AND signal_kind = ANY(` + arg(kinds) + `::text[])`
+	}
+	if prefixes := normalizedKinds(query.ExcludeSourcePrefixes); len(prefixes) > 0 {
+		patterns := make([]string, len(prefixes))
+		for i, prefix := range prefixes {
+			patterns[i] = likePrefixPattern(prefix)
+		}
+		statement += ` AND NOT (source LIKE ANY(` + arg(patterns) + `::text[]))`
+	}
+	statement += ` ORDER BY last_seen DESC, episode_id LIMIT ` + arg(openDetectionEpisodeLimit(query.Limit))
+	return statement, args
+}
+
+// likePrefixPattern is a LIKE pattern matching strings that start with
+// prefix, with LIKE's wildcards in prefix taken literally.
+func likePrefixPattern(prefix string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(prefix) + "%"
 }

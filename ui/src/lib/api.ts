@@ -751,7 +751,7 @@ export interface IncidentSummary {
 
 // OriginCounts is the per-origin tally the list/search endpoints return
 // alongside the rows, computed over the FULL result set so the Incidents
-// top-bar can show both feeds ("AI: N · Webhook: M") regardless of the
+// top-bar can show both feeds (AI and Webhook counts) regardless of the
 // active tab. total is ai_detect + webhook.
 export interface OriginCounts {
   ai_detect: number;
@@ -3136,15 +3136,164 @@ const unscopedRequest = request;
 export type KubernetesLogSourceType = "loki" | "elasticsearch" | "cloudwatchlogs" | "graylog" | "splunk" | "signoz";
 export interface KubernetesLogFields { namespace: string; pod: string; container: string; time?: string; message?: string }
 export interface KubernetesAgentSettingsInput {
-  learning: { logs: boolean; metrics: boolean; traces: boolean; scope: { include: string[]; exclude: string[] } };
+  learning: { logs: boolean; events: boolean; metrics: boolean; traces: boolean; scope: { include: string[]; exclude: string[] } };
   break_logs: { linked_source: string; fields: Record<KubernetesLogSourceType, KubernetesLogFields>; ingest_delay?: number };
 }
+/**
+ * One section of the Kubernetes agent settings to save. The server keeps the
+ * stored value of the section left out, so the Agent tab and the cluster
+ * settings never write each other's fields.
+ */
+export type KubernetesAgentSettingsSave =
+  | { learning: KubernetesAgentSettingsInput["learning"]; break_logs?: never }
+  | { break_logs: KubernetesAgentSettingsInput["break_logs"]; learning?: never };
+export interface KubernetesTraceBackendMatch {
+  kind: string;
+  namespace: string;
+  object_kind: string;
+  object: string;
+  matched_on: string;
+  /** True for a backend that answers trace queries, false for a collector. */
+  store: boolean;
+}
+export interface KubernetesTraceDetection {
+  state: "store_found" | "collector_only" | "none" | "cannot_check";
+  /** Set when state is cannot_check. */
+  reason?: "permission" | "unavailable";
+  trace_store_found: boolean;
+  /** Stores first. */
+  matches: KubernetesTraceBackendMatch[];
+  checked: string[];
+  searched_for: string[];
+  unreadable?: string[];
+}
+/** Whether the traces learning toggle may be turned on, and why. */
+export interface KubernetesTraceToggleGate {
+  state: "enabled" | "disabled";
+  reason: "linked_source_answers" | "trace_store_found" | "collector_only" | "no_backend" | "cannot_check";
+  message: string;
+  /** The linked trace data source the gate names, with its last test answer; null when none is linked or tested. */
+  linked_source?: KubernetesTraceLinkedSource | null;
+}
+/** Whether the metrics learning switch may be turned on: only "disabled" (the cluster does not serve metrics) locks it. */
+export interface KubernetesMetricsToggleGate {
+  state: "enabled" | "disabled" | "unknown";
+  reason: string;
+  message: string;
+}
+/** A linked trace data source and its last test answer. Class is the cause class when it did not answer. */
+export interface KubernetesTraceLinkedSource { name: string; answered: boolean; class: string }
 export interface KubernetesAgentSettings extends KubernetesAgentSettingsInput {
   sources: Array<{ name: string; type: KubernetesLogSourceType; scope: string; health: "healthy" | "slow" | "failing" | "not_checked"; checked_at?: string }>;
-  detected: { metrics_server: boolean; traces: { kind: string; namespace: string } | null; workloads: number; namespaces: number };
+  detected: {
+    metrics_server: boolean;
+    /** The preferred tracing backend match, kept for one-line summaries. */
+    traces: { kind: string; namespace: string } | null;
+    /** Absent on servers that predate tracing backend detection. */
+    trace_detection?: KubernetesTraceDetection;
+    /** Absent on servers that predate the traces toggle gate. */
+    trace_toggle?: KubernetesTraceToggleGate;
+    /** Absent on servers that predate the metrics switch gate. */
+    metrics_toggle?: KubernetesMetricsToggleGate;
+    workloads: number;
+    namespaces: number;
+  };
   linked_source_missing: boolean;
   can_write: boolean;
 }
+/**
+ * The learning worker's state as the main process reads it. JSON null means
+ * unknown; an empty list, map or string means known to be empty. Unknown is
+ * never shown as zero or none.
+ */
+export type KubernetesLearningState = "running" | "not_running" | "needs_enterprise" | "needs_postgres";
+export interface KubernetesLearningLane {
+  lane: string;
+  state: string;
+  reason: string;
+  learned: number | null;
+  target: number | null;
+  paused: boolean;
+}
+export interface KubernetesLearningCluster {
+  cluster: string;
+  /** The owning replica: "" when none owns the cluster, null when unknown. */
+  owner: string | null;
+  /** Computed by the server from the database clock. */
+  stale: boolean;
+  updated_at: string | null;
+  lanes: KubernetesLearningLane[] | null;
+  /** When the cluster's first grace ends or ended; null when it is not known. */
+  first_grace_ends_at?: string | null;
+  /** Findings that began today (UTC, database clock); null when the count is not known. */
+  findings_today?: KubernetesLearningFindingsCount | null;
+}
+/** A complete count of findings by delivery; total is shadow plus notified. */
+export interface KubernetesLearningFindingsCount { total: number; shadow: number; notified: number }
+export interface KubernetesLearningSetting { value: string; source: string }
+/** The learning lanes a warning can belong to; "" is a warning of no lane. */
+export type KubernetesLearningWarningLane = "metrics" | "events" | "logs" | "traces" | "";
+export interface KubernetesLearningWarning { lane: KubernetesLearningWarningLane | string; text: string }
+export interface KubernetesLearningStatus {
+  state: KubernetesLearningState;
+  reason: string;
+  workers: number | null;
+  clusters: KubernetesLearningCluster[] | null;
+  warnings: KubernetesLearningWarning[];
+  effective_settings: Record<string, KubernetesLearningSetting> | null;
+  observed_at: string | null;
+}
+export type KubernetesLearningFindingState = "open" | "ended";
+export interface KubernetesLearningFinding {
+  cluster: string;
+  key: string;
+  state: KubernetesLearningFindingState | "";
+  layer: string;
+  subject_kind: string;
+  subject: string;
+  /** The workload the subject belongs to, "namespace/name"; empty when not known. */
+  workload: string;
+  verdict: string;
+  delivery: string;
+  end_reason: string;
+  incident_id: string;
+  first_seen: string | null;
+  last_seen: string | null;
+  repeats: number | null;
+  /** The numbers on both sides, already rounded; empty when none were read. */
+  values: KubernetesLearningFindingValue[] | null;
+  /** The cluster churn the finding was made under ("node churn"); empty when none. */
+  churn: string;
+  /** The first delivery check a shadow finding failed; empty when notified. */
+  shadow_reason: KubernetesLearningShadowReason | "";
+}
+export type KubernetesLearningShadowReason = "agent_mode" | "layer_in_shadow" | "first_grace" | "covered_by_data_source" | "notify_pending" | "other";
+/** One measured value and what it was compared with. Against and ratio are null when there is no other side. */
+export interface KubernetesLearningFindingValue {
+  name: string;
+  unit: string;
+  value: number;
+  against: number | null;
+  against_what: string;
+  ratio: number | null;
+}
+export interface KubernetesLearningFindingsPage { items: KubernetesLearningFinding[] | null; next_cursor: string | null }
+export interface KubernetesLearningWorkload {
+  cluster: string;
+  namespace: string;
+  workload: string;
+  state: "known" | "unknown" | "needs_enterprise";
+  /** One state per layer; empty when not known. */
+  layer_states: KubernetesLearningLayerState[];
+  /** The workload's open findings; null when the count is not known. */
+  open_findings: number | null;
+  updated_at: string | null;
+}
+export type KubernetesLearningLayer = "baseline" | "sibling" | "version";
+export type KubernetesLearningLayerStateName = "learning" | "learned" | "too_few_replicas" | "not_comparable" | "watching_rollout" | "no_rollout" | "unknown";
+export interface KubernetesLearningLayerState { layer: KubernetesLearningLayer | string; state: KubernetesLearningLayerStateName | string; reason: string }
+/** The findings list asks for this many rows a page; the server caps at 100. */
+export const kubernetesLearningFindingsLimit = 50;
 export interface KubernetesTestLinkResult { lines: number; namespace: string; workload: string; duration_ms: number; preview: string; truncated: boolean }
 export interface KubernetesIssueAlertsInput {
   enabled: boolean;
@@ -3257,8 +3406,16 @@ export function createKubernetesApi(cluster?: string) {
   kubernetesAgentSettings: () => request<KubernetesAgentSettings>("/api/admin/kubernetes/agent-settings"),
   kubernetesIssueAlerts: (signal?: AbortSignal) => request<KubernetesIssueAlertsSettings>("/api/admin/kubernetes/issue-alerts", { signal }),
   kubernetesSaveIssueAlerts: (settings: KubernetesIssueAlertsInput) => request<KubernetesIssueAlertsSettings>("/api/admin/kubernetes/issue-alerts", { method: "PUT", body: JSON.stringify({ enabled: settings.enabled, level: settings.level }) }),
-  kubernetesSaveAgentSettings: (settings: KubernetesAgentSettingsInput) => request<KubernetesAgentSettings>("/api/admin/kubernetes/agent-settings", { method: "PUT", body: JSON.stringify({ learning: settings.learning, break_logs: settings.break_logs }) }),
+  kubernetesSaveAgentSettings: (settings: KubernetesAgentSettingsSave) => request<KubernetesAgentSettings>("/api/admin/kubernetes/agent-settings", { method: "PUT", body: JSON.stringify(settings.learning ? { learning: { ...settings.learning, events: settings.learning.events === true } } : { break_logs: settings.break_logs }) }),
   kubernetesTestLink: (source: string, fields: KubernetesLogFields) => request<KubernetesTestLinkResult>("/api/admin/kubernetes/agent-settings/test-link", { method: "POST", body: JSON.stringify({ source, fields }) }),
+  kubernetesLearningStatus: (signal?: AbortSignal) => request<KubernetesLearningStatus>("/api/admin/kubernetes/learning/status", { signal }),
+  kubernetesLearningFindings: (options: { state: KubernetesLearningFindingState; cursor?: string; limit?: number }, signal?: AbortSignal) => {
+    const query = new URLSearchParams({ state: options.state, limit: String(Math.min(100, Math.max(1, options.limit ?? kubernetesLearningFindingsLimit))) });
+    if (options.cursor) query.set("cursor", options.cursor);
+    return request<KubernetesLearningFindingsPage>(`/api/admin/kubernetes/learning/findings?${query}`, { signal });
+  },
+  kubernetesLearningWorkload: (namespace: string, workload: string, signal?: AbortSignal) =>
+    request<KubernetesLearningWorkload>(`/api/admin/kubernetes/learning/workloads?${new URLSearchParams({ namespace, workload })}`, { signal }),
   kubernetesOverviewGraph: () => request<KubernetesGraph>("/api/admin/kubernetes/graph/overview"),
   kubernetesIssues: (options: { since?: string; until?: string; namespace?: string; severity?: string; kind?: string; limit?: number; cursor?: string; broken?: boolean; include?: "changes" | "changes,current_totals"; root_uid?: string; context?: "persisted"; occurrence_id?: string; center?: string } = {}, signal?: AbortSignal) => {
     const query = new URLSearchParams();

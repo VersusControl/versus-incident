@@ -43,17 +43,21 @@ var referencePatterns = []struct{ name, pattern, replacement string }{
 var addedPatterns = []struct{ name, pattern, replacement string }{
 	{"basic_auth_password", `(://:)[^/\s@]+(@)`, `${1}<REDACTED:basic_auth>${2}`},
 	{"private_key", `-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----(?s:.*?)(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----|$)`, ""},
+	{"private_key_end", `-----END (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----`, `<REDACTED:private_key>`},
 	{"bearer_rest", `(<REDACTED:bearer>)[~+/=%][A-Za-z0-9._~+/=%\-]*`, `${1}`},
 }
 
 // addedRules names every rule added to the reference list.
-var addedRules = map[string]bool{"basic_auth_password": true, "private_key": true, "secret": true, "bearer_rest": true}
+var addedRules = map[string]bool{
+	"private_key_base64": true, "basic_auth_password": true, "private_key": true, "private_key_end": true, "private_key_body": true,
+	"secret": true, "bearer_rest": true,
+}
 
 // extendedOrder is the order the rules run in: the reference rules in their
 // frozen order, with the added rules placed among them.
 var extendedOrder = []string{
-	"jwt", "aws_key", "openai_key", "slack_token", "basic_auth",
-	"private_key", "secret",
+	"private_key_base64", "jwt", "aws_key", "openai_key", "slack_token", "basic_auth",
+	"private_key", "private_key_end", "private_key_body", "secret",
 	"bearer", "bearer_rest",
 	"password", "basic_auth_password", "email", "uuid", "user_agent",
 }
@@ -131,6 +135,9 @@ func ruleReplaces(rule redactRule, value string) bool {
 	if rule.scan {
 		return scanSecrets(value, "<REDACTED:secret>", nil) != value
 	}
+	if rule.apply != nil {
+		return rule.apply(value) != value
+	}
 	return rule.re.MatchString(value)
 }
 
@@ -187,6 +194,9 @@ func redactorPairs(t testing.TB) []redactorPair {
 // ruleExamples holds, per rule, values the rule matches, near-misses it must
 // not match, and values that only match because of case folding.
 var ruleExamples = []string{
+	// private_key_base64: a private key and a certificate, each encoded whole
+	"  tls.key: LS0tLS1CRUdJTiBFQyBQUklWQVRFIEtFWS0tLS0tCk1IY0NBUUVFSUlyWVNTTlFGYUEySHdmMWR1UlN4S3RMWVg1Q0IwNGZTZVE2dEYxYVkvUHVvQW9HQ0NxR1NNNDkKLS0tLS1FTkQgRUMgUFJJVkFURSBLRVktLS0tLQo=",
+	"  tls.crt: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUJzekNDQVZtZ0F3SUJBZ0lCQVRBS0JnZ3Foa2pPUFFRREFqQVpNUmN3RlFZRFZRUURFdzVsZUdGdGNHeGwKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=",
 	// jwt
 	"token eyJ" + "hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJl-_x end",
 	"eyJ" + "a.b.c", "eyJonly", "eyj.a.b", "EYJA.B.C", "eyJ..x", "xeyJ" + "abc.def.ghi",
@@ -227,7 +237,16 @@ var ruleExamples = []string{
 	// private_key
 	"-----BEGIN " + "PRIVATE KEY-----", "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\nafter",
 	"-----BEGIN " + "PGP PRIVATE KEY BLOCK-----\nlQOYBF\n-----END PGP PRIVATE KEY BLOCK-----", "-----BEGIN CERTIFICATE-----", "-----BEGIN PUBLIC KEY-----",
+	// private_key_end
+	"  -----END " + "PRIVATE KEY-----", "-----END EC PRIVATE KEY-----\r", "-----END PUBLIC KEY-----", "-----END CERTIFICATE-----",
+	// private_key_body
+	"ERROR load key\n  <REDACTED:private_key>\n  " + keyLine64 + "\n  AQAB==\n  <REDACTED:private_key>\nnext",
+	"stack\n" + keyLine64 + "\r\n" + keyLine64 + "\r\nAQAB\r\nnext", "stack\n" + keyLine64 + "\nnext",
+	"<REDACTED:private_key>\nDone", strings.Repeat("0123456789abcdef", 4) + "\n" + strings.Repeat("0123456789abcdef", 4),
 }
+
+// keyLine64 is a line of PEM key body at the usual wrap width.
+const keyLine64 = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj"
 
 // keyValueLines are secrets written as key/value pairs in JSON, YAML, logfmt,
 // env and header styles, next to keys that only look like secret keys.
@@ -430,8 +449,8 @@ func TestRedactorConditionHoldsOnValuesBuiltFromRuleExpressions(t *testing.T) {
 	t.Parallel()
 	redactor := newTestRedactor(t, true, nil)
 	for _, rule := range redactor.rules {
-		if rule.scan {
-			continue // no expression; see the key/value tests
+		if rule.scan || rule.apply != nil {
+			continue // no expression; see the key/value and private key tests
 		}
 		parsed, err := syntax.Parse(rule.re.String(), syntax.Perl)
 		if err != nil {
