@@ -1,0 +1,28 @@
+# Every value type the anomaly_detection block carries: durations, sizes,
+# large integers, fractions, booleans and lists. The chart passes keys it does
+# not know through, so pass_through stands for a setting added later.
+connectors:
+  kubernetes:
+    enabled: true
+    anomalyDetection:
+      first_grace: 48h
+      alert_layers: [version, baseline]
+      namespaces:
+        include: []
+        exclude: [kube-system, monitoring]
+      logs:
+        streams: 64
+        comparison_share: 0.5
+        stream_burst_bytes: 1048576
+        max_patterns: 100000
+      metrics:
+        interval: 90s
+        response_limit: 32MiB
+        max_pods: 100000
+      detection:
+        version_p_value: 0.00001
+        memory_floor: 68719476736
+      pass_through:
+        enabled: false
+        large: 10000000
+        quoted: "100000"

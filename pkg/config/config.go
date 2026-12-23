@@ -47,8 +47,10 @@ type Config struct {
 	Storage    StorageConfig           `mapstructure:"storage"`
 	Kubernetes KubernetesHistoryConfig `mapstructure:"kubernetes"`
 
-	Agent      AgentConfig      `mapstructure:"agent"`
-	Connectors ConnectorsConfig `mapstructure:"connectors"`
+	Agent AgentConfig `mapstructure:"agent"`
+	// Connectors is decoded from the raw YAML by decodeConnectors, with its
+	// own strict rules, never by the generic unmarshal.
+	Connectors ConnectorsConfig `mapstructure:"-"`
 }
 
 type KubernetesHistoryConfig struct {
@@ -380,15 +382,7 @@ func loadConfigFromPath(path string) (*Config, error) {
 	v.SetTypeByDefaultValue(true)
 
 	loaded := &Config{}
-	settings, err := rawConfigSettings(userRaw)
-	if err != nil {
-		return nil, err
-	}
-	connectorValue, present := configValue(settings, "connectors")
-	if present && connectorValue == nil {
-		return nil, fmt.Errorf("invalid connectors configuration")
-	}
-	connectors, err := decodeConnectors(connectorValue)
+	connectors, err := inlineConnectors(userRaw)
 	if err != nil {
 		return nil, err
 	}
@@ -528,20 +522,8 @@ func loadConfigFromPath(path string) (*Config, error) {
 		loaded.Agent.Tools = tools
 	}
 
-	// A sibling connectors.yaml replaces inline `connectors:` only when it
-	// holds settings. An empty or comment-only file is ignored, so a
-	// placeholder file never switches off connectors configured inline.
-	connectorsPath := filepath.Join(filepath.Dir(path), "connectors.yaml")
-	if _, statErr := os.Stat(connectorsPath); statErr == nil {
-		connectors, present, err := loadSiblingConnectorsFile(connectorsPath)
-		if err != nil {
-			return nil, err
-		}
-		if present {
-			loaded.Connectors = connectors
-		}
-	} else if !os.IsNotExist(statErr) {
-		return nil, fmt.Errorf("cannot access connectors file")
+	if loaded.Connectors, err = siblingConnectors(path, loaded.Connectors); err != nil {
+		return nil, err
 	}
 
 	if strings.TrimSpace(loaded.PublicHost) != "" {
@@ -553,6 +535,60 @@ func loadConfigFromPath(path string) (*Config, error) {
 	}
 
 	return loaded, nil
+}
+
+// LoadConnectors reads the connectors configuration the way LoadConfig does
+// for the same file: the inline `connectors:` of the config file at path,
+// replaced by a sibling connectors.yaml when that file holds settings. It
+// reads only the connectors and never touches the loaded global config, so a
+// caller may run it again whenever the files may have changed.
+func LoadConnectors(path string) (ConnectorsConfig, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ConnectorsConfig{}, fmt.Errorf("failed to read config: %w", err)
+	}
+	if err := rejectToolConnectors(raw); err != nil {
+		return ConnectorsConfig{}, err
+	}
+	connectors, err := inlineConnectors(raw)
+	if err != nil {
+		return ConnectorsConfig{}, err
+	}
+	return siblingConnectors(path, connectors)
+}
+
+// inlineConnectors decodes the `connectors:` section of a main config file.
+func inlineConnectors(raw []byte) (ConnectorsConfig, error) {
+	settings, err := rawConfigSettings(raw)
+	if err != nil {
+		return ConnectorsConfig{}, err
+	}
+	connectorValue, present := configValue(settings, "connectors")
+	if present && connectorValue == nil {
+		return ConnectorsConfig{}, fmt.Errorf("invalid connectors configuration")
+	}
+	return decodeConnectors(connectorValue)
+}
+
+// siblingConnectors returns the connectors from the connectors.yaml next to
+// the config at path, or inline when there is none. A sibling file replaces
+// the inline connectors only when it holds settings; an empty or
+// comment-only file is ignored, so a placeholder file never switches off
+// connectors configured inline.
+func siblingConnectors(path string, inline ConnectorsConfig) (ConnectorsConfig, error) {
+	connectorsPath := filepath.Join(filepath.Dir(path), "connectors.yaml")
+	if _, statErr := os.Stat(connectorsPath); statErr == nil {
+		connectors, present, err := loadSiblingConnectorsFile(connectorsPath)
+		if err != nil {
+			return ConnectorsConfig{}, err
+		}
+		if present {
+			return connectors, nil
+		}
+	} else if !os.IsNotExist(statErr) {
+		return ConnectorsConfig{}, fmt.Errorf("cannot access connectors file")
+	}
+	return inline, nil
 }
 
 // loadAgentSourcesFile reads an external YAML file containing a top-level

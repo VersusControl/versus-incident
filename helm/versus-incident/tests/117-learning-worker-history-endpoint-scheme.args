@@ -1,0 +1,7 @@
+# An endpoint that is not http or https.
+-f
+values/learning-worker.yaml
+-f
+values/learning-worker-history-minio.yaml
+--set
+learningWorker.history.s3.endpoint=minio:9000

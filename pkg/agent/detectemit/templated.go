@@ -1,8 +1,9 @@
-package agent
+package detectemit
 
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -10,12 +11,12 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/stats"
 )
 
-// heuristicMarker is stamped into every deterministic Summary so an operator
+// HeuristicMarker is stamped into every deterministic Summary so an operator
 // reading the incident is never misled into thinking an AI model analyzed it.
 // It is the honesty contract of the AI-free detect path.
-const heuristicMarker = "Heuristic detection — AI enrichment not configured or unavailable."
+const HeuristicMarker = "Heuristic detection — AI enrichment not configured or unavailable."
 
-// deterministicFinding builds a core.AIFinding from a brain verdict WITHOUT
+// TemplatedFinding builds a core.AIFinding from a brain verdict WITHOUT
 // calling any AI. It is the templated alert the worker sends whenever AI is
 // off, quota-limited, or errors, so a brain-detected anomaly is never silently
 // dropped. It fills the same detect-mode fields the AI path fills (Title,
@@ -26,8 +27,8 @@ const heuristicMarker = "Heuristic detection — AI enrichment not configured or
 // inputs, which makes it fully unit-testable and reproducible.
 //
 // Redaction guarantee: it only ever reads already-redacted sample Messages via
-// sampleMessages; it never touches Signal.Raw.
-func deterministicFinding(
+// SampleMessages; it never touches Signal.Raw.
+func TemplatedFinding(
 	result core.AgentResult,
 	verdict core.AgentVerdict,
 	service string,
@@ -242,9 +243,9 @@ func deterministicSummary(
 	}
 	b.WriteString(line)
 	b.WriteString("\n")
-	b.WriteString(heuristicMarker)
+	b.WriteString(HeuristicMarker)
 
-	if samples := sampleMessages(result.SampleSignals, 3); len(samples) > 0 {
+	if samples := SampleMessages(result.SampleSignals, 3); len(samples) > 0 {
 		b.WriteString("\nSample signals:")
 		for _, s := range samples {
 			b.WriteString("\n- ")
@@ -271,4 +272,61 @@ func capitalize(s string) string {
 		return s
 	}
 	return strings.ToUpper(s[:1]) + s[1:]
+}
+
+// MaxSummaryEvidenceLines caps how many evidence items the templated summary lists.
+// MaxSummaryEvidenceLines is how many evidence items a templated summary
+// lists before its closing "… N more" line.
+const MaxSummaryEvidenceLines = 10
+
+// addSubjectAndEvidence copies a request's subject and already-scrubbed
+// evidence into a finding. The subject always replaces the finding's own, so
+// an empty request subject clears one a model reply may carry. For a
+// templated finding (inSummary) both are also added to the summary text.
+// With no subject and no evidence the text and evidence are unchanged.
+// total is how many evidence items the request held before any were left
+// out; the summary's closing count is taken from it.
+func addSubjectAndEvidence(f *core.AIFinding, subject core.FindingSubject, evidence []core.EvidenceItem, total int, inSummary bool) {
+	if f == nil {
+		return
+	}
+	f.Subject = subject
+	if subject.IsZero() && len(evidence) == 0 {
+		return
+	}
+	if len(evidence) > 0 {
+		// Clip first: never write into a backing array the cache or the
+		// model's result may share.
+		f.Evidence = append(slices.Clip(f.Evidence), evidence...)
+	}
+	if !inSummary {
+		return
+	}
+	var b strings.Builder
+	b.WriteString(f.Summary)
+	if !subject.IsZero() {
+		b.WriteString("\nSubject: ")
+		b.WriteString(strings.TrimSpace(subject.Kind + " " + subject.Name))
+	}
+	if len(evidence) > 0 {
+		b.WriteString("\nEvidence:")
+		for i, item := range evidence {
+			if i == MaxSummaryEvidenceLines {
+				if rest := total - i; rest > 0 {
+					fmt.Fprintf(&b, "\n- … %d more", rest)
+				}
+				break
+			}
+			b.WriteString("\n- ")
+			line := item.Summary
+			if item.Source != "" {
+				line = item.Source + ": " + line
+			}
+			if item.Detail != "" {
+				line += " (" + item.Detail + ")"
+			}
+			b.WriteString(truncateString(line, 200))
+		}
+	}
+	f.Summary = b.String()
 }

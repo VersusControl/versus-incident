@@ -44,6 +44,7 @@ import { BreakRow, BreakTimelineLane, CrashJournal, TimelineCard } from "./Kuber
 import { KubernetesWarnings } from "./KubernetesWarnings";
 import { breakHistoryUnavailable, failureWarnings, issueWarnings, savedBreakHistoryUnavailable } from "./kubernetesWarningItems";
 import { KubernetesAgentTab } from "./KubernetesAgentTab";
+import { KubernetesClusterSettings } from "./KubernetesClusterSettings";
 import { BreakLogActionsSpace, KubernetesBreakLogs, KubernetesBreakLogsProvider } from "./KubernetesBreakLogs";
 import { timestampNanos } from "@/lib/useKubernetesBreakLogs";
 import { focusedChanges, type FocusedCoverage } from "@/lib/kubernetesFocusedHistory";
@@ -433,6 +434,7 @@ export function KubernetesExplorerTabContent({ tab, onSelectResource, clusterId,
     case "topology": return <KubernetesTopology onSelectResource={onSelectResource} onOpenWorkloads={onOpenWorkloads} />;
     case "traffic": return <KubernetesTrafficView />;
     case "agent": return <KubernetesAgentTab clusterName={clusterId} />;
+    case "settings": return <KubernetesClusterSettings clusterName={clusterId} />;
   }
 }
 

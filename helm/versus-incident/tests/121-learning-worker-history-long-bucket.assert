@@ -1,0 +1,2 @@
+# EXPECT_FAIL
+learningWorker\.history\.s3\.bucket must be text of at most 63 characters

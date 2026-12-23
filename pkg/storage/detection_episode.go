@@ -1,10 +1,13 @@
 package storage
 
 import (
+	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -22,7 +25,106 @@ const (
 var (
 	ErrInvalidDetectionOccurrence = errors.New("storage: invalid detection occurrence")
 	ErrDetectionClaimLost         = errors.New("storage: detection notification claim lost")
+	// ErrDetectionClaimFenced wraps the error of an occurrence's Guard. The
+	// occurrence wrote nothing and claimed no notification; the caller must
+	// not notify for it.
+	ErrDetectionClaimFenced = errors.New("storage: detection claim refused by its guard")
 )
+
+// ErrDetectionClaimInterrupted marks a detection-episode claim that the
+// caller's context ended before it was recorded: the store was slow or
+// locked, nothing was recorded or sent, and the caller retries later.
+var ErrDetectionClaimInterrupted = errors.New("storage: detection claim ended before it was recorded")
+
+// DetectionClaimGuard checks, inside the write that records an occurrence
+// and claims its notification, that the caller may still make that write.
+// It runs after the episode row is written and before the write commits;
+// an error undoes the whole write.
+//
+// ctx is the context the write runs under: the caller's for the Context
+// methods, context.Background() for the others. On Postgres tx is the
+// write's transaction, so a check that reads or locks a row through tx holds
+// until the commit. Backends without transactions
+// (file, memory) pass a nil tx and run the guard under the lock that
+// serializes their episode writes, before they change anything.
+type DetectionClaimGuard func(ctx context.Context, tx *sql.Tx) error
+
+// MaxOpenDetectionEpisodeRead caps the rows one ListOpenDetectionEpisodes
+// call returns, whatever limit the query asks for.
+const MaxOpenDetectionEpisodeRead = 1000
+
+// OpenDetectionEpisodeQuery selects open detection episodes for one bounded
+// read.
+type OpenDetectionEpisodeQuery struct {
+	// Orgs is the org scope. Empty reads the default org.
+	Orgs []string
+	// Since keeps episodes last seen at or after it. It is required: open
+	// episodes close only when their condition fires again, so without it
+	// the read would take every episode that ever stayed open.
+	Since time.Time
+	// AgentKinds and SignalKinds keep only episodes of these kinds; empty
+	// keeps every kind. Compared case-insensitively.
+	AgentKinds  []string
+	SignalKinds []string
+	// ExcludeSourcePrefixes drops episodes whose source starts with any of
+	// them, compared case-insensitively.
+	ExcludeSourcePrefixes []string
+	// Limit bounds the rows returned; zero, less, or more than
+	// MaxOpenDetectionEpisodeRead reads MaxOpenDetectionEpisodeRead.
+	Limit int
+}
+
+// OpenDetectionEpisode is one open episode: what fired, where, and when.
+type OpenDetectionEpisode struct {
+	OrgID        string
+	EpisodeID    string
+	AgentKind    string
+	Source       string
+	Service      string
+	SignalKind   string
+	ConditionKey string
+	FirstSeen    time.Time
+	LastSeen     time.Time
+}
+
+// OpenDetectionEpisodeReader is an optional capability of episode backends:
+// one bounded read of the open episodes, newest last-seen first.
+type OpenDetectionEpisodeReader interface {
+	ListOpenDetectionEpisodes(ctx context.Context, query OpenDetectionEpisodeQuery) ([]OpenDetectionEpisode, error)
+}
+
+// ErrInvalidOpenDetectionEpisodeQuery refuses a read of open episodes
+// without a Since.
+var ErrInvalidOpenDetectionEpisodeQuery = errors.New("storage: open detection episode read needs a since time")
+
+// validateOpenDetectionEpisodeQuery refuses a query the backends cannot
+// bound.
+func validateOpenDetectionEpisodeQuery(query OpenDetectionEpisodeQuery) error {
+	if query.Since.IsZero() {
+		return ErrInvalidOpenDetectionEpisodeQuery
+	}
+	return nil
+}
+
+// openDetectionEpisodeLimit is the row bound of a query.
+func openDetectionEpisodeLimit(limit int) int {
+	if limit <= 0 || limit > MaxOpenDetectionEpisodeRead {
+		return MaxOpenDetectionEpisodeRead
+	}
+	return limit
+}
+
+// normalizedKinds lowercases and trims kinds the way identities store them,
+// dropping empty ones.
+func normalizedKinds(kinds []string) []string {
+	out := make([]string, 0, len(kinds))
+	for _, kind := range kinds {
+		if kind = strings.ToLower(strings.TrimSpace(kind)); kind != "" {
+			out = append(out, kind)
+		}
+	}
+	return out
+}
 
 type DetectionEpisodeStore interface {
 	RecordDetectionOccurrence(DetectionOccurrence) (DetectionEpisodeDecision, error)
@@ -36,6 +138,31 @@ type ScopedDetectionEpisodeStore interface {
 	RenewDetectionNotificationClaimForOrg(orgID string, renewal DetectionNotificationRenewal) error
 	CompleteDetectionNotificationForOrg(orgID string, completion DetectionNotificationCompletion) error
 	CloseDetectionEpisodeByIncidentForOrg(orgID, incidentID string, closedAt time.Time) error
+}
+
+// DetectionEpisodeContextStore is an optional capability of episode
+// backends: the claim and the completion run under the caller's context. A
+// call whose context ends returns an error that matches the context's error
+// and leaves no change behind.
+type DetectionEpisodeContextStore interface {
+	RecordDetectionOccurrenceContext(ctx context.Context, occurrence DetectionOccurrence) (DetectionEpisodeDecision, error)
+	CompleteDetectionNotificationContext(ctx context.Context, completion DetectionNotificationCompletion) error
+}
+
+// ScopedDetectionEpisodeContextStore is DetectionEpisodeContextStore for
+// backends that keep orgs apart.
+type ScopedDetectionEpisodeContextStore interface {
+	RecordDetectionOccurrenceForOrgContext(ctx context.Context, orgID string, occurrence DetectionOccurrence) (DetectionEpisodeDecision, error)
+	CompleteDetectionNotificationForOrgContext(ctx context.Context, orgID string, completion DetectionNotificationCompletion) error
+}
+
+// detectionContextError makes an error of a call whose context ended match
+// the context's error, whatever the driver wrapped it in.
+func detectionContextError(ctx context.Context, err error) error {
+	if err == nil || ctx.Err() == nil || errors.Is(err, ctx.Err()) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ctx.Err(), err)
 }
 
 // DetectionIncidentStore is an optional companion capability for episode
@@ -68,6 +195,10 @@ type DetectionOccurrence struct {
 	ClaimOwner   string
 	ClaimLease   time.Duration
 	ExistingOnly bool
+	// Guard, when set, runs inside the write that records this occurrence;
+	// its error rolls the write back and is returned wrapped in
+	// ErrDetectionClaimFenced. nil records the occurrence unguarded.
+	Guard DetectionClaimGuard
 }
 
 type DetectionEpisodeAction string

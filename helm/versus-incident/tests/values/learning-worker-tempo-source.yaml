@@ -1,0 +1,20 @@
+# A Tempo trace source linked to the cluster the worker learns, with its token
+# read from a Secret the user creates. The agent stays off: the sources must
+# still reach the learning worker. Layered on learning-worker.yaml.
+agent:
+  sources:
+    - name: tempo
+      type: traces
+      enable: true
+      kubernetes_cluster: default
+      options:
+        backend: tempo
+        address: http://tempo.observability.svc:3200
+        bearer_token: ${TEMPO_TOKEN}
+
+extraEnv:
+  - name: TEMPO_TOKEN
+    valueFrom:
+      secretKeyRef:
+        name: tempo-auth
+        key: token

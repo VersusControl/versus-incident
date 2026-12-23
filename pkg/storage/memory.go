@@ -3,6 +3,8 @@ package storage
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -83,6 +85,17 @@ func NewMemoryWithKubernetesPruneClock(clock func() time.Time) Provider {
 }
 
 func (m *memoryProvider) RecordDetectionOccurrence(occurrence DetectionOccurrence) (DetectionEpisodeDecision, error) {
+	return m.RecordDetectionOccurrenceContext(context.Background(), occurrence)
+}
+
+// RecordDetectionOccurrenceContext implements DetectionEpisodeContextStore.
+// The episode lock is held only for in-memory work; a context that ends
+// while the call waits for it is seen once the lock is taken, before
+// anything changes.
+func (m *memoryProvider) RecordDetectionOccurrenceContext(ctx context.Context, occurrence DetectionOccurrence) (DetectionEpisodeDecision, error) {
+	if err := ctx.Err(); err != nil {
+		return DetectionEpisodeDecision{}, err
+	}
 	fingerprint, err := DetectionIdentityFingerprint(occurrence.Identity)
 	if err != nil || occurrence.Frequency <= 0 {
 		return DetectionEpisodeDecision{}, ErrInvalidDetectionOccurrence
@@ -103,6 +116,16 @@ func (m *memoryProvider) RecordDetectionOccurrence(occurrence DetectionOccurrenc
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return DetectionEpisodeDecision{}, err
+	}
+	// The guard runs under the lock every episode write takes and before
+	// anything changes, so its refusal leaves the episodes as they were.
+	if occurrence.Guard != nil {
+		if err := occurrence.Guard(ctx, nil); err != nil {
+			return DetectionEpisodeDecision{}, fmt.Errorf("%w: %w", ErrDetectionClaimFenced, err)
+		}
+	}
 	defer m.pruneClosedDetectionEpisodesLocked()
 
 	episode := m.activeDetectionEpisode(fingerprint, normalizeDetectionIdentity(occurrence.Identity))
@@ -209,6 +232,64 @@ func (m *memoryProvider) RecordDetectionOccurrence(occurrence DetectionOccurrenc
 	return decision, nil
 }
 
+// ListOpenDetectionEpisodes implements OpenDetectionEpisodeReader.
+func (m *memoryProvider) ListOpenDetectionEpisodes(ctx context.Context, query OpenDetectionEpisodeQuery) ([]OpenDetectionEpisode, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := validateOpenDetectionEpisodeQuery(query); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.openDetectionEpisodesLocked(query), nil
+}
+
+// openDetectionEpisodesLocked filters and orders the open episodes the way
+// the Postgres read does. The caller holds the lock guarding the episodes.
+func (m *memoryProvider) openDetectionEpisodesLocked(query OpenDetectionEpisodeQuery) []OpenDetectionEpisode {
+	orgs := map[string]bool{}
+	for _, org := range query.Orgs {
+		orgs[NormalizeOrgID(org)] = true
+	}
+	if len(orgs) == 0 {
+		orgs[DefaultOrgID] = true
+	}
+	agentKinds, signalKinds := normalizedKinds(query.AgentKinds), normalizedKinds(query.SignalKinds)
+	excluded := normalizedKinds(query.ExcludeSourcePrefixes)
+	var episodes []OpenDetectionEpisode
+	for _, episode := range m.episodes {
+		if episode.ClosedAt != nil {
+			continue
+		}
+		identity := normalizeDetectionIdentity(episode.Identity)
+		org := NormalizeOrgID(identity.OrgID)
+		switch {
+		case !orgs[org],
+			episode.LastSeen.Before(query.Since),
+			len(agentKinds) > 0 && !slices.Contains(agentKinds, identity.AgentKind),
+			len(signalKinds) > 0 && !slices.Contains(signalKinds, identity.SignalKind),
+			slices.ContainsFunc(excluded, func(prefix string) bool { return strings.HasPrefix(identity.Source, prefix) }):
+			continue
+		}
+		episodes = append(episodes, OpenDetectionEpisode{
+			OrgID: org, EpisodeID: episode.EpisodeID, AgentKind: identity.AgentKind,
+			Source: identity.Source, Service: identity.Service, SignalKind: identity.SignalKind,
+			ConditionKey: identity.ConditionKey, FirstSeen: episode.FirstSeen.UTC(), LastSeen: episode.LastSeen.UTC(),
+		})
+	}
+	sort.Slice(episodes, func(i, j int) bool {
+		if !episodes[i].LastSeen.Equal(episodes[j].LastSeen) {
+			return episodes[i].LastSeen.After(episodes[j].LastSeen)
+		}
+		return episodes[i].EpisodeID < episodes[j].EpisodeID
+	})
+	if limit := openDetectionEpisodeLimit(query.Limit); len(episodes) > limit {
+		episodes = episodes[:limit]
+	}
+	return episodes
+}
+
 func (m *memoryProvider) activeDetectionEpisode(fingerprint string, identity DetectionIdentity) *memoryDetectionEpisode {
 	if episode := m.episodes[m.activeEpisodes[fingerprint]]; episode != nil {
 		return episode
@@ -285,8 +366,20 @@ func (m *memoryProvider) RenewDetectionNotificationClaim(renewal DetectionNotifi
 }
 
 func (m *memoryProvider) CompleteDetectionNotification(completion DetectionNotificationCompletion) error {
+	return m.CompleteDetectionNotificationContext(context.Background(), completion)
+}
+
+// CompleteDetectionNotificationContext implements
+// DetectionEpisodeContextStore.
+func (m *memoryProvider) CompleteDetectionNotificationContext(ctx context.Context, completion DetectionNotificationCompletion) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	episode := m.episodes[completion.EpisodeID]
 	if episode == nil {
 		return ErrNotFound

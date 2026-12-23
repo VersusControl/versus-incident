@@ -1,0 +1,3 @@
+# The learning worker on with the default history values.
+-f
+values/learning-worker.yaml

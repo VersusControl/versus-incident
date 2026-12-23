@@ -3,13 +3,15 @@ package kubernetes
 import (
 	"context"
 	"errors"
-	"sort"
+	"fmt"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/kubernetes/breaklogs"
 	kubebreaks "github.com/VersusControl/versus-incident/pkg/kubernetes/breaks"
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
+	"github.com/VersusControl/versus-incident/pkg/logging"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 )
 
@@ -46,15 +48,26 @@ func (service *Service) configuredLogSources() []breaklogs.Source {
 	return resolve(service.scope.OrgID)
 }
 
+// TraceBackend is the one tracing backend the settings summary line shows.
 type TraceBackend struct {
 	Kind      string `json:"kind"`
 	Namespace string `json:"namespace"`
 }
 type AgentDetected struct {
-	MetricsServer bool          `json:"metrics_server"`
-	Traces        *TraceBackend `json:"traces"`
-	Workloads     int           `json:"workloads"`
-	Namespaces    int           `json:"namespaces"`
+	MetricsServer bool `json:"metrics_server"`
+	// Traces is the preferred match of TraceDetection (a store before a
+	// collector), kept for clients that show one line.
+	Traces *TraceBackend `json:"traces"`
+	// TraceDetection lists every matched tracing backend and whether the
+	// check could run; TraceToggle is the traces toggle decision built from
+	// it. Both are nil when no detection ran.
+	TraceDetection *TraceDetection  `json:"trace_detection,omitempty"`
+	TraceToggle    *TraceToggleGate `json:"trace_toggle,omitempty"`
+	// MetricsToggle is the metrics toggle decision, built from whether the
+	// cluster serves the Metrics API. Nil when no check ran.
+	MetricsToggle *MetricsToggleGate `json:"metrics_toggle,omitempty"`
+	Workloads     int                `json:"workloads"`
+	Namespaces    int                `json:"namespaces"`
 }
 type AgentSettings struct {
 	breaklogs.Settings
@@ -64,37 +77,25 @@ type AgentSettings struct {
 	CanWrite            bool               `json:"can_write"`
 }
 
+// DetectAgentBackends counts workloads and namespaces in records and names
+// the preferred tracing backend among them. It has no read state, so it
+// cannot tell "none found" from "could not read"; callers that decide the
+// traces toggle use DetectTraceBackends with the snapshot's kind states.
 func DetectAgentBackends(records []kubeindex.Record) AgentDetected {
 	result := AgentDetected{}
 	namespaces := map[string]bool{}
-	backends := []TraceBackend{}
 	for _, record := range records {
 		if record.Kind == "Deployment" || record.Kind == "StatefulSet" {
 			result.Workloads++
 			namespaces[record.Namespace] = true
 		}
-		if record.Kind != "Service" && record.Kind != "Deployment" {
-			continue
-		}
-		for _, name := range []string{record.Name, record.Labels["app.kubernetes.io/name"]} {
-			if name == "metrics-server" {
-				result.MetricsServer = true
-			}
-			switch name {
-			case "jaeger", "jaeger-query", "tempo", "opentelemetry-collector", "otel-collector", "zipkin":
-				backends = append(backends, TraceBackend{Kind: name, Namespace: record.Namespace})
-			}
+		if (record.Kind == "Service" || record.Kind == "Deployment") && (record.Name == "metrics-server" || record.Labels["app.kubernetes.io/name"] == "metrics-server") {
+			result.MetricsServer = true
 		}
 	}
 	result.Namespaces = len(namespaces)
-	sort.Slice(backends, func(left, right int) bool {
-		if backends[left].Namespace != backends[right].Namespace {
-			return backends[left].Namespace < backends[right].Namespace
-		}
-		return backends[left].Kind < backends[right].Kind
-	})
-	if len(backends) > 0 {
-		result.Traces = &backends[0]
+	if match := DetectTraceBackends(kubeindex.Snapshot{Records: records}).Preferred(); match != nil {
+		result.Traces = &TraceBackend{Kind: match.Kind, Namespace: match.Namespace}
 	}
 	return result
 }
@@ -108,11 +109,16 @@ func (service *Service) AgentSettings(ctx context.Context) (AgentSettings, error
 	if err != nil {
 		return AgentSettings{}, err
 	}
-	snapshot, _, err := service.IndexSnapshot(ctx, "Service", "Deployment", "StatefulSet")
+	snapshot, _, err := service.IndexSnapshot(ctx, TraceDetectionKinds...)
 	if err != nil {
 		return AgentSettings{}, err
 	}
+	detection := DetectTraceBackends(snapshot)
+	toggle := TraceToggle(detection, linkedTraceAnswers(ctx, CurrentLearningView(), service.Scope().ClusterID))
 	result := AgentSettings{Settings: state.Settings, Sources: service.configuredLogSources(), Detected: DetectAgentBackends(snapshot.Records), LinkedSourceMissing: state.Settings.BreakLogs.LinkedSource != ""}
+	result.Detected.TraceDetection, result.Detected.TraceToggle = &detection, &toggle
+	metrics := service.metricsToggle(ctx)
+	result.Detected.MetricsToggle = &metrics
 	if result.BreakLogs.Fields == nil {
 		result.BreakLogs.Fields = map[string]breaklogs.Fields{}
 	}
@@ -145,69 +151,75 @@ func (service *Service) SaveAgentSettings(ctx context.Context, settings breaklog
 	return err
 }
 
-// SaveAgentSettingsChanges saves the settings and returns the names of the
-// settings that changed, compared between the stored state the save replaced
-// and the state it wrote (breaklogs.SettingsChanges). An empty list means the
-// save changed nothing.
+// AgentSettingsUpdate is one save of a cluster's agent settings. Each view
+// sends only the section it edits; a nil section keeps its stored value, so
+// the learning switches and the log capture settings can be saved apart
+// without one reverting the other.
+type AgentSettingsUpdate struct {
+	Learning  *breaklogs.Learning
+	BreakLogs *breaklogs.CaptureSettings
+}
+
+// SaveAgentSettingsChanges saves both sections of the settings and returns
+// the names of the settings that changed (see SaveAgentSettingsUpdate).
 func (service *Service) SaveAgentSettingsChanges(ctx context.Context, settings breaklogs.Settings) ([]string, error) {
+	return service.SaveAgentSettingsUpdate(ctx, AgentSettingsUpdate{Learning: &settings.Learning, BreakLogs: &settings.BreakLogs})
+}
+
+// SaveAgentSettingsUpdate saves the sections the update carries and returns
+// the names of the settings that changed, compared between the stored state
+// the save replaced and the state it wrote (breaklogs.SettingsChanges). A
+// section left out keeps its stored value and so adds no change. An empty
+// list means the save changed nothing. An update with neither section is
+// refused with ErrInvalidArguments.
+//
+// The linked log source must exist only when the log capture section is
+// sent, so a learning save still works after the linked source was removed.
+//
+// Turning metrics learning on is refused with ErrMetricsNotServed when the
+// cluster is known not to serve the Metrics API. Turning it off, and saving
+// other settings while it is already on, are always allowed.
+func (service *Service) SaveAgentSettingsUpdate(ctx context.Context, update AgentSettingsUpdate) ([]string, error) {
+	if update.Learning == nil && update.BreakLogs == nil {
+		return nil, ErrInvalidArguments
+	}
 	if err := service.validateCredential(ctx); err != nil {
 		return nil, err
 	}
-	if settings.BreakLogs.Fields == nil {
-		settings.BreakLogs.Fields = map[string]breaklogs.Fields{}
-	}
-	if len(settings.Learning.Scope.Include) > 100 || len(settings.Learning.Scope.Exclude) > 100 || len(settings.BreakLogs.Fields) > 6 || len(settings.BreakLogs.LinkedSource) > 128 {
-		return nil, ErrInvalidArguments
-	}
-	if settings.BreakLogs.IngestDelay != nil && (*settings.BreakLogs.IngestDelay < 0 || *settings.BreakLogs.IngestDelay > 3600) {
-		return nil, ErrInvalidArguments
-	}
-	for _, namespace := range append(append([]string(nil), settings.Learning.Scope.Include...), settings.Learning.Scope.Exclude...) {
-		if !validPodLogName(namespace, 63, false) {
-			return nil, ErrInvalidArguments
-		}
-	}
-	for kind, fields := range settings.BreakLogs.Fields {
-		normalized, err := breaklogs.NormalizeFields(kind, fields)
+	var learning *breaklogs.Learning
+	if update.Learning != nil {
+		value, err := validLearning(*update.Learning)
 		if err != nil {
-			return nil, ErrInvalidArguments
+			return nil, err
 		}
-		settings.BreakLogs.Fields[kind] = normalized
+		learning = &value
 	}
-	if settings.BreakLogs.LinkedSource != "" {
-		found := false
-		for _, source := range service.configuredLogSources() {
-			if source.Name == settings.BreakLogs.LinkedSource {
-				found = true
-				fields, err := breaklogs.NormalizeFields(source.Type, settings.BreakLogs.Fields[source.Type])
-				if err != nil {
-					return nil, ErrInvalidArguments
-				}
-				if _, err := source.Build(fields); err != nil {
-					return nil, ErrInvalidArguments
-				}
-				settings.BreakLogs.Fields[source.Type] = fields
-			}
+	var capture *breaklogs.CaptureSettings
+	if update.BreakLogs != nil {
+		value, err := service.validCapture(*update.BreakLogs)
+		if err != nil {
+			return nil, err
 		}
-		if !found {
-			return nil, ErrInvalidArguments
-		}
+		capture = &value
 	}
-	if settings.Learning.Scope.Include == nil {
-		settings.Learning.Scope.Include = []string{}
-	}
-	if settings.Learning.Scope.Exclude == nil {
-		settings.Learning.Scope.Exclude = []string{}
-	}
-	if settings.BreakLogs.Fields == nil {
-		settings.BreakLogs.Fields = map[string]breaklogs.Fields{}
-	}
+	// Read before the commit, and only when the request asks for metrics: the
+	// stored value decides inside the update whether this is turning it on.
+	metricsBlocked := learning != nil && learning.Metrics && service.metricsToggle(ctx).BlocksTurningOn()
 	provider, key := service.logSettingsStore()
 	clearLinkedCache()
 	var changes []string
 	err := service.commitCredential(ctx, func(ctx context.Context) error {
 		return breaklogs.UpdateSettingsContext(ctx, provider, key, func(state *breaklogs.SettingsState) error {
-			settings.Alerts = state.Settings.Alerts
+			if metricsBlocked && !state.Settings.Learning.Metrics {
+				return ErrMetricsNotServed
+			}
+			settings := state.Settings
+			if learning != nil {
+				settings.Learning = *learning
+			}
+			if capture != nil {
+				settings.BreakLogs = *capture
+			}
 			changes = breaklogs.SettingsChanges(state.Settings, settings)
 			state.Settings = settings
 			return nil
@@ -217,6 +229,62 @@ func (service *Service) SaveAgentSettingsChanges(ctx context.Context, settings b
 		return nil, err
 	}
 	return changes, nil
+}
+
+func validLearning(learning breaklogs.Learning) (breaklogs.Learning, error) {
+	if len(learning.Scope.Include) > 100 || len(learning.Scope.Exclude) > 100 {
+		return learning, ErrInvalidArguments
+	}
+	for _, namespace := range append(append([]string(nil), learning.Scope.Include...), learning.Scope.Exclude...) {
+		if !validPodLogName(namespace, 63, false) {
+			return learning, ErrInvalidArguments
+		}
+	}
+	if learning.Scope.Include == nil {
+		learning.Scope.Include = []string{}
+	}
+	if learning.Scope.Exclude == nil {
+		learning.Scope.Exclude = []string{}
+	}
+	return learning, nil
+}
+
+func (service *Service) validCapture(capture breaklogs.CaptureSettings) (breaklogs.CaptureSettings, error) {
+	if len(capture.Fields) > 6 || len(capture.LinkedSource) > 128 {
+		return capture, ErrInvalidArguments
+	}
+	if capture.IngestDelay != nil && (*capture.IngestDelay < 0 || *capture.IngestDelay > 3600) {
+		return capture, ErrInvalidArguments
+	}
+	fields := map[string]breaklogs.Fields{}
+	for kind, value := range capture.Fields {
+		normalized, err := breaklogs.NormalizeFields(kind, value)
+		if err != nil {
+			return capture, ErrInvalidArguments
+		}
+		fields[kind] = normalized
+	}
+	capture.Fields = fields
+	if capture.LinkedSource != "" {
+		found := false
+		for _, source := range service.configuredLogSources() {
+			if source.Name == capture.LinkedSource {
+				found = true
+				normalized, err := breaklogs.NormalizeFields(source.Type, capture.Fields[source.Type])
+				if err != nil {
+					return capture, ErrInvalidArguments
+				}
+				if _, err := source.Build(normalized); err != nil {
+					return capture, ErrInvalidArguments
+				}
+				capture.Fields[source.Type] = normalized
+			}
+		}
+		if !found {
+			return capture, ErrInvalidArguments
+		}
+	}
+	return capture, nil
 }
 
 type TestLinkRequest struct {
@@ -333,4 +401,59 @@ func (service *Service) recordLogHealth(ctx context.Context, name string, starte
 			return nil
 		})
 	})
+}
+
+// linkedTraceAnswersWait bounds how long the settings API waits for the
+// learning view's recorded trace source answers, so a slow view never holds
+// up the settings request.
+const linkedTraceAnswersWait = 200 * time.Millisecond
+
+// linkedTraceAnswers returns the recorded answers of the trace data sources
+// linked to cluster, or nil (not tested) when the view does not record them,
+// has none, or does not answer within linkedTraceAnswersWait. A view that
+// ignores its context is left to finish on its own; its late answer is
+// dropped.
+func linkedTraceAnswers(ctx context.Context, view LearningView, cluster string) []LinkedTraceSourceAnswer {
+	answerer, ok := view.(LinkedTraceAnswerer)
+	if !ok {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, linkedTraceAnswersWait)
+	defer cancel()
+	type reply struct {
+		answers []LinkedTraceSourceAnswer
+		ok      bool
+	}
+	done := make(chan reply, 1)
+	go func() {
+		// A panic in the view counts as no answer, like a timeout, so the
+		// toggle keeps its detection result and the process keeps running.
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				logging.Errorf("kubernetes: cluster %q learning view failed while reading linked trace source answers (panic %s); the trace toggle uses detection only, check the learning view's trace source records", cluster, panicSummary(recovered))
+				done <- reply{}
+			}
+		}()
+		answers, ok := answerer.LinkedTraceAnswers(ctx, cluster)
+		done <- reply{answers, ok}
+	}()
+	select {
+	case got := <-done:
+		if !got.ok {
+			return nil
+		}
+		return got.answers
+	case <-ctx.Done():
+		return nil
+	}
+}
+
+// panicSummary names a recovered panic by its type, adding the message only
+// for runtime errors (nil dereference, index out of range), whose text holds
+// no caller data. Any other payload may carry stored values, so it is left out.
+func panicSummary(recovered any) string {
+	if runtimeErr, ok := recovered.(runtime.Error); ok {
+		return fmt.Sprintf("%T: %s", recovered, runtimeErr.Error())
+	}
+	return fmt.Sprintf("%T", recovered)
 }

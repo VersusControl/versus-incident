@@ -259,19 +259,20 @@ for continuous capture in east and demand capture in west. Restart Versus after 
 
 ### Linked break-log source
 
-In the cluster's **Agent** tab, link an already configured Loki, Elasticsearch,
+Open the cluster's **Settings** gear at the far right of the Kubernetes tab bar.
+Under Log capture at break, link an already configured Loki, Elasticsearch,
 SigNoz, Graylog, CloudWatch Logs or Splunk source. Verify its Kubernetes field
-mapping and workload scope with **Test link**, then save. This extends
+mapping and workload scope with **Test link**, then **Save**. This extends
 [Logs at break](auto-detect-issue.md#linked-source-and-ingestion-delays);
 it does not change current/live logs.
 
 | Saved cluster setting | Value |
 | --- | --- |
-| `break_logs.linked_source` | Name of the configured log source selected in the Agent tab. |
+| `break_logs.linked_source` | Name of the configured log source selected in cluster Settings. |
 | `break_logs.fields` | Existing per-source Kubernetes field mappings. |
 | `break_logs.ingest_delay` | Optional integer seconds, **0–3600** inclusive. Blank/absent uses the source default; `0` is an explicit zero-delay estimate. |
 
-These are saved Agent settings, not `connectors.kubernetes` YAML keys.
+These are saved cluster settings, not `connectors.kubernetes` YAML keys.
 Use **Ingestion delay override (seconds)** only when needed. Built-in estimates
 are **30s** for Loki, **60s** for Elasticsearch/SigNoz/Graylog, and **120s** for
 CloudWatch Logs/Splunk. Readiness is the selected window end plus this delay:

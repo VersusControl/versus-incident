@@ -1,0 +1,7 @@
+# pathStyle given as text.
+-f
+values/learning-worker.yaml
+-f
+values/learning-worker-history-minio.yaml
+--set-string
+learningWorker.history.s3.pathStyle=yes

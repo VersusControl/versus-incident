@@ -27,6 +27,18 @@ Directives in the `.assert` file:
 Every successful render is kept as `<render dir>/<name>.yaml` for the Go
 checks below. The release name is `versus-test`.
 
+## Learning-worker structural checks
+
+`run.sh` then runs `learning-worker.sh`, which renders the chart with
+`values/learning-worker.yaml` and compares documents with `yq` (v4) and `jq`: the
+worker pod shares the main pod's image, environment (except its role and
+identity), config mounts, volumes and checksums; turning the worker on leaves
+the main workload as it was apart from the license it needs; and the
+ServiceAccount, reader binding and NetworkPolicy options render what they
+promise. It also checks that an `anomalyDetection` block reaches
+`connectors.yaml` with its value types kept, and that changing it restarts
+both pods.
+
 ## Go checks on the renders
 
 `go test` never runs `helm`. `run.sh` finishes by running the Go checks that

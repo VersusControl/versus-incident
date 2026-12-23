@@ -40,6 +40,9 @@ const (
 	// AdminAuditDenied — the mutation was rejected (validation, precondition,
 	// conflict, or a gate).
 	AdminAuditDenied = "denied"
+	// AdminAuditFailure — the action was attempted but did not complete or
+	// its outcome is unknown, such as a deadline that expired mid-call.
+	AdminAuditFailure = "failure"
 )
 
 // AdminAuditEvent describes one state-changing admin action for the audit

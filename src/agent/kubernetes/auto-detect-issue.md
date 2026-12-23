@@ -102,17 +102,19 @@ In a focused workload Timeline with an available break time, **Logs at break** s
 
 Open **Log coverage tip** when the lightbulb appears. It explains why part of the requested interval is unavailable, such as repeated restarts, a deleted Pod, rotated logs, a late capture, or missing read permission. Kubernetes may retain only the last previous container's output; selecting an older crash cannot recreate logs that are no longer available.
 
-![Logs at break with the coverage tip open: some logs are not available from Kubernetes because the container restarted more than once since the break, with Link a source in Agent tab](../../docs/images/kubernetes-auto-detect-break-logs.png)
+![Logs at break with the coverage tip open: some logs are not available from Kubernetes because the container restarted more than once since the break, with Link a source in cluster settings](../../docs/images/kubernetes-auto-detect-break-logs.png)
 
 *Check the coverage tip before treating missing messages as evidence that nothing failed.*
 
-The tip shows **Link a source in Agent tab** only when a linked source can help. When no open gap can be filled by a linked source, the tip instead reads "This gap includes restarts Kubernetes didn't report, so a linked log source can't fill it." and the action is hidden; see [Linked Source And Ingestion Delays](#linked-source-and-ingestion-delays).
+The tip shows **Link a source in cluster settings** only when a linked source can help. When no open gap can be filled by a linked source, the tip instead reads "This gap includes restarts Kubernetes didn't report, so a linked log source can't fill it." and the action is hidden; see [Linked Source And Ingestion Delays](#linked-source-and-ingestion-delays).
 
-**Link a source in Agent tab** opens this cluster's existing source settings. Select a configured log source, check its Kubernetes field mapping and workload scope, then use **Test link** and save. A successful preview does not guarantee complete incident history. See [linked-source settings](configuration.md#linked-break-log-source) and the [Kubernetes connector guide](../connectors/kubernetes.md).
+**Link a source in cluster settings** opens this cluster's Settings view. You can also open it with the **Settings** gear at the far right of the Kubernetes tab bar. Under Log capture at break, select a configured log source, check its Kubernetes field mapping and workload scope, then use **Test link** and **Save**.
 
-![Agent tab with a linked Loki source, its read order at break, namespace, Pod and container label mapping, Test link, and the ingestion delay override](../../docs/images/kubernetes-auto-detect-agent-link.png)
+A successful preview does not guarantee complete incident history. See [linked-source settings](configuration.md#linked-break-log-source).
 
-*The Agent tab is a secondary step when the incident window needs an additional log source.*
+![Cluster Settings view with a linked Loki source, its read order at break, namespace, Pod and container label mapping, Test link, and the ingestion delay override](../../docs/images/kubernetes-auto-detect-agent-link.png)
+
+*Link a log source in Settings only when the incident window needs more history.*
 
 ### Linked Source And Ingestion Delays
 
@@ -130,7 +132,7 @@ A linked source can't fill a gap from a restart that no Pod listing saw, or a
 gap where a linked read already returned lines outside every reported lifetime
 and Versus refused them. When every open gap is of this kind, the tip reads
 "This gap includes restarts Kubernetes didn't report, so a linked log source
-can't fill it." and shows no **Link a source** action. If any open gap can still
+can't fill it." and shows no **Link a source in cluster settings** action. If any open gap can still
 be filled, the tip keeps the action. If Kubernetes reports that lifetime later,
 the offer returns.
 

@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useId,
   useLayoutEffect,
   useCallback,
   useMemo,
@@ -33,6 +34,7 @@ import {
   RefreshCw,
   Search,
   Server,
+  Settings,
   ShipWheel,
   Waypoints,
   X,
@@ -171,6 +173,7 @@ const explorerTabIcons: Record<KubernetesExplorerTab, typeof Cpu> = {
   gitops: GitBranch,
   traffic: Waypoints,
   agent: Activity,
+  settings: Settings,
 };
 
 
@@ -1180,7 +1183,8 @@ function KubernetesDashboard() {
           </div>
         }
       />
-      <div className="kubernetes-explorer-content mx-auto min-w-0 max-w-7xl space-y-3 overflow-x-hidden p-3 sm:space-y-5 sm:p-6" data-drawer={clusterReachable && selected !== null ? "open" : undefined}>
+      {/* Clip, not hidden: a hidden overflow makes this box a scroll container, and a sticky bar inside it (the Agent tab's Save bar) would then pin to this box instead of the window. */}
+      <div className="kubernetes-explorer-content mx-auto min-w-0 max-w-7xl space-y-3 overflow-x-clip p-3 sm:space-y-5 sm:p-6" data-drawer={clusterReachable && selected !== null ? "open" : undefined}>
         {multiple && <nav aria-label="Cluster breadcrumb" className="flex min-w-0 items-center gap-2 text-xs text-ink-400"><Link to="/agent/kubernetes" className="text-link">Clusters</Link><ChevronRight size={12} className="shrink-0" /><span className="truncate text-ink-200">{clusters.find((entry) => entry.id === cluster)?.display_name || cluster}</span></nav>}
         <KubernetesViewTabs view={view} onSelect={selectView} />
         <div role="tabpanel" id="kubernetes-view-panel" aria-labelledby={`kubernetes-tab-${view}`} className="space-y-3 sm:space-y-5">
@@ -1622,8 +1626,24 @@ function KubernetesDashboard() {
 function KubernetesViewTabs({ view, onSelect }: { view: KubernetesExplorerTab; onSelect: (next: KubernetesExplorerTab) => void }) {
   const rail = useScrollRail<HTMLElement>(view);
   const mask = scrollRailMask(rail.edges);
-  return <div className="min-w-0 rounded-card border border-ink-500/60 bg-surface shadow-card">
+  const frame = useRef<HTMLDivElement>(null);
+  // The tooltip of an icon-only tab sits under the frame, not inside the
+  // scrolling rail, which would clip it; its right edge follows the tab.
+  const [tip, setTip] = useState<{ id: KubernetesExplorerTab; right: number; hover: boolean; focus: boolean } | null>(null);
+  const tipID = useId();
+  const showTip = (id: KubernetesExplorerTab, target: HTMLElement, change: { hover?: boolean; focus?: boolean }) => {
+    const right = Math.max(0, (frame.current?.getBoundingClientRect().right ?? 0) - target.getBoundingClientRect().right);
+    setTip((current) => ({ id, right, hover: false, focus: false, ...(current?.id === id ? current : {}), ...change }));
+  };
+  const hideTip = (change: { hover?: boolean; focus?: boolean }) => setTip((current) => {
+    if (!current) return null;
+    const next = { ...current, ...change };
+    return next.hover || next.focus ? next : null;
+  });
+  const tipTab = tip && kubernetesExplorerTabs.find((item) => item.id === tip.id);
+  return <div ref={frame} className="relative min-w-0 rounded-card border border-ink-500/60 bg-surface shadow-card">
     <nav ref={rail.ref} role="tablist" aria-label="Kubernetes views" data-overflow-start={rail.edges.start || undefined} data-overflow-end={rail.edges.end || undefined} className="flex min-w-0 gap-1 overflow-x-auto p-1" style={mask ? { maskImage: mask, WebkitMaskImage: mask } : undefined} onKeyDown={(event) => {
+      if (event.key === "Escape") { setTip(null); return; }
       if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
       event.preventDefault();
       const current = kubernetesExplorerTabs.findIndex((item) => item.id === view);
@@ -1635,14 +1655,25 @@ function KubernetesViewTabs({ view, onSelect }: { view: KubernetesExplorerTab; o
       {kubernetesExplorerTabs.map((item) => {
         const TabIcon = explorerTabIcons[item.id];
         const active = view === item.id;
+        const tone = active ? "bg-accent-subtle text-ink-50 shadow-card ring-1 ring-inset ring-accent/40" : "text-ink-300 hover:bg-ink-600/50 hover:text-ink-100";
+        if (item.iconOnly) return (
+          <button type="button" id={`kubernetes-tab-${item.id}`} role="tab" aria-controls="kubernetes-view-panel" aria-selected={active} aria-label={item.name ?? item.label} tabIndex={active ? 0 : -1} key={item.id}
+            onClick={() => { hideTip({ focus: false }); onSelect(item.id); }}
+            onMouseEnter={(event) => showTip(item.id, event.currentTarget, { hover: true })} onMouseLeave={() => hideTip({ hover: false })}
+            onFocus={(event) => showTip(item.id, event.currentTarget, { focus: true })} onBlur={() => hideTip({ focus: false })}
+            className={`group ml-auto inline-flex min-h-7 shrink-0 items-center justify-center rounded-control px-2.5 py-1.5 transition-colors duration-150 ${tone}`}>
+            <TabIcon size={13} aria-hidden="true" className={active ? "text-link" : "text-ink-400 group-hover:text-ink-100 group-focus-visible:text-ink-100"} />
+          </button>
+        );
         return (
-          <button type="button" id={`kubernetes-tab-${item.id}`} role="tab" aria-controls="kubernetes-view-panel" aria-selected={active} tabIndex={active ? 0 : -1} onClick={() => onSelect(item.id)} key={item.id} className={`inline-flex shrink-0 items-center gap-1.5 rounded-control px-3 py-1.5 text-xs font-medium transition-colors duration-150 ${active ? "bg-accent-subtle text-ink-50 shadow-card ring-1 ring-inset ring-accent/40" : "text-ink-300 hover:bg-ink-600/50 hover:text-ink-100"}`}>
+          <button type="button" id={`kubernetes-tab-${item.id}`} role="tab" aria-controls="kubernetes-view-panel" aria-selected={active} tabIndex={active ? 0 : -1} onClick={() => onSelect(item.id)} key={item.id} className={`inline-flex shrink-0 items-center gap-1.5 rounded-control px-3 py-1.5 text-xs font-medium transition-colors duration-150 ${tone}`}>
             <TabIcon size={13} aria-hidden="true" className={active ? "text-link" : "text-ink-400"} />
             {item.label}
           </button>
         );
       })}
     </nav>
+    {tip && tipTab && <span id={tipID} role="tooltip" style={{ right: tip.right }} className="pointer-events-none absolute top-full z-20 mt-1.5 whitespace-nowrap rounded-control border border-ink-600 bg-surface-raised px-2 py-1 text-xs text-ink-200 shadow-overlay">{tipTab.label}</span>}
   </div>;
 }
 

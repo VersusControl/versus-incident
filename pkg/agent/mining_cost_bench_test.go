@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/VersusControl/versus-incident/pkg/config"
+	"github.com/VersusControl/versus-incident/pkg/logtemplate"
 )
 
 // The benchmarks in this file measure what one log line costs on the learning
@@ -231,7 +232,7 @@ func runMiningBench(b *testing.B, lines []string, stage miningStage) {
 		case stageRedact:
 			sink += len(redactor.Scrub(line))
 		case stageTokenize:
-			sink += len(tokenize(line))
+			sink += len(logtemplate.Tokenize(line))
 		case stageMine:
 			id, _, _ := miner.Cluster(line)
 			sink += len(id)
@@ -286,16 +287,15 @@ func BenchmarkLogLineLearningCost(b *testing.B) {
 	}
 }
 
-// BenchmarkLogLineRedactionRule splits the redaction cost by rule on the
-// realistic mix, so the expensive rules are visible.
+// BenchmarkLogLineRedactionRule splits the cost of running each rule's
+// expression on every line of the realistic mix, so the expensive rules are
+// visible. It times the reference redactor, which runs every expression on
+// every line.
 func BenchmarkLogLineRedactionRule(b *testing.B) {
 	mixed := benchMixedLines()
-	full, errs := NewRedactor(false, []string{`(?i)password=\S+`, `Authorization:\s*Bearer\s+\S+`})
-	if len(errs) != 0 {
-		b.Fatal(errs)
-	}
+	full := newReferenceAgentRedactor(b, false, []string{`(?i)password=\S+`, `Authorization:\s*Bearer\s+\S+`})
 	for _, rule := range full.rules {
-		single := &Redactor{rules: []redactRule{rule}}
+		single := &referenceAgentRedactor{rules: []referenceAgentRule{rule}}
 		b.Run(rule.name, func(b *testing.B) {
 			b.ReportAllocs()
 			sink := 0

@@ -1,0 +1,5 @@
+# History type s3 without a bucket.
+-f
+values/learning-worker.yaml
+--set
+learningWorker.history.type=s3

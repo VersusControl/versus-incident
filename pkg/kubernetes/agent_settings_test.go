@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -91,8 +93,8 @@ func TestAgentSettingsPersistenceTestLinkHealthAndRemovedSource(t *testing.T) {
 }
 
 func TestDetectAgentBackendsPureAndDeterministic(t *testing.T) {
-	for _, kind := range []string{"jaeger", "jaeger-query", "tempo", "opentelemetry-collector", "otel-collector", "zipkin"} {
-		records := []kubeindex.Record{{Kind: "Service", Namespace: "telemetry", Name: "backend", Labels: map[string]string{"app.kubernetes.io/name": kind}}, {Kind: "Deployment", Namespace: "shop", Name: "api"}, {Kind: "StatefulSet", Namespace: "shop", Name: "db"}}
+	for label, kind := range map[string]string{"jaeger": "jaeger", "jaeger-query": "jaeger", "tempo": "tempo", "opentelemetry-collector": "otel-collector", "otel-collector": "otel-collector", "zipkin": "zipkin", "signoz": "signoz"} {
+		records := []kubeindex.Record{{Kind: "Service", Namespace: "telemetry", Name: "backend", Labels: map[string]string{"app.kubernetes.io/name": label}}, {Kind: "Deployment", Namespace: "shop", Name: "api"}, {Kind: "StatefulSet", Namespace: "shop", Name: "db"}}
 		result := DetectAgentBackends(records)
 		if result.Traces == nil || result.Traces.Kind != kind || result.Traces.Namespace != "telemetry" || result.Workloads != 2 || result.Namespaces != 1 {
 			t.Fatal("detection", result)
@@ -652,5 +654,82 @@ func TestLogHealthCoalescesWritesButPersistsTransitionsAndFreshness(t *testing.T
 	state, err := breaklogs.LoadSettings(provider, key)
 	if err != nil || provider.writes != 4 || state.Health["logs"].State != "failing" || time.Since(state.Health["logs"].At) > time.Minute {
 		t.Fatalf("health freshness missing: %+v writes=%d err=%v", state.Health, provider.writes, err)
+	}
+}
+
+// Each view saves only its own section of the agent settings. A learning
+// save works even after the linked log source was removed from the
+// configuration, and leaves the log capture settings as stored; a log
+// capture save leaves the learning switches as stored; a save with neither
+// section is refused. The changes each save reports name only the section
+// it sent.
+func TestAgentSettingsSectionSavesKeepTheOtherSection(t *testing.T) {
+	fixture, err := fakekube.NewServer(fakekube.Config{Scenario: "crash-evidence"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(fixture)
+	defer server.Close()
+	service := newTestService(t, server.URL, Scope{OrgID: "org", ClusterID: "cluster"})
+	service.SetChangeStorage(storage.NewMemory())
+	sources := func(org string) []breaklogs.Source {
+		return []breaklogs.Source{{Name: "logs", Type: "loki", Build: func(fields breaklogs.Fields) (breaklogs.LinkedReader, error) {
+			return settingsLinkedReader{}, nil
+		}}}
+	}
+	service.SetBreakLogSources(sources)
+	delay := 30
+	if err := service.SaveAgentSettings(t.Context(), breaklogs.Settings{Learning: breaklogs.Learning{Logs: true, Scope: breaklogs.Scope{Include: []string{"shop"}}}, BreakLogs: breaklogs.CaptureSettings{LinkedSource: "logs", IngestDelay: &delay}}); err != nil {
+		t.Fatal(err)
+	}
+	stored := func() breaklogs.Settings {
+		t.Helper()
+		provider, key := service.logSettingsStore()
+		state, err := breaklogs.LoadSettings(provider, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return state.Settings
+	}
+
+	service.SetBreakLogSources(nil)
+	changes, err := service.SaveAgentSettingsUpdate(t.Context(), AgentSettingsUpdate{Learning: &breaklogs.Learning{Logs: false, Events: true, Scope: breaklogs.Scope{Include: []string{"shop"}}}})
+	if err != nil {
+		t.Fatalf("learning save with the linked source gone: %v", err)
+	}
+	if want := []string{"learning.logs:true->false", "learning.events:false->true"}; !slices.Equal(changes, want) {
+		t.Fatalf("learning save changes %q, want %q", changes, want)
+	}
+	after := stored()
+	if after.BreakLogs.LinkedSource != "logs" || after.BreakLogs.IngestDelay == nil || *after.BreakLogs.IngestDelay != 30 || len(after.BreakLogs.Fields) != 1 {
+		t.Fatalf("learning save changed log capture: %+v", after.BreakLogs)
+	}
+	if after.Learning.Logs || !after.Learning.Events || !slices.Equal(after.Learning.Scope.Include, []string{"shop"}) {
+		t.Fatalf("learning save not stored: %+v", after.Learning)
+	}
+
+	// Log capture still checks that the linked source exists.
+	if _, err := service.SaveAgentSettingsUpdate(t.Context(), AgentSettingsUpdate{BreakLogs: &breaklogs.CaptureSettings{LinkedSource: "logs"}}); !errors.Is(err, ErrInvalidArguments) {
+		t.Fatalf("log capture save with a missing source: %v", err)
+	}
+	service.SetBreakLogSources(sources)
+	raised := 90
+	changes, err = service.SaveAgentSettingsUpdate(t.Context(), AgentSettingsUpdate{BreakLogs: &breaklogs.CaptureSettings{LinkedSource: "logs", IngestDelay: &raised}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"break_logs.ingest_delay:30->90"}; !slices.Equal(changes, want) {
+		t.Fatalf("log capture save changes %q, want %q", changes, want)
+	}
+	if again := stored(); !again.Learning.Events || again.Learning.Logs || !slices.Equal(again.Learning.Scope.Include, []string{"shop"}) || *again.BreakLogs.IngestDelay != 90 {
+		t.Fatalf("log capture save changed learning or was not stored: %+v", again)
+	}
+
+	before := stored()
+	if _, err := service.SaveAgentSettingsUpdate(t.Context(), AgentSettingsUpdate{}); !errors.Is(err, ErrInvalidArguments) {
+		t.Fatalf("empty save: %v", err)
+	}
+	if after := stored(); !reflect.DeepEqual(before, after) {
+		t.Fatalf("refused empty save changed the settings: %+v -> %+v", before, after)
 	}
 }

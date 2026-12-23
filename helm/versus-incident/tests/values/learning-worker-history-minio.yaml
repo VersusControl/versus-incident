@@ -1,0 +1,17 @@
+# History written to MinIO: a custom endpoint with path-style addressing, and
+# the static key (VERSUS_HISTORY_S3_ACCESS_KEY_ID and
+# VERSUS_HISTORY_S3_SECRET_ACCESS_KEY) from a Secret imported into the worker
+# pod only.
+learningWorker:
+  extraEnvFrom:
+    - secretRef:
+        name: versus-history-minio
+  history:
+    type: s3
+    retention: 30d
+    s3:
+      bucket: versus-history
+      prefix: learning
+      region: us-east-1
+      endpoint: http://minio.minio.svc:9000
+      pathStyle: true

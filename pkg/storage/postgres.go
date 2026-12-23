@@ -40,7 +40,19 @@ type PostgresOptions struct {
 	// writes (1..1024, default 500). A larger capture is saved in several
 	// transactions of at most this many records.
 	EvidenceSaveChunk int
+	// WithoutHistoryMaintenance opens the provider for a process that does
+	// not own the history store, such as a worker replica beside the main
+	// server. It skips the startup history conversion, every background
+	// maintenance pass (conversion, partitions, heads, lag, compaction) and
+	// the separate history read and save pools, and holds every connection
+	// in one pool of MaxOpenConns (default 2). POSTGRES_MAX_OPEN_CONNS does
+	// not raise it: that setting sizes the main server.
+	WithoutHistoryMaintenance bool
 }
+
+// workerPostgresMaxOpenConns is the pool of a provider opened without
+// history maintenance when the caller names none.
+const workerPostgresMaxOpenConns = 2
 
 type postgresProvider struct {
 	evidenceQueryMu         sync.Mutex
@@ -331,6 +343,12 @@ func NewPostgres(opts PostgresOptions) (Provider, error) {
 		return nil, fmt.Errorf("storage: open postgres: %w", err)
 	}
 	maxOpen := postgresPositiveOption(opts.MaxOpenConns, "POSTGRES_MAX_OPEN_CONNS", defaultPostgresMaxOpenConns)
+	if opts.WithoutHistoryMaintenance {
+		maxOpen = workerPostgresMaxOpenConns
+		if opts.MaxOpenConns > 0 && opts.MaxOpenConns <= 1024 {
+			maxOpen = opts.MaxOpenConns
+		}
+	}
 	readConcurrency := postgresPositiveOption(opts.HistoryReadConcurrency, "POSTGRES_HISTORY_READ_CONCURRENCY", 8)
 	db.SetMaxOpenConns(maxOpen)
 	db.SetMaxIdleConns(defaultPostgresMaxIdleConns)
@@ -377,6 +395,12 @@ func NewPostgres(opts PostgresOptions) (Provider, error) {
 		}
 		_ = db.Close()
 		return nil, fmt.Errorf("storage: postgres migrate: %w", err)
+	}
+	if opts.WithoutHistoryMaintenance {
+		// History reads and saves share the one capped pool; the process
+		// that owns the history store converts and maintains it.
+		p.incidentWrites = make(chan struct{}, IncidentWriteConnections(maxOpen))
+		return p, nil
 	}
 	// History saves get connections of their own, taken from the configured
 	// total so the database sees no more connections than before. Incident
@@ -448,6 +472,20 @@ func (p *postgresProvider) holdIncidentWrite() func() {
 	}
 	p.incidentWrites <- struct{}{}
 	return func() { <-p.incidentWrites }
+}
+
+// holdIncidentWriteContext is holdIncidentWrite that stops waiting for a
+// slot when ctx ends.
+func (p *postgresProvider) holdIncidentWriteContext(ctx context.Context) (func(), error) {
+	if p.incidentWrites == nil {
+		return func() {}, ctx.Err()
+	}
+	select {
+	case p.incidentWrites <- struct{}{}:
+		return func() { <-p.incidentWrites }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // evidenceSaveDB is the pool history saves and their maintenance use.
@@ -733,18 +771,7 @@ func (p *postgresProvider) ReadBlob(name string) ([]byte, error) {
 // ReadBlobContext reads a blob and stops when ctx ends or the blob operation
 // bound passes, so a database that does not answer never holds the caller.
 func (p *postgresProvider) ReadBlobContext(parent context.Context, name string) ([]byte, error) {
-	ctx, cancel := blobOperationContext(parent)
-	defer cancel()
-	var data []byte
-	q := fmt.Sprintf(`SELECT data FROM %s WHERE name = $1`, blobTable(name))
-	err := p.blobDB(name).QueryRowContext(ctx, q, name).Scan(&data)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil // missing blob → nil,nil per Provider contract
-	}
-	if err != nil {
-		return nil, fmt.Errorf("storage: read blob %q: %w", name, err)
-	}
-	return data, nil
+	return readPostgresBlob(parent, p.blobDB(name), name)
 }
 
 func (p *postgresProvider) WriteBlob(name string, data []byte) error {
@@ -754,18 +781,7 @@ func (p *postgresProvider) WriteBlob(name string, data []byte) error {
 // WriteBlobContext writes a blob and stops when ctx ends or the blob operation
 // bound passes.
 func (p *postgresProvider) WriteBlobContext(parent context.Context, name string, data []byte) error {
-	ctx, cancel := blobOperationContext(parent)
-	defer cancel()
-	q := fmt.Sprintf(`
-		INSERT INTO %s (name, data, updated_at)
-		VALUES ($1, $2, NOW())
-		ON CONFLICT (name) DO UPDATE
-		SET data = EXCLUDED.data, updated_at = NOW()
-	`, blobTable(name))
-	if _, err := p.blobDB(name).ExecContext(ctx, q, name, data); err != nil {
-		return fmt.Errorf("storage: write blob %q: %w", name, err)
-	}
-	return nil
+	return writePostgresBlob(parent, p.blobDB(name), name, data)
 }
 
 // CreateBlobIfAbsent implements the optional storage.BlobCreator capability
@@ -817,50 +833,7 @@ func (p *postgresProvider) CompareAndSwapBlob(name string, expected, replacement
 // CompareAndSwapBlobContext is CompareAndSwapBlob that stops when ctx ends or
 // the blob operation bound passes.
 func (p *postgresProvider) CompareAndSwapBlobContext(parent context.Context, name string, expected, replacement []byte) (bool, error) {
-	ctx, cancel := blobOperationContext(parent)
-	defer cancel()
-	table := blobTable(name)
-	if expected == nil {
-		if replacement == nil {
-			return false, nil
-		}
-		query := fmt.Sprintf(`
-			INSERT INTO %s (name, data, updated_at)
-			VALUES ($1, $2, NOW())
-			ON CONFLICT (name) DO NOTHING
-		`, table)
-		result, err := p.blobDB(name).ExecContext(ctx, query, name, replacement)
-		if err != nil {
-			return false, fmt.Errorf("storage: compare-and-swap blob %q: %w", name, err)
-		}
-		rows, err := result.RowsAffected()
-		return rows == 1, err
-	}
-	if replacement == nil {
-		query := fmt.Sprintf(`DELETE FROM %s WHERE name = $1 AND data = $2`, table)
-		result, err := p.blobDB(name).ExecContext(ctx, query, name, expected)
-		if err != nil {
-			return false, fmt.Errorf("storage: compare-and-swap blob %q: %w", name, err)
-		}
-		rows, err := result.RowsAffected()
-		if err != nil {
-			return false, fmt.Errorf("storage: compare-and-swap blob %q rows: %w", name, err)
-		}
-		return rows == 1, nil
-	}
-	query := fmt.Sprintf(`
-		UPDATE %s SET data = $3, updated_at = NOW()
-		WHERE name = $1 AND data = $2
-	`, table)
-	result, err := p.blobDB(name).ExecContext(ctx, query, name, expected, replacement)
-	if err != nil {
-		return false, fmt.Errorf("storage: compare-and-swap blob %q: %w", name, err)
-	}
-	rows, err := result.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("storage: compare-and-swap blob %q rows: %w", name, err)
-	}
-	return rows == 1, nil
+	return compareAndSwapPostgresBlob(parent, p.blobDB(name), name, expected, replacement)
 }
 
 // ListBlobs returns every blob whose name begins with prefix. A model-state
@@ -2186,11 +2159,7 @@ func (p *postgresProvider) DeleteByID(domain, id string) error {
 	case DomainAnalyses:
 		res, err = p.db.Exec(`DELETE FROM vs_analyses WHERE id = $1`, id)
 	case DomainBlobs:
-		// The table is chosen from the fixed allowlist by name, so it is
-		// safe to interpolate; the name itself is bound as a parameter.
-		res, err = p.db.Exec(
-			fmt.Sprintf(`DELETE FROM %s WHERE name = $1`, blobTable(id)), id,
-		)
+		return deletePostgresBlob(context.Background(), p.db, id)
 	default:
 		return ErrUnknownDomain
 	}

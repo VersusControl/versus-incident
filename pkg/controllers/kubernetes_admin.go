@@ -26,6 +26,15 @@ const kubernetesServiceContextKey = "versus.kubernetes.service"
 type KubernetesAdminController struct {
 	resolve  func(string, string) (*kubernetes.Service, error)
 	registry *kubernetes.ServiceRegistry
+	// learning overrides the installed learning view; nil uses
+	// kubernetes.CurrentLearningView.
+	learning func() kubernetes.LearningView
+	// rebuildTimeout bounds one call into the learning rebuilder; zero uses
+	// learningRebuildTimeout.
+	rebuildTimeout time.Duration
+	// now is the clock the rebuild window is checked against; nil uses
+	// time.Now.
+	now func() time.Time
 }
 
 func NewKubernetesAdminController(service *kubernetes.Service) *KubernetesAdminController {
@@ -53,6 +62,7 @@ func (controller *KubernetesAdminController) Register(router fiber.Router) {
 	// local state recorded before the fault. It is registered ahead of the strict
 	// chain below, which keeps its exact behaviour for every other route.
 	router.Get("/admin/kubernetes/sync", auditKubernetesSettings, adminGatewayGuard, controller.requireReportPermission, controller.requireSyncHealthView, controller.syncHealth)
+	controller.registerLearningRoutes(router)
 	group := router.Group("/admin/kubernetes", auditKubernetesSettings, adminGatewayGuard, controller.requirePermission)
 	group.Get("/clusters", controller.clusters)
 	group.Use(controller.requireInfrastructureView)

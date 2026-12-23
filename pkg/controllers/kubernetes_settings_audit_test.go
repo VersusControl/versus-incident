@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -223,5 +224,83 @@ func TestKubernetesSettingsAuditChangeListCap(t *testing.T) {
 	}
 	if target := kubernetesSettingsAuditTarget(service, long, true); len(target) > maxSettingsAuditTarget {
 		t.Fatalf("target not capped: %d bytes", len(target))
+	}
+}
+
+// A settings save may send the learning section, the log capture section or
+// both. A section left out keeps its stored value and adds no audit line. An
+// old client that sends both sections without the events switch still saves
+// events as off. A body with neither section is refused with 400 and the
+// stored settings stay as they were.
+func TestKubernetesSettingsSectionSaves(t *testing.T) {
+	store := storage.NewMemory()
+	service := newSettingsAuditService(t, "east", store)
+	app, rows := settingsAuditApp(t, NewKubernetesAdminController(service), nil)
+	get := func() map[string]any {
+		t.Helper()
+		response, err := app.Test(httptest.NewRequest(http.MethodGet, "/api/admin/kubernetes/agent-settings?cluster=east", nil), 10000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		var value map[string]any
+		if err := json.NewDecoder(response.Body).Decode(&value); err != nil || response.StatusCode != http.StatusOK {
+			t.Fatalf("read settings: %d %v", response.StatusCode, err)
+		}
+		return value
+	}
+	section := func(value map[string]any, name, field string) any {
+		t.Helper()
+		block, _ := value[name].(map[string]any)
+		if block == nil {
+			t.Fatalf("no %s block in %v", name, value)
+		}
+		return block[field]
+	}
+	lastTarget := func() string {
+		t.Helper()
+		all := rows()
+		if len(all) == 0 {
+			t.Fatal("no audit row")
+		}
+		return all[len(all)-1].event.Target
+	}
+	steps := []struct {
+		name, body, target string
+	}{
+		{"learning only", `{"learning":{"events":true}}`, "kubernetes:cluster:east learning.events:false->true"},
+		{"old full body without events", `{"learning":{"logs":true,"metrics":false,"traces":false,"scope":{"include":[],"exclude":[]}},"break_logs":{"linked_source":"","ingest_delay":45},"alerts":{"enabled":false,"level":"critical"}}`, "kubernetes:cluster:east learning.logs:false->true,learning.events:true->false,break_logs.ingest_delay:default->45"},
+		{"log capture only", `{"break_logs":{"linked_source":"","ingest_delay":90}}`, "kubernetes:cluster:east break_logs.ingest_delay:45->90"},
+		{"learning only again", `{"learning":{"logs":false,"events":true}}`, "kubernetes:cluster:east learning.logs:true->false,learning.events:false->true"},
+	}
+	for _, step := range steps {
+		if status := putSettings(t, app, "?cluster=east", step.body); status != http.StatusOK {
+			t.Fatalf("%s: status %d", step.name, status)
+		}
+		if got := lastTarget(); got != step.target {
+			t.Fatalf("%s: audit target %q, want %q", step.name, got, step.target)
+		}
+	}
+	value := get()
+	if section(value, "learning", "events") != true || section(value, "learning", "logs") != false || section(value, "break_logs", "ingest_delay") != float64(90) {
+		t.Fatalf("stored settings after section saves: %v", value)
+	}
+
+	for _, body := range []string{`{}`, `{"alerts":{"enabled":true,"level":"critical"}}`, `{"learning":null,"break_logs":null}`} {
+		request := httptest.NewRequest(http.MethodPut, "/api/admin/kubernetes/agent-settings?cluster=east", strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		response, err := app.Test(request, 10000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var envelope map[string]any
+		_ = json.NewDecoder(response.Body).Decode(&envelope)
+		response.Body.Close()
+		if response.StatusCode != http.StatusBadRequest || envelope["error"] == nil {
+			t.Fatalf("save %s answered %d %v, want 400 with an error", body, response.StatusCode, envelope)
+		}
+	}
+	if after := get(); !jsonEqual(t, value, after) {
+		t.Fatalf("refused saves changed the settings: %v -> %v", value, after)
 	}
 }

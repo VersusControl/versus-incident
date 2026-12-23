@@ -1,0 +1,54 @@
+{{- if and (include "versus-incident.learningWorkerEnabled" .) (include "versus-incident.learningWorkerOwnServiceAccount" .) }}
+{{- $sa := .Values.learningWorker.serviceAccount }}
+{{- $annotations := include "versus-incident.learningWorkerServiceAccountAnnotations" . }}
+{{- if $sa.create }}
+# The learning worker's own ServiceAccount. It keeps the main
+# ServiceAccount's cloud-identity annotations unless
+# learningWorker.serviceAccount.annotations replaces them.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "versus-incident.learningWorkerServiceAccountName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "versus-incident.learningWorkerLabels" . | nindent 4 }}
+  {{- with $annotations }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+{{- end }}
+{{- if include "versus-incident.kubernetesReaderRBACEnabled" . }}
+{{- $role := printf "%s-kubernetes-reader" (include "versus-incident.fullname" .) }}
+{{- if .Values.kubernetesReaderRBAC.secrets }}
+{{- $role = printf "%s-reader" (include "versus-incident.learningWorkerFullname" .) }}
+---
+# The main reader role lists Secrets for the Helm tab; the worker does not
+# need that, so it gets the same read-only rules without the Secret list.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $role }}
+  labels:
+    {{- include "versus-incident.learningWorkerLabels" . | nindent 4 }}
+rules:
+{{- include "versus-incident.kubernetesReaderRules" (dict "root" . "secrets" false) }}
+{{- end }}
+---
+# Read-only access for the worker's ServiceAccount: the reader role only,
+# never the actor grants.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "versus-incident.learningWorkerFullname" . }}-reader
+  labels:
+    {{- include "versus-incident.learningWorkerLabels" . | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "versus-incident.learningWorkerServiceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $role }}
+{{- end }}
+{{- end }}

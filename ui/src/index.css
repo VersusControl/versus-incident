@@ -317,7 +317,7 @@ body {
     @apply border-accent bg-accent text-white hover:border-accent-hover hover:bg-accent-hover;
   }
   .btn-danger {
-    @apply border-sev-critical/40 bg-surface-raised text-sev-critical hover:bg-sev-critical/10;
+    @apply border-sev-critical/40 bg-surface-raised text-sev-critical-text hover:bg-sev-critical/10;
   }
 
   /* Stat card */

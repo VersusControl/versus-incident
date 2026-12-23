@@ -191,6 +191,7 @@ func TestKubernetesBreakLogHTTPStoredPagesSettingsAndPermissions(t *testing.T) {
 		{http.MethodPost, "/api/admin/kubernetes/agent-settings/test-link?cluster=cluster", `{"source":"unknown","fields":{}}`, "", "allow", 404},
 		{http.MethodPut, "/api/admin/kubernetes/agent-settings?cluster=cluster", `{"learning":{"logs":true},"break_logs":{"linked_source":""}}`, "", "allow", 200},
 		{http.MethodPut, "/api/admin/kubernetes/agent-settings?cluster=cluster", `{"learning":{},"break_logs":{},"sources":[]}`, "", "allow", 400},
+		{http.MethodPut, "/api/admin/kubernetes/agent-settings?cluster=cluster", `{"learning":{"events":true},"break_logs":{"linked_source":""}}`, "", "allow", 200},
 		{http.MethodPut, "/api/admin/kubernetes/agent-settings?cluster=cluster", `{"break_logs":{"ingest_delay":0}}`, "", "allow", 200},
 		{http.MethodPut, "/api/admin/kubernetes/agent-settings?cluster=cluster", `{"break_logs":{"ingest_delay":90}}`, "", "allow", 200},
 		{http.MethodPut, "/api/admin/kubernetes/agent-settings?cluster=cluster", `{"break_logs":{"ingest_delay":-1}}`, "", "allow", 400},
@@ -215,6 +216,12 @@ func TestKubernetesBreakLogHTTPStoredPagesSettingsAndPermissions(t *testing.T) {
 		response.Body.Close()
 		if response.StatusCode != test.status {
 			t.Errorf("%s %s: %d want %d body=%v", test.method, test.path, response.StatusCode, test.status, value)
+		}
+		if strings.Contains(test.body, `"events":true`) {
+			learning, _ := value["learning"].(map[string]any)
+			if learning["events"] != true || learning["metrics"] != false {
+				t.Errorf("saving the events switch answered learning=%v, want events on and metrics off", learning)
+			}
 		}
 		if test.method == http.MethodGet && strings.Contains(test.path, "agent-settings") && value["can_write"] != false {
 			t.Error("read-only visibility")

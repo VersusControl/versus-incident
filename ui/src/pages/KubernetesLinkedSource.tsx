@@ -1,10 +1,11 @@
-import { useEffect, useId, useRef, useState } from "react";
-import { Check, ChevronDown, ExternalLink, FlaskConical, Link2, Lock, Save, Settings } from "lucide-react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { ArrowRight, Check, ChevronDown, ExternalLink, FileText, FlaskConical, Link2, Lock, Save, Settings } from "lucide-react";
+import { IconChip } from "@/components/IconChip";
 import { Link } from "react-router-dom";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { ApiError, type KubernetesAgentSettings, type KubernetesLogFields, type KubernetesLogSourceType } from "@/lib/api";
 import { useKubernetesCluster } from "@/lib/useKubernetesCluster";
-import { clockLabel } from "@/lib/kubernetesClock";
+import { InfoTip } from "./KubernetesAgentLearning";
 
 const sourceTypes: Array<{ type: KubernetesLogSourceType; name: string; tile: string; hint: string; scope: string; noun: string; defaults: KubernetesLogFields }> = [
   { type: "loki", name: "Loki", tile: "Lk", hint: "labels", scope: "Selector from source", noun: "label", defaults: { namespace: "namespace", pod: "pod", container: "container" } },
@@ -20,6 +21,18 @@ function Health({ source, className = "text-2xs" }: { source: KubernetesAgentSet
   return <span className={`inline-flex items-center gap-1.5 text-ink-300 ${className}`} title={source.checked_at ? `Last checked ${new Date(source.checked_at).toLocaleString()}` : "Not checked yet"}><i aria-hidden="true" className={`size-1.5 shrink-0 rounded-full ${source.health === "healthy" ? "bg-sev-ok" : source.health === "slow" ? "bg-sev-warn" : source.health === "failing" ? "bg-sev-critical" : "bg-ink-400"}`} />{label}</span>;
 }
 
+/** An hour and minute in UTC, as "17:14"; undefined for anything that is not a time. */
+function utcClock(value: string): string | undefined {
+  const at = new Date(value);
+  return Number.isFinite(at.getTime()) ? at.toISOString().slice(11, 16) : undefined;
+}
+
+/** The test read's window, as "17:14 to 17:29 UTC". */
+function utcRange(from?: string, to?: string): string | undefined {
+  const start = from && utcClock(from), end = to && utcClock(to);
+  return start && end ? `${start} to ${end} UTC` : undefined;
+}
+
 function testError(error: Error) {
   if (!(error instanceof ApiError)) return "Link test unavailable. Try again.";
   const body = error.body;
@@ -32,9 +45,18 @@ function testError(error: Error) {
   return "Link test unavailable. Try again.";
 }
 
-export function KubernetesLinkedSource({ settings, fields, selected, savedSource, onSelect, onFields, onSave, saving }: {
+const pickerColumns = ["", "", "sm:grid-cols-2", "sm:grid-cols-3"];
+
+/**
+ * The Log capture card. `delay` is the ingestion delay field, shown under the
+ * mapping fields; `saveBlocked` keeps Save off while a field is invalid and
+ * `saveStatus` is shown beside Save. Unlinking a source, or a linked source
+ * that is gone, has no mapping, so the card then shows its own Save row.
+ */
+export function KubernetesLinkedSource({ settings, fields, selected, savedSource, onSelect, onFields, onSave, saving, saveBlocked = false, saveStatus, delay }: {
   settings: KubernetesAgentSettings; fields: KubernetesAgentSettings["break_logs"]["fields"]; selected: string; savedSource: string;
   onSelect: (name: string) => void; onFields: (type: KubernetesLogSourceType, fields: KubernetesLogFields) => void; onSave: () => void; saving: boolean;
+  saveBlocked?: boolean; saveStatus?: ReactNode; delay?: ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   const [openUp, setOpenUp] = useState(false);
@@ -42,32 +64,44 @@ export function KubernetesLinkedSource({ settings, fields, selected, savedSource
   const pickerID = useId();
   const source = (settings.sources ?? []).find((item) => item.name === selected);
   const config = sourceTypes.find((item) => item.type === source?.type);
-  return <section aria-label="Log capture at break" className="min-w-0 border-t border-ink-600 py-5 text-xs">
-    <h3 className="text-sm font-semibold text-ink-100">Log capture at break</h3>
-    <p className="mt-2 text-ink-300">When a workload breaks, Versus captures the logs around it. Kubernetes container logs are always read first.</p>
-    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-ink-600 py-4"><div><h4 className="font-medium text-ink-100">Kubernetes container logs</h4><p className="mt-1 text-ink-300">Current and previous logs, kept for up to 24 hours. Captured history may be incomplete.</p></div><span className="pill pill-good">Always on</span></div>
-    <div className="relative py-4" onKeyDown={(event) => { if (event.key === "Escape" && open) { setOpen(false); trigger.current?.focus(); } }} onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false); }}>
-      <div className="flex flex-wrap items-center justify-between gap-3"><div><h4 className="font-medium text-ink-100">Linked log data source</h4><p className="mt-1 text-ink-300">Optional, one per cluster. Fills gaps, including logs of pods that no longer exist.</p></div>
+  const readState = source && selected === savedSource ? "Linked" : source ? "Not saved" : "Not linked";
+  // One picker column per source type that has sources, so names get the
+  // width an empty column would leave unused.
+  const presentTypes = sourceTypes.filter((type) => (settings.sources ?? []).some((item) => item.type === type.type)).length;
+  return <section aria-label="Log capture at break" className="card min-w-0 text-xs">
+    <header className="card-header gap-3"><div className="flex min-w-0 items-center gap-3"><IconChip icon={<FileText size={16} />} /><h3 className="card-title">Log capture at break</h3><InfoTip label="About log capture">When a workload breaks, Versus captures the logs around it. Kubernetes container logs are always read first.</InfoTip></div></header>
+    <div className="px-4">
+    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-ink-500/40 py-3"><div className="flex items-center gap-1"><h4 className="font-medium text-ink-100">Kubernetes container logs</h4><InfoTip label="About Kubernetes container logs">Current and previous logs, kept for up to 24 hours. Captured history may be incomplete.</InfoTip></div><span className="pill pill-good">Always on</span></div>
+    <div className="relative py-3" onKeyDown={(event) => { if (event.key === "Escape" && open) { setOpen(false); trigger.current?.focus(); } }} onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false); }}>
+      <div className="flex flex-wrap items-center justify-between gap-3"><div className="flex items-center gap-1"><h4 className="font-medium text-ink-100">Linked log data source</h4><InfoTip label="About the linked log data source">Optional, one per cluster. Fills gaps, including logs of pods that no longer exist.</InfoTip></div>
         {settings.can_write ? <button ref={trigger} type="button" className="btn min-w-48 max-w-full justify-between" disabled={!settings.sources?.length || saving} aria-expanded={open} aria-controls={pickerID} onClick={() => { setOpenUp(window.innerHeight - (trigger.current?.getBoundingClientRect().bottom ?? 0) < 330); setOpen(!open); }}>{selected || (settings.sources?.length ? "None" : "None available")}<ChevronDown size={14} aria-hidden="true" /></button> : <span className="pill max-w-full break-all whitespace-normal">{selected || "None"}</span>}
       </div>
       {open && <div id={pickerID} aria-label="Configured log sources" className={`fixed inset-x-3 bottom-16 top-16 z-20 overflow-y-auto rounded-control border border-ink-500 bg-surface-raised p-3 shadow-overlay sm:absolute sm:inset-x-0 sm:max-h-[min(28rem,70vh)] ${openUp ? "sm:bottom-full sm:top-auto" : "sm:top-full sm:bottom-auto"} lg:left-auto lg:w-[min(50rem,100%)]`}>
         <button type="button" className="flex min-h-9 w-full flex-wrap items-center gap-2 text-left text-ink-100" onClick={() => { onSelect(""); setOpen(false); trigger.current?.focus(); }}>None <span className="text-ink-300">Kubernetes container logs only</span>{!selected && <Check size={14} />}</button>
-        <div className="grid gap-4 border-y border-ink-600 py-3 sm:grid-cols-3">{sourceTypes.map((type) => {
+        <div className={`grid gap-4 border-y border-ink-600 py-3 ${pickerColumns[Math.min(presentTypes, 3)]}`}>{sourceTypes.map((type) => {
           const sources = (settings.sources ?? []).filter((item) => item.type === type.type);
-          return sources.length ? <section aria-label={`${type.name} sources`} key={type.type}><h5 className="mb-2 flex items-center gap-2 font-medium text-ink-200"><span className="rounded-control border border-ink-500 px-1 text-2xs">{type.tile}</span>{type.name}</h5>{sources.map((item) => <button type="button" key={item.name} className={`mb-1 block min-h-12 w-full rounded-control p-2 text-left ${selected === item.name ? "bg-accent-subtle" : "hover:bg-ink-700"}`} onClick={() => { onSelect(item.name); setOpen(false); trigger.current?.focus(); }}><span className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1">{/* The name takes the row's whole width, cut with "…" and whole in its title, never broken inside a word. */}<span className="col-span-2 flex min-w-0 items-center gap-2"><span className="min-w-0 flex-1 truncate text-ink-100" title={item.name} data-source-name>{item.name}</span>{selected === item.name && <Check size={12} className="shrink-0" />}</span><span className="min-w-0 text-ink-300">{type.hint}</span><Health source={item} className="justify-self-end text-xs" /></span></button>)}</section> : null;
+          return sources.length ? <section aria-label={`${type.name} sources`} key={type.type}><h5 className="mb-2 flex items-center gap-2 font-medium text-ink-200"><span className="rounded-control border border-ink-500 px-1 text-2xs">{type.tile}</span>{type.name}</h5>{sources.map((item) => <button type="button" key={item.name} className={`mb-1 block min-h-12 w-full rounded-control p-2 text-left ${selected === item.name ? "bg-accent-subtle" : "hover:bg-ink-700"}`} onClick={() => { onSelect(item.name); setOpen(false); trigger.current?.focus(); }}>{/* The name line: the whole name, wrapped where it is too long so names that share a prefix stay apart, then its health; the line below names the field kind. */}<span className="flex min-w-0 items-center gap-2"><span className="min-w-0 text-ink-100 break-words" title={item.name} data-source-name>{item.name}</span><Health source={item} className="shrink-0 text-xs" />{selected === item.name && <Check size={12} className="ml-auto shrink-0" />}</span><span className="mt-1 block min-w-0 text-ink-300">{type.hint}</span></button>)}</section> : null;
         })}</div>
         <Link to="/settings?tab=agent-sources" className="mt-3 flex min-h-8 items-center gap-2 text-link"><Settings size={13} />Add a log data source in Settings, Data sources</Link>
       </div>}
     </div>
-    {settings.linked_source_missing && <p role="status" className="mb-3 text-sev-warning">The saved source {savedSource} is no longer available. It is not being read.</p>}
-    {!settings.sources?.length && <div className="space-y-3 rounded-control border border-dashed border-ink-500 p-5"><Settings size={20} className="text-ink-300" /><h4 className="font-medium text-ink-100">No log data source is configured</h4><p className="text-ink-300">Loki, Elasticsearch, CloudWatch Logs, Graylog, Splunk and SigNoz are supported.</p><div className="flex flex-wrap gap-4"><a href="https://docs.versusincident.com/#/agent/data-sources" target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-link">Read the data sources guide<ExternalLink size={12} /></a><Link className="text-link" to="/settings?tab=agent-sources">Data sources settings</Link></div><p className="text-ink-300">Kubernetes container logs are still captured at every break.</p></div>}
-    <div aria-label="Read order at break" className="my-4 max-w-lg space-y-2 border-l-2 border-accent pl-4"><h4 className="font-semibold text-ink-100">Read order at break</h4><p className="flex justify-between gap-3"><span>1 Kubernetes container logs</span><span className="text-ink-300">Always</span></p><p className="flex justify-between gap-3"><span className="break-all">2 {source?.name ?? "None"}</span><span className="text-ink-300">{source && selected === savedSource ? "Linked" : source ? "Not saved" : "Not linked"}</span></p><p className="text-ink-300">Only one linked source per cluster</p></div>
-    {source && config && <Mapping key={source.name} source={source} config={config} fields={fields[source.type]} canWrite={settings.can_write} linked={savedSource === source.name} onFields={(value) => onFields(source.type, value)} onSave={onSave} saving={saving} />}
+    {!settings.sources?.length && <div className="flex flex-wrap items-center justify-between gap-3 rounded-control border border-dashed border-ink-500 px-4 py-3"><div className="flex items-center gap-1"><h4 className="font-medium text-ink-100">No log data source is configured</h4><InfoTip label="Supported log data sources">Loki, Elasticsearch, CloudWatch Logs, Graylog, Splunk and SigNoz are supported. Kubernetes container logs are still captured at every break.</InfoTip></div><div className="flex flex-wrap gap-4"><a href="https://docs.versusincident.com/#/agent/data-sources" target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-link">Read the data sources guide<ExternalLink size={12} /></a><Link className="text-link" to="/settings?tab=agent-sources">Data sources settings</Link></div></div>}
+    <div className="py-3"><h4 className="flex items-center gap-1 text-2xs uppercase tracking-wider text-ink-300">Read order at break<InfoTip label="About the read order">Only one linked source per cluster</InfoTip></h4>
+      <ol aria-label="Read order at break" className="mt-2 flex flex-wrap items-center gap-2">
+        <li className="flex items-center gap-2 rounded-control border border-ink-500 bg-surface-raised px-3 py-1.5 text-ink-100"><span aria-hidden="true" className="inline-flex size-4 items-center justify-center rounded-full border border-ink-400 text-2xs">1</span>Kubernetes container logs<span className="sr-only">Always</span></li>
+        <li aria-hidden="true" className="text-ink-300"><ArrowRight size={16} /></li>
+        <li className={`flex items-center gap-2 rounded-control border px-3 py-1.5 ${source ? "border-ink-500 bg-surface-raised text-ink-100" : "border-dashed border-ink-500 text-ink-300"}`}><span aria-hidden="true" className="inline-flex size-4 items-center justify-center rounded-full border border-ink-400 text-2xs">2</span><span className="break-all">{source?.name ?? "Linked source"}</span><span className="text-ink-300">{readState}</span></li>
+      </ol>
+    </div>
+    {source && config && <Mapping key={source.name} source={source} config={config} fields={fields[source.type]} canWrite={settings.can_write} linked={savedSource === source.name} onFields={(value) => onFields(source.type, value)} onSave={onSave} saving={saving} saveBlocked={saveBlocked} saveStatus={saveStatus} delay={delay} />}
+    {!source && settings.can_write && (selected !== savedSource || saveStatus) && <div className="flex flex-wrap items-center gap-3 border-t border-ink-600 pb-7 pt-4" aria-live="polite">{saveStatus}<button type="button" className="btn btn-primary ml-auto" disabled={saving || saveBlocked} onClick={onSave}><Save size={14} />{saving ? "Saving..." : "Save"}</button></div>}
+    </div>
   </section>;
 }
 
-function Mapping({ source, config, fields, canWrite, linked, onFields, onSave, saving }: {
+function Mapping({ source, config, fields, canWrite, linked, onFields, onSave, saving, saveBlocked, saveStatus, delay }: {
   source: KubernetesAgentSettings["sources"][number]; config: typeof sourceTypes[number]; fields: KubernetesLogFields; canWrite: boolean; linked: boolean; onFields: (fields: KubernetesLogFields) => void; onSave: () => void; saving: boolean;
+  saveBlocked: boolean; saveStatus?: ReactNode; delay?: ReactNode;
 }) {
   const { client, key } = useKubernetesCluster();
   const queryClient = useQueryClient();
@@ -78,17 +112,22 @@ function Mapping({ source, config, fields, canWrite, linked, onFields, onSave, s
   const valid = Object.values(fields).every((value) => !value || /^[A-Za-z_@][A-Za-z0-9_.\-/@]{0,127}$/.test(value)) && new Set([fields.namespace, fields.pod, fields.container]).size === 3;
   let plans: Array<{ from?: string; to?: string }> = [];
   try { const parsed: unknown = JSON.parse(test.data?.preview ?? "[]"); if (Array.isArray(parsed)) plans = parsed; } catch { plans = []; }
-  return <section aria-label={`${config.name} mapping`} className="min-w-0 border-t border-ink-600 pt-4">
+  const range = utcRange(plans[0]?.from, plans[0]?.to);
+  // At least 25px between Test link and Save and the card's bottom border.
+  return <section aria-label={`${config.name} mapping`} className="min-w-0 border-t border-ink-600 pb-7 pt-4">
     <header className="mb-3 flex flex-wrap items-center gap-2"><span className="rounded-control border border-ink-500 px-1.5 py-0.5 text-2xs">{config.tile}</span><h4 className="text-sm font-semibold text-ink-100">{config.name} mapping</h4><span className="pill break-all whitespace-normal">{source.name}</span><Health source={source} />{linked && <span className="pill pill-good ml-auto">Linked</span>}</header>
     <p className="mb-4 flex flex-wrap items-center gap-2 bg-surface px-3 py-2 text-ink-300"><Lock size={12} aria-hidden="true" />{config.scope}: <span className="min-w-0 break-all font-mono text-ink-100">{source.scope || "Not provided by source"}</span><span className="ml-auto">Read only</span></p>
-    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">{(Object.keys(config.defaults) as Array<keyof KubernetesLogFields>).map((field) => <label className="min-w-0 text-ink-300" key={field}>{field[0].toUpperCase() + field.slice(1)} {config.noun}{canWrite ? <><input className="input mt-1 w-full font-mono" aria-label={`${field[0].toUpperCase() + field.slice(1)} ${config.noun}`} value={fields[field] ?? ""} maxLength={128} placeholder={config.defaults[field]} onChange={(event) => onFields({ ...fields, [field]: event.target.value })} /><span className="mt-1 block break-all text-2xs">{fields[field] === config.defaults[field] ? "default" : `default: ${config.defaults[field]}`}</span></> : <span className="mt-1 block break-all font-mono text-ink-100">{fields[field] || config.defaults[field]}</span>}</label>)}</div>
+    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">{(Object.keys(config.defaults) as Array<keyof KubernetesLogFields>).map((field) => <label className="min-w-0 text-ink-300" key={field}>{field[0].toUpperCase() + field.slice(1)} {config.noun}{canWrite ? <><input className="input mt-1 w-full font-mono" aria-label={`${field[0].toUpperCase() + field.slice(1)} ${config.noun}`} value={fields[field] ?? ""} disabled={saving} maxLength={128} placeholder={config.defaults[field]} onChange={(event) => onFields({ ...fields, [field]: event.target.value })} />{fields[field] && fields[field] !== config.defaults[field] && <span className="mt-1 block break-all text-2xs">default: {config.defaults[field]}</span>}</> : <span className="mt-1 block break-all font-mono text-ink-100">{fields[field] || config.defaults[field]}</span>}</label>)}</div>
+    {delay && <div className="mt-4">{delay}</div>}
     {!valid && <p role="alert" className="mt-2 text-sev-warning">Use distinct namespace, pod and container names with letters, digits, underscores, dots, slashes, hyphens or @.</p>}
-    <div className="my-4"><div className="mb-2 flex flex-wrap justify-between gap-2"><h5 className="font-medium text-ink-100">Query preview</h5>{plans[0]?.from && plans[0]?.to && <span className="pill font-mono">{clockLabel(plans[0].from, {})} - {clockLabel(plans[0].to, {})}</span>}</div><pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-control bg-surface p-3 text-2xs text-ink-200">{test.data?.preview ?? "Not tested"}</pre>{config.type === "cloudwatchlogs" && <p className="mt-2 text-ink-300">FilterLogEvents preserves the configured log group, stream prefix and filter pattern, then matches Kubernetes JSON fields.</p>}</div>
+    <div className="my-4"><div className="mb-2 flex flex-wrap justify-between gap-2"><h5 className="font-medium text-ink-100">Query preview</h5>{range && <span className="pill font-mono">{range}</span>}</div><pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-control bg-ink-800 p-3 text-2xs text-ink-200">{test.data?.preview ?? "Not tested"}</pre>{config.type === "cloudwatchlogs" && <p className="mt-2 text-ink-300">FilterLogEvents preserves the configured log group, stream prefix and filter pattern, then matches Kubernetes JSON fields.</p>}</div>
     <div className="flex flex-wrap items-center gap-3" aria-live="polite">
       {canWrite && <button type="button" className="btn" disabled={test.isPending || saving || !valid} onClick={() => test.mutate()}><FlaskConical size={14} />{test.isPending ? "Testing..." : test.isError ? "Retry" : "Test link"}</button>}
-      {test.data && <div className="min-w-0 space-y-1"><p className={`pill max-w-full whitespace-normal ${test.data.lines ? "pill-good" : "pill-accent"}`}>{test.data.lines ? `Found ${test.data.lines.toLocaleString()} lines` : "Found 0 lines. Check the field names."}</p><p className="break-all text-ink-300">{test.data.namespace}/{test.data.workload} in the last 15 minutes</p><p className="text-ink-300">Source responded in {(test.data.duration_ms / 1000).toFixed(1)} s{test.data.truncated ? "; results truncated, coverage remains incomplete" : ""}</p></div>}
+      {/* A read cut at its limit shows its count with "+". */}
+      {test.data && <><span className={`pill max-w-full whitespace-normal ${test.data.lines ? "pill-good" : "pill-accent"}`}>{test.data.lines ? `Found ${test.data.lines.toLocaleString()}${test.data.truncated ? "+" : ""} lines` : "Found 0 lines. Check the field names."}</span><span className="min-w-0 break-all text-ink-300">{test.data.namespace}/{test.data.workload} in the last 15 minutes</span></>}
       {test.isError && <p role="alert" className="min-w-0 text-sev-critical">{testError(test.error)}</p>}
-      {canWrite && <button type="button" className="btn btn-primary ml-auto" disabled={saving || test.isPending || !valid} onClick={onSave}>{linked ? <Save size={14} /> : <Link2 size={14} />}{saving ? "Saving..." : linked ? "Save" : "Use this source"}</button>}
+      {saveStatus}
+      {canWrite && <button type="button" className="btn btn-primary ml-auto" disabled={saving || saveBlocked || test.isPending || !valid} onClick={onSave}>{linked ? <Save size={14} /> : <Link2 size={14} />}{saving ? "Saving..." : linked ? "Save" : "Use this source"}</button>}
     </div>
   </section>;
 }

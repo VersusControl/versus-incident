@@ -1,0 +1,2 @@
+# EXPECT_FAIL
+learningWorker\.history\.type must be none or s3, got "gcs"

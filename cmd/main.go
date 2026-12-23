@@ -24,6 +24,7 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/logging"
 	"github.com/VersusControl/versus-incident/pkg/middleware"
 	"github.com/VersusControl/versus-incident/pkg/report"
+	"github.com/VersusControl/versus-incident/pkg/role"
 	"github.com/VersusControl/versus-incident/pkg/routes"
 	"github.com/VersusControl/versus-incident/pkg/scheduler"
 	"github.com/VersusControl/versus-incident/pkg/servicehealth"
@@ -51,6 +52,19 @@ func configureLogging() {
 }
 
 func main() {
+	role.Execute(roleRegistry())
+}
+
+// roleRegistry lists the roles this binary runs. The role is chosen before
+// config, storage or agent setup, so each role builds only its own parts.
+func roleRegistry() *role.Registry {
+	r := role.NewRegistry()
+	r.Register(role.Main, runMain)
+	return r
+}
+
+// runMain is the server: UI, API, alert intake, agent and scheduler.
+func runMain() {
 	configureLogging()
 
 	err := c.LoadConfig("config/config.yaml")
@@ -149,6 +163,9 @@ func main() {
 	// 500 instead of crashing the process.
 	app.Use(recover.New())
 	app.Use(middleware.SecurityHeaders())
+	// Ahead of everything that reads a body: Fiber unpacks a compressed body
+	// without a limit.
+	app.Use(middleware.UnpackBody())
 
 	app.Use(middleware.Logger())
 

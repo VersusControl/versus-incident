@@ -20,6 +20,10 @@ fullnameOverride: ""
 serviceAccount:
   create: true
   name: ""
+  # Annotations on the ServiceAccount the chart creates, for a cloud identity:
+  # eks.amazonaws.com/role-arn (IRSA) or iam.gke.io/gcp-service-account
+  # (Workload Identity).
+  annotations: {}
 
 # Cluster-wide, read-only role for the Kubernetes connector, bound to the
 # chart ServiceAccount.
@@ -182,6 +186,108 @@ enterprise:
   secretKey: ""
   secretKeyExistingSecret: ""
   secretKeyExistingSecretKey: "versus_enterprise_secret_key"
+
+# Kubernetes learning worker (ENTERPRISE). A second Deployment that runs the
+# same Enterprise image with VERSUS_ROLE=learning-worker: it follows the
+# connected clusters' logs, metrics and events and raises findings, so the
+# main pod never does that work. It reads the same ConfigMap, Secrets and
+# environment as the main pod, and shares its Postgres. Needs the Enterprise
+# image (image.repository), an Enterprise license (enterprise.licenseKey or
+# enterprise.existingSecret) and storage.type=postgres; the install fails
+# with the fix otherwise. Turning it on also gives the main pod LICENSE_KEY.
+learningWorker:
+  enabled: false
+  # Replicas are all active; each connected cluster is learned by one of them.
+  # 1 replaces the pod on upgrade (Recreate). 2 or more roll one new pod in
+  # before an old one stops, add a PodDisruptionBudget (minAvailable: 1) and
+  # spread the pods across nodes.
+  replicas: 1
+  resources:
+    limits:
+      cpu: 500m
+      memory: 512Mi
+    requests:
+      cpu: 50m
+      memory: 128Mi
+  nodeSelector: {}
+  tolerations: []
+  # Empty: with 2 or more replicas, a preferred anti-affinity across nodes.
+  # Set to replace it.
+  affinity: {}
+  # Default: the main pod's ServiceAccount, so the worker reaches the clusters
+  # with the same identity and needs no setup. create: true makes a separate
+  # ServiceAccount bound to the read-only Kubernetes reader role (never the
+  # actor grants, never the Secret list); name: uses an existing one, which
+  # the chart binds to the same reader role and does not create.
+  serviceAccount:
+    create: false
+    name: ""
+    # Unset: copy serviceAccount.annotations (IRSA, Workload Identity). A map,
+    # even {}, replaces them.
+    annotations:
+  # The worker's NetworkPolicy: egress like the main pod's
+  # (ha.networkPolicy.allowAllEgress / egress), ingress only on the probe
+  # port. Unset follows the main pod's policy (ha.enabled and
+  # ha.networkPolicy.enabled); true or false decides.
+  networkPolicy:
+    enabled:
+  # Environment imported into the worker pod only, after extraEnvFrom (which
+  # both pods get). Use it for credentials only the worker needs, such as the
+  # history store's static S3 key (the VERSUS_HISTORY_S3_* variables below),
+  # so they never reach the main pod.
+  #   extraEnvFrom:
+  #     - secretRef:
+  #         name: versus-history-s3
+  extraEnvFrom: []
+  # Optional history store: the worker writes what it learned (numbers, names
+  # and pattern IDs, never log text) to S3 or an S3-compatible store such as
+  # MinIO. none (the default) writes nothing, and the chart renders no
+  # workers.yaml. s3 renders workers.yaml next to the worker's config.yaml.
+  #
+  # Credentials never go in these values.
+  #   - Recommended on AWS: the worker ServiceAccount's cloud identity. Use
+  #     IRSA (eks.amazonaws.com/role-arn on
+  #     learningWorker.serviceAccount.annotations, or serviceAccount.annotations,
+  #     which the worker copies) or an EKS Pod Identity association for that
+  #     ServiceAccount (no annotation needed). The role needs s3:PutObject,
+  #     s3:GetObject, s3:ListBucket and s3:DeleteObject on the bucket and
+  #     prefix.
+  #   - A static key, for MinIO or another S3-compatible store: a Secret
+  #     holding VERSUS_HISTORY_S3_ACCESS_KEY_ID and
+  #     VERSUS_HISTORY_S3_SECRET_ACCESS_KEY (set both, or neither), plus
+  #     VERSUS_HISTORY_S3_SESSION_TOKEN if the key is temporary, imported with
+  #     learningWorker.extraEnvFrom. Only the history store reads them; when
+  #     they are unset it uses the worker's cloud identity.
+  #       learningWorker:
+  #         extraEnvFrom:
+  #           - secretRef:
+  #               name: versus-history-s3
+  #   Do not put the standard AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY
+  #   variables in that Secret: they override IRSA and Pod Identity and change
+  #   the identity of every AWS call the worker makes, not only the history
+  #   store's.
+  # With a NetworkPolicy that limits egress (ha.networkPolicy.egress), allow
+  # the worker to reach the S3 endpoint.
+  history:
+    # none or s3.
+    type: none
+    # How long objects are kept before the worker deletes them: days (90d) or
+    # a Go duration (2160h), from 1 day to 3650 days.
+    retention: 90d
+    s3:
+      # Required with type s3.
+      bucket: ""
+      # Key prefix inside the bucket. Empty keeps the worker's default,
+      # versus-history.
+      prefix: versus-history
+      # Empty uses AWS_REGION from the environment.
+      region: ""
+      # An http or https URL with no user or password, for MinIO or another
+      # S3-compatible store. Empty uses AWS S3.
+      endpoint: ""
+      # Address the bucket in the path (http://minio:9000/bucket/key), as
+      # MinIO needs, instead of in the host name.
+      pathStyle: false
 
 config:
   name: versus-incident
@@ -423,12 +529,16 @@ agent:
   # Inline signal sources. Each entry is rendered verbatim (via toYaml)
   # into agent_sources.yaml — use snake_case keys matching the Go config
   # (`from_beginning`, `message_field`, etc.). Leave empty to disable
-  # the agent loop.
+  # the agent loop. Sources reach the pods only when agent.enable=true or
+  # learningWorker.enabled=true. With the worker on and the agent off they
+  # still reach the main pod and the worker: the worker reads the metric and
+  # trace sources linked to a cluster (`kubernetes_cluster`). With both off,
+  # the chart renders no agent_sources.yaml and no pod reads the sources.
   #
   # agent_sources.yaml lands in the ConfigMap, which is NOT a secret store.
   # Write source credentials as ${VAR} and supply the value through
   # `extraEnv` / `extraEnvFrom` below; the loader expands ${VAR} across the
-  # whole file at boot.
+  # whole file at boot. Both pods get the same environment, so set it once.
   # Example:
   #   sources:
   #     - name: app-logs
@@ -468,6 +578,18 @@ connectors:
     # namespaces (a Role and RoleBinding per namespace). Versus reads them from
     # the first sync on and after every restart. Example: [shop, payments]
     namespaces: []
+    # Anomaly detection settings (Enterprise, used by learningWorker). Findings
+    # send no alerts until alert_layers lists the kinds to alert on: sibling,
+    # version, baseline, trend. A cluster's first 24 hours of learning send none
+    # either; first_grace changes that time. Write the keys in snake_case, as in
+    # connectors.yaml. Example:
+    #   anomalyDetection:
+    #     alert_layers: [version, baseline]
+    #     namespaces:
+    #       exclude: [kube-system, monitoring]
+    # With multiple: true, this applies to every cluster, and a cluster can set
+    # its own anomalyDetection under clusters to override single settings.
+    anomalyDetection: {}
     auth:
       mode: in_cluster
       token: ""
@@ -483,8 +605,8 @@ connectors:
       timeout: "15s"
       auth: {mode: ""}
 
-# Extra environment variables for the container, appended after everything the
-# chart wires itself. Use these to supply values referenced as ${VAR} from
+# Extra environment variables for the main container and the learning worker,
+# appended after everything the chart wires itself. Use these to supply values referenced as ${VAR} from
 # agent_sources.yaml, which is rendered verbatim into the ConfigMap.
 #   extraEnv:
 #     # Log detail: debug | info (default) | warn | error.
@@ -496,7 +618,7 @@ connectors:
 #           name: my-elastic-secret
 #           key: password
 extraEnv: []
-# Bulk-import env from existing Secrets/ConfigMaps.
+# Bulk-import env from existing Secrets/ConfigMaps, into both pods.
 #   extraEnvFrom:
 #     - secretRef:
 #         name: my-agent-source-credentials

@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"github.com/VersusControl/versus-incident/pkg/agent/detectemit"
 	"log"
 	"sync"
 	"time"
@@ -54,6 +55,7 @@ type Worker struct {
 	// calling AI, so a detection is never dropped for lack of a key.
 	ai                       AIBundle
 	emitter                  Emitter
+	detectEmitter            *DetectEmitter
 	continueDetectionEpisode DetectionEpisodeRecorder
 	healthRecorder           core.LogHealthRecorder
 	orgID                    string
@@ -74,11 +76,9 @@ type Worker struct {
 	brainMu sync.Mutex
 }
 
-// Emitter delivers an AI finding to the rest of the system. In production
-// this is services.CreateIncidentFromFinding; tests inject a capturing
-// stub. A nil Emitter disables emission (worker logs the would-be call
-// and moves on).
-type Emitter func(f *core.AIFinding, r core.AgentResult, source, service string) error
+// Emitter delivers an AI finding to the rest of the system; see
+// detectemit.Emitter.
+type Emitter = detectemit.Emitter
 
 // DetectionEpisodeRecorder records an occurrence without deciding whether it
 // should be enriched or emitted.
@@ -203,6 +203,8 @@ func NewWorker(opt WorkerOptions) (*Worker, error) {
 	// metric/trace brains are built here for the matching configured sources.
 	w.brains = make(map[string]typedBrain)
 	w.resolveRegisteredBrains()
+
+	w.detectEmitter = w.newDetectEmitter()
 
 	return w, nil
 }

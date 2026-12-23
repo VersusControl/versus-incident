@@ -48,7 +48,12 @@ func TestSettingsChangesNamesEachField(t *testing.T) {
 		{"identical", func(before, after *Settings) {}, []string{}},
 		{"logs on", func(_, after *Settings) { after.Learning.Logs = true }, []string{"learning.logs:false->true"}},
 		{"logs off", func(before, _ *Settings) { before.Learning.Logs = true }, []string{"learning.logs:true->false"}},
+		{"events on", func(_, after *Settings) { after.Learning.Events = true }, []string{"learning.events:false->true"}},
+		{"events off", func(before, _ *Settings) { before.Learning.Events = true }, []string{"learning.events:true->false"}},
 		{"metrics on", func(_, after *Settings) { after.Learning.Metrics = true }, []string{"learning.metrics:false->true"}},
+		{"every switch on, in lane order", func(_, after *Settings) {
+			after.Learning.Logs, after.Learning.Events, after.Learning.Metrics, after.Learning.Traces = true, true, true, true
+		}, []string{"learning.logs:false->true", "learning.events:false->true", "learning.metrics:false->true", "learning.traces:false->true"}},
 		{"traces off", func(before, _ *Settings) { before.Learning.Traces = true }, []string{"learning.traces:true->false"}},
 		{"scope include added", func(_, after *Settings) { after.Learning.Scope.Include = []string{canaryInclude} }, []string{"learning.scope:changed"}},
 		{"scope exclude added", func(_, after *Settings) { after.Learning.Scope.Exclude = []string{canaryExclude} }, []string{"learning.scope:changed"}},

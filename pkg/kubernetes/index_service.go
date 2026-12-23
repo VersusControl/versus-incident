@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math/big"
 	"net/url"
 	"reflect"
 	"sort"
@@ -696,6 +697,9 @@ func (service *Service) loadIndexKind(ctx context.Context, kind string, namespac
 			}
 			for _, item := range page.Items {
 				record := service.projectIndexRecord(definition, item)
+				if kind == "Pod" {
+					record = withContainerLimits(record, item)
+				}
 				if definition.Namespaced && (!safeSegment(record.Namespace) || namespace != "" && namespace != record.Namespace) {
 					return nil, false, ErrGraphIncomplete
 				}
@@ -1004,6 +1008,10 @@ func indexRecord(resource ProjectedResource) kubeindex.Record {
 		}
 		record.Owners = append(record.Owners, kubeindex.OwnerRef{APIVersion: owner.APIVersion, Kind: owner.Kind, Namespace: namespace, Name: owner.Name, UID: owner.UID, Controller: owner.controller, ControllerKnown: owner.controllerKnown})
 	}
+	if resource.Kind == "Pod" {
+		record.LimitCPUMilli, record.LimitCPUKnown = podLimit(resource.Summary, "cpu", 1000)
+		record.LimitMemoryByte, record.LimitMemoryKnown = podLimit(resource.Summary, "memory", 1)
+	}
 	containers, typed := resource.Summary["containers"].([]map[string]any)
 	if !typed {
 		containers = mapSlice(resource.Summary["containers"])
@@ -1024,6 +1032,89 @@ func indexRecord(resource ProjectedResource) kubeindex.Record {
 			record.Images = append(record.Images, image)
 		}
 	}
+	return record
+}
+
+// podLimit is a Pod's summed limit of one resource in units of 1/scale of
+// the resource's base unit (millicores for CPU at scale 1000, bytes for
+// memory at scale 1), rounded up. It is known only when the projection saw
+// the limit on every regular container and the sum fits an int64.
+func podLimit(summary map[string]any, name string, scale int64) (int64, bool) {
+	if summary["limited_"+name+"_complete"] != true {
+		return 0, false
+	}
+	total, ok := new(big.Rat).SetString(summaryString(summary, "limited_"+name))
+	if !ok {
+		return 0, false
+	}
+	return scaledLimit(total, scale)
+}
+
+// scaledLimit is a positive limit in units of 1/scale of its base unit,
+// rounded up. A zero or negative limit, or one past an int64, is not known.
+func scaledLimit(limit *big.Rat, scale int64) (int64, bool) {
+	if limit == nil || limit.Sign() <= 0 {
+		return 0, false
+	}
+	total := new(big.Rat).Mul(limit, new(big.Rat).SetInt64(scale))
+	quotient, remainder := new(big.Int).QuoRem(total.Num(), total.Denom(), new(big.Int))
+	if remainder.Sign() != 0 {
+		quotient.Add(quotient, big.NewInt(1))
+	}
+	if !quotient.IsInt64() {
+		return 0, false
+	}
+	return quotient.Int64(), true
+}
+
+// withContainerLimits adds a Pod's per-container limits, read from the raw
+// object, to its record: the regular containers in spec order, then the
+// native sidecars (init containers whose restart policy is Always) in spec
+// order. Other init containers have finished before the Pod runs and are left
+// out. The list has its own bound, apart from the record's byte budget, so a
+// record already at its size cap keeps every limit and gives up nothing else
+// for them. Containers past that bound are left off the end and the list is
+// marked partial.
+func withContainerLimits(record kubeindex.Record, raw map[string]any) kubeindex.Record {
+	spec, _ := raw["spec"].(map[string]any)
+	limits := make([]kubeindex.ContainerLimit, 0)
+	partial := false
+	for _, group := range []struct {
+		field   string
+		sidecar bool
+	}{{"containers", false}, {"initContainers", true}} {
+		for _, container := range mapSlice(spec[group.field]) {
+			if group.sidecar && stringValue(container["restartPolicy"]) != "Always" {
+				continue
+			}
+			name := stringValue(container["name"])
+			if name == "" || len(name) > 63 || strings.TrimSpace(name) != name || strings.ContainsAny(name, "\x00\r\n") {
+				partial = true
+				continue
+			}
+			if len(limits) == kubeindex.MaxContainerLimits {
+				partial = true
+				continue
+			}
+			limit := kubeindex.ContainerLimit{Name: name, Sidecar: group.sidecar}
+			resources, _ := container["resources"].(map[string]any)
+			values, _ := resources["limits"].(map[string]any)
+			if quantity, err := ParseQuantity(stringValue(values["cpu"])); err == nil {
+				limit.CPUMilli, limit.CPUKnown = scaledLimit(quantity, 1000)
+			}
+			if quantity, err := ParseQuantity(stringValue(values["memory"])); err == nil {
+				limit.MemoryByte, limit.MemoryKnown = scaledLimit(quantity, 1)
+			}
+			limits = append(limits, limit)
+		}
+	}
+	if len(limits) == 0 && !partial {
+		return record
+	}
+	if len(limits) > 0 {
+		record.ContainerLimits = limits
+	}
+	record.ContainerLimitsPartial = partial
 	return record
 }
 

@@ -1,0 +1,16 @@
+# workers.yaml in the worker ConfigMap, mounted beside config.yaml, and the
+# Secret imported into the worker.
+^  name: versus-test-versus-incident-learning-worker-config$
+^  workers\.yaml: \|$
+^        type: s3$
+^        retention: "30d"$
+^          bucket: "versus-history"$
+^          prefix: "learning"$
+^          endpoint: "http://minio\.minio\.svc:9000"$
+^          path_style: true$
+mountPath: /app/config/workers\.yaml$
+subPath: workers\.yaml$
+checksum/workers: [0-9a-f]{64}$
+name: versus-history-minio$
+!AWS_ACCESS_KEY_ID
+!AWS_SECRET_ACCESS_KEY

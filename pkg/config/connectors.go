@@ -26,18 +26,90 @@ type KubernetesConnectorConfig struct {
 	Multiple             bool `mapstructure:"multiple"`
 	KubernetesToolConfig `mapstructure:",squash"`
 	Clusters             []KubernetesClusterConfig `mapstructure:"clusters"`
+	// AnomalyDetection is an opaque settings block for an anomaly-detection
+	// extension. It applies to every cluster; a cluster's own block refines
+	// it. Versus stores and copies it and reads nothing inside it.
+	AnomalyDetection map[string]any `mapstructure:"anomaly_detection"`
+	// AnomalyDetectionInvalid holds a connector-level block that is not a
+	// text-keyed mapping. The load keeps going; AnomalyDetection stays nil
+	// and the extension decides what an unreadable block means.
+	AnomalyDetectionInvalid *InvalidSettingsBlock `mapstructure:"-"`
 }
 
 type KubernetesClusterConfig struct {
 	DisplayName          string `mapstructure:"display_name"`
 	KubernetesToolConfig `mapstructure:",squash"`
+	// AnomalyDetection is this cluster's opaque anomaly-detection block,
+	// layered over the connector-level one by the extension that reads it.
+	AnomalyDetection map[string]any `mapstructure:"anomaly_detection"`
+	// AnomalyDetectionInvalid holds this cluster's block when it is not a
+	// text-keyed mapping; AnomalyDetection is then nil.
+	AnomalyDetectionInvalid *InvalidSettingsBlock `mapstructure:"-"`
 }
+
+// InvalidSettingsBlock is an opaque settings block that is not a mapping
+// with text keys at every level: a scalar, a list, an empty value, or a
+// mapping with a number or boolean key. Such a block never stops the
+// configuration from loading, because only the extension that owns it can
+// say what it means; the extension refuses what the block applies to and
+// shows Reason.
+type InvalidSettingsBlock struct {
+	// Value is the block as written in the YAML, after ${VAR} expansion.
+	Value any
+	// Reason names where the block is unreadable and why, without its
+	// content, for example "connectors.kubernetes.anomaly_detection: invalid
+	// value".
+	Reason string
+}
+
+// DefaultKubernetesClusterID is the cluster ID of a single-cluster connector
+// configured without cluster_id.
+const DefaultKubernetesClusterID = "default"
 
 func (connector KubernetesConnectorConfig) Resolved() []KubernetesClusterConfig {
 	if connector.Multiple {
 		return append([]KubernetesClusterConfig(nil), connector.Clusters...)
 	}
 	return []KubernetesClusterConfig{{KubernetesToolConfig: connector.KubernetesToolConfig}}
+}
+
+// KubernetesAnomalyDetectionBlocks is the anomaly_detection settings that
+// apply to one cluster, as two separate layers.
+type KubernetesAnomalyDetectionBlocks struct {
+	// ClusterID is the cluster's ID; DefaultKubernetesClusterID for a
+	// single-cluster connector without cluster_id.
+	ClusterID string
+	// Connector is the connector-level block, nil when absent.
+	Connector map[string]any
+	// Cluster is the cluster's own block, nil when absent. Always nil for a
+	// single-cluster connector, whose only block is the connector-level one.
+	Cluster map[string]any
+	// ConnectorInvalid and ClusterInvalid are set, with the matching map
+	// left nil, when that layer's block could not be read as a mapping.
+	ConnectorInvalid *InvalidSettingsBlock
+	ClusterInvalid   *InvalidSettingsBlock
+}
+
+// AnomalyDetectionBlocks returns, for each resolved cluster in order, the
+// connector-level and cluster-level anomaly_detection blocks, unmerged. The
+// maps are deep copies, so a caller may change them freely.
+func (connector KubernetesConnectorConfig) AnomalyDetectionBlocks() []KubernetesAnomalyDetectionBlocks {
+	resolved := connector.Resolved()
+	out := make([]KubernetesAnomalyDetectionBlocks, len(resolved))
+	for index, entry := range resolved {
+		id := entry.ClusterID
+		if id == "" {
+			id = DefaultKubernetesClusterID
+		}
+		out[index] = KubernetesAnomalyDetectionBlocks{
+			ClusterID:        id,
+			Connector:        cloneAnyMap(connector.AnomalyDetection),
+			Cluster:          cloneAnyMap(entry.AnomalyDetection),
+			ConnectorInvalid: cloneInvalidSettingsBlock(connector.AnomalyDetectionInvalid),
+			ClusterInvalid:   cloneInvalidSettingsBlock(entry.AnomalyDetectionInvalid),
+		}
+	}
+	return out
 }
 
 type KubernetesToolConfig struct {
@@ -123,6 +195,7 @@ func decodeConnectors(value any) (ConnectorsConfig, error) {
 		return connectors, nil
 	}
 	value = expandEnvironmentScalars(value)
+	invalid := takeInvalidAnomalyDetectionBlocks(value)
 	if err := validateMultipleShape(value); err != nil {
 		return connectors, err
 	}
@@ -164,6 +237,12 @@ func decodeConnectors(value any) (ConnectorsConfig, error) {
 	if !connectors.Kubernetes.Multiple && connectors.Kubernetes.ChangeCapture == "" {
 		connectors.Kubernetes.ChangeCapture = "continuous"
 	}
+	connectors.Kubernetes.AnomalyDetectionInvalid = invalid.connector
+	for position, block := range invalid.clusters {
+		if position < len(connectors.Kubernetes.Clusters) {
+			connectors.Kubernetes.Clusters[position].AnomalyDetectionInvalid = block
+		}
+	}
 	for position := range connectors.Kubernetes.Clusters {
 		if connectors.Kubernetes.Clusters[position].ChangeCapture == "" {
 			connectors.Kubernetes.Clusters[position].ChangeCapture = "continuous"
@@ -173,6 +252,77 @@ func decodeConnectors(value any) (ConnectorsConfig, error) {
 		return ConnectorsConfig{}, err
 	}
 	return connectors, nil
+}
+
+// invalidAnomalyDetectionBlocks are the unreadable anomaly_detection blocks
+// taken out of a connectors value: the connector-level one and, by position
+// in clusters, each cluster's.
+type invalidAnomalyDetectionBlocks struct {
+	connector *InvalidSettingsBlock
+	clusters  map[int]*InvalidSettingsBlock
+}
+
+// takeInvalidAnomalyDetectionBlocks removes every anomaly_detection block
+// that is not a text-keyed mapping from value, so the strict decode of the
+// rest of the connector never sees it, and returns those blocks with their
+// reasons. A readable block stays in place and decodes as before.
+func takeInvalidAnomalyDetectionBlocks(value any) invalidAnomalyDetectionBlocks {
+	var out invalidAnomalyDetectionBlocks
+	root, _ := value.(map[string]any)
+	for key, nested := range root {
+		if !strings.EqualFold(key, "kubernetes") {
+			continue
+		}
+		fields, _ := nested.(map[string]any)
+		out.connector = takeInvalidSettingsBlock(fields, "anomaly_detection", "connectors.kubernetes")
+		for name, rawEntries := range fields {
+			if !strings.EqualFold(name, "clusters") {
+				continue
+			}
+			entries, _ := rawEntries.([]any)
+			for index, entry := range entries {
+				entryFields, _ := entry.(map[string]any)
+				path := fmt.Sprintf("connectors.kubernetes.clusters[%d]", index)
+				if block := takeInvalidSettingsBlock(entryFields, "anomaly_detection", path); block != nil {
+					if out.clusters == nil {
+						out.clusters = map[int]*InvalidSettingsBlock{}
+					}
+					out.clusters[index] = block
+				}
+			}
+		}
+	}
+	return out
+}
+
+// takeInvalidSettingsBlock removes the opaque block stored under name in
+// fields when it is not a text-keyed mapping, and returns it.
+func takeInvalidSettingsBlock(fields map[string]any, name, parent string) *InvalidSettingsBlock {
+	for key, block := range fields {
+		if !strings.EqualFold(key, name) {
+			continue
+		}
+		path := parent + "." + connectorKeyForError(key)
+		var reason error
+		if block == nil {
+			reason = fmt.Errorf("%s: invalid value", path)
+		} else {
+			reason = opaqueBlockKeyError(block, path)
+		}
+		if reason == nil {
+			return nil
+		}
+		delete(fields, key)
+		return &InvalidSettingsBlock{Value: block, Reason: reason.Error()}
+	}
+	return nil
+}
+
+func cloneInvalidSettingsBlock(src *InvalidSettingsBlock) *InvalidSettingsBlock {
+	if src == nil {
+		return nil
+	}
+	return &InvalidSettingsBlock{Value: cloneAnyValue(src.Value), Reason: src.Reason}
 }
 
 func validateMultipleShape(value any) error {
@@ -197,7 +347,7 @@ func validateMultipleShape(value any) error {
 			if strings.EqualFold(name, "clusters") && !multiple {
 				return errors.New("connectors.kubernetes.clusters requires multiple: true")
 			}
-			if multiple && !strings.EqualFold(name, "multiple") && !strings.EqualFold(name, "clusters") {
+			if multiple && !strings.EqualFold(name, "multiple") && !strings.EqualFold(name, "clusters") && !strings.EqualFold(name, "anomaly_detection") {
 				return errors.New("connectors.kubernetes: configure each cluster under clusters")
 			}
 		}
@@ -382,6 +532,9 @@ func connectorShapeError(value any, target reflect.Type, path string) error {
 	if value == nil {
 		return fmt.Errorf("%s: invalid value", path)
 	}
+	if target == reflect.TypeOf(map[string]any(nil)) {
+		return opaqueBlockKeyError(value, path)
+	}
 	if target.Kind() != reflect.Struct {
 		if reflect.TypeOf(value).AssignableTo(target) {
 			return nil
@@ -418,6 +571,53 @@ func connectorShapeError(value any, target reflect.Type, path string) error {
 	return nil
 }
 
+// opaqueBlockKeyError checks a free-form settings block: it must be a
+// mapping, and every mapping inside it, at any depth, must have text keys, so
+// the block decodes the same way wherever it is read. The first offending key
+// is named by path; values are never echoed.
+func opaqueBlockKeyError(value any, path string) error {
+	if _, ok := value.(map[string]any); !ok {
+		if _, mixed := value.(map[any]any); !mixed {
+			return fmt.Errorf("%s: invalid value", path)
+		}
+	}
+	return opaqueValueKeyError(value, path)
+}
+
+func opaqueValueKeyError(value any, path string) error {
+	switch typed := value.(type) {
+	case map[string]any:
+		keys := make([]string, 0, len(typed))
+		for key := range typed {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			if err := opaqueValueKeyError(typed[key], path+"."+connectorKeyForError(key)); err != nil {
+				return err
+			}
+		}
+	case map[any]any:
+		keys := make([]string, 0, len(typed))
+		for key := range typed {
+			if _, text := key.(string); !text {
+				keys = append(keys, connectorKeyForError(fmt.Sprint(key)))
+			}
+		}
+		sort.Strings(keys)
+		if len(keys) > 0 {
+			return fmt.Errorf("%s: key %s must be text; quote it", path, keys[0])
+		}
+	case []any:
+		for index, item := range typed {
+			if err := opaqueValueKeyError(item, fmt.Sprintf("%s[%d]", path, index)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // connectorKeyForError bounds a key before it is echoed in an error, so a
 // value pasted where a key belongs cannot be reproduced in full.
 func connectorKeyForError(key string) string {
@@ -430,6 +630,9 @@ func connectorKeyForError(key string) string {
 func connectorFieldType(target reflect.Type, key string) (reflect.Type, bool) {
 	for index := 0; index < target.NumField(); index++ {
 		field := target.Field(index)
+		if field.Tag.Get("mapstructure") == "-" {
+			continue
+		}
 		if field.Tag.Get("mapstructure") == ",squash" {
 			if nested, found := connectorFieldType(field.Type, key); found {
 				return nested, true

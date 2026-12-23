@@ -1,0 +1,5 @@
+# History in MinIO with the key from a Secret.
+-f
+values/learning-worker.yaml
+-f
+values/learning-worker-history-minio.yaml

@@ -8,6 +8,7 @@
   - [Configuration](/agent/kubernetes/configuration)
   - [Multi-Cluster](/agent/kubernetes/multi-cluster)
   - [Auto Detect Issue](/agent/kubernetes/auto-detect-issue)
+  - [Agent Learning](/agent/kubernetes/agent-learning)
   - [Topology](/agent/kubernetes/topology)
 
 - SRE Agent

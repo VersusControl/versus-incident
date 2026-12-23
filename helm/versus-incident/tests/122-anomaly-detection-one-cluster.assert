@@ -1,0 +1,11 @@
+# The block sits beside the cluster's other settings with its types kept.
+^        anomaly_detection:$
+^          first_grace: 48h$
+^          alert_layers:$
+^            max_patterns: 100000$
+^            stream_burst_bytes: 1048576$
+^            memory_floor: 68719476736$
+^            quoted: "100000"$
+^            enabled: false$
+!anomalyDetection
+![0-9]e\+[0-9]

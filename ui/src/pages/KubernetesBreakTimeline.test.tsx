@@ -361,7 +361,7 @@ describe("Logs at break", () => {
     if (visible) {
       fireEvent.click(screen.getByRole("button", { name: "Log coverage tip" }));
       expect(screen.getByText(/The container restarted more than once/)).toBeTruthy();
-      expect(screen.getByRole("link", { name: "Link a source in Agent tab" }).getAttribute("href")).toBe("/agent/kubernetes?view=agent&cluster=east");
+      expect(screen.getByRole("link", { name: "Link a source in cluster settings" }).getAttribute("href")).toBe("/agent/kubernetes?view=settings&cluster=east");
     }
   });
 
@@ -372,7 +372,7 @@ describe("Logs at break", () => {
     const tip = screen.getByRole("region", { name: "Log coverage tip" });
     expect(Boolean(within(tip).queryByText(/The container restarted more than once/))).toBe(!linkedCannotFill);
     expect(Boolean(within(tip).queryByText("This gap includes restarts Kubernetes didn't report, so a linked log source can't fill it."))).toBe(linkedCannotFill);
-    expect(Boolean(within(tip).queryByRole("link", { name: "Link a source in Agent tab" }))).toBe(!linkedCannotFill);
+    expect(Boolean(within(tip).queryByRole("link", { name: "Link a source in cluster settings" }))).toBe(!linkedCannotFill);
   });
 
   it("lists each log gap once in Sources, merging equal, overlapping and touching gaps", async () => {

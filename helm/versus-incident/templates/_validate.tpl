@@ -169,3 +169,71 @@ Refuse excluding the kinds every Kubernetes view is built from.
 {{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+Seconds in a learning-worker duration, or empty when the text is not one.
+The worker reads days (90d) or a Go duration (2160h, 1h30m).
+*/}}
+{{- define "versus-incident.learningWorkerDurationSeconds" -}}
+{{- $text := toString . -}}
+{{- if regexMatch "^[+-]?[0-9]+d$" $text -}}
+{{- $days := int64 (trimSuffix "d" (trimPrefix "+" $text)) -}}
+{{- if and (ge $days 0) (le $days 36500) -}}
+{{- mul $days 86400 -}}
+{{- end -}}
+{{- else if regexMatch "^[+]?(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+$" $text -}}
+{{- $units := dict "h" 3600.0 "m" 60.0 "s" 1.0 "ms" 0.001 "us" 0.000001 "µs" 0.000001 "μs" 0.000001 "ns" 0.000000001 -}}
+{{- $total := 0.0 -}}
+{{- range regexFindAll "([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|µs|μs|ms|s|m|h)" $text -1 -}}
+{{- $number := regexFind "^[0-9.]+" . -}}
+{{- $total = addf $total (mulf (float64 $number) (get $units (trimPrefix $number .))) -}}
+{{- end -}}
+{{- $total -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Validate learningWorker.history with the rules the worker applies when it
+reads workers.yaml, so a bad value fails the install instead of the worker
+start. Checked only with the worker on; type none renders no file, so only
+the type is checked then.
+*/}}
+{{- define "versus-incident.validateLearningWorkerHistory" -}}
+{{- if include "versus-incident.learningWorkerEnabled" . -}}
+{{- $h := include "versus-incident.learningWorkerHistory" . | fromJson -}}
+{{- if not (has $h.type (list "none" "s3")) -}}
+  {{- fail (printf "versus-incident: learningWorker.history.type must be none or s3, got %q." $h.type) -}}
+{{- end -}}
+{{- if eq $h.type "s3" -}}
+{{- $seconds := include "versus-incident.learningWorkerDurationSeconds" $h.retention -}}
+{{- if or (not $seconds) (lt (float64 $seconds) 86400.0) (gt (float64 $seconds) 315360000.0) -}}
+  {{- fail (printf "versus-incident: learningWorker.history.retention must be a duration from 1d to 3650d (days such as 90d, or a Go duration such as 2160h), got %q." $h.retention) -}}
+{{- end -}}
+{{- if not $h.bucket -}}
+  {{- fail "versus-incident: learningWorker.history.type=s3 needs learningWorker.history.s3.bucket. Set the bucket name, or set learningWorker.history.type=none." -}}
+{{- end -}}
+{{- range $key, $max := dict "bucket" 63 "prefix" 256 "region" 64 -}}
+{{- $value := get $h $key -}}
+{{- if or (regexMatch "[\\x00-\\x1f\\x7f]" $value) (gt (len $value) $max) -}}
+  {{- fail (printf "versus-incident: learningWorker.history.s3.%s must be text of at most %d characters with no control characters, got %d characters." $key $max (len $value)) -}}
+{{- end -}}
+{{- end -}}
+{{- with $h.endpoint -}}
+{{- $parsed := dict -}}
+{{- /* Only URLs the worker's parser accepts reach urlParse, which aborts
+       the render on a parse error: a host or bracketed IPv6 address, an
+       optional numeric port, and a path with valid escapes. User info
+       (an @ before the path) is refused. */ -}}
+{{- if regexMatch "^[A-Za-z][A-Za-z0-9+.-]*://(\\[[0-9A-Fa-f:.]+\\]|[^/?#@:%\\[\\]\\s\\x00-\\x1f\\x7f]+)(:[0-9]*)?([/?#]([^\\s%\\x00-\\x1f\\x7f]|%[0-9A-Fa-f]{2})*)?$" . -}}
+{{- $parsed = urlParse . -}}
+{{- end -}}
+{{- if or (not (has (lower (get $parsed "scheme" | toString)) (list "http" "https"))) (not (get $parsed "host")) -}}
+  {{- fail (printf "versus-incident: learningWorker.history.s3.endpoint must be an http or https URL with no user or password, such as http://minio.minio:9000, got %q." .) -}}
+{{- end -}}
+{{- end -}}
+{{- if not (or (kindIs "invalid" $h.pathStyle) (kindIs "bool" $h.pathStyle)) -}}
+  {{- fail (printf "versus-incident: learningWorker.history.s3.pathStyle must be true or false, got %v." $h.pathStyle) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}

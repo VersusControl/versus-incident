@@ -2,7 +2,11 @@ package core
 
 import (
 	"context"
+	"database/sql"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Canonical Signal.Fields keys shared across the agent pipeline. They name
@@ -161,6 +165,11 @@ type AgentResult struct {
 	// auto-discovered signals with no declared severity. It acts as a floor:
 	// the AI may escalate but must not silently demote below it.
 	RuleSeverity string
+	// ClaimGuard, when set, runs inside the store write that records this
+	// result's detection episode and claims its notification. Its error
+	// rolls that write back, and the result is not notified. On Postgres tx
+	// is the write's transaction; stores without one pass nil.
+	ClaimGuard func(ctx context.Context, tx *sql.Tx) error `json:"-"`
 }
 
 type DetectionEmissionResult struct {
@@ -212,6 +221,67 @@ type AIFinding struct {
 	Evidence            []EvidenceItem        `json:"evidence,omitempty"`
 	RelatedPatternIDs   []string              `json:"related_pattern_ids,omitempty"`
 	NextSteps           []string              `json:"next_steps,omitempty"`
+
+	// Subject names the one object a finding is about (a pod, a workload, a
+	// node, a zone or a rollout) when the detector knows it. Zero for
+	// findings about a pattern or a service, and then it is not marshalled.
+	Subject FindingSubject `json:"subject,omitzero"`
+}
+
+// Kinds of object a finding can be about.
+const (
+	FindingSubjectPod      = "pod"
+	FindingSubjectWorkload = "workload"
+	FindingSubjectNode     = "node"
+	FindingSubjectZone     = "zone"
+	FindingSubjectRollout  = "rollout"
+)
+
+// FindingSubject is the object a finding is about: its kind (one of the
+// FindingSubject* constants) and its name as the operator would type it,
+// for example "checkout/checkout-7d9f" for a pod.
+type FindingSubject struct {
+	Kind string `json:"kind,omitempty"`
+	Name string `json:"name,omitempty"`
+}
+
+// IsZero reports whether the subject is unset.
+func (s FindingSubject) IsZero() bool { return s.Kind == "" && s.Name == "" }
+
+// maxFindingSubjectPart is the longest a Kubernetes object name can be.
+const maxFindingSubjectPart = 253
+
+// Valid reports whether the subject has a known kind and a name that is safe
+// to show: valid UTF-8, printable, no spaces, each part 1 to 253 bytes. Pods,
+// workloads and rollouts may be written namespace/name; nodes and zones are
+// a single part.
+func (s FindingSubject) Valid() bool {
+	namespaced := false
+	switch s.Kind {
+	case FindingSubjectPod, FindingSubjectWorkload, FindingSubjectRollout:
+		namespaced = true
+	case FindingSubjectNode, FindingSubjectZone:
+	default:
+		return false
+	}
+	if !utf8.ValidString(s.Name) {
+		return false
+	}
+	parts := strings.Split(s.Name, "/")
+	if len(parts) > 2 || (len(parts) == 2 && !namespaced) {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" || len(part) > maxFindingSubjectPart {
+			return false
+		}
+		for _, r := range part {
+			if !unicode.IsPrint(r) || unicode.IsSpace(r) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // RootCauseHypothesis is one candidate explanation produced by an

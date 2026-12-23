@@ -154,13 +154,26 @@ describe("Kubernetes resource API", () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(() => Promise.resolve(new Response("{}")));
     const client = createKubernetesApi("east");
     const fields = { namespace: "namespace", pod: "pod", container: "container" };
-    const input = { learning: { logs: true, metrics: false, traces: false, scope: { include: ["shop"], exclude: [] } }, break_logs: { linked_source: "loki-prod", fields: { loki: fields, elasticsearch: fields, cloudwatchlogs: fields, graylog: fields, splunk: fields, signoz: fields } }, can_write: true, sources: [], detected: {} };
+    const input = { learning: { logs: true, events: true, metrics: false, traces: false, scope: { include: ["shop"], exclude: [] } }, break_logs: { linked_source: "loki-prod", fields: { loki: fields, elasticsearch: fields, cloudwatchlogs: fields, graylog: fields, splunk: fields, signoz: fields } }, can_write: true, sources: [], detected: {} };
     await client.kubernetesAgentSettings();
-    await client.kubernetesSaveAgentSettings(input);
+    await client.kubernetesSaveAgentSettings({ learning: input.learning });
+    await client.kubernetesSaveAgentSettings({ break_logs: input.break_logs });
     await client.kubernetesTestLink("loki-prod", fields);
     for (const [url] of fetchMock.mock.calls) expect(new URL(String(url), "http://localhost").searchParams.get("cluster")).toBe("east");
-    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({ learning: input.learning, break_logs: input.break_logs });
-    expect(JSON.parse(String(fetchMock.mock.calls[2][1]?.body))).toEqual({ source: "loki-prod", fields });
+    // Each save carries only its own section; the server keeps the other.
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({ learning: input.learning });
+    expect(JSON.parse(String(fetchMock.mock.calls[2][1]?.body))).toEqual({ break_logs: input.break_logs });
+    expect(JSON.parse(String(fetchMock.mock.calls[3][1]?.body))).toEqual({ source: "loki-prod", fields });
+  });
+  it("always sends the Events switch on an Agent settings save, as false when the settings read had none", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(() => Promise.resolve(new Response("{}")));
+    const client = createKubernetesApi("east");
+    const learning = { logs: true, metrics: true, traces: false, scope: { include: [], exclude: [] } };
+    await client.kubernetesSaveAgentSettings({ learning: { ...learning, events: true } });
+    await client.kubernetesSaveAgentSettings({ learning: { ...learning, events: false } });
+    await client.kubernetesSaveAgentSettings({ learning } as unknown as Parameters<typeof client.kubernetesSaveAgentSettings>[0]);
+    const sent = fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).learning.events);
+    expect(sent).toEqual([true, false, false]);
   });
 
   it("preserves break-log filters, deleted Pod names and opaque paging within the cluster", async () => {

@@ -1,0 +1,5 @@
+# History type none: no workers.yaml, so the worker runs with its defaults.
+!workers\.yaml
+!workers-volume
+!checksum/workers
+!learning-worker-config

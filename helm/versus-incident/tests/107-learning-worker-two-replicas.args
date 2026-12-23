@@ -1,0 +1,5 @@
+# The learning worker with two replicas.
+-f
+values/learning-worker.yaml
+--set
+learningWorker.replicas=2

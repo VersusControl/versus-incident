@@ -741,11 +741,43 @@ func (p *fileProvider) persistDetectionEpisodesLocked(path string, state *memory
 	return nil
 }
 
-func (p *fileProvider) RecordDetectionOccurrence(occurrence DetectionOccurrence) (DetectionEpisodeDecision, error) {
+// ListOpenDetectionEpisodes implements OpenDetectionEpisodeReader.
+func (p *fileProvider) ListOpenDetectionEpisodes(ctx context.Context, query OpenDetectionEpisodeQuery) ([]OpenDetectionEpisode, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := validateOpenDetectionEpisodeQuery(query); err != nil {
+		return nil, err
+	}
 	path := filepath.Join(p.dir, detectionEpisodesFile)
 	lock := fileBlobLock(path)
 	lock.Lock()
 	defer lock.Unlock()
+	state, err := p.loadDetectionEpisodesLocked(path)
+	if err != nil {
+		return nil, err
+	}
+	return state.openDetectionEpisodesLocked(query), nil
+}
+
+func (p *fileProvider) RecordDetectionOccurrence(occurrence DetectionOccurrence) (DetectionEpisodeDecision, error) {
+	return p.RecordDetectionOccurrenceContext(context.Background(), occurrence)
+}
+
+// RecordDetectionOccurrenceContext implements DetectionEpisodeContextStore.
+// A context that ends while the call waits for the episodes file lock is
+// seen once the lock is taken, before the file is read or written.
+func (p *fileProvider) RecordDetectionOccurrenceContext(ctx context.Context, occurrence DetectionOccurrence) (DetectionEpisodeDecision, error) {
+	if err := ctx.Err(); err != nil {
+		return DetectionEpisodeDecision{}, err
+	}
+	path := filepath.Join(p.dir, detectionEpisodesFile)
+	lock := fileBlobLock(path)
+	lock.Lock()
+	defer lock.Unlock()
+	if err := ctx.Err(); err != nil {
+		return DetectionEpisodeDecision{}, err
+	}
 	state, err := p.loadDetectionEpisodesLocked(path)
 	if err != nil {
 		return DetectionEpisodeDecision{}, err
@@ -777,7 +809,7 @@ func (p *fileProvider) RecordDetectionOccurrence(occurrence DetectionOccurrence)
 			return DetectionEpisodeDecision{}, err
 		}
 	}
-	decision, err := state.RecordDetectionOccurrence(occurrence)
+	decision, err := state.RecordDetectionOccurrenceContext(ctx, occurrence)
 	if err != nil {
 		if occurrence.ExistingOnly && errors.Is(err, ErrNotFound) {
 			if persistErr := p.persistDetectionEpisodesLocked(path, state); persistErr != nil {
@@ -804,10 +836,22 @@ func (p *fileProvider) RecordDetectionOccurrence(occurrence DetectionOccurrence)
 }
 
 func (p *fileProvider) CompleteDetectionNotification(completion DetectionNotificationCompletion) error {
+	return p.CompleteDetectionNotificationContext(context.Background(), completion)
+}
+
+// CompleteDetectionNotificationContext implements
+// DetectionEpisodeContextStore.
+func (p *fileProvider) CompleteDetectionNotificationContext(ctx context.Context, completion DetectionNotificationCompletion) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	path := filepath.Join(p.dir, detectionEpisodesFile)
 	lock := fileBlobLock(path)
 	lock.Lock()
 	defer lock.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	state, err := p.loadDetectionEpisodesLocked(path)
 	if err != nil {
 		return err

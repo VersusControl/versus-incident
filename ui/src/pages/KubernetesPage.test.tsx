@@ -546,7 +546,7 @@ describe("KubernetesPage", () => {
 				cursorCalls: () => vi.mocked(api.kubernetesGitOpsApps).mock.calls.filter(([options]) => options?.cursor).length }, "old-app", "new-app", () => { replacement = true; });
 		});
 	});
-	it("follows the coverage tip router link into the Agent tab without reloading", async () => {
+	it("follows the coverage tip router link into the cluster settings without reloading", async () => {
 		window.history.replaceState(null, "", "/agent/kubernetes?view=timeline&root_uid=root&namespace=shop");
 		const retained: KubernetesIssue = { root: { kind: "Deployment", name: "checkout", namespace: "shop", uid: "root" }, rule: "pod.crash_loop", severity: "critical", count: 1, broken: true, broke_at: "2026-10-17T12:00:00Z" };
 		vi.mocked(api.kubernetesIssues).mockImplementation(async options => ({ items: options?.context === "persisted" ? [] : [retained], totals: {}, truncated: false, sync: { state: "ready", age_s: 0, partial: false }, ...(options?.context === "persisted" ? { selected_occurrence: retained, selection_status: "resolved" as const, root_context: { root: retained.root, occurrence: retained, retained: true as const } } : {}) }));
@@ -557,9 +557,9 @@ describe("KubernetesPage", () => {
 		// Overview, the break and its logs load in sequence; allow for a busy worker.
 		await screen.findByRole("region", { name: "Logs at break" }, { timeout: 5000 });
 		fireEvent.click(await screen.findByRole("button", { name: "Log coverage tip" }, { timeout: 5000 }));
-		fireEvent.click(screen.getByRole("link", { name: "Link a source in Agent tab" }));
-		await screen.findByRole("region", { name: "Kubernetes Agent" });
-		expect(screen.getByRole("tab", { name: "Agent", exact: true }).getAttribute("aria-selected")).toBe("true");
+		fireEvent.click(screen.getByRole("link", { name: "Link a source in cluster settings" }));
+		await screen.findByRole("region", { name: "Log capture at break" });
+		expect(screen.getByRole("tab", { name: "Cluster settings" }).getAttribute("aria-selected")).toBe("true");
 	});
 	it("aggregates Overview inventory, history and issue reasons into one top-bar marker", async () => {
 		vi.mocked(api.kubernetesIssues).mockResolvedValue({
@@ -4861,5 +4861,84 @@ describe("Overview first load", () => {
 			if (originals.local) Object.defineProperty(window, "localStorage", originals.local);
 			if (originals.session) Object.defineProperty(window, "sessionStorage", originals.session);
 		}
+	});
+});
+
+describe("Kubernetes cluster settings gear", () => {
+	const fields = { namespace: "namespace", pod: "pod", container: "container" };
+	beforeEach(() => {
+		vi.spyOn(api, "kubernetesAgentSettings").mockResolvedValue({ learning: { logs: false, events: false, metrics: false, traces: false, scope: { include: [], exclude: [] } }, break_logs: { linked_source: "", fields: { loki: fields, elasticsearch: fields, cloudwatchlogs: fields, graylog: fields, splunk: fields, signoz: fields } }, can_write: true, linked_source_missing: false, sources: [], detected: { workloads: 1, namespaces: 1, metrics_server: false, traces: null } });
+		vi.spyOn(api, "kubernetesLearningStatus").mockResolvedValue({ state: "running", reason: "", workers: 1, clusters: [], warnings: [], effective_settings: {}, observed_at: null });
+		vi.spyOn(api, "kubernetesLearningFindings").mockResolvedValue({ items: [], next_cursor: null });
+	});
+	const gear = () => screen.getByRole("tab", { name: "Cluster settings" });
+	const view = () => new URLSearchParams(window.location.search).get("view");
+
+	it("is the last tab, icon only, and its deep link opens the Settings view", async () => {
+		window.history.replaceState(null, "", "/agent/kubernetes?view=settings");
+		renderPage();
+		const settings = await screen.findByRole("region", { name: "Cluster settings" });
+		expect(within(settings).getByRole("heading", { level: 2 }).textContent).toBe("Settings");
+		await within(settings).findByRole("region", { name: "Log capture at break" });
+		const tabs = within(screen.getByRole("tablist", { name: "Kubernetes views" })).getAllByRole("tab");
+		expect(tabs.at(-1)).toBe(gear());
+		expect(tabs.at(-2)?.textContent).toBe("Agent");
+		expect(gear().textContent).toBe("");
+		expect(gear().className.split(" ")).toContain("ml-auto");
+		expect(gear().getAttribute("aria-selected")).toBe("true");
+		expect(gear().getAttribute("tabindex")).toBe("0");
+		expect(gear().getAttribute("aria-controls")).toBe("kubernetes-view-panel");
+		// The same active tint and ring as a text tab.
+		for (const token of ["bg-accent-subtle", "ring-1", "ring-inset", "ring-accent/40"]) expect(gear().className.split(" ")).toContain(token);
+		expect(gear().querySelector("svg")?.getAttribute("class")).toContain("text-link");
+		const agent = screen.getByRole("tab", { name: "Agent", exact: true });
+		expect(agent.getAttribute("aria-selected")).toBe("false");
+		expect(agent.className).not.toContain("bg-accent-subtle");
+		fireEvent.click(agent);
+		await screen.findByRole("region", { name: "Kubernetes Agent" });
+		expect(view()).toBe("agent");
+		expect(gear().getAttribute("aria-selected")).toBe("false");
+		expect(gear().querySelector("svg")?.getAttribute("class")).toContain("text-ink-400");
+		fireEvent.click(gear());
+		await screen.findByRole("region", { name: "Cluster settings" });
+		expect(view()).toBe("settings");
+	});
+
+	it("is reached with the arrow keys after Agent and wraps to Overview", async () => {
+		window.history.replaceState(null, "", "/agent/kubernetes?view=agent");
+		renderPage();
+		await screen.findByRole("region", { name: "Kubernetes Agent" });
+		fireEvent.keyDown(screen.getByRole("tab", { name: "Agent", exact: true }), { key: "ArrowRight" });
+		await waitFor(() => expect(document.activeElement).toBe(gear()));
+		expect(gear().getAttribute("aria-selected")).toBe("true");
+		expect(view()).toBe("settings");
+		fireEvent.keyDown(gear(), { key: "ArrowRight" });
+		await waitFor(() => expect(screen.getByRole("tab", { name: "Overview", exact: true }).getAttribute("aria-selected")).toBe("true"));
+		expect(view()).toBeNull();
+		fireEvent.keyDown(screen.getByRole("tab", { name: "Overview", exact: true }), { key: "ArrowLeft" });
+		await waitFor(() => expect(gear().getAttribute("aria-selected")).toBe("true"));
+		fireEvent.keyDown(gear(), { key: "ArrowLeft" });
+		await waitFor(() => expect(screen.getByRole("tab", { name: "Agent", exact: true }).getAttribute("aria-selected")).toBe("true"));
+	});
+
+	it("shows a Settings tooltip on hover and on focus, and none otherwise", async () => {
+		renderPage();
+		await screen.findByRole("tablist", { name: "Kubernetes views" });
+		expect(screen.queryByRole("tooltip")).toBeNull();
+		fireEvent.mouseEnter(gear());
+		expect(screen.getByRole("tooltip").textContent).toBe("Settings");
+		fireEvent.mouseLeave(gear());
+		expect(screen.queryByRole("tooltip")).toBeNull();
+		fireEvent.focus(gear());
+		expect(screen.getByRole("tooltip").textContent).toBe("Settings");
+		fireEvent.keyDown(gear(), { key: "Escape" });
+		expect(screen.queryByRole("tooltip")).toBeNull();
+		fireEvent.focus(gear());
+		fireEvent.blur(gear());
+		expect(screen.queryByRole("tooltip")).toBeNull();
+		// The tooltip sits outside the scrolling rail, which would clip it.
+		fireEvent.mouseEnter(gear());
+		expect(screen.getByRole("tablist", { name: "Kubernetes views" }).contains(screen.getByRole("tooltip"))).toBe(false);
+		expect(screen.getByRole("tablist", { name: "Kubernetes views" }).textContent).not.toMatch(/[·•∙]| \. /);
 	});
 });

@@ -95,7 +95,7 @@ func guardedDialContext(lookup func(context.Context, string) ([]net.IPAddr, erro
 		if addresses[0].IP == nil {
 			addresses, err = lookup(ctx, host)
 			if err != nil || len(addresses) == 0 {
-				return nil, fmt.Errorf("provider read failed: destination resolution failed")
+				return nil, &resolutionError{cause: err}
 			}
 		}
 		for _, candidate := range addresses {
@@ -114,6 +114,19 @@ func guardedDialContext(lookup func(context.Context, string) ([]net.IPAddr, erro
 		return nil, lastErr
 	}
 }
+
+// resolutionError reports a failed name lookup. Its text stays fixed, so the
+// host name and resolver details do not reach logs or callers' messages,
+// while Unwrap keeps the lookup error, so a caller can tell a name that does
+// not exist from a resolver that is briefly failing (errors.As with
+// *net.DNSError).
+type resolutionError struct{ cause error }
+
+func (e *resolutionError) Error() string {
+	return "provider read failed: destination resolution failed"
+}
+
+func (e *resolutionError) Unwrap() error { return e.cause }
 
 // RefuseRedirects prevents credential forwarding and cross-origin redirects.
 func RefuseRedirects(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }

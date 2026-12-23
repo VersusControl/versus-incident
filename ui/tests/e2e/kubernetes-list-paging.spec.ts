@@ -1209,4 +1209,54 @@ test.describe("Kubernetes list paging, order and history warnings", () => {
       await page.screenshot({ path: capturePath("kubernetes-list-paging-issues-pager", viewport.width, "light", "page-1"), fullPage: true, animations: "disabled" });
     }
   });
+
+  // The content column clips sideways without being a scroll box of its own:
+  // no view scrolls the page sideways, the column never scrolls inside itself,
+  // and the workload list keeps its header pinned while its rows scroll.
+  for (const theme of ["dark", "light"] as const) {
+    test(`views fit the desktop window and the workload header stays pinned ${theme}`, async ({ page }) => {
+      test.setTimeout(120_000);
+      const desktop = viewports[0];
+      const views = [
+        { id: "overview", ready: (p: Page) => p.getByRole("tab", { name: "Overview", selected: true }) },
+        { id: "resources", ready: (p: Page) => p.locator('section[aria-label="Workloads"]').getByText("workload-01").first() },
+        { id: "issues", ready: (p: Page) => issuesSection(p) },
+        { id: "topology", ready: (p: Page) => p.getByRole("tab", { name: "Topology", selected: true }) },
+        { id: "timeline", ready: (p: Page) => p.locator('section[aria-label="Kubernetes change timeline"]').getByRole("navigation", { name: "Timeline pages" }) },
+      ];
+      for (const view of views) {
+        await open(page, fixture(), desktop, theme, `/agent/kubernetes?view=${view.id}`);
+        // The map and the Overview mini-map read one topology level at a time; answer with the namespaces and apps shape.
+        await page.route("**/api/admin/kubernetes/topology?**", (route) => {
+          const query = new URL(route.request().url()).searchParams;
+          const level = query.get("level") ?? "namespaces";
+          const cards = level === "namespaces"
+            ? [{ id: "ns:shop", type: "namespace", name: "shop", broken: 0, health: "ok", counts: { Deployment: 57, Pod: 3 } }]
+            : [{ id: "app:shop/workload-01", type: "group", namespace: "shop", name: "workload-01", group: "workload-01", key_source: "name", broken: 0, health: "ok", counts: { Deployment: 1, Pod: 1 } }];
+          return route.fulfill({ json: { level, namespace: query.get("namespace") ?? undefined, cards, edges: [], kind_counts: { Deployment: 57, Pod: 3 }, cluster_wide: true, sync } });
+        });
+        await page.reload();
+        await expect(view.ready(page)).toBeVisible({ timeout: 30_000 });
+        await page.waitForLoadState("networkidle");
+        await noHorizontalOverflow(page, `${view.id} ${theme}`);
+        const column = await page.evaluate(() => {
+          const content = document.querySelector<HTMLElement>(".kubernetes-explorer-content")!;
+          const main = document.querySelector("main")!;
+          const style = getComputedStyle(content);
+          return { overflowX: style.overflowX, overflowY: style.overflowY, mainSideways: main.scrollWidth > main.clientWidth + 1 };
+        });
+        expect.soft(column, `${view.id}: the content column clips without scrolling and main does not scroll sideways`).toEqual({ overflowX: "clip", overflowY: "visible", mainSideways: false });
+        await page.screenshot({ path: capturePath(`kubernetes-view-${view.id}`, "desktop", theme, "fit"), fullPage: true, animations: "disabled" });
+        if (view.id !== "resources") continue;
+        const list = page.locator('section[aria-label="Workloads"] [role="list"]').first();
+        const head = list.locator(".kubernetes-workload-head");
+        await list.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+        await expect.poll(async () => {
+          const [listBox, headBox] = [await list.boundingBox(), await head.boundingBox()];
+          return listBox && headBox ? Math.abs(headBox.y - listBox.y) : Number.POSITIVE_INFINITY;
+        }, { message: "the workload header stays at the top of the scrolled list" }).toBeLessThanOrEqual(1);
+        await page.screenshot({ path: capturePath("kubernetes-view-resources", "desktop", theme, "list-scrolled"), fullPage: true, animations: "disabled" });
+      }
+    });
+  }
 });

@@ -1,0 +1,18 @@
+# A block shared by every cluster, one cluster that overrides it and one
+# that does not.
+connectors:
+  kubernetes:
+    enabled: true
+    multiple: true
+    anomalyDetection:
+      alert_layers: [version]
+    clusters:
+      - clusterId: production
+        auth: {mode: in_cluster}
+        anomalyDetection:
+          alert_layers: [version, baseline]
+          logs:
+            max_patterns: 100000
+      - clusterId: staging
+        endpoint: https://staging.example.test
+        auth: {mode: token_file, tokenFile: /var/run/staging/token}
