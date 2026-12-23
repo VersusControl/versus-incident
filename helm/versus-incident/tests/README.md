@@ -30,7 +30,7 @@ checks below. The release name is `versus-test`.
 ## Learning-worker structural checks
 
 `run.sh` then runs `learning-worker.sh`, which renders the chart with
-`values/learning-worker.yaml` and compares documents with `yq` (v4): the
+`values/learning-worker.yaml` and compares documents with `yq` (v4) and `jq`: the
 worker pod shares the main pod's image, environment (except its role and
 identity), config mounts, volumes and checksums; turning the worker on leaves
 the main workload as it was apart from the license it needs; and the

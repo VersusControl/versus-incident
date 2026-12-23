@@ -4,7 +4,8 @@
 # environment, config files and checksums; data sources and their Secret
 # references reach the worker with the agent on or off; turning the worker on or off leaves
 # the main workload as it was; the ServiceAccount, reader binding and
-# NetworkPolicy options render what they promise. Needs helm and yq (v4).
+# NetworkPolicy options render what they promise. Needs helm, yq (v4)
+# and jq.
 #
 # Usage: ./helm/versus-incident/tests/learning-worker.sh
 
@@ -17,9 +18,9 @@ MAIN="versus-test-versus-incident"
 WORKER="$MAIN-learning-worker"
 BASE="$SCRIPT_DIR/values/learning-worker.yaml"
 
-for tool in helm yq; do
+for tool in helm yq jq; do
   if ! command -v "$tool" >/dev/null 2>&1; then
-    echo "$tool not found; the learning-worker checks need helm and yq v4" >&2
+    echo "$tool not found; the learning-worker checks need helm, yq v4 and jq" >&2
     exit 2
   fi
 done
@@ -49,6 +50,20 @@ query() { yq eval-all "$2" "$WORK_DIR/$1.yaml"; }
 # same LABEL A B: pass when the two values are equal.
 same() {
   if [ "$2" == "$3" ]; then ok "$1"; else bad "$1" "$(diff <(printf '%s\n' "$2") <(printf '%s\n' "$3"))"; fi
+}
+
+# same_data LABEL A B: pass when two JSON documents hold the same data. Key
+# order and the spelling of a number do not count: Helm writes 0.00001 as
+# 1e-05, and some yq versions keep the spelling they read. Adding 0 makes jq
+# print every number its own way instead of repeating the input. Types do count:
+# "1" is not 1. Input that is empty, null or not JSON fails.
+same_data() {
+  local a b spelling='walk(if type == "number" then . + 0 else . end)'
+  if a=$(jq -e -S "$spelling" <<<"$2" 2>&1) && b=$(jq -e -S "$spelling" <<<"$3" 2>&1); then
+    same "$1" "$a" "$b"
+  else
+    bad "$1" "not a JSON document: ${a:-empty} ${b:-}"
+  fi
 }
 
 # expect LABEL WANT GOT
@@ -383,9 +398,9 @@ after:  $after"
   done
 }
 render anomaly -f "$BASE" -f "$ANOMALY" && {
-  same "anomaly detection: the rendered block equals the values, types included" \
-    "$(yq -o=json '.connectors.kubernetes.anomalyDetection | sort_keys(..)' "$ANOMALY")" \
-    "$(connectors_file anomaly | yq -o=json '.connectors.kubernetes.anomaly_detection | sort_keys(..)')"
+  same_data "anomaly detection: the rendered block equals the values, types included" \
+    "$(yq -o=json '.connectors.kubernetes.anomalyDetection' "$ANOMALY")" \
+    "$(connectors_file anomaly | yq -o=json '.connectors.kubernetes.anomaly_detection')"
   pod_parity anomaly
   rolls "anomaly detection: adding the block" on anomaly
 }
