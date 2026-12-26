@@ -45,7 +45,12 @@ func TestOversizeSenderSeesTheAnswer(t *testing.T) {
 		"chunked":         "POST /api/incidents HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" + strings.Repeat("10000\r\n"+chunk+"\r\n", 20) + "0\r\n\r\n",
 		"holds a request": "POST /healthz HTTP/1.1\r\nHost: x\r\nContent-Length: 5000\r\n\r\n" + inner,
 	} {
-		c := dial(t, address).send("%s", request)
+		c := dial(t, address)
+		// The server drops the rest of a request only for a short time. On a busy
+		// machine it closes before all is sent, and the answer is there all the same.
+		if _, err := c.Write([]byte(request)); err != nil && !errors.Is(err, syscall.EPIPE) && !errors.Is(err, syscall.ECONNRESET) {
+			t.Fatalf("%s: %v", name, err)
+		}
 		if status, _, _ := c.answer(); status != 413 {
 			t.Errorf("%s: %d, want 413", name, status)
 		}
@@ -194,7 +199,14 @@ func (c *deadlineConn) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (c *deadlineConn) Close() error { c.once.Do(func() { close(c.closed) }); return nil }
+func (c *deadlineConn) Close() error {
+	c.once.Do(func() {
+		if c.closed != nil {
+			close(c.closed)
+		}
+	})
+	return nil
+}
 
 // Each piece of an answer has its own deadline, so only a reader that stops
 // reading is cut off, never a long answer or an open event stream.
