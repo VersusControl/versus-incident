@@ -41,6 +41,7 @@ slack:
   enable: false
   token: ${SLACK_TOKEN}
   channel_id: ${SLACK_CHANNEL_ID}
+  other_channel_ids: ${SLACK_OTHER_CHANNEL_IDS} # optional: allow only these channels and the default in alert URLs
   template_path: "config/slack_message.tmpl"
   message_properties:
     button_text: "Acknowledge Alert"  # label on the ack button
@@ -58,7 +59,7 @@ incident acknowledged, and stops escalation. The button needs
 
 ## Per-request override
 
-Route a single incident to a different channel:
+To send one incident to another channel, name it in the alert URL:
 
 ```bash
 curl -X POST "http://localhost:3000/api/incidents?slack_channel_id=C0123ONCALL" \
@@ -66,10 +67,20 @@ curl -X POST "http://localhost:3000/api/incidents?slack_channel_id=C0123ONCALL" 
   -d '{ "Logs": "PostgreSQL down" }'
 ```
 
+For more safety, allow only the channels you list and the default one:
+
+```yaml
+alert:
+  slack:
+    other_channel_ids: ["C0123ONCALL"]
+```
+
+For any other channel, the alert then goes to your default channel and the
+incident says which setting to change.
+
 ## Template
 
 Rendered with Go's `text/template` from `config/slack_message.tmpl`. Agent
 detections use `config/agent_slack.tmpl` when present. See
 [Template Syntax](../../webhook/template-syntax.md) for the available fields and
 functions.
-</content>

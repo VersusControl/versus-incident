@@ -104,6 +104,22 @@ async function openPeek(): Promise<HTMLElement> {
 }
 
 describe("LearnedSignalsView peek — raw-sample-store 'Example metric/trace'", () => {
+  it("calls no traffic idle, but not an error rate of zero", async () => {
+    vi.mocked(api.listBaselines).mockResolvedValue(respond([
+      metricRow({ signal: "error_rate", kind: "errors", unit: "%", display_mean: 0, display_std: 0 }),
+      metricRow({ signal: "request_rate", kind: "traffic", unit: "req/s", display_mean: 0, display_std: 0 }),
+    ]));
+    renderPage(<MetricsPage />);
+    expect(await screen.findByText("≈ 0% ± <0.01%")).toBeTruthy();
+    expect(screen.getByText("≈ 0 req/s (idle) ± <0.01 req/s")).toBeTruthy();
+  });
+
+  it("shows the spread with its unit in the list", async () => {
+    vi.mocked(api.listBaselines).mockResolvedValue(respond([metricRow({ display_mean: 248, display_std: 0.23 })]));
+    renderPage(<MetricsPage />);
+    expect(await screen.findByText("≈ 248 ms ± 0.23 ms")).toBeTruthy();
+  });
+
   it("renders latest_sample under 'Example metric' in the metrics peek", async () => {
     const sample = "latency_p99{service=checkout} = 42ms";
     vi.mocked(api.listBaselines).mockResolvedValue(

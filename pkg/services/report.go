@@ -220,109 +220,142 @@ func WindowBoundsIn(window string, now time.Time, loc *time.Location) (start, en
 // nil loc is treated as UTC, keeping the model byte-for-byte identical to the
 // pre-timezone behaviour.
 func BuildAggregateReportModel(recs []*storage.IncidentRecord, window string, start, end time.Time, unit string, scrubber core.Scrubber, includeCharts bool, loc *time.Location) core.ReportModel {
+	tally := newReportTally(window, start, end, unit, scrubber, includeCharts, loc)
+	for _, rec := range recs {
+		tally.add(rec)
+	}
+	return tally.finish()
+}
+
+// maxReportServices bounds the distinct services one report tallies. An alert
+// names its own service, so their number has no other limit. Incidents of
+// services past it still count in every total.
+const maxReportServices = 10000
+
+type originTally struct{ count, ai, webhook int }
+
+func (t *originTally) add(origin string) {
+	t.count++
+	if origin == storage.OriginAIDetect {
+		t.ai++
+	} else {
+		t.webhook++
+	}
+}
+
+// reportTally builds the report model from incidents added one at a time,
+// newest first, so a report never holds the incidents of its window.
+type reportTally struct {
+	model      core.ReportModel
+	trend      *trendTally
+	scrub      func(string) string
+	loc        *time.Location
+	severities map[string]*originTally
+	services   map[string]*originTally
+}
+
+func newReportTally(window string, start, end time.Time, unit string, scrubber core.Scrubber, includeCharts bool, loc *time.Location) *reportTally {
 	if loc == nil {
 		loc = time.UTC
 	}
-	scrub := func(s string) string {
-		if scrubber == nil {
-			return s
-		}
-		return scrubber.Scrub(s)
-	}
-
-	model := core.ReportModel{
-		Window:        normalizeReportWindow(window),
-		WindowStart:   start.In(loc),
-		WindowEnd:     end.In(loc),
-		GeneratedAt:   end.In(loc),
-		TZLabel:       loc.String(),
-		ByOrigin:      map[string]int{storage.OriginAIDetect: 0, storage.OriginWebhook: 0},
-		TrendUnit:     unit,
-		IncludeCharts: includeCharts,
-		Footer:        "Versus Incident",
-	}
-
-	sevCounts := map[string]int{}
-	sevOriginCounts := map[string]struct{ ai, webhook int }{}
-	type svcTally struct {
-		count, ai, webhook int
-	}
-	svc := map[string]*svcTally{}
-	var notable []core.NotableIncident
-
-	for _, rec := range recs {
-		if rec == nil {
-			continue
-		}
-		model.Total++
-		origin := rec.EffectiveOrigin()
-		model.ByOrigin[origin]++
-		if rec.Resolved {
-			model.Resolved++
-		} else {
-			model.Open++
-		}
-
-		band := SeverityBand(reportSeverity(rec))
-		sevCounts[band]++
-		so := sevOriginCounts[band]
-		if origin == storage.OriginAIDetect {
-			so.ai++
-		} else {
-			so.webhook++
-		}
-		sevOriginCounts[band] = so
-		if band == "critical" || band == "high" {
-			model.CriticalHigh++
-		}
-
-		// Service tally (redacted label).
-		svcLabel := scrub(ServiceLabel(rec))
-		if svcLabel == "" {
-			svcLabel = "unknown"
-		}
-		t := svc[svcLabel]
-		if t == nil {
-			t = &svcTally{}
-			svc[svcLabel] = t
-		}
-		t.count++
-		if origin == storage.OriginAIDetect {
-			t.ai++
-		} else {
-			t.webhook++
-		}
-
-		// Notable: recent critical/high (recs are newest-first, so the
-		// first 5 collected are the most recent).
-		if (band == "critical" || band == "high") && len(notable) < 5 {
-			title := scrub(rec.Title)
-			if title == "" {
-				title = scrub(reportTitle(rec))
+	return &reportTally{
+		model: core.ReportModel{
+			Window:        normalizeReportWindow(window),
+			WindowStart:   start.In(loc),
+			WindowEnd:     end.In(loc),
+			GeneratedAt:   end.In(loc),
+			TZLabel:       loc.String(),
+			ByOrigin:      map[string]int{storage.OriginAIDetect: 0, storage.OriginWebhook: 0},
+			TrendUnit:     unit,
+			IncludeCharts: includeCharts,
+			Footer:        "Versus Incident",
+		},
+		trend: newTrendTally(start, end, unit, loc),
+		scrub: func(s string) string {
+			if scrubber == nil {
+				return s
 			}
-			notable = append(notable, core.NotableIncident{
-				ShortID:   shortID(rec.ID),
-				Title:     truncateRunes(title, 80),
-				Service:   truncateRunes(svcLabel, 40),
-				Severity:  band,
-				CreatedAt: rec.CreatedAt.In(loc),
-			})
-		}
+			return scrubber.Scrub(s)
+		},
+		loc:        loc,
+		severities: map[string]*originTally{},
+		services:   map[string]*originTally{},
 	}
+}
+
+func (t *reportTally) add(rec *storage.IncidentRecord) {
+	if rec == nil {
+		return
+	}
+	model := &t.model
+	model.Total++
+	origin := rec.EffectiveOrigin()
+	model.ByOrigin[origin]++
+	if rec.Resolved {
+		model.Resolved++
+	} else {
+		model.Open++
+	}
+	t.trend.add(rec)
+
+	band := SeverityBand(reportSeverity(rec))
+	if t.severities[band] == nil {
+		t.severities[band] = &originTally{}
+	}
+	t.severities[band].add(origin)
+	severe := band == "critical" || band == "high"
+	if severe {
+		model.CriticalHigh++
+	}
+
+	// Service tally (redacted label).
+	service := t.scrub(ServiceLabel(rec))
+	if service == "" {
+		service = "unknown"
+	}
+	if t.services[service] == nil && len(t.services) < maxReportServices {
+		t.services[service] = &originTally{}
+	}
+	if tally := t.services[service]; tally != nil {
+		tally.add(origin)
+	}
+
+	// Notable: recent critical/high (incidents arrive newest first, so the
+	// first 5 collected are the most recent).
+	if severe && len(model.Notable) < 5 {
+		title := t.scrub(rec.Title)
+		if title == "" {
+			title = t.scrub(reportTitle(rec))
+		}
+		model.Notable = append(model.Notable, core.NotableIncident{
+			ShortID:   shortID(rec.ID),
+			Title:     truncateRunes(title, 80),
+			Service:   truncateRunes(service, 40),
+			Severity:  band,
+			CreatedAt: rec.CreatedAt.In(t.loc),
+		})
+	}
+}
+
+func (t *reportTally) finish() core.ReportModel {
+	model, svc := t.model, t.services
 
 	// Severity breakdown in the fixed triage order (bounded ≤5 bars).
 	for _, band := range severityBands {
-		so := sevOriginCounts[band]
+		so := t.severities[band]
+		if so == nil {
+			so = &originTally{}
+		}
 		model.BySeverity = append(model.BySeverity, core.Bucket{
 			Label:    band,
-			Count:    sevCounts[band],
+			Count:    so.count,
 			AIDetect: so.ai,
 			Webhook:  so.webhook,
 		})
 	}
 
 	// Trend buckets (bounded: ≤24 hourly / ≤7 daily).
-	model.Trend = buildTrend(recs, start, end, unit, loc)
+	model.Trend = t.trend.buckets
 
 	// Top services by count, deterministic (count desc, then label asc);
 	// bounded to the top 5.
@@ -348,18 +381,24 @@ func BuildAggregateReportModel(recs []*storage.IncidentRecord, window string, st
 		})
 	}
 
-	model.Notable = notable
 	return model
 }
 
-// buildTrend buckets incidents into the trend series over [start, end): one
+// trendTally buckets incidents into the trend series over [start, end): one
 // bucket per hour (unit "hour") or per day (unit "day"), bounded to ≤24 / ≤7
-// buckets. Each bucket carries the per-origin split for a stacked bar. recs
-// outside the window are ignored (defence-in-depth — the query should have
-// already scoped them). Bucket boundaries and labels are computed in loc so a
-// non-UTC report groups by LOCAL hour/day; a nil loc is treated as UTC, which
-// keeps the series byte-for-byte identical to the pre-timezone behaviour.
-func buildTrend(recs []*storage.IncidentRecord, start, end time.Time, unit string, loc *time.Location) []core.Bucket {
+// buckets. Each bucket carries the per-origin split for a stacked bar.
+// Incidents outside the window are ignored (defence-in-depth — the query should
+// have already scoped them). Bucket boundaries and labels are computed in loc
+// so a non-UTC report groups by LOCAL hour/day; a nil loc is treated as UTC,
+// which keeps the series byte-for-byte identical to the pre-timezone behaviour.
+type trendTally struct {
+	start   time.Time
+	step    time.Duration
+	loc     *time.Location
+	buckets []core.Bucket
+}
+
+func newTrendTally(start, end time.Time, unit string, loc *time.Location) *trendTally {
 	if loc == nil {
 		loc = time.UTC
 	}
@@ -391,23 +430,20 @@ func buildTrend(recs []*storage.IncidentRecord, start, end time.Time, unit strin
 		buckets = append(buckets, core.Bucket{Label: start.Format(labelFmt)})
 	}
 
-	for _, rec := range recs {
-		if rec == nil {
-			continue
-		}
-		created := rec.CreatedAt.In(loc)
-		idx := int(created.Sub(start) / step)
-		if idx < 0 || idx >= len(buckets) {
-			continue
-		}
-		buckets[idx].Count++
-		if rec.EffectiveOrigin() == storage.OriginAIDetect {
-			buckets[idx].AIDetect++
-		} else {
-			buckets[idx].Webhook++
-		}
+	return &trendTally{start: start, step: step, loc: loc, buckets: buckets}
+}
+
+func (t *trendTally) add(rec *storage.IncidentRecord) {
+	idx := int(rec.CreatedAt.In(t.loc).Sub(t.start) / t.step)
+	if idx < 0 || idx >= len(t.buckets) {
+		return
 	}
-	return buckets
+	t.buckets[idx].Count++
+	if rec.EffectiveOrigin() == storage.OriginAIDetect {
+		t.buckets[idx].AIDetect++
+	} else {
+		t.buckets[idx].Webhook++
+	}
 }
 
 // reportSeverity extracts a best-effort severity for one record from its
@@ -422,10 +458,10 @@ func reportSeverity(rec *storage.IncidentRecord) string {
 	if rec == nil {
 		return ""
 	}
-	if s := ExtractSeverity(rec.Content); s != "" {
+	if s := rec.SeverityLabel(); s != "" {
 		return s
 	}
-	return utils.PayloadString(rec.Content, "Verdict", "verdict")
+	return rec.VerdictLabel()
 }
 
 // ServiceLabel resolves a record's display service through the shared record
@@ -468,11 +504,9 @@ func SendIncidentsReport(ctx context.Context, opts ReportSendOptions) (*ReportOu
 	// OSS with no resolver + nil params hits GetConfigForAlert's fast path and
 	// returns the global cfg unchanged, so community behaviour is identical.
 	cfg := config.GetConfigForAlert(ctx, nil)
-	providers, err := common.NewAlertProviderFactory(cfg).CreateProviders()
-	if err != nil {
-		return nil, fmt.Errorf("report: build providers: %w", err)
-	}
-	return sendReport(ctx, cfg, store, reportRenderer, reportScrubber(), providers, opts)
+	factory := common.NewAlertProviderFactory(cfg)
+	factory.SetContext(ctx)
+	return sendReport(ctx, cfg, store, reportRenderer, reportScrubber(), factory.AllProviders(), opts)
 }
 
 // ---------------------------------------------------------------------------
@@ -484,7 +518,7 @@ func SendIncidentsReport(ctx context.Context, opts ReportSendOptions) (*ReportOu
 // the incidents in the window, and assembles the redacted aggregate model.
 // It is the shared front-half of render + send. window has already been
 // normalized by the caller boundary; it is normalized again here defensively.
-func buildWindowModel(st storage.Provider, scrubber core.Scrubber, settings ReportSettings, window string) (core.ReportModel, error) {
+func buildWindowModel(ctx context.Context, st storage.Provider, scrubber core.Scrubber, settings ReportSettings, window string) (core.ReportModel, error) {
 	if !settings.Enable {
 		return core.ReportModel{}, ErrReportDisabled
 	}
@@ -497,11 +531,14 @@ func buildWindowModel(st storage.Provider, scrubber core.Scrubber, settings Repo
 	}
 	loc := settings.Location()
 	start, end, unit := WindowBoundsIn(window, time.Now(), loc)
-	recs, err := incidentsInWindow(st, start, end)
-	if err != nil {
+	tally := newReportTally(window, start, end, unit, scrubber, settings.IncludeChart, loc)
+	if err := storage.WalkIncidentsInRange(ctx, st, start.UTC(), end.UTC(), func(rec *storage.IncidentRecord) error {
+		tally.add(rec)
+		return nil
+	}); err != nil {
 		return core.ReportModel{}, err
 	}
-	model := BuildAggregateReportModel(recs, window, start, end, unit, scrubber, settings.IncludeChart, loc)
+	model := tally.finish()
 	model.Title = settings.Title
 	return model, nil
 }
@@ -511,7 +548,7 @@ func renderReport(ctx context.Context, st storage.Provider, renderer core.Report
 	if renderer == nil {
 		return nil, ErrReportNoRenderer
 	}
-	model, err := buildWindowModel(st, scrubber, settings, window)
+	model, err := buildWindowModel(ctx, st, scrubber, settings, window)
 	if err != nil {
 		return nil, err
 	}
@@ -524,7 +561,7 @@ func sendReport(ctx context.Context, cfg *config.Config, st storage.Provider, re
 		return nil, ErrReportNoRenderer
 	}
 	window := normalizeReportWindow(opts.Window)
-	model, err := buildWindowModel(st, scrubber, settings, window)
+	model, err := buildWindowModel(ctx, st, scrubber, settings, window)
 	if err != nil {
 		return nil, err
 	}
@@ -587,37 +624,6 @@ func sendReport(ctx context.Context, cfg *config.Config, st storage.Provider, re
 		// Neither capability: graceful no-push fallback — the operator can
 		// still download the PNG via GET report.png.
 		out.Fallback = append(out.Fallback, p.Name())
-	}
-	return out, nil
-}
-
-// incidentsInWindow returns the incidents whose CreatedAt falls in
-// [start, end). It prefers the optional storage.RangeLister capability
-// (Postgres pushes the CreatedAt bound into SQL) and falls back to
-// ListIncidents(0) + an in-service filter for file/memory backends — the
-// exact pattern the admin list handler already uses. No new storage
-// primitive is required for OSS.
-func incidentsInWindow(st storage.Provider, start, end time.Time) ([]*storage.IncidentRecord, error) {
-	if rl, ok := st.(storage.RangeLister); ok {
-		return rl.ListIncidentsInRange(start, end, 0)
-	}
-	recs, err := st.ListIncidents(0)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]*storage.IncidentRecord, 0, len(recs))
-	for _, r := range recs {
-		if r == nil {
-			continue
-		}
-		c := r.CreatedAt.UTC()
-		if c.Before(start) {
-			continue
-		}
-		if !end.IsZero() && !c.Before(end) {
-			continue
-		}
-		out = append(out, r)
 	}
 	return out, nil
 }

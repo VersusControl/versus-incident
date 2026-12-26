@@ -57,7 +57,7 @@ type TypedVerdict struct {
 	Confident bool         // false ⇒ this key is still TRAINING ⇒ lifecycle suppresses, any mode
 	Score     float64      // z-score (metrics/traces) or spike ratio (logs)
 	Baseline  float64      // learned expected value (for the finding text)
-	Reason    string       // "p99 4.2σ above the learned Tue-14:00 baseline (≈ 180ms)"
+	Reason    string       // "Measured latency_p99 at 540 ms, usually 180 ms (3 times as high), in 3 checks in a row."
 }
 
 // SignalLearner owns the per-type LEARNED MODEL: keying + folding + the

@@ -5,8 +5,10 @@ import (
 	"log"
 	"time"
 
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/VersusControl/versus-incident/pkg/scheduler"
 	"github.com/VersusControl/versus-incident/pkg/storage"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 // report_scheduler.go — the runtime loop that drives the recurring daily
@@ -42,7 +44,7 @@ const ReportScheduleJobName = "report-daily-digest"
 // WITHOUT installing an ownership predicate, each replica would send its own
 // copy — the same single-owner caveat that applies to every scheduled job.
 func StartReportScheduler(ctx context.Context, store storage.Provider) {
-	go func() {
+	safego.Go("daily digest", func() {
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
 
@@ -57,35 +59,42 @@ func StartReportScheduler(ctx context.Context, store storage.Provider) {
 			case <-ticker.C:
 			}
 
-			settings := LoadReportSettings(store)
-			now := time.Now()
-			if !ReportSendDue(now, settings, lastSent) {
-				continue
-			}
-			// Single-owner gate (no-op in OSS single-instance).
-			if !scheduler.Owns(ReportScheduleJobName) {
-				continue
-			}
-			// Nil-safe: without a renderer installed the send would fail with
-			// ErrReportNoRenderer every tick; skip quietly instead.
-			if ReportRenderer() == nil {
-				continue
-			}
-
-			out, err := SendIncidentsReport(ctx, ReportSendOptions{
-				Window:      settings.DefaultWindow,
-				RequestedBy: "scheduler",
-			})
-			if err != nil {
-				// Do NOT advance lastSent on failure — the next tick within
-				// the same minute retries; the once-per-day guard only kicks
-				// in after a success.
-				log.Printf("report scheduler: daily digest send failed: %v", err)
-				continue
-			}
-			lastSent = now
-			log.Printf("report scheduler: daily digest sent window=%s channel=%q sent=%v fallback=%v failed=%d",
-				settings.DefaultWindow, settings.DefaultChannel, out.Sent, out.Fallback, len(out.Failed))
+			sendDueReport(ctx, store, time.Now(), &lastSent)
 		}
-	}()
+	})
+}
+
+// sendDueReport is one tick of the scheduler: it sends the digest when it is
+// due and this instance owns the job, and moves lastSent on success. A panic
+// while building or sending ends only this tick, not the process.
+func sendDueReport(ctx context.Context, store storage.Provider, now time.Time, lastSent *time.Time) {
+	defer safego.Recover("daily digest")
+	settings := LoadReportSettings(store)
+	if !ReportSendDue(now, settings, *lastSent) {
+		return
+	}
+	// Single-owner gate (no-op in OSS single-instance).
+	if !scheduler.Owns(ReportScheduleJobName) {
+		return
+	}
+	// Nil-safe: without a renderer installed the send would fail with
+	// ErrReportNoRenderer every tick; skip quietly instead.
+	if ReportRenderer() == nil {
+		return
+	}
+
+	out, err := SendIncidentsReport(ctx, ReportSendOptions{
+		Window:      settings.DefaultWindow,
+		RequestedBy: "scheduler",
+	})
+	if err != nil {
+		// Do NOT advance lastSent on failure — the next tick within
+		// the same minute retries; the once-per-day guard only kicks
+		// in after a success.
+		log.Printf("report scheduler: daily digest send failed: %v", utils.SafeErrorText(err))
+		return
+	}
+	*lastSent = now
+	log.Printf("report scheduler: daily digest sent window=%s channel=%q sent=%v fallback=%v failed=%d",
+		settings.DefaultWindow, settings.DefaultChannel, out.Sent, out.Fallback, len(out.Failed))
 }

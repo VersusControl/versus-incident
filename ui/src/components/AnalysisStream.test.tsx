@@ -86,7 +86,7 @@ describe("AnalysisStream tool display names", () => {
 
     expect(
       screen.getByText(
-        "I finished query metrics and added what I found to the investigation.",
+        "I finished querying metrics and added what I found to the investigation.",
       ),
     ).toBeTruthy();
   });

@@ -120,7 +120,7 @@ func newProviderChatModel(ctx context.Context, provider string, req chatModelReq
 	if name == "gemini" {
 		req.apiKey, req.runtimeKey = geminiCredentials(req.apiKey, req.runtimeKey)
 	}
-	req.httpClient = withGuardedRuntimeKeyRoundTripper(req.httpClient, req.timeout, req.runtimeKey, chatCredentialPolicy(name), req.egressGuard)
+	req.httpClient = withGuardedRuntimeKeyRoundTripper(req.httpClient, req.timeout, req.runtimeKey, chatCredentialPolicy(name), req.baseURL, req.egressGuard)
 	return build(ctx, req)
 }
 
@@ -359,6 +359,9 @@ func newGeminiClient(ctx context.Context, apiKey, baseURL string, httpClient *ht
 		APIKey:     apiKey,
 		Backend:    genai.BackendGeminiAPI,
 		HTTPClient: httpClient,
+		// The SDK's own default, v1, does not serve the gemini-*-latest aliases
+		// or some preview models, so a working configuration would start failing.
+		HTTPOptions: genai.HTTPOptions{APIVersion: "v1beta"},
 	}
 	if baseURL != "" {
 		cc.HTTPOptions.BaseURL = baseURL

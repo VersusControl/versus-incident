@@ -32,7 +32,10 @@ import { TopBar } from "@/components/TopBar";
 import { Modal } from "@/components/Modal";
 import { RetryableError } from "@/components/RetryableError";
 import { MarkdownText } from "@/components/chat/MarkdownText";
+import { AIOffNotice } from "@/components/chat/AIOffNotice";
 import { ActionCliHint } from "@/components/chat/ActionCliHint";
+import { ReadOnlyPill } from "@/components/settings/ReadOnlyValues";
+import { usePermission } from "@/lib/usePermission";
 import {
   api,
   createKubernetesApi,
@@ -55,6 +58,9 @@ import { capChatMessage } from "@/lib/markdownPolicy";
 import { useStickyBottom } from "@/lib/useStickyBottom";
 import { getStoredTheme, type Theme } from "@/lib/theme";
 import { kubernetesKey } from "@/lib/useKubernetesCluster";
+import { codedSentence, errorSentence, readableLabel, sentenceFor, serverError } from "@/lib/plainText";
+import { toolActivity } from "@/lib/toolWords";
+import { dateTimeLabel } from "@/lib/kubernetesClock";
 
 const suggestions = [
   "What changed before the latest incident?",
@@ -114,9 +120,9 @@ function trapDialogFocus(event: KeyboardEvent<HTMLElement>, onClose: () => void)
   }
 }
 
-function sessionTitle(summary: ChatSessionSummary, full?: ChatSession) {
+function sessionTitle(full?: ChatSession) {
   const firstUser = full?.turns.find((turn) => turn.role === "user")?.content.trim();
-  return firstUser ? truncate(firstUser, 54) : `Chat · ${fmtRel(summary.updated_at)}`;
+  return firstUser ? truncate(firstUser, 54) : "Chat";
 }
 
 function kubernetesResourceHref(resource: ChatResourceAttachment, multiple: boolean) {
@@ -142,14 +148,15 @@ function resourceAttachmentFromSearch(params: URLSearchParams): ChatResourceAtta
 }
 
 function toolProse(event: ChatEvent) {
-  const label =
-    event.tool_display ||
-    event.tool?.replaceAll("_", " ").replaceAll("-", " ") ||
-    "Checking another signal";
-  const activity = label.charAt(0).toLowerCase() + label.slice(1);
+  const activity = toolActivity(event.tool_display, event.tool);
   if (event.kind === "tool_started") return `I'm ${activity} to gather evidence…`;
   if (event.error) return `I couldn't finish ${activity}.`;
   return `I finished ${activity} and added the result.`;
+}
+
+/** The server refused because AI is off. */
+function refusedForAIOff(error: unknown): boolean {
+  return error instanceof ApiError && Boolean(error.body) && typeof error.body === "object" && (error.body as { code?: unknown }).code === "ai_off";
 }
 
 function pretty(value?: string) {
@@ -189,8 +196,9 @@ function ToolActivity({ event }: { event: ChatEvent }) {
       </button>
       {open && (
         <div className="mt-1 space-y-2 pl-6">
-          {event.args && <ToolPayload label="Arguments" value={event.args} />}
-          {(event.output || event.error) && <ToolPayload label={failed ? "Error" : "Output"} value={event.output || event.error || ""} />}
+          <div className="text-2xs font-medium text-ink-300">Technical details</div>
+          {event.args && <ToolPayload label="Request" value={event.args} />}
+          {(event.output || event.error) && <ToolPayload label={failed ? "Error" : "Answer"} value={event.output || (event.error ? serverError(event.error) : "")} />}
         </div>
       )}
     </div>
@@ -206,14 +214,20 @@ function ToolPayload({ label, value }: { label: string; value: string }) {
   );
 }
 
-function traceEvent(call: ChatToolCall, seq: number): ChatEvent {
+/** The words the server had for a saved call. It keeps them on the citations and on the events. */
+function savedToolLabel(call: ChatToolCall, turn: ChatTurn): string | undefined {
+  return turn.citations?.find((citation) => citation.tool === call.Name && citation.label)?.label
+    ?? turn.events?.find((event) => event.tool === call.Name && event.tool_display)?.tool_display;
+}
+
+function traceEvent(call: ChatToolCall, seq: number, label?: string): ChatEvent {
   return {
     seq,
     at: "",
     kind: "tool_finished",
     tool: call.Name,
     call_id: call.call_id,
-    tool_display: call.Name.replaceAll("_", " "),
+    tool_display: label,
     args: call.Args,
     output: call.Output,
     duration_ms: call.DurationMs > 0 ? call.DurationMs : undefined,
@@ -246,7 +260,7 @@ function CitationList({ citations, onOpen }: { citations?: ChatCitation[]; onOpe
           onClick={() => onOpen({ citation })}
           className="inline-flex min-h-8 items-center gap-1.5 rounded-control border border-ink-500/60 bg-surface-raised px-2 text-2xs text-link hover:border-link/60"
         >
-          [{index + 1}] {citation.label || citation.tool.replaceAll("_", " ")}
+          [{index + 1}] {citation.label || readableLabel(citation.tool)}
         </button>
       ))}
     </div>
@@ -286,7 +300,10 @@ function TurnView({ turn, approvals, onEvidence }: { turn: ChatTurn; approvals: 
   if (turn.role === "compaction") {
     if (turn.content.trimStart().startsWith('{"kind":"session_discovery"')) return null;
     if (turn.content === "Chat run ended without an assistant answer." || turn.content.startsWith("The model could not produce a response.")) {
-      return <div role="alert" className="my-4 rounded-control border border-sev-warning/40 bg-sev-warning/10 p-3 text-xs leading-5 text-ink-200"><span className="font-medium text-sev-warning">The model could not produce a response.</span> Verify the configured AI provider credentials, model access, and completion-token budget, then retry.</div>;
+      return <div role="alert" className="my-4 rounded-control border border-sev-warning/40 bg-sev-warning/10 p-3 text-xs leading-5 text-ink-200"><span className="font-medium text-sev-warning">The model could not produce a response.</span> Check the API key, the model and its answer length limit in AI settings, then try again.</div>;
+    }
+    if (turn.events?.some((event) => event.kind === "run_failed")) {
+      return <div role="alert" className="my-4 rounded-control border border-sev-warning/40 bg-sev-warning/10 p-3 text-xs leading-5 text-ink-200">{serverError(turn.content, "The agent could not finish. Try again.")}</div>;
     }
     return <div className="my-4 text-center text-2xs italic text-ink-400">{turn.content}</div>;
   }
@@ -302,7 +319,7 @@ function TurnView({ turn, approvals, onEvidence }: { turn: ChatTurn; approvals: 
   }
   return (
     <article className="my-6 min-w-0">
-      {turn.tool_calls?.map((call, index) => <ToolActivity key={`${turn.id}-${index}`} event={traceEvent(call, index)} />)}
+      {turn.tool_calls?.map((call, index) => <ToolActivity key={`${turn.id}-${index}`} event={traceEvent(call, index, savedToolLabel(call, turn))} />)}
       {approvals.map((id) => <ActionCliHint key={`${turn.id}-approval-${id}`} approvalId={id} />)}
       <MarkdownText>{turn.content}</MarkdownText>
       <CitationList
@@ -336,10 +353,10 @@ function LiveBlocks({ blocks, terminal, savedApprovals }: { blocks: ChatStreamBl
           )}
         >
           {terminal.kind === "run_cancelled" ? <CircleStop size={13} /> : <XCircle size={13} />}
-          {terminal.error ||
+          {(terminal.error && serverError(terminal.error)) ||
             (terminal.kind === "run_throttled"
-              ? "Rate limit reached; retry later."
-              : "Chat run failed.")}
+              ? sentenceFor("request", "run_throttled")
+              : "The agent could not finish. Try again.")}
         </div>
       )}
     </div>
@@ -353,7 +370,8 @@ function HistoryList({ sessions, selected, selectedFull, loading, deleteErrors, 
   loading: boolean;
   deleteErrors: Record<string, Error>;
   onSelect: (id: string) => void;
-  onDelete: (id: string) => void;
+  // onDelete is absent for a user who may read threads but not change them.
+  onDelete?: (id: string) => void;
   onDismissDeleteError: (id: string) => void;
 }) {
   return (
@@ -367,16 +385,16 @@ function HistoryList({ sessions, selected, selectedFull, loading, deleteErrors, 
           <div key={session.id} className="mb-1">
             <div className={clsx("group flex items-center rounded-control", selected === session.id ? "bg-accent-subtle" : "hover:bg-ink-700/50")}>
               <button type="button" onClick={() => onSelect(session.id)} className="min-w-0 flex-1 px-2 py-2 text-left" aria-current={selected === session.id ? "page" : undefined}>
-                <div className="truncate text-xs text-ink-100">{sessionTitle(session, selected === session.id ? selectedFull : undefined)}</div>
-                <div className="mt-0.5 flex items-center gap-1 text-2xs text-ink-400"><Clock3 size={10} />{fmtRel(session.updated_at)}{session.status === "running" && <span> · running</span>}</div>
+                <div className="truncate text-xs text-ink-100">{sessionTitle(selected === session.id ? selectedFull : undefined)}</div>
+                <div className="mt-0.5 flex items-center gap-1 text-2xs text-ink-400"><Clock3 size={10} />{fmtRel(session.updated_at)}{session.status === "running" && <span className="ml-2">running</span>}</div>
               </button>
-              <button type="button" onClick={() => onDelete(session.id)} aria-label="Delete thread" title="Delete thread" className="mr-1 rounded-control p-2 text-ink-400 opacity-100 hover:bg-sev-critical/10 hover:text-sev-critical lg:opacity-0 lg:group-hover:opacity-100 lg:focus:opacity-100"><Trash2 size={13} /></button>
+              {onDelete && <button type="button" onClick={() => onDelete(session.id)} aria-label="Delete thread" title="Delete thread" className="mr-1 rounded-control p-2 text-ink-400 opacity-100 hover:bg-sev-critical/10 hover:text-sev-critical lg:opacity-0 lg:group-hover:opacity-100 lg:focus:opacity-100"><Trash2 size={13} /></button>}
             </div>
             {deleteErrors[session.id] && (
               <div role="alert" className="mt-1 rounded-control border border-sev-critical/40 bg-sev-critical/10 p-2 text-2xs text-sev-critical">
-                <div>{deleteErrors[session.id].message}</div>
+                <div>{errorSentence(deleteErrors[session.id])}</div>
                 <div className="mt-2 flex gap-2">
-                  <button type="button" className="btn" onClick={() => onDelete(session.id)}>Retry</button>
+                  {onDelete && <button type="button" className="btn" onClick={() => onDelete(session.id)}>Retry</button>}
                   <button type="button" className="btn" onClick={() => onDismissDeleteError(session.id)}>Dismiss</button>
                 </div>
               </div>
@@ -408,7 +426,7 @@ function Composer({ value, onChange, onSubmit, running, stopping, onStop, resour
     <form onSubmit={submit} className="flex items-end gap-2 rounded-[24px] border border-ink-500/70 bg-surface px-3 py-2 shadow-card">
       <div className="min-w-0 flex-1">
         {resource && <div className="mb-1 flex min-w-0 items-center gap-2 px-2 text-2xs text-link"><KubernetesAttachmentLink resource={resource} /><button type="button" className="btn-icon ml-auto size-7 shrink-0" aria-label="Remove Kubernetes resource attachment" title="Remove attachment" onClick={onRemoveResource}><X size={13}/></button></div>}
-        {resource && timeRange && <p className="mb-1 px-2 text-2xs text-ink-300">Log window {new Date(timeRange.start).toLocaleString()} - {new Date(timeRange.end).toLocaleString()}</p>}
+        {resource && timeRange && <p className="mb-1 px-2 text-2xs text-ink-300">Log window {dateTimeLabel(timeRange.start)} - {dateTimeLabel(timeRange.end)}</p>}
         <textarea
           value={value}
           onChange={(event) => onChange(capChatMessage(event.target.value))}
@@ -431,6 +449,7 @@ function Composer({ value, onChange, onSubmit, running, stopping, onStop, resour
 }
 
 export function ChatPage() {
+  const canAct = usePermission("incidents:act");
   const queryClient = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const selectedId = searchParams.get("session");
@@ -473,6 +492,7 @@ export function ChatPage() {
     retry: (failureCount, error) =>
       !(error instanceof ApiError && error.status === 503) && failureCount < 1,
   });
+  const agentConfig = useQuery({ queryKey: ["agent-config"], queryFn: api.getAgentConfig, retry: false });
   const sessionQ = useQuery({ queryKey: ["chat-session", selectedId], queryFn: () => api.getChatSession(selectedId as string), enabled: Boolean(selectedId), retry: 1 });
   const turns = sessionQ.data?.turns ?? [];
   const selectedRun = selectedId ? liveRuns[selectedId] : undefined;
@@ -583,6 +603,8 @@ export function ChatPage() {
       const controller = new AbortController();
       abortRefs.current.set(id, controller);
       await api.streamChatMessage(id, message, attachment, (event) => {
+        // AI may have been turned off during the reply: read the setting again, so the notice shows.
+        if (event.kind === "run_failed") void queryClient.invalidateQueries({ queryKey: ["agent-config"] });
         setLiveRuns((runs) => {
           const run = runs[id as string];
           return run ? { ...runs, [id as string]: { ...run, stream: reduceChatEvent(run.stream, event) } } : runs;
@@ -601,6 +623,9 @@ export function ChatPage() {
       });
     } catch (error) {
       const nextError = error instanceof Error ? error : new Error(String(error));
+      // AI was turned off while the page was open: read the setting again, so the notice takes the composer's place.
+      if (refusedForAIOff(error)) void queryClient.invalidateQueries({ queryKey: ["agent-config"] });
+      if (!id) setDraft(message);
       if (!(error instanceof DOMException && error.name === "AbortError")) {
         if (id) setLiveRuns((runs) => {
           const run = runs[id as string];
@@ -663,7 +688,7 @@ export function ChatPage() {
         abortRefs.current.get(cancelledID)?.abort();
         setLiveRuns((runs) => {
           const run = runs[cancelledID];
-          const error = new Error("Cancellation is still being confirmed. Refresh the conversation to resync.");
+          const error = new Error("The run is still stopping. Reload the conversation to see the result.");
           return run ? { ...runs, [cancelledID]: { ...run, active: false, stopping: false, error } } : runs;
         });
       })();
@@ -681,7 +706,7 @@ export function ChatPage() {
     try {
       const refreshed = await queryClient.fetchQuery({ queryKey: ["chat-session", selectedId], queryFn: () => api.getChatSession(selectedId), staleTime: 0 });
       if (refreshed.status === "running") {
-        throw new Error("The run is still active. Retry shortly to resync.");
+        throw new Error("The agent is still working. Try again shortly.");
       }
       setLiveRuns((runs) => {
         const next = { ...runs };
@@ -695,8 +720,9 @@ export function ChatPage() {
   };
 
   const unavailable = sessionsQ.error instanceof ApiError && sessionsQ.error.status === 503;
+  const aiOff = agentConfig.data?.ai?.enable === false || refusedForAIOff(sessionsQ.error);
   const conversationStarted = displayTurns.length > 0 || active;
-  const history = <HistoryList sessions={sessionsQ.data ?? []} selected={selectedId} selectedFull={sessionQ.data} loading={sessionsQ.isLoading} deleteErrors={deleteErrors} onSelect={selectThread} onDelete={deleteThread} onDismissDeleteError={(id) => setDeleteErrors((errors) => {
+  const history = <HistoryList sessions={sessionsQ.data ?? []} selected={selectedId} selectedFull={sessionQ.data} loading={sessionsQ.isLoading} deleteErrors={deleteErrors} onSelect={selectThread} onDelete={canAct ? deleteThread : undefined} onDismissDeleteError={(id) => setDeleteErrors((errors) => {
     if (!errors[id]) return errors;
     const next = { ...errors };
     delete next[id];
@@ -715,19 +741,19 @@ export function ChatPage() {
     <div className="flex h-full min-h-0 flex-col overflow-hidden bg-surface-sunken">
       <TopBar title="DevOps Agent" subtitle={sessionQ.data?.status === "running" ? "Running" : ""} actions={<><button type="button" onClick={() => setHistoryOpen(true)} aria-label="Open chat history" title="Open chat history" className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-control text-ink-300 hover:bg-ink-700"><History size={16} /></button><Link to="/agent/tools" aria-label="Open Tool catalog" title="Open Tool catalog" className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-control text-ink-300 hover:bg-ink-700"><Wrench size={16} /></Link></>} />
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        {historyOpen && <Modal title="Thread history" size="lg" onClose={() => setHistoryOpen(false)} footer={<button type="button" className="btn inline-flex items-center gap-2" onClick={newThread}><Plus size={14} />New thread</button>}>{history}</Modal>}
+        {historyOpen && <Modal title="Thread history" size="lg" onClose={() => setHistoryOpen(false)} footer={canAct && <button type="button" className="btn inline-flex items-center gap-2" onClick={newThread}><Plus size={14} />New thread</button>}>{history}</Modal>}
         {resourcePickerOpen && <Modal title="Attach Kubernetes resource" size="md" onClose={() => setResourcePickerOpen(false)} footer={<button type="button" className="btn" onClick={() => setResourcePickerOpen(false)}>Close</button>}>
           {clusterCatalog.data?.multiple && <label className="mb-3 block text-xs text-ink-300">Cluster<select aria-label="Attachment cluster" className="input mt-1 w-full" value={resourceCluster} onChange={(event) => { setResourceCluster(event.target.value); setResourceQuery(""); setDebouncedResourceQuery(""); }}><option value="">Select cluster</option>{clusterCatalog.data.clusters.map((cluster) => <option key={cluster.id} value={cluster.id}>{cluster.display_name || cluster.id}</option>)}</select></label>}
           {clusterCatalog.isError && <RetryableError error={clusterCatalog.error} onRetry={() => clusterCatalog.refetch()} retrying={clusterCatalog.isFetching} context="Couldn't load clusters" />}
           <label className="mb-3 flex items-center gap-2 text-xs text-ink-300"><Search size={14} aria-hidden="true"/><span className="sr-only">Search Kubernetes resources</span><input autoFocus role="combobox" aria-label="Search Kubernetes resources" aria-expanded="true" aria-controls="chat-kubernetes-results" className="input w-full" value={resourceQuery} onChange={(event) => setResourceQuery(event.target.value)} placeholder="Search names and namespaces" /></label>
-          {resourceOverview.isError && <p role="status" className="mb-2 text-xs text-sev-warning">Kubernetes cluster context is unavailable.</p>}
+          {resourceOverview.isError && <p role="status" className="mb-2 text-xs text-sev-warning">Could not read this cluster.</p>}
           <div id="chat-kubernetes-results" role="listbox" aria-label="Kubernetes resource results" className="max-h-[min(50vh,24rem)] overflow-y-auto">
-            {resourceResults.isFetching && <p role="status" className="p-3 text-xs text-ink-400">Searching projected resources.</p>}
-            {resourceResults.isError && <p role="status" className="p-3 text-xs text-sev-warning">Resource search is unavailable.</p>}
-            {(pickerReady && !resourceResults.isError ? resourceResults.data?.items ?? [] : []).map((resource) => <button type="button" role="option" aria-selected="false" key={`${pickerCluster}:${resource.resource_id}:${resource.namespace}:${resource.name}`} onClick={() => selectResourceAttachment(resource)} className="flex w-full items-center justify-between gap-3 border-b border-ink-700 px-3 py-3 text-left hover:bg-ink-800"><span className="min-w-0"><span className="block truncate text-sm text-ink-100">{resource.name}</span><span className="block truncate text-2xs text-ink-400">{resource.kind} · {resource.namespace || "Cluster scope"}</span></span><span className="pill">Attach</span></button>)}
+            {resourceResults.isFetching && <p role="status" className="p-3 text-xs text-ink-400">Searching resources.</p>}
+            {resourceResults.isError && <p role="status" className="p-3 text-xs text-sev-warning">Could not search resources.</p>}
+            {(pickerReady && !resourceResults.isError ? resourceResults.data?.items ?? [] : []).map((resource) => <button type="button" role="option" aria-selected="false" key={`${pickerCluster}:${resource.resource_id}:${resource.namespace}:${resource.name}`} onClick={() => selectResourceAttachment(resource)} className="flex w-full items-center justify-between gap-3 border-b border-ink-700 px-3 py-3 text-left hover:bg-ink-800"><span className="min-w-0"><span className="block truncate text-sm text-ink-100">{resource.name}</span><span className="flex min-w-0 gap-3 text-2xs text-ink-400"><span className="shrink-0">{resource.kind}</span><span className="truncate">{resource.namespace || "Cluster scope"}</span></span></span><span className="pill">Attach</span></button>)}
             {debouncedResourceQuery && !resourceResults.isFetching && !resourceResults.isError && !resourceResults.data?.items?.length && <p role="status" className="p-3 text-xs text-ink-400">No matching resources found.</p>}
           </div>
-          {(resourceResults.data?.truncated || resourceResults.data?.partial_failures?.length) && <p role="status" className="mt-2 text-2xs text-sev-warning">Search results are bounded or partial.</p>}
+          {(resourceResults.data?.truncated || resourceResults.data?.partial_failures?.length) && <p role="status" className="mt-2 text-2xs text-sev-warning">Not all matches are shown. Type more of the name.</p>}
         </Modal>}
 
         <div
@@ -740,29 +766,31 @@ export function ChatPage() {
           }}
         >
           <main className="relative min-w-0 overflow-hidden">
-            {unavailable ? (
-              <div className="mx-auto mt-16 max-w-lg px-4"><div role="alert" className="rounded-card border border-sev-warn/40 bg-sev-warn/10 p-5"><h2 className="font-semibold text-ink-50">Chat is not enabled</h2><p className="mt-2 text-sm text-ink-300">Enable the AI Agent (AGENT_ENABLE=true) and model configuration, then retry.</p><button className="btn mt-4" onClick={() => sessionsQ.refetch()}>Retry</button></div></div>
+            {aiOff && sessionsQ.isError ? (
+              <div className="mx-auto mt-16 max-w-lg px-4"><AIOffNotice /></div>
+            ) : unavailable ? (
+              <div className="mx-auto mt-16 max-w-lg px-4"><div role="alert" className="rounded-card border border-sev-warn/40 bg-sev-warn/10 p-5"><h2 className="font-semibold text-ink-50">Turn on chat</h2><p className="mt-2 text-sm text-ink-300">{codedSentence(sessionsQ.error, "Turn on the agent and its AI in the Versus configuration, then restart Versus.")}</p><button className="btn mt-4" onClick={() => sessionsQ.refetch()}>Retry</button></div></div>
             ) : sessionsQ.isError ? (
               <div className="mx-auto mt-12 max-w-lg px-4"><RetryableError error={sessionsQ.error} onRetry={() => sessionsQ.refetch()} retrying={sessionsQ.isFetching} context="Couldn't load chat history" /></div>
             ) : (
               <>
                 <div ref={scroll.scrollRef} onScroll={scroll.onScroll} className="h-full overflow-y-auto overscroll-contain px-4" role="log" aria-label="Conversation">
-                  <div className={clsx("mx-auto max-w-3xl", conversationStarted ? "pb-52 pt-8" : "min-h-full pb-44 pt-[18vh]") }>
-                    {!conversationStarted && <div className="mx-auto max-w-lg text-center"><VersusChatLogo /><h2 className="mt-3 text-base font-semibold text-ink-50">Versus DevOps Chat</h2><div className="mt-5 flex flex-wrap justify-center gap-2">{suggestions.map((suggestion) => <button key={suggestion} type="button" onClick={() => setDraft(suggestion)} className="rounded-control border border-ink-500/60 bg-surface px-3 py-2 text-left text-xs text-ink-200 hover:border-accent/60 hover:bg-accent-subtle">{suggestion}</button>)}</div></div>}
+                  <div className={clsx("mx-auto max-w-3xl", conversationStarted ? (canAct ? "pb-52 pt-8" : "pb-20 pt-8") : "min-h-full pb-44 pt-[18vh]") }>
+                    {!conversationStarted && <div className="mx-auto max-w-lg text-center"><VersusChatLogo /><h2 className="mt-3 text-base font-semibold text-ink-50">Versus DevOps Chat</h2><div className="mt-5 flex flex-wrap justify-center gap-2">{!canAct ? <ReadOnlyPill /> : !aiOff && suggestions.map((suggestion) => <button key={suggestion} type="button" onClick={() => setDraft(suggestion)} className="rounded-control border border-ink-500/60 bg-surface px-3 py-2 text-left text-xs text-ink-200 hover:border-accent/60 hover:bg-accent-subtle">{suggestion}</button>)}</div></div>}
                     {selectedId && sessionQ.isLoading && <div className="flex justify-center py-20 text-ink-400"><LoaderCircle className="animate-spin" aria-label="Loading conversation" /></div>}
                     {sessionQ.isError && <RetryableError error={sessionQ.error} onRetry={() => sessionQ.refetch()} retrying={sessionQ.isFetching} context="Couldn't load this conversation" />}
                     {displayTurns.map((turn) => <TurnView key={turn.id} turn={turn} approvals={approvalHints.byTurn.get(turn.id) ?? []} onEvidence={openEvidence} />)}
                     {selectedRun && (selectedRun.active || stream.blocks.length > 0 || stream.terminal) && <LiveBlocks blocks={stream.blocks} terminal={stream.terminal} savedApprovals={approvalHints.shown} />}
                     {active && stream.blocks.length === 0 && <div className="flex items-center gap-2 py-4 text-xs text-ink-400"><LoaderCircle size={14} className="animate-spin" />Thinking</div>}
-                    {selectedRun?.error && <div role="alert" className="my-4 flex items-center justify-between gap-3 rounded-control border border-sev-critical/40 bg-sev-critical/10 p-3 text-xs text-sev-critical"><span>{selectedRun.error.message}</span><div className="flex gap-2"><button type="button" onClick={retryResync} className="btn">Retry</button><button type="button" onClick={() => setLiveRuns((runs) => {
+                    {selectedRun?.error && !(aiOff && refusedForAIOff(selectedRun.error)) && <div role="alert" className="my-4 flex items-center justify-between gap-3 rounded-control border border-sev-critical/40 bg-sev-critical/10 p-3 text-xs text-sev-critical"><span>{errorSentence(selectedRun.error)}</span><div className="flex gap-2"><button type="button" onClick={retryResync} className="btn">Retry</button><button type="button" onClick={() => setLiveRuns((runs) => {
                       const run = runs[selectedId as string];
                       return run ? { ...runs, [selectedId as string]: { ...run, error: null } } : runs;
                     })} className="btn">Dismiss</button></div></div>}
                     <div className="sr-only" aria-live="polite">{active ? (selectedRun?.stopping ? "Stopping chat run" : "Chat run in progress") : stream.terminal ? "Chat run complete" : ""}</div>
                   </div>
                 </div>
-                {conversationStarted && !scroll.following && <button type="button" onClick={scroll.scrollToBottom} className="absolute bottom-44 left-1/2 z-sticky flex -translate-x-1/2 items-center gap-2 rounded-full border border-ink-500/60 bg-surface px-3 py-2 text-xs text-ink-200 shadow-overlay"><ArrowDown size={14} />Scroll to bottom</button>}
-                <div className={clsx("absolute left-0 right-0 z-sticky mx-auto max-w-3xl px-4 transition-[bottom,transform] duration-300", conversationStarted ? "bottom-4" : "bottom-[20vh]")}><Composer value={draft} onChange={setDraft} onSubmit={send} running={active} stopping={selectedRun?.stopping ?? false} onStop={stop} resource={resourceAttachment} timeRange={resourceTimeRange} onOpenResourcePicker={() => setResourcePickerOpen(true)} onRemoveResource={() => { setResourceAttachment(null); setResourceTimeRange(undefined); }} /></div>
+                {conversationStarted && !scroll.following && <button type="button" onClick={scroll.scrollToBottom} className={clsx("absolute left-1/2 z-sticky flex -translate-x-1/2 items-center gap-2 rounded-full border border-ink-500/60 bg-surface px-3 py-2 text-xs text-ink-200 shadow-overlay", canAct ? "bottom-44" : "bottom-4")}><ArrowDown size={14} />Scroll to bottom</button>}
+                {canAct && <div className={clsx("absolute left-0 right-0 z-sticky mx-auto max-w-3xl px-4 transition-[bottom,transform] duration-300", conversationStarted ? "bottom-4" : "bottom-[20vh]")}>{aiOff && !active ? <AIOffNotice /> : <Composer value={draft} onChange={setDraft} onSubmit={send} running={active} stopping={selectedRun?.stopping ?? false} onStop={stop} resource={resourceAttachment} timeRange={resourceTimeRange} onOpenResourcePicker={() => setResourcePickerOpen(true)} onRemoveResource={() => { setResourceAttachment(null); setResourceTimeRange(undefined); }} />}</div>}
               </>
             )}
           </main>
@@ -779,7 +807,7 @@ function EvidencePanel({ evidence, onClose }: { evidence: EvidenceSelection | nu
   return (
     <div className="flex h-full min-w-[320px] flex-col">
       <div className="flex h-12 items-center justify-between border-b border-ink-500/40 px-4"><h2 className="text-sm font-semibold text-ink-50">Evidence</h2><button type="button" onClick={onClose} aria-label="Close evidence" title="Close evidence" className="rounded-control p-2 text-ink-300 hover:bg-ink-700"><X size={16} /></button></div>
-      {evidence && <div className="min-h-0 flex-1 overflow-y-auto p-4"><dl className="grid grid-cols-[80px_1fr] gap-x-3 gap-y-2 text-xs"><dt className="text-ink-400">Source</dt><dd className="break-words text-ink-100">{evidence.citation.tool.replaceAll("_", " ")}</dd><dt className="text-ink-400">Label</dt><dd className="break-words text-ink-100">{evidence.citation.label || "—"}</dd><dt className="text-ink-400">Locator</dt><dd className="break-all font-mono text-ink-200">{evidence.citation.locator || "—"}</dd></dl>{evidence.output && <div className="mt-5"><h3 className="mb-2 text-xs font-semibold text-ink-100">Matching tool output</h3><pre className="max-h-[60vh] overflow-auto whitespace-pre-wrap break-words rounded-control bg-ink-900 p-3 text-[11px] leading-5 text-ink-200">{pretty(evidence.output)}</pre></div>}</div>}
+      {evidence && <div className="min-h-0 flex-1 overflow-y-auto p-4"><dl className="grid grid-cols-[80px_1fr] gap-x-3 gap-y-2 text-xs"><dt className="text-ink-400">Source</dt><dd className="break-words text-ink-100">{readableLabel(evidence.citation.tool)}</dd><dt className="text-ink-400">Label</dt><dd className="break-words text-ink-100">{evidence.citation.label || "—"}</dd>{evidence.citation.locator && !evidence.citation.locator.startsWith("tool-call-") && <><dt className="text-ink-400">Reference</dt><dd className="break-all font-mono text-ink-200">{evidence.citation.locator}</dd></>}</dl>{evidence.output && <div className="mt-5"><h3 className="mb-2 text-xs font-semibold text-ink-100">Technical details</h3><pre className="max-h-[60vh] overflow-auto whitespace-pre-wrap break-words rounded-control bg-ink-900 p-3 text-[11px] leading-5 text-ink-200">{pretty(evidence.output)}</pre></div>}</div>}
     </div>
   );
 }

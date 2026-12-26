@@ -46,8 +46,8 @@ func TestResolveBaselineModes(t *testing.T) {
 		wantLabel string
 	}{
 		{"default", 10, 2, ""},
-		{"average", 20, 2, "the average baseline"},
-		{"time_of_day", 44, 2, "the 02:00 baseline"},
+		{"average", 20, 2, "on average"},
+		{"time_of_day", 44, 2, "between 02:00 and 03:00 UTC"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.mode, func(t *testing.T) {
@@ -71,8 +71,8 @@ func TestResolveBaselinePatternOverride(t *testing.T) {
 
 	p := modeTestPattern()
 	p.SpikeBaselineMode = "average"
-	if mean, _, label := b.resolveBaseline(p, twoAM); mean != 20 || label != "the average baseline" {
-		t.Fatalf("pattern override average = (%.1f, %q), want (20, the average baseline)", mean, label)
+	if mean, _, label := b.resolveBaseline(p, twoAM); mean != 20 || label != "on average" {
+		t.Fatalf("pattern override average = (%.1f, %q), want (20, on average)", mean, label)
 	}
 
 	p.SpikeBaselineMode = "" // inherit the stored global default (global)
@@ -103,8 +103,8 @@ func TestResolveBaselineTimeOfDayFallback(t *testing.T) {
 	setGlobalBaselineMode(t, c, "time_of_day")
 	p := modeTestPattern()
 	p.Seasonal[2] = stats.EWMA{Mean: 44, Variance: 4, Count: 2} // below MinBucketSamples (5)
-	if mean, _, label := b.resolveBaseline(p, twoAM); mean != 10 || label != "the baseline" {
-		t.Fatalf("sparse bucket fallback = (%.1f, %q), want (10, the baseline)", mean, label)
+	if mean, _, label := b.resolveBaseline(p, twoAM); mean != 10 || label != "" {
+		t.Fatalf("sparse bucket fallback = (%.1f, %q), want (10, \"\")", mean, label)
 	}
 }
 
@@ -121,8 +121,8 @@ func TestSpikeBaselineModeFireHold(t *testing.T) {
 		wantSpike  bool
 		wantReason string // substring the explanation must contain when it fires
 	}{
-		{"default", true, "above 10.0/s"},
-		{"average", true, "above the average baseline 20.0/s"},
+		{"default", true, "Seen 47 times a second, usually 10 times a second (4.7 times as often), in the last check."},
+		{"average", true, "Seen 47 times a second, on average 20 times a second (2.4 times as often), in the last check."},
 		{"time_of_day", false, ""},
 	}
 	for _, tc := range tests {
@@ -136,7 +136,7 @@ func TestSpikeBaselineModeFireHold(t *testing.T) {
 				t.Fatalf("mode %s: spike = %v (z=%.1f), want %v", tc.mode, res.Spike, res.Z, tc.wantSpike)
 			}
 			if res.Spike {
-				reason := spikeReason(res, mean, std, tickFreq, poll, label)
+				reason := spikeReason(res, mean, tickFreq, spikeParams{PollSeconds: poll}, label, 1)
 				if !strings.Contains(reason, tc.wantReason) {
 					t.Fatalf("mode %s reason = %q, want it to contain %q", tc.mode, reason, tc.wantReason)
 				}

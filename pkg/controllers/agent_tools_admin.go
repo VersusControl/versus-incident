@@ -2,7 +2,6 @@ package controllers
 
 import (
 	"errors"
-	"fmt"
 
 	aitools "github.com/VersusControl/versus-incident/pkg/agent/ai/tools"
 	"github.com/VersusControl/versus-incident/pkg/middleware"
@@ -63,6 +62,15 @@ func NewAgentToolsAdminController(manager *aitools.Manager, snapshot func(tenanc
 	return &AgentToolsAdminController{manager: manager, snapshot: snapshot}
 }
 
+var (
+	answerWhichAgent   = refusal{fiber.StatusBadRequest, "invalid_agent", "Choose the chat agent or the analysis agent."}
+	answerToolNotFound = refusal{fiber.StatusBadRequest, "tool_not_found", "This tool was not found. Reload the page."}
+	answerToolsUnread  = refusal{fiber.StatusServiceUnavailable, "unavailable", "The tool settings could not be read. Try again in a moment."}
+	answerToolsUnsaved = refusal{fiber.StatusServiceUnavailable, "not_saved", "The tool settings could not be saved. Try again in a moment."}
+	answerToolsNotKept = refusal{fiber.StatusServiceUnavailable, "storage_unsupported", "The storage of this Versus can't keep tool settings. Use Postgres storage to change them."}
+	answerToolsChanged = refusal{fiber.StatusConflict, "settings_changed", "Someone else changed the tool settings. Reload the page, then try again."}
+)
+
 func (controller *AgentToolsAdminController) Register(router fiber.Router) {
 	group := router.Group("/admin/agent/tools", adminGatewayGuard)
 	group.Get("", controller.list)
@@ -75,15 +83,15 @@ func (controller *AgentToolsAdminController) Register(router fiber.Router) {
 func (controller *AgentToolsAdminController) listToolsets(ctx *fiber.Ctx) error {
 	agent := aitools.AgentKind(ctx.Query("agent"))
 	if agent != aitools.AgentChat && agent != aitools.AgentAnalyze {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "agent must be chat or analyze"})
+		return answerWhichAgent.send(ctx)
 	}
 	if controller.manager == nil {
-		return ctx.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "toolset settings unavailable"})
+		return answerToolsUnread.send(ctx)
 	}
 	scope := tenancy.NewOrgScope(middleware.OrgFromContext(ctx))
 	view, err := controller.manager.LoadToolsets(scope)
 	if err != nil {
-		return ctx.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "toolset settings unavailable"})
+		return answerToolsUnread.sendFailure(ctx, "read the tool settings", err)
 	}
 	snapshot := controller.snapshot(scope)
 	metadata := aitools.Toolsets()
@@ -91,15 +99,15 @@ func (controller *AgentToolsAdminController) listToolsets(ctx *fiber.Ctx) error 
 	for _, toolset := range metadata {
 		enabled, err := view.Enabled(agent, toolset.ID)
 		if err != nil {
-			return ctx.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "toolset settings unavailable"})
+			return answerToolsUnread.sendFailure(ctx, "read the tool settings", err)
 		}
 		resolution := aitools.Resolve(toolset.Requirement, snapshot, enabled)
 		if view.NewerPolicy() {
-			resolution = aitools.Resolution{State: aitools.StateDisabledByOperator, Reason: "Toolset policy is from a newer version; tools are disabled for compatibility."}
+			resolution = aitools.Resolution{State: aitools.StateDisabledByOperator, Reason: "A newer version of Versus saved these settings, so the tools are off here. Update Versus to use them."}
 		}
 		if toolset.Permission != "" {
 			if allowed, explicit := middleware.RequestPermission(ctx, string(toolset.Permission)); !explicit || !allowed {
-				resolution = aitools.Resolution{State: aitools.StateNeedsPermission, Reason: "infrastructure:view permission is required"}
+				resolution = aitools.Resolution{State: aitools.StateNeedsPermission, Reason: "Your role can't view infrastructure. Ask an admin for access."}
 			}
 		}
 		result = append(result, ToolsetAvailability{
@@ -111,7 +119,7 @@ func (controller *AgentToolsAdminController) listToolsets(ctx *fiber.Ctx) error 
 	}
 	legacy, err := controller.manager.Load(scope)
 	if err != nil {
-		return ctx.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "tool settings unavailable"})
+		return answerToolsUnread.sendFailure(ctx, "read the tool settings", err)
 	}
 	legacyDisabled := false
 	for _, child := range aitools.Catalog() {
@@ -120,7 +128,7 @@ func (controller *AgentToolsAdminController) listToolsets(ctx *fiber.Ctx) error 
 		}
 		enabled, enabledErr := legacy.Enabled(agent, child.Name)
 		if enabledErr != nil {
-			return ctx.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "tool settings unavailable"})
+			return answerToolsUnread.sendFailure(ctx, "read the tool settings", enabledErr)
 		}
 		if !enabled {
 			legacyDisabled = true
@@ -128,7 +136,7 @@ func (controller *AgentToolsAdminController) listToolsets(ctx *fiber.Ctx) error 
 		}
 	}
 	if legacyDisabled {
-		result = append(result, ToolsetAvailability{ID: "versus-core", Section: aitools.SectionCommon, DisplayName: "Versus core", Description: "Restore disabled Versus self-knowledge tools.", IconKey: "common", DocsURL: "https://docs.versusincident.com/#/agent/tools/overview?id=versus-tools", Visibility: aitools.VisibilityNonDefault, State: aitools.StateDisabledByOperator, Reason: "Legacy Versus tools are disabled.", Enabled: false, ChildCount: versusToolCount(), Requirement: aitools.Requirement{Kind: aitools.RequirementNone}})
+		result = append(result, ToolsetAvailability{ID: "versus-core", Section: aitools.SectionCommon, DisplayName: "Versus core", Description: "Restore disabled Versus self-knowledge tools.", IconKey: "common", DocsURL: "https://docs.versusincident.com/#/agent/tools/overview?id=versus-tools", Visibility: aitools.VisibilityNonDefault, State: aitools.StateDisabledByOperator, Reason: "Some Versus tools were turned off in an earlier version. Turn this on to use them again.", Enabled: false, ChildCount: versusToolCount(), Requirement: aitools.Requirement{Kind: aitools.RequirementNone}})
 	}
 	return ctx.JSON(result)
 }
@@ -146,22 +154,22 @@ func versusToolCount() int {
 func (controller *AgentToolsAdminController) list(ctx *fiber.Ctx) error {
 	agent := aitools.AgentKind(ctx.Query("agent"))
 	if agent != aitools.AgentChat && agent != aitools.AgentAnalyze {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "agent must be chat or analyze"})
+		return answerWhichAgent.send(ctx)
 	}
 	if controller.manager == nil {
-		return ctx.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "tool settings unavailable"})
+		return answerToolsUnread.send(ctx)
 	}
 	scope := tenancy.NewOrgScope(middleware.OrgFromContext(ctx))
 	snapshot := controller.snapshot(scope)
 	view, err := controller.manager.Load(scope)
 	if err != nil {
-		return ctx.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "tool settings unavailable"})
+		return answerToolsUnread.sendFailure(ctx, "read the tool settings", err)
 	}
 	result := make([]ToolAvailability, 0, len(aitools.Catalog()))
 	for _, metadata := range aitools.Catalog() {
 		enabled, err := view.Enabled(agent, metadata.Name)
 		if err != nil {
-			return ctx.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "tool settings unavailable"})
+			return answerToolsUnread.sendFailure(ctx, "read the tool settings", err)
 		}
 		resolution := aitools.Resolve(metadata.Requirement, snapshot, enabled)
 		result = append(result, ToolAvailability{
@@ -178,45 +186,46 @@ func (controller *AgentToolsAdminController) put(ctx *fiber.Ctx) error {
 	agent := aitools.AgentKind(ctx.Params("agent"))
 	name := ctx.Params("name")
 	target := boundedToolAuditTarget(agent, name)
-	deny := func(status int, message string) error {
+	deny := func(answer refusal) error {
 		middleware.RecordAdminAudit(ctx, middleware.AuditActionAgentToolChanged, target, middleware.AdminAuditDenied)
-		return ctx.Status(status).JSON(fiber.Map{"error": message})
+		return answer.send(ctx)
 	}
 	if controller.manager == nil {
-		return deny(fiber.StatusServiceUnavailable, "tool settings unavailable")
+		return deny(answerToolsUnread)
 	}
 	var request struct {
 		Enabled *bool `json:"enabled"`
 	}
 	if err := ctx.BodyParser(&request); err != nil || request.Enabled == nil {
-		return deny(fiber.StatusBadRequest, "enabled must be a boolean")
+		return deny(answerBadBody)
 	}
 	scope := tenancy.NewOrgScope(middleware.OrgFromContext(ctx))
 	if owner := groupedOwner(name); owner != "" {
-		return deny(fiber.StatusConflict, "tool is managed by toolset "+owner)
+		return deny(refusal{fiber.StatusConflict, "managed_by_toolset", "This tool is turned on and off together with its group. Change the group instead."})
 	}
 	if *request.Enabled {
 		metadata, ok := aitools.Lookup(name)
 		if !ok {
-			return deny(fiber.StatusBadRequest, "invalid agent or tool")
+			return deny(answerToolNotFound)
 		}
 		resolution := aitools.Resolve(metadata.Requirement, controller.snapshot(scope), true)
 		if resolution.State != aitools.StateAvailable {
-			return deny(fiber.StatusConflict, resolution.Reason)
+			return deny(refusal{fiber.StatusConflict, string(resolution.State), resolution.Reason})
 		}
 	}
 	changed, err := controller.manager.SetEnabled(scope, agent, name, *request.Enabled)
 	if errors.Is(err, aitools.ErrInvalidAgent) || errors.Is(err, aitools.ErrUnknownTool) {
-		return deny(fiber.StatusBadRequest, "invalid agent or tool")
+		return deny(answerToolNotFound)
 	}
 	if errors.Is(err, storage.ErrUnsupported) {
-		return deny(fiber.StatusServiceUnavailable, "durable tool settings unavailable")
+		return deny(answerToolsNotKept)
 	}
 	if errors.Is(err, aitools.ErrConflict) {
-		return deny(fiber.StatusConflict, "tool settings changed concurrently; retry")
+		return deny(answerToolsChanged)
 	}
 	if err != nil {
-		return deny(fiber.StatusServiceUnavailable, "tool settings unavailable")
+		logFailure("save the tool settings", err)
+		return deny(answerToolsUnsaved)
 	}
 	middleware.RecordAdminAudit(ctx, middleware.AuditActionAgentToolChanged, target, middleware.AdminAuditSuccess)
 	return ctx.JSON(fiber.Map{"agent": agent, "name": name, "enabled": *request.Enabled, "changed": changed})
@@ -226,38 +235,38 @@ func (controller *AgentToolsAdminController) putToolset(ctx *fiber.Ctx) error {
 	agent := aitools.AgentKind(ctx.Params("agent"))
 	id := ctx.Params("toolset")
 	target := boundedToolsetAuditTarget(agent, id)
-	deny := func(status int, message string) error {
+	deny := func(answer refusal) error {
 		middleware.RecordAdminAudit(ctx, middleware.AuditActionAgentToolsetChanged, target, middleware.AdminAuditDenied)
-		return ctx.Status(status).JSON(fiber.Map{"error": message})
+		return answer.send(ctx)
 	}
 	if controller.manager == nil {
-		return deny(fiber.StatusServiceUnavailable, "toolset settings unavailable")
+		return deny(answerToolsUnread)
 	}
 	var request struct {
 		Enabled *bool `json:"enabled"`
 	}
 	if err := ctx.BodyParser(&request); err != nil || request.Enabled == nil {
-		return deny(fiber.StatusBadRequest, "enabled must be a boolean")
+		return deny(answerBadBody)
 	}
 	toolset, ok := findToolset(id)
 	if id == "versus-core" {
 		toolset, ok = recoveryToolset(), true
 	}
 	if !ok || (agent != aitools.AgentChat && agent != aitools.AgentAnalyze) {
-		return deny(fiber.StatusBadRequest, "invalid agent or toolset")
+		return deny(answerToolNotFound)
 	}
 	scope := tenancy.NewOrgScope(middleware.OrgFromContext(ctx))
 	if *request.Enabled {
 		resolution := aitools.Resolve(toolset.Requirement, controller.snapshot(scope), true)
 		if resolution.State != aitools.StateAvailable {
-			return deny(fiber.StatusConflict, resolution.Reason)
+			return deny(refusal{fiber.StatusConflict, string(resolution.State), resolution.Reason})
 		}
 	}
 	var changed bool
 	var err error
 	if id == "versus-core" {
 		if !*request.Enabled {
-			return deny(fiber.StatusConflict, "versus-core can only be restored")
+			return deny(refusal{fiber.StatusConflict, "restore_only", "These tools can't be turned off. You can only turn them back on."})
 		}
 		for _, child := range aitools.Catalog() {
 			if child.Group != aitools.GroupVersus {
@@ -274,20 +283,17 @@ func (controller *AgentToolsAdminController) putToolset(ctx *fiber.Ctx) error {
 		changed, err = controller.manager.SetToolsetEnabled(scope, agent, id, *request.Enabled)
 	}
 	if errors.Is(err, aitools.ErrNewerPolicyVersion) {
-		return deny(fiber.StatusConflict, "a newer toolset policy version exists; retry on an upgraded instance")
+		return deny(refusal{fiber.StatusConflict, "newer_version", "A newer version of Versus saved these settings. Update Versus, then try again."})
 	}
 	if errors.Is(err, storage.ErrUnsupported) {
-		return deny(fiber.StatusServiceUnavailable, "durable toolset settings unavailable")
+		return deny(answerToolsNotKept)
 	}
 	if errors.Is(err, aitools.ErrConflict) {
-		action := "disable"
-		if *request.Enabled {
-			action = "enable"
-		}
-		return deny(fiber.StatusConflict, fmt.Sprintf("toolset %s/%s %s conflicted; retry", agent, id, action))
+		return deny(answerToolsChanged)
 	}
 	if err != nil {
-		return deny(fiber.StatusServiceUnavailable, "toolset settings unavailable")
+		logFailure("save the tool settings", err)
+		return deny(answerToolsUnsaved)
 	}
 	middleware.RecordAdminAudit(ctx, middleware.AuditActionAgentToolsetChanged, target, middleware.AdminAuditSuccess)
 	return ctx.JSON(fiber.Map{"agent": agent, "id": id, "enabled": *request.Enabled, "changed": changed})

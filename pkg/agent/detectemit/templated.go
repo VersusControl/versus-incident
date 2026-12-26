@@ -4,24 +4,24 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/VersusControl/versus-incident/pkg/core"
-	"github.com/VersusControl/versus-incident/pkg/stats"
 )
 
 // HeuristicMarker is stamped into every deterministic Summary so an operator
 // reading the incident is never misled into thinking an AI model analyzed it.
 // It is the honesty contract of the AI-free detect path.
-const HeuristicMarker = "Heuristic detection — AI enrichment not configured or unavailable."
+const HeuristicMarker = "This text was written without AI."
 
 // TemplatedFinding builds a core.AIFinding from a brain verdict WITHOUT
 // calling any AI. It is the templated alert the worker sends whenever AI is
 // off, quota-limited, or errors, so a brain-detected anomaly is never silently
 // dropped. It fills the same detect-mode fields the AI path fills (Title,
-// Summary, Severity, Category, Confidence, Suggestions, SampleIDs) using only
-// data already on the AgentResult plus the worker's deviation score/std.
+// Summary, Severity, Category, Suggestions, SampleIDs) using only data already
+// on the AgentResult plus the worker's deviation score/std. Confidence stays 0,
+// which is none: it is a model's rating of its own text.
 //
 // It is pure: no I/O, no clock, no globals — every output is a function of its
 // inputs, which makes it fully unit-testable and reproducible.
@@ -39,16 +39,12 @@ func TemplatedFinding(
 	sigma := deviationSigma(score, baselineStd)
 
 	f := &core.AIFinding{
-		Title:      deterministicTitle(result, svc, score, baselineStd),
-		Summary:    deterministicSummary(result, verdict, svc, explanation),
-		Severity:   severityFromSigma(baselineStd, sigma),
-		Category:   "anomaly",
-		Confidence: heuristicConfidence(baselineStd, sigma),
-		Suggestions: []string{
-			"Review the sampled signals above and correlate with recent deploys or config changes.",
-			"Configure an AI key to enrich future detections with automated triage.",
-		},
-		SampleIDs: deterministicSampleIDs(result),
+		Title:       deterministicTitle(result, verdict, svc, score),
+		Summary:     deterministicSummary(result, verdict, svc, explanation),
+		Severity:    severityFromSigma(baselineStd, sigma),
+		Category:    "anomaly",
+		Suggestions: []string{templatedSuggestion(result)},
+		SampleIDs:   deterministicSampleIDs(result),
 	}
 
 	// Honour an operator-declared severity as a floor exactly as the AI path
@@ -56,6 +52,41 @@ func TemplatedFinding(
 	// applies the same clamp, so the two never disagree.
 	clampSeverityFloor(f, result.RuleSeverity)
 	return f
+}
+
+// TurnOnAIInConfig says how to have AI write these texts where AI is set up in
+// the config file.
+const TurnOnAIInConfig = "To have AI explain alerts like this one, set agent.ai.enable to true and agent.ai.api_key to your AI provider's key in config.yaml."
+
+// TurnOnAIInAdmin says the same where AI is set up in the app.
+const TurnOnAIInAdmin = "To have AI explain alerts like this one, turn on AI and add your AI provider's key in Admin > AI provider."
+
+// templatedSuggestion is the next step that fits any detection. It names the
+// sample signals only when the alert lists some.
+func templatedSuggestion(result core.AgentResult) string {
+	if len(SampleMessages(result.SampleSignals, 1)) > 0 {
+		return "Read the sample signals in this alert, then check what was deployed or changed just before it."
+	}
+	return "Check what was deployed or changed just before this alert."
+}
+
+// plainObservation says what was detected when the detector gave no
+// explanation of its own.
+func plainObservation(result core.AgentResult, verdict core.AgentVerdict, svc string) string {
+	times := fmt.Sprintf("%d times", result.Frequency)
+	if result.Frequency == 1 {
+		times = "once"
+	}
+	logs := isLogs(result)
+	switch {
+	case verdict == core.VerdictUnknown && logs:
+		return fmt.Sprintf("A log message not seen before appeared %s in %s.", times, svc)
+	case verdict == core.VerdictUnknown:
+		return fmt.Sprintf("Something not seen before was measured in %s.", svc)
+	case logs:
+		return fmt.Sprintf("A log message appeared more often than usual in %s: %s.", svc, times)
+	}
+	return fmt.Sprintf("A measured value of %s is far from its usual level.", svc)
 }
 
 // deviationSigma returns the deviation magnitude in standard deviations. The
@@ -73,7 +104,7 @@ func deviationSigma(score, baselineStd float64) float64 {
 
 // severityFromSigma maps deviation magnitude to a canonical severity. With an
 // unknown dispersion (baselineStd<=0) there is no honest magnitude, so it
-// defaults to medium. Otherwise: >=5σ critical, >=3σ high, else medium.
+// defaults to medium. Otherwise: >=5 critical, >=3 high, else medium.
 func severityFromSigma(baselineStd, sigma float64) string {
 	if baselineStd <= 0 {
 		return "medium"
@@ -88,24 +119,6 @@ func severityFromSigma(baselineStd, sigma float64) string {
 	}
 }
 
-// heuristicConfidence is a deterministic, bounded function of the deviation
-// magnitude — NOT a fabricated AI score. Unknown dispersion pins it to 0.5;
-// otherwise it rises linearly with sigma and saturates so it never claims
-// certainty. The result is always within [0, 1].
-func heuristicConfidence(baselineStd, sigma float64) float64 {
-	if baselineStd <= 0 {
-		return 0.5
-	}
-	c := 0.5 + 0.09*sigma
-	if c > 0.95 {
-		c = 0.95
-	}
-	if c < 0.5 {
-		c = 0.5
-	}
-	return c
-}
-
 // resolveSubjectService picks the incident's service label, staying robust when
 // the observation carries no discovered service: it falls back to the first
 // sample signal's Source, then the pattern id, then a generic placeholder.
@@ -118,7 +131,7 @@ func resolveSubjectService(result core.AgentResult, service string) string {
 			return s.Source
 		}
 	}
-	if result.PatternID != "" {
+	if readable(result.PatternID) {
 		return result.PatternID
 	}
 	return "unknown-service"
@@ -138,46 +151,66 @@ func titleSubject(result core.AgentResult) string {
 	if result.Template != "" {
 		return result.Template
 	}
-	if result.PatternID != "" {
+	if readable(result.PatternID) {
 		return result.PatternID
 	}
 	return "anomaly"
 }
 
-// deterministicTitle renders the incident title. With a learned dispersion it
-// uses the metric/trace form carrying the deviation and baseline; otherwise it
-// uses the log form carrying the template and frequency. The baseline is shown
-// in the unit Agent Learning shows (an error fraction as a percent, metric
-// seconds as milliseconds) next to the floored spread the score was taken
-// against, so the σ follows from the two numbers beside it.
-func deterministicTitle(result core.AgentResult, svc string, score, baselineStd float64) string {
-	subject := truncateString(titleSubject(result), 120)
-	if baselineStd > 0 {
-		direction := "above"
-		if score < 0 {
-			direction = "below"
-		}
-		std := stats.FlooredStd(result.Baseline, baselineStd)
-		mean, spread, unit := displayBaseline(result, result.Baseline, std)
-		return fmt.Sprintf("Anomaly: %s — %s (%.1fσ %s baseline %s±%s%s)",
-			svc, subject, math.Abs(score), direction, formatTitleValue(mean), formatTitleValue(spread), unit)
-	}
-	return fmt.Sprintf("Anomaly: %s — %s ×%d", svc, subject, result.Frequency)
+// readable reports whether an ID can be shown. The ID of a metric or a trace
+// joins its parts with a character that has no form.
+func readable(id string) bool {
+	return id != "" && !strings.ContainsFunc(id, unicode.IsControl)
 }
 
-// displayBaseline converts a metric or trace baseline into the unit the Agent
-// Learning view uses: a unit the source stated is kept as is ("Percent" reads
-// "%"); otherwise the golden-signal name decides — error rates are 0–1
-// fractions shown as percent, metric latencies are seconds shown as
-// milliseconds (trace latencies are already milliseconds), traffic is req/s.
-// Log baselines are counts and are returned unchanged with no unit.
-func displayBaseline(result core.AgentResult, mean, std float64) (float64, float64, string) {
-	isTrace := result.SignalKind == "traces"
-	if result.SignalKind != "metrics" && !isTrace {
-		return mean, std, ""
+// maxTitleSubjectBytes bounds the message or signal name in a title.
+const maxTitleSubjectBytes = 120
+
+// deterministicTitle says what happened, in which service, and to what. The
+// numbers are in the summary.
+func deterministicTitle(result core.AgentResult, verdict core.AgentVerdict, svc string, score float64) string {
+	what := "Spike"
+	switch {
+	case verdict == core.VerdictUnknown && isLogs(result):
+		what = "New log message"
+	case verdict == core.VerdictUnknown:
+		what = "New signal"
+	case score < 0:
+		what = "Drop"
 	}
-	signal, unit := "", ""
-	for _, s := range result.SampleSignals {
+	return fmt.Sprintf("%s in %s: %s", what, svc, shortSubject(titleSubject(result)))
+}
+
+func isLogs(result core.AgentResult) bool {
+	return result.SignalKind == "" || result.SignalKind == "logs"
+}
+
+// shortSubject is a title's subject on one line, cut after a whole word where
+// it has one in the second half.
+func shortSubject(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) <= maxTitleSubjectBytes {
+		return s
+	}
+	cut := truncateUTF8(s, maxTitleSubjectBytes)
+	if s[len(cut)] != ' ' {
+		if i := strings.LastIndexByte(cut, ' '); i >= maxTitleSubjectBytes/2 {
+			cut = cut[:i]
+		}
+	}
+	return strings.TrimSpace(cut) + "…"
+}
+
+// displayUnit is what a metric or trace value is multiplied by and followed
+// with, to read as the Agent Learning view shows it: a unit the source stated
+// is kept as is ("Percent" reads "%"); otherwise the golden-signal name
+// decides. Error rates are 0–1 fractions shown as percent, metric latencies
+// are seconds shown as milliseconds (trace latencies are already
+// milliseconds), and traffic is requests a second.
+func displayUnit(signalKind string, samples []core.Signal) (scale float64, unit string) {
+	isTrace := signalKind == "traces"
+	signal := ""
+	for _, s := range samples {
 		if s.Fields == nil {
 			continue
 		}
@@ -188,42 +221,29 @@ func displayBaseline(result core.AgentResult, mean, std float64) (float64, float
 			unit = strings.TrimSpace(v)
 		}
 	}
+	if strings.EqualFold(unit, "percent") {
+		return 1, "%"
+	}
 	if unit != "" {
-		if strings.EqualFold(unit, "percent") {
-			return mean, std, "%"
-		}
-		return mean, std, " " + unit
+		return 1, " " + unit
 	}
 	name := strings.ToLower(strings.TrimSpace(signal))
 	switch {
 	case strings.HasPrefix(name, "saturation") || strings.HasPrefix(name, "gauge:"):
-		return mean, std, ""
+		return 1, ""
 	case strings.Contains(name, "error"):
-		return mean * 100, std * 100, "%"
+		return 100, "%"
 	case strings.Contains(name, "latency") || strings.Contains(name, "p99") || strings.Contains(name, "duration"):
 		if isTrace {
-			return mean, std, " ms"
+			return 1, " ms"
 		}
-		return mean * 1000, std * 1000, " ms"
+		return 1000, " ms"
 	case strings.Contains(name, "rate") || strings.Contains(name, "rps") ||
 		strings.Contains(name, "request") || strings.Contains(name, "traffic") ||
 		strings.Contains(name, "throughput"):
-		return mean, std, " req/s"
+		return 1, " requests a second"
 	default:
-		return mean, std, ""
-	}
-}
-
-// formatTitleValue keeps small baselines readable: two decimals from 1 up,
-// two significant digits below, so a 0.0042 rate never renders as 0.00.
-func formatTitleValue(v float64) string {
-	switch {
-	case v == 0:
-		return "0"
-	case math.Abs(v) >= 1:
-		return strconv.FormatFloat(v, 'f', 2, 64)
-	default:
-		return strconv.FormatFloat(v, 'g', 2, 64)
+		return 1, ""
 	}
 }
 
@@ -238,8 +258,7 @@ func deterministicSummary(
 	var b strings.Builder
 	line := explanation
 	if line == "" {
-		line = fmt.Sprintf("%s anomaly on %s (frequency %d).",
-			capitalize(verdict.String()), svc, result.Frequency)
+		line = plainObservation(result, verdict, svc)
 	}
 	b.WriteString(line)
 	b.WriteString("\n")
@@ -263,15 +282,6 @@ func deterministicSampleIDs(result core.AgentResult) []string {
 		return nil
 	}
 	return []string{result.PatternID}
-}
-
-// capitalize upper-cases the first rune of s, leaving the rest untouched. Used
-// to render a verdict label ("spike") at the start of a summary sentence.
-func capitalize(s string) string {
-	if s == "" {
-		return s
-	}
-	return strings.ToUpper(s[:1]) + s[1:]
 }
 
 // MaxSummaryEvidenceLines caps how many evidence items the templated summary lists.
@@ -302,11 +312,17 @@ func addSubjectAndEvidence(f *core.AIFinding, subject core.FindingSubject, evide
 	if !inSummary {
 		return
 	}
+	// What the summary states already is not said again.
+	stated := func(item core.EvidenceItem) bool { return statedIn(f.Summary, item) }
+	if left := slices.DeleteFunc(slices.Clone(evidence), stated); len(left) < len(evidence) {
+		total -= len(evidence) - len(left)
+		evidence = left
+	}
 	var b strings.Builder
 	b.WriteString(f.Summary)
-	if !subject.IsZero() {
+	if name := strings.TrimSpace(subject.Kind + " " + subject.Name); name != "" && !strings.Contains(f.Summary, name) {
 		b.WriteString("\nSubject: ")
-		b.WriteString(strings.TrimSpace(subject.Kind + " " + subject.Name))
+		b.WriteString(name)
 	}
 	if len(evidence) > 0 {
 		b.WriteString("\nEvidence:")
@@ -318,15 +334,80 @@ func addSubjectAndEvidence(f *core.AIFinding, subject core.FindingSubject, evide
 				break
 			}
 			b.WriteString("\n- ")
-			line := item.Summary
-			if item.Source != "" {
-				line = item.Source + ": " + line
-			}
-			if item.Detail != "" {
-				line += " (" + item.Detail + ")"
-			}
-			b.WriteString(truncateString(line, 200))
+			b.WriteString(truncateString(item.Line(), 200))
 		}
 	}
 	f.Summary = b.String()
+}
+
+// statedIn reports whether text already holds all an evidence item says.
+func statedIn(text string, item core.EvidenceItem) bool {
+	return item.Summary != "" && item.Detail == "" && strings.Contains(text, item.Summary)
+}
+
+// maxMeasuredTextBytes bounds the detector's own sentence in front of a
+// summary the model wrote.
+const maxMeasuredTextBytes = 2 << 10
+
+// Bounds of what a model adds to a measured alert, so that a long reply
+// leaves room for it in a chat message.
+const (
+	maxModelTitleBytes      = 200
+	maxModelSummaryBytes    = 1200
+	maxModelSuggestions     = 5
+	maxModelSuggestionBytes = 300
+)
+
+// limitModelText shortens the title, summary and suggestions a model wrote.
+func limitModelText(f *core.AIFinding) {
+	if f == nil {
+		return
+	}
+	short := func(s string, n int) string {
+		if len(s) <= n {
+			return s
+		}
+		return strings.TrimSpace(truncateUTF8(s, n)) + "… (shortened)"
+	}
+	f.Title = truncateString(f.Title, maxModelTitleBytes)
+	f.Summary = short(f.Summary, maxModelSummaryBytes)
+	var suggestions []string
+	for _, s := range f.Suggestions[:min(len(f.Suggestions), maxModelSuggestions)] {
+		suggestions = append(suggestions, short(s, maxModelSuggestionBytes))
+	}
+	f.Suggestions = suggestions
+}
+
+// addMeasured puts what the detector measured in front of the summary a model
+// wrote: its own sentence, then the evidence that sentence does not state
+// already. It comes first so that neither a long nor a misleading reply can
+// push it out of a notification. The text is already redacted.
+func addMeasured(f *core.AIFinding, explanation string, evidence []core.EvidenceItem, total int) {
+	if f == nil {
+		return
+	}
+	var parts []string
+	if explanation != "" {
+		text := truncateUTF8(explanation, maxMeasuredTextBytes)
+		if text != explanation {
+			text += "…"
+		}
+		parts = append(parts, text)
+	}
+	listed := 0
+	for i, item := range evidence {
+		if statedIn(explanation, item) {
+			continue
+		}
+		if listed == MaxSummaryEvidenceLines {
+			parts = append(parts, fmt.Sprintf("- … %d more", total-i))
+			break
+		}
+		parts = append(parts, "- "+truncateString(item.Line(), 200))
+		listed++
+	}
+	if len(parts) == 0 {
+		return
+	}
+	f.Summary = strings.Join(parts, "\n") + "\n\n" + f.Summary
 }

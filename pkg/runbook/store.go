@@ -172,6 +172,31 @@ func (s *Store) Delete(id string) bool {
 	return true
 }
 
+// lacksVector is whether withoutVector returns any.
+func (s *Store) lacksVector() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, r := range s.records {
+		if len(r.Vector) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// withoutVector returns the records that can't be found by a search yet.
+func (s *Store) withoutVector() []Record {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []Record
+	for _, r := range s.records {
+		if len(r.Vector) == 0 {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // All returns every record, ordered by ID for determinism.
 func (s *Store) All() []Record {
 	if s == nil {

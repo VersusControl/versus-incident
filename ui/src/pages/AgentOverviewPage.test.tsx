@@ -40,6 +40,53 @@ beforeEach(() => {
   vi.mocked(api.getServiceHealth).mockResolvedValue({ snapshot_id: "", generated_at: "2026-09-10T12:00:00Z", latest_attempt: "", next_collection_at: "", settings_revision: 0, window_seconds: 300, services: [], domains: [], facets: {}, coverage: { total_services: 0, observed_services: 0, partial: false }, capabilities: [{ family: "logs", measures: { activity: { state: "not_configured" } } }] });
 });
 
+describe("Service Heatmap warning", () => {
+  const partial = (reason_code: string, isPartial = true) => ({
+    snapshot_id: "s", generated_at: "2026-12-24T12:00:00Z", latest_attempt: "", next_collection_at: "", settings_revision: 0, window_seconds: 300,
+    services: [{
+      org_id: "default", service: "checkout", domain: "shop", kind: "service", severity: "nominal", assessment_basis: "Logs + incidents", active_incidents: 0,
+      logs: { service: "checkout", source_id: "loki", matched_logs: 12, unique_patterns: 3, new_patterns: 0, unknown_patterns: 0, spiking_patterns: 0, severity_counts: {}, estimated: true },
+      availability: { logs: { state: isPartial ? "partial" : "ready", reason_code } },
+    }],
+    domains: [], facets: {}, coverage: { total_services: 1, observed_services: 1, partial: isPartial }, capabilities: [],
+  }) as unknown as Awaited<ReturnType<typeof api.getServiceHealth>>;
+
+  it.each([
+    ["older_logs_dropped", "the oldest ones of this window are missing", true],
+    ["pattern_cardinality_limited", "This doesn't change their log totals or states.", true],
+    ["brand_new_reason", "Some of the data is missing", false],
+  ])("explains %s behind the icon in the top bar", async (reason, sentence, readLess) => {
+    vi.mocked(api.getServiceHealth).mockResolvedValue(partial(reason));
+    renderPage();
+    const icon = await within(screen.getByRole("banner")).findByRole("button", { name: "Incomplete data" });
+    expect(within(screen.getByRole("tabpanel")).queryByText("Incomplete data")).toBeNull();
+    // Said once per page, not on every tile.
+    expect(within(screen.getByRole("tabpanel")).queryByText(/^(?:Oldest logs missing|Pattern counts too low)$/)).toBeNull();
+    expect(document.body.textContent).not.toContain(sentence);
+    fireEvent.click(icon);
+    const details = await screen.findByRole("region", { name: "Service Heatmap data details" });
+    expect(within(details).getAllByRole("listitem")).toHaveLength(1);
+    expect(details.textContent).toContain(sentence);
+    expect(within(details).queryByRole("link", { name: "Timing" })?.getAttribute("href") ?? null).toBe(readLess ? "/settings?section=service-health" : null);
+    expect(details.textContent?.includes("narrow or turn off log sources")).toBe(readLess);
+    expect(document.body.textContent).not.toContain(reason);
+    expect(details.textContent).not.toMatch(/[·•∙]/);
+  });
+
+  it("shows no icon when nothing is missing, or on another tab", async () => {
+    vi.mocked(api.getServiceHealth).mockResolvedValue(partial("", false));
+    renderPage();
+    await screen.findByTestId("service-health-coverage-summary");
+    expect(screen.queryByRole("button", { name: "Incomplete data" })).toBeNull();
+    cleanup();
+    vi.mocked(api.getServiceHealth).mockResolvedValue(partial("older_logs_dropped"));
+    renderPage();
+    await screen.findByRole("button", { name: "Incomplete data" });
+    fireEvent.click(screen.getByRole("tab", { name: "Activity" }));
+    expect(screen.queryByRole("button", { name: "Incomplete data" })).toBeNull();
+  });
+});
+
 describe("Agent Overview workspace", () => {
   it.each([false, true])("orders the tabs Activity, Services, Learning and shows Activity by default (phone %s)", async (mobile) => {
     setViewport(mobile);
@@ -163,11 +210,11 @@ describe("Agent Overview workspace", () => {
     const first = within(rows[0]).getByRole("link");
     expect(first.getAttribute("href")).toBe("/agent/decisions/shadow/pattern-0");
     expect(first.getAttribute("title")).toBe(`message 0 ${"x".repeat(200)}`);
-    expect(rows[0].textContent).toContain("Log spike");
+    expect(rows[0].textContent).toContain("Spike");
     expect(within(rows[0]).getByText("svc-0").title).toBe("svc-0");
     expect(within(rows[0]).getByText("svc-0").className).toContain("truncate");
-    expect(rows[1].textContent).toContain("Unknown");
-    expect(rows[2].textContent).toContain("New behavior");
+    expect(rows[1].textContent).toContain("No service found");
+    expect(rows[2].textContent).toContain("New");
     expect(rows[0].querySelector("time")?.getAttribute("dateTime")).toBe("2026-09-10T11:58:00Z");
     expect(within(region).getByRole("link", { name: /View all/ }).getAttribute("href")).toBe("/agent/decisions?tab=shadow");
   });
@@ -177,8 +224,8 @@ describe("Agent Overview workspace", () => {
     renderPage("learning");
     expect(await screen.findByText("7")).toBeTruthy();
     expect(await screen.findByText("No log patterns learned yet")).toBeTruthy();
-    expect(screen.getByText("Metric baselines")).toBeTruthy();
-    expect(screen.getByText("Trace baselines")).toBeTruthy();
+    expect(screen.getByText("Metrics learned")).toBeTruthy();
+    expect(screen.getByText("Traces learned")).toBeTruthy();
     expect(screen.queryByRole("progressbar")).toBeNull();
   });
 
@@ -188,14 +235,14 @@ describe("Agent Overview workspace", () => {
     unmount();
     vi.mocked(api.listBaselines).mockRejectedValue(new ApiError(503, "unavailable"));
     renderPage("learning");
-    expect(await screen.findByText("Couldn't load baselines")).toBeTruthy();
+    expect(await screen.findByText("Couldn't load what the agent learned")).toBeTruthy();
     expect(screen.queryByText("Enterprise")).toBeNull();
   });
 
   it("leaves agent status to the top bar without a duplicate settings action", async () => {
     vi.mocked(api.getAgentConfig).mockResolvedValue({ enable: false } as AgentConfigView);
     renderPage();
-    expect(await screen.findByText("agent off")).toBeTruthy();
+    expect(await screen.findByText("Agent off")).toBeTruthy();
     expect(await screen.findByRole("heading", { name: "Service Heatmap" })).toBeTruthy();
     expect(screen.queryByRole("link", { name: "Agent settings" })).toBeNull();
     expect(screen.getAllByRole("link", { name: "Service Health Timing settings" })).toHaveLength(1);

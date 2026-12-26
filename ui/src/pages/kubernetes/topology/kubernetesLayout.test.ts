@@ -51,8 +51,8 @@ describe("Kubernetes layout", () => {
     const [b] = bundleEdges([e("a", "b", "manages"), e("b", "a", "routes-to", { count: 2 })]);
     expect(b.count).toBe(3);
     expect(b.kind).toBe("traffic");
-    expect(b.label).toBe("Manages, Routes to · 3");
-    expect(bundleEdges([e("a", "b", "manages"), e("a", "b", "scales"), e("a", "b", "uses")])[0].label).toBe("3 kinds of link · 3");
+    expect(b.label).toBe("Manages, Routes to (3)");
+    expect(bundleEdges([e("a", "b", "manages"), e("a", "b", "scales"), e("a", "b", "uses")])[0].label).toBe("3 kinds of link (3)");
     expect(bundleEdges([e("a", "b", "uses", { not_read: true })])[0].kind).toBe("unread");
     expect(bundleEdges([e("a", "b", "uses", { not_read: true }), e("a", "b", "manages")])[0].kind).toBe("owns");
   });
@@ -105,12 +105,12 @@ describe("Kubernetes line styles", () => {
 
 describe("card words", () => {
   it("shows the number after the kind, biggest first, and a workload's replicas or folded resources after its kind", () => {
-    expect(countsLine({ Deployment: 2, Pod: 12, Service: 3, Secret: 1 })).toBe("Pod\u00a012 · Service\u00a03 · Deployment\u00a02");
+    expect(countsLine({ Deployment: 2, Pod: 12, Service: 3, Secret: 1 })).toBe("Pod\u00a012, Service\u00a03, Deployment\u00a02");
     const card = (extra: Partial<KubernetesTopologyCard>): KubernetesTopologyCard => ({ id: "x", type: "resource", name: "web", broken: 0, ...extra });
     // A workload with replicas reads them in place of what it folds; a kind without them still lists what it folds.
-    expect(cardSubtitle(card({ kind: "Deployment", collapsed: { count: 4, kinds: { ReplicaSet: 1, Pod: 3 }, health: "ok" } }))).toBe("Deployment · 0/0 ready");
-    expect(cardSubtitle(card({ kind: "CronJob", collapsed: { count: 2, kinds: { Pod: 1, Job: 1 }, health: "ok" } }))).toBe("CronJob · Job\u00a01 · Pod\u00a01");
-    expect(cardSubtitle(card({ kind: "Service", namespace: "payments", external: true }))).toBe("Service · payments");
+    expect(cardSubtitle(card({ kind: "Deployment", collapsed: { count: 4, kinds: { ReplicaSet: 1, Pod: 3 }, health: "ok" } }))).toBe("Deployment, 0/0 ready");
+    expect(cardSubtitle(card({ kind: "CronJob", collapsed: { count: 2, kinds: { Pod: 1, Job: 1 }, health: "ok" } }))).toBe("CronJob, Job\u00a01, Pod\u00a01");
+    expect(cardSubtitle(card({ kind: "Service", namespace: "payments", external: true }))).toBe("Service, payments");
     expect(cardSubtitle(card({ type: "not_read", kind: "Secret", reason: "forbidden" }))).toBe("Not read");
     expect(cardName(card({ type: "group", name: "~unattached", group: "~unattached" }))).toBe("Unattached config and volumes");
     expect(cardHealth(card({ health: "ok", collapsed: { count: 3, kinds: { Pod: 3 }, health: "critical" } }))).toBe("critical");

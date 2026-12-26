@@ -22,6 +22,7 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/core"
 	"github.com/VersusControl/versus-incident/pkg/kubernetes/breaklogs"
 	"github.com/VersusControl/versus-incident/pkg/logging"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 )
 
@@ -606,17 +607,7 @@ func (reads *SystemReads) learningWithin(service *Service, clusterID string, max
 	// for a bounded time: a store that does not answer refuses the read
 	// instead of holding it. At most one read per cluster is in flight; a
 	// caller that finds one waits for it rather than starting another.
-	reads.mu.Lock()
-	load := reads.loading[clusterID]
-	if load == nil {
-		load = &systemSettingsLoad{done: make(chan struct{}), startedAt: now}
-		reads.loading[clusterID] = load
-		provider, key := service.logSettingsStore()
-		go reads.loadSettings(clusterID, provider, key, now, load)
-	} else {
-		load.joined++
-	}
-	reads.mu.Unlock()
+	load := reads.startSettingsLoad(service, clusterID, now)
 	timer := time.NewTimer(reads.settingsWait)
 	defer timer.Stop()
 	select {
@@ -630,6 +621,21 @@ func (reads *SystemReads) learningWithin(service *Service, clusterID string, max
 	case <-timer.C:
 		return breaklogs.Learning{}, errSystemSettingsSlow
 	}
+}
+
+// startSettingsLoad joins the read in flight for the cluster, or starts one.
+func (reads *SystemReads) startSettingsLoad(service *Service, clusterID string, now time.Time) *systemSettingsLoad {
+	reads.mu.Lock()
+	defer reads.mu.Unlock()
+	if load := reads.loading[clusterID]; load != nil {
+		load.joined++
+		return load
+	}
+	provider, key := service.logSettingsStore()
+	load := &systemSettingsLoad{done: make(chan struct{}), startedAt: now}
+	reads.loading[clusterID] = load
+	safego.Go("kubernetes learning settings", func() { reads.loadSettings(clusterID, provider, key, now, load) })
+	return load
 }
 
 // errSystemSettingsSlow is a settings load that did not answer in time.
@@ -649,7 +655,12 @@ type systemSettingsLoad struct {
 // loadSettings reads one cluster's setting, caches a success and ends the
 // in-flight read. A failed load is never cached.
 func (reads *SystemReads) loadSettings(clusterID string, provider storage.Provider, key string, now time.Time, load *systemSettingsLoad) {
-	state, err := breaklogs.LoadSettings(provider, key)
+	var learning breaklogs.Learning
+	err := safego.Call("kubernetes learning settings", func() error {
+		state, err := breaklogs.LoadSettings(provider, key)
+		learning = state.Settings.Learning
+		return err
+	})
 	reads.mu.Lock()
 	defer reads.mu.Unlock()
 	delete(reads.loading, clusterID)
@@ -657,8 +668,8 @@ func (reads *SystemReads) loadSettings(clusterID string, provider storage.Provid
 		delete(reads.settings, clusterID)
 		load.err = err
 	} else {
-		reads.settings[clusterID] = systemReadSettings{learning: state.Settings.Learning, loadedAt: now}
-		load.learning = state.Settings.Learning
+		reads.settings[clusterID] = systemReadSettings{learning: learning, loadedAt: now}
+		load.learning = learning
 	}
 	close(load.done)
 }
@@ -686,10 +697,9 @@ func (reads *SystemReads) askPolicy(ctx context.Context, clusterID string, lane 
 	if reads.policyStarted != nil {
 		reads.policyStarted()
 	}
-	go func() {
+	safego.Go("kubernetes read policy", func() {
 		allowed := false
 		defer func() {
-			_ = recover()
 			reads.mu.Lock()
 			defer reads.mu.Unlock()
 			answer <- allowed
@@ -701,7 +711,7 @@ func (reads *SystemReads) askPolicy(ctx context.Context, clusterID string, lane 
 			}
 		}()
 		allowed = reads.policy(ctx, clusterID, lane, namespace)
-	}()
+	})
 	select {
 	case allowed := <-answer:
 		if !allowed {

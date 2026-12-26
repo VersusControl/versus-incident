@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/VersusControl/versus-incident/pkg/agent/ai"
+	"github.com/VersusControl/versus-incident/pkg/agent/detectemit"
 	"github.com/VersusControl/versus-incident/pkg/config"
 	"github.com/VersusControl/versus-incident/pkg/core"
 	"github.com/VersusControl/versus-incident/pkg/storage"
@@ -58,7 +60,7 @@ func emitRequest() DetectRequest {
 		Service: "checkout", Frequency: 7,
 		Samples:  []core.Signal{{Message: "db timeout 30s", Source: "checkout", Severity: "low"}, {Message: "db timeout 31s"}},
 		Verdict:  core.VerdictSpike,
-		Baseline: 2, Score: 4.5, BaselineStd: 1, Explanation: "7/s = 4.5σ above 2/s ± 1",
+		Baseline: 2, Score: 4.5, BaselineStd: 1, Explanation: "Seen 7 times a second, usually 2 times a second.",
 		Severity: "high",
 	}
 }
@@ -338,6 +340,7 @@ func TestDetectEmitter_CarriesSubjectAndEvidence(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			r := evidenceRequest()
+			r.Measured = true
 			callerEvidence := append([]core.EvidenceItem(nil), r.Evidence...)
 			var sent *core.AIFinding
 			audit := &captureAudit{}
@@ -360,13 +363,195 @@ func TestDetectEmitter_CarriesSubjectAndEvidence(t *testing.T) {
 			if hasText != tc.templated {
 				t.Fatalf("summary text with subject/evidence = %v, want %v: %q", hasText, tc.templated, sent.Summary)
 			}
-			if !tc.templated && sent.Summary != "pool exhausted" {
-				t.Fatalf("AI summary changed: %q", sent.Summary)
+			const measured = "Seen 7 times a second, usually 2 times a second.\n- metrics: restarts 0 -> 5 in 10m (baseline 0.1/h)\n- events: BackOff restarting failed container\n\n"
+			if !tc.templated && sent.Summary != measured+"pool exhausted" {
+				t.Fatalf("AI summary = %q, want what was measured, then the model's text", sent.Summary)
 			}
-			if cached, ok := e.AI.DetectAI().Cache.Get("cond-1"); ok && (len(cached.Evidence) != 0 || !cached.Subject.IsZero()) {
+			if cached, ok := e.AI.DetectAI().Cache.Get("cond-1"); ok && (len(cached.Evidence) != 0 || !cached.Subject.IsZero() || cached.Summary != "pool exhausted") {
 				t.Fatalf("cache holds request evidence: %+v", cached)
 			}
 		})
+	}
+}
+
+// taskAgent is a detect model that keeps the task it was given.
+type taskAgent struct {
+	fakeAgent
+	task core.DetectTask
+}
+
+func (a *taskAgent) Run(ctx context.Context, task core.AITask) (*core.AICallResult, error) {
+	a.task = task.(core.DetectTask)
+	return a.fakeAgent.Run(ctx, task)
+}
+
+// What the detector measured reaches the model and stays first in the summary
+// it writes, scrubbed. Only a request marked as measured adds its evidence and
+// service, and loses its pattern template.
+func TestDetectEmitter_TheMeasurementReachesTheModelAndTheSummary(t *testing.T) {
+	const canary = "hunter2canary"
+	const summary = "Seen 7 times a second, usually 2 times a second.\n\npool exhausted"
+	var template string
+	run := func(r DetectRequest) (core.DetectTask, *core.AIFinding) {
+		model := &taskAgent{fakeAgent: fakeAgent{finding: aiFinding()}}
+		var sent *core.AIFinding
+		e := &DetectEmitter{AI: AIBundle{Detect: model}, Logf: (&captureLines{}).logf,
+			Emitter: func(f *core.AIFinding, r core.AgentResult, _, _ string) error {
+				sent, template = f, r.Template
+				return nil
+			}}
+		if got := e.Emit(context.Background(), r); got != "emitted" {
+			t.Fatalf("outcome = %q", got)
+		}
+		return model.task, sent
+	}
+
+	for _, kind := range []string{"logs", "metrics", "traces"} {
+		r := emitRequest()
+		r.SignalKind = kind
+		task, sent := run(r)
+		if task.Measured || task.Explanation != r.Explanation || task.Evidence != nil || task.Service != "" || sent.Summary != summary || template != r.Title {
+			t.Fatalf("%s: task %+v, summary %q, template %q", kind, task, sent.Summary, template)
+		}
+	}
+	secret := emitRequest()
+	secret.Explanation += " password=" + canary
+	task, sent := run(secret)
+	if text := fmt.Sprintf("%+v %+v", task, sent); strings.Contains(text, canary) {
+		t.Fatalf("a secret of a log detection reached the model or the alert: %s", text)
+	}
+	fresh := emitRequest()
+	fresh.Explanation = ""
+	if task, sent = run(fresh); task.Explanation != "" || sent.Summary != "pool exhausted" {
+		t.Fatalf("a detection with nothing measured: task %+v, summary %q", task, sent.Summary)
+	}
+
+	plain := evidenceRequest()
+	task, sent = run(plain)
+	if task.Measured || task.Evidence != nil || sent.Summary != summary || len(sent.Evidence) != 2 {
+		t.Fatalf("evidence alone changes the text: task %+v, summary %q", task, sent.Summary)
+	}
+
+	r := evidenceRequest()
+	r.Measured = true
+	r.Title += " password=" + canary
+	r.Explanation += " password=" + canary
+	r.Evidence[0].Summary += " password=" + canary
+	task, sent = run(r)
+	if !task.Measured || !strings.HasPrefix(task.Explanation, "Seen 7 times a second") || len(task.Evidence) != 2 || task.Service != "checkout" {
+		t.Fatalf("task does not hold what was measured: %+v", task)
+	}
+	if text := fmt.Sprintf("%+v %+v", task, sent); strings.Contains(text, canary) {
+		t.Fatalf("a secret reached the model or the alert: %s", text)
+	}
+}
+
+// Values the explanation already states are not listed a second time, and a
+// very long explanation is cut, so the model's text still follows it.
+func TestDetectEmitter_MeasuredTextIsShortAndNotRepeated(t *testing.T) {
+	summary := func(explanation string) string {
+		r := emitRequest()
+		r.Explanation, r.Measured = explanation, true
+		r.Evidence = []core.EvidenceItem{{Source: "metrics", Summary: "CPU: 900m"}}
+		var sent *core.AIFinding
+		e := &DetectEmitter{AI: AIBundle{Detect: &fakeAgent{finding: aiFinding()}}, Logf: (&captureLines{}).logf,
+			Emitter: func(f *core.AIFinding, _ core.AgentResult, _, _ string) error { sent = f; return nil }}
+		e.Emit(context.Background(), r)
+		return sent.Summary
+	}
+	if got := summary("CPU is high. CPU: 900m."); got != "CPU is high. CPU: 900m.\n\npool exhausted" {
+		t.Errorf("summary %q repeats a value", got)
+	}
+	got := summary("CPU: 900m. " + strings.Repeat("é", 4<<10))
+	if len(got) > 2200 || !utf8.ValidString(got) || !strings.HasSuffix(got, "…\n\npool exhausted") {
+		t.Errorf("long explanation gives a summary of %d bytes ending %q", len(got), got[len(got)-40:])
+	}
+}
+
+// A long reply is shortened and says so, and does not change the model's own
+// finding; the same reply to a log detection stays whole.
+func TestDetectEmitter_LongModelTextLeavesRoomForTheMeasurement(t *testing.T) {
+	long := core.AIFinding{Title: strings.Repeat("é", 500), Summary: strings.Repeat("é", 3000), Severity: "high", Confidence: 0.8, Suggestions: slices.Repeat([]string{strings.Repeat("ü", 900)}, 12)}
+	for _, measured := range []bool{true, false} {
+		reply := long
+		own := slices.Clone(long.Suggestions)
+		reply.Suggestions = own
+		var sent *core.AIFinding
+		e := &DetectEmitter{AI: AIBundle{Detect: &fakeAgent{finding: &reply}}, Logf: (&captureLines{}).logf,
+			Emitter: func(f *core.AIFinding, _ core.AgentResult, _, _ string) error { sent = f; return nil }}
+		r := emitRequest()
+		r.Explanation, r.Measured = "CPU is high.", measured
+		e.Emit(context.Background(), r)
+		if !measured {
+			if sent.Summary != "CPU is high.\n\n"+long.Summary || sent.Title != long.Title || len(sent.Suggestions) != 12 {
+				t.Errorf("a log detection was shortened: %d bytes, %d suggestions", len(sent.Summary), len(sent.Suggestions))
+			}
+			continue
+		}
+		if len(sent.Summary) > 1300 || !strings.HasPrefix(sent.Summary, "CPU is high.\n\né") || !strings.HasSuffix(sent.Summary, "é… (shortened)") || !utf8.ValidString(sent.Summary) {
+			t.Errorf("summary of %d bytes ends %q", len(sent.Summary), sent.Summary[len(sent.Summary)-30:])
+		}
+		if len(sent.Title) > 203 || !utf8.ValidString(sent.Title) {
+			t.Errorf("title of %d bytes", len(sent.Title))
+		}
+		if len(sent.Suggestions) != 5 || len(sent.Suggestions[0]) > 330 || !strings.HasSuffix(sent.Suggestions[0], "ü… (shortened)") {
+			t.Errorf("%d suggestions, the first of %d bytes", len(sent.Suggestions), len(sent.Suggestions[0]))
+		}
+		if len(own[0]) != 1800 {
+			t.Error("the model's own suggestions were changed in place")
+		}
+	}
+}
+
+// Text written without AI has no confidence, whatever the alert is about; what
+// a model writes about AI does not take its confidence away.
+func TestDetectEmitter_ConfidenceIsTheModels(t *testing.T) {
+	confidence := func(ai AIBundle, measured bool) float64 {
+		var sent *core.AIFinding
+		e := &DetectEmitter{AI: ai, Logf: (&captureLines{}).logf,
+			Emitter: func(f *core.AIFinding, _ core.AgentResult, _, _ string) error { sent = f; return nil }}
+		r := evidenceRequest()
+		r.Measured = measured
+		e.Emit(context.Background(), r)
+		return sent.Confidence
+	}
+	wrote := aiFinding()
+	wrote.Summary = "The runbook was written without AI."
+	if got := confidence(AIBundle{Detect: &fakeAgent{finding: wrote}}, true); got != 0.8 {
+		t.Errorf("the model's confidence became %v", got)
+	}
+	for _, measured := range []bool{true, false} {
+		if got := confidence(AIBundle{}, measured); got != 0 {
+			t.Errorf("measured %v: an alert without AI has the confidence %v", measured, got)
+		}
+		if got := confidence(AIBundle{Detect: &fakeAgent{err: errors.New("down")}}, measured); got != 0 {
+			t.Errorf("measured %v: an alert after a failed AI call has the confidence %v", measured, got)
+		}
+	}
+}
+
+// Titles, evidence and samples are cut between characters.
+func TestDetectEmitter_CutsBetweenCharacters(t *testing.T) {
+	for shift := range 4 {
+		long := strings.Repeat("x", shift) + strings.Repeat("🔥", 200)
+		for _, measured := range []bool{true, false} {
+			r := evidenceRequest()
+			r.Title, r.Measured = long, measured
+			r.Samples = []core.Signal{{Message: long}}
+			r.Evidence[0].Summary = long
+			lines := &captureLines{}
+			var sent *core.AIFinding
+			e := &DetectEmitter{Logf: lines.logf, Emitter: func(f *core.AIFinding, _ core.AgentResult, _, _ string) error { sent = f; return nil }}
+			e.Emit(context.Background(), r)
+			for _, text := range append([]string{sent.Title, sent.Summary}, lines.lines...) {
+				if !utf8.ValidString(text) {
+					t.Fatalf("shift %d, measured %v: cut inside a character: %q", shift, measured, text)
+				}
+			}
+		}
+		if got := truncateString(long, 120); !utf8.ValidString(got) {
+			t.Fatalf("shift %d: %q", shift, got)
+		}
 	}
 }
 
@@ -638,5 +823,82 @@ func TestDetectEmitter_ScrubsSubjectName(t *testing.T) {
 	e.Emit(context.Background(), r)
 	if sent.Subject.Name != "ns/[gone]-pod" || strings.Contains(sent.Summary, "canary7q") {
 		t.Fatalf("subject = %+v, summary %q", sent.Subject, sent.Summary)
+	}
+}
+
+// An alert no model wrote says so in plain words. It says how to turn AI on
+// only when AI is off or not set up, and where this deployment does that.
+func TestDetectEmitter_TemplatedAlertSaysHowToTurnOnAIOnlyWhenItIsOff(t *testing.T) {
+	const check = "Read the sample signals in this alert, then check what was deployed or changed just before it."
+	spent := ai.NewDistributedRateLimiter(1, nil, "", nil)
+	spent.Allow()
+	cases := []struct {
+		name    string
+		emitter DetectEmitter
+		change  func(*DetectRequest)
+		want    []string
+	}{
+		{"not set up", DetectEmitter{}, nil, []string{check, detectemit.TurnOnAIInConfig}},
+		{"off in the app", DetectEmitter{AI: AIBundle{Detect: &fakeAgent{finding: aiFinding()}}, TurnOnAI: detectemit.TurnOnAIInAdmin,
+			AIEnabled: func(context.Context) bool { return false }}, nil, []string{check, detectemit.TurnOnAIInAdmin}},
+		{"over its limit", DetectEmitter{AI: AIBundle{Detect: &fakeAgent{finding: aiFinding()}, Rate: spent}}, nil, []string{check}},
+		{"failing", DetectEmitter{AI: AIBundle{Detect: &fakeAgent{err: errors.New("down")}}}, nil, []string{check}},
+		{"no samples", DetectEmitter{}, func(r *DetectRequest) { r.Samples = nil },
+			[]string{"Check what was deployed or changed just before this alert.", detectemit.TurnOnAIInConfig}},
+		{"the detector's own next step", DetectEmitter{}, func(r *DetectRequest) { r.Suggestions = []string{"Open the Pod."} },
+			[]string{"Open the Pod.", detectemit.TurnOnAIInConfig}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var sent *core.AIFinding
+			e := tc.emitter
+			e.Logf = (&captureLines{}).logf
+			e.Emitter = func(f *core.AIFinding, _ core.AgentResult, _, _ string) error { sent = f; return nil }
+			r := emitRequest()
+			if tc.change != nil {
+				tc.change(&r)
+			}
+			e.Emit(context.Background(), r)
+			if !reflect.DeepEqual(sent.Suggestions, tc.want) {
+				t.Errorf("suggestions %q, want %q", sent.Suggestions, tc.want)
+			}
+			if !strings.Contains(sent.Summary, "\nThis text was written without AI.") {
+				t.Errorf("summary %q does not say plainly that no AI wrote it", sent.Summary)
+			}
+		})
+	}
+}
+
+// With no explanation from the detector the summary still says in words what
+// was seen.
+func TestTemplatedSummarySaysWhatWasSeen(t *testing.T) {
+	for _, tc := range []struct {
+		kind    string
+		verdict core.AgentVerdict
+		times   int
+		want    string
+	}{
+		{"logs", core.VerdictUnknown, 1, "A log message not seen before appeared once in checkout."},
+		{"", core.VerdictUnknown, 7, "A log message not seen before appeared 7 times in checkout."},
+		{"logs", core.VerdictSpike, 7, "A log message appeared more often than usual in checkout: 7 times."},
+		{"metrics", core.VerdictUnknown, 7, "Something not seen before was measured in checkout."},
+		{"traces", core.VerdictSpike, 7, "A measured value of checkout is far from its usual level."},
+	} {
+		f := deterministicFinding(core.AgentResult{SignalKind: tc.kind, Frequency: tc.times}, tc.verdict, "checkout", 0, 0, "")
+		if first, _, _ := strings.Cut(f.Summary, "\n"); first != tc.want {
+			t.Errorf("%s %s: %q, want %q", tc.kind, tc.verdict, first, tc.want)
+		}
+	}
+}
+
+// The agent points at the app when its AI settings live there.
+func TestWorkerEmitterPointsAtWhereAIIsSetUp(t *testing.T) {
+	if got := (&Worker{}).newDetectEmitter().TurnOnAI; got != "" {
+		t.Errorf("without settings in the app: %q", got)
+	}
+	SetAISettingsResolver(&stubAIKeyResolver{})
+	t.Cleanup(func() { SetAISettingsResolver(nil) })
+	if got := (&Worker{}).newDetectEmitter().TurnOnAI; got != detectemit.TurnOnAIInAdmin {
+		t.Errorf("with settings in the app: %q", got)
 	}
 }

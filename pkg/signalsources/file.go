@@ -16,6 +16,7 @@ import (
 
 	"github.com/VersusControl/versus-incident/pkg/config"
 	"github.com/VersusControl/versus-incident/pkg/core"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 // FileSource tails a log file on disk. It is intended primarily for local
@@ -196,7 +197,7 @@ func (s *FileSource) Pull(_ context.Context, _ time.Time) ([]core.Signal, time.T
 	s.offset += bytesRead
 	if persistErr := s.saveOffset(s.offset); persistErr != nil {
 		// Non-fatal: offset will be re-saved next tick.
-		log.Printf("file source %s: cursor save failed: %v", s.name, persistErr)
+		log.Printf("file source %s: cursor save failed: %v", s.name, utils.SafeErrorText(persistErr))
 	}
 	if err != nil && err != io.EOF {
 		return signals, cursor, fmt.Errorf("read %s: %w", s.cfg.Path, err)

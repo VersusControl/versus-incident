@@ -22,6 +22,7 @@ import (
 	einowrap "github.com/VersusControl/versus-incident/pkg/agent/ai/eino"
 	"github.com/VersusControl/versus-incident/pkg/config"
 	"github.com/VersusControl/versus-incident/pkg/core"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 // Agent is the detect-kind AIAgent. It binds the resolved per-task
@@ -111,10 +112,11 @@ func (a *Agent) Run(ctx context.Context, task core.AITask) (*core.AICallResult, 
 	if !ok {
 		return nil, fmt.Errorf("detect: expected DetectTask, got %s", task.Kind())
 	}
-	return a.analyze(ctx, dt.Result)
+	return a.analyze(ctx, dt)
 }
 
-func (a *Agent) analyze(ctx context.Context, r core.AgentResult) (*core.AICallResult, error) {
+func (a *Agent) analyze(ctx context.Context, task core.DetectTask) (*core.AICallResult, error) {
+	r := task.Result
 	source := ""
 	service := ""
 	if len(r.SampleSignals) > 0 {
@@ -126,8 +128,17 @@ func (a *Agent) analyze(ctx context.Context, r core.AgentResult) (*core.AICallRe
 		}
 	}
 
+	if service == "" {
+		service = utils.OneLine(task.Service, 253)
+	}
+
+	if task.Measured {
+		// The title of a finding holds names from the monitored system.
+		r.Template = quotedLine(r.Template, maxPromptEvidenceBytes)
+	}
 	samples := a.SampleFn(r)
 	system, user := BuildPrompt(r, source, service, samples)
+	user += measuredBlock(task.Explanation, task.Evidence)
 
 	// Resolve the model for the current effective signature; the holder
 	// rebuilds it only when the provider / model / runtime state changed,

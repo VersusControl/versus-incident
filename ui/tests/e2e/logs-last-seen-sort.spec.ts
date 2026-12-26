@@ -117,7 +117,7 @@ test.describe("Logs list — Last seen column and server sort", () => {
     const first = await openLogs(page);
     test.skip(first.total <= SERVER_PAGE, `needs more than ${SERVER_PAGE} learned patterns; seed with harness.sh gen catalog`);
     const total = first.total;
-    const subtitle = page.getByText(`${total.toLocaleString()} log templates learned`);
+    const subtitle = page.getByText(`${total.toLocaleString()} log patterns learned`);
     await expect(subtitle).toBeVisible();
     await useFlatView(page);
     const evidence: Record<string, unknown> = { total };

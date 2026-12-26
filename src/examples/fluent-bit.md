@@ -53,15 +53,15 @@ Add the following configuration to your Fluent Bit configuration file:
 2. **Modify Filter**:
 
 - Adds or modifies fields in the log record.
-- Sets the `ServiceName` field for the default template. You can set the fields you want based on your template.
+- Sets the `ServiceName` field that the template below shows. You can set the fields you want based on your template.
 
-Default Telegram Template
+A Telegram template for these fields. Escape log text with `escapeHTML`:
 
 ```
 🚨 <b>Critical Error Detected!</b> 🚨
-📌 <b>Service:</b> {{.ServiceName}}
+📌 <b>Service:</b> {{ escapeHTML (or .ServiceName "unknown") }}
 ⚠️ <b>Error Details:</b>
-{{.Logs}}
+{{ escapeHTML (or .Logs "No details.") }}
 ```
 
 ## Configure Fluent Bit Output
@@ -126,6 +126,14 @@ Here is the complete Fluent Bit configuration file:
     Port    3000
     URI     /api/incidents
     Format  json_stream
+```
+
+If Versus asks senders for a
+[token](../configuration/configuration.md#ask-senders-for-a-token), add this line
+to the `[OUTPUT]` section:
+
+```ini
+    Header  X-Alert-Token <your alert token>
 ```
 
 ## Test the Configuration

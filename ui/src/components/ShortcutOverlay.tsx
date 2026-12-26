@@ -1,6 +1,7 @@
+import { usePermission } from "@/lib/usePermission";
 import { Modal } from "./Modal";
 
-const GROUPS: Array<{ title: string; keys: Array<[string, string]> }> = [
+const GROUPS: Array<{ title: string; needs?: "runtime:manage"; keys: Array<[string, string]> }> = [
   {
     title: "Global",
     keys: [
@@ -21,6 +22,7 @@ const GROUPS: Array<{ title: string; keys: Array<[string, string]> }> = [
   },
   {
     title: "Patterns",
+    needs: "runtime:manage",
     keys: [
       ["x", "Select / deselect row"],
       ["K", "Mark known"],
@@ -29,10 +31,11 @@ const GROUPS: Array<{ title: string; keys: Array<[string, string]> }> = [
 ];
 
 export function ShortcutOverlay({ onClose }: { onClose: () => void }) {
+  const canManage = usePermission("runtime:manage");
   return (
     <Modal title="Keyboard shortcuts" onClose={onClose} size="md">
       <div className="space-y-4">
-        {GROUPS.map((g) => (
+        {GROUPS.filter((g) => !g.needs || canManage).map((g) => (
           <div key={g.title}>
             <div className="mb-1.5 text-2xs uppercase tracking-wider text-ink-300">
               {g.title}

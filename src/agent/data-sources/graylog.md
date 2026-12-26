@@ -41,7 +41,7 @@ Test the query in the Graylog **Search** page first.
 Patterns learned from Graylog appear in **Agent Learning → Logs**, grouped by
 service. Incidents show `via graylog:<source name>`.
 
-![Agent Learning → Logs for the Graylog example: 13 templates learned from GELF messages, grouped by service, each with its count and all still learning](../../docs/images/ds-graylog-ui-dark.png)
+![Agent Learning → Logs for the Graylog example: 6 log patterns, one each for jobrunner, cache, archiver, scheduler, checkout-api and db-pool, all Still learning and seen 6 of 10 times](../../docs/images/ds-graylog-ui-dark.png)
 
 ## Permissions
 

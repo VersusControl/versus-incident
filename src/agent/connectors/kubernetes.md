@@ -14,14 +14,17 @@ step. For every setting and other auth modes, see
 ## Harness Dashboard
 
 Open **Connectors > Kubernetes** after connecting your cluster. The dashboard
-has nine tabs; screenshots below use a synthetic cluster.
+has ten tabs.
 
 ### Overview
 
-The compact cluster header identifies the cluster and its **Snapshot**, broken
-workloads, and warnings. Start with **Timeline** to review breaks and related
-changes; CPU and memory capacity, inventory, and topology summaries appear below.
-Usage and requests are separate; missing metrics are **Unavailable**.
+The **Cluster health** header shows when the data was last updated and how many
+workloads are broken or have warnings. Start with **Timeline** to review breaks
+and related changes.
+
+Below it are CPU and memory capacity, top pod usage, Helm releases, topology, and
+service traffic. "In use" is what Pods consume now; "Reserved by requests" is
+what they ask for. A value the cluster doesn't report shows as "Unavailable".
 
 ![Kubernetes Overview with cluster health showing 3 broken and 2 warnings, a timeline of shop/checkout, payments/ledger-api and kube-system/node-agent, CPU and memory capacity, top pod usage, Helm releases, a Topology card with resource counts, and Service traffic](../../docs/images/kubernetes-harness-overview.png)
 
@@ -40,14 +43,15 @@ before interpreting incomplete history as an absence of changes.
 
 Choose a time window, namespace, or resource kind to browse changes. From an
 issue's **Timeline** action, the view focuses on that workload around its break.
-Resource rows share a horizontal time axis with projected change labels, a red
-**Break** line, and **Crash** groups at their actual last recorded termination
-timestamps. Counts do not imply distinct crash times. The shaded suspect window
-spans break minus 30 minutes through plus 2 minutes; **now** appears only when in
-view. Select a marker, then **Open resource** to inspect a change. History warnings remain available through
-**Incomplete data**, including when no markers are recorded in the selected window.
+Each resource has a row on a shared time axis, with its changes, a red **break**
+line, and a cross for each group of crashes. A crash shows the time of the last
+termination Kubernetes recorded.
 
-![Timeline focused on Deployment shop/checkout with Deployment, ConfigMap checkout-cfg and HPA checkout-hpa lanes, change markers, the break line, crash markers, the suspect window, and Logs at break below](../../docs/images/kubernetes-harness-timeline.png)
+The shaded band **Look here for the cause** runs from 30 minutes before the break
+to 2 minutes after it. Select a marker, then **Open resource** to inspect a
+change. Open **Incomplete data** to see which history is missing.
+
+![Timeline focused on Deployment shop/checkout with Deployment, ConfigMap checkout-cfg and HPA checkout-hpa lanes, change markers, the break line, crash markers, the shaded Look here for the cause band, and Logs at break below](../../docs/images/kubernetes-harness-timeline.png)
 
 ### Topology
 
@@ -90,25 +94,21 @@ Deployment and StatefulSet details merge arriving logs across their owned Pods,
 with **All pods** selected by default. Pod-name prefixes identify each line's
 source; use the Pod picker to focus on one Pod and the text filter to narrow
 the displayed lines. Newly owned Pods join the live view automatically, within
-the stream's source limits. **Previous logs** reads a finite set of logs from
-previous container instances, not a live stream. **Download** saves the retained
+the first 20 Pods. **Previous** shows the logs of the containers before their
+last restart and doesn't update. **Download** saves the retained
 lines currently displayed, including active filters, rather than a complete log
 archive.
 
 ![Logs tab of Deployment deploy-multi in namespace storefront, Live with All pods selected, merging lines from three Pods with Pod-name prefixes](../../docs/images/kubernetes-deployment-live-logs.png)
 
-*Deployment live logs captured from a real local kind cluster with synthetic workloads.*
-
 ![Logs tab of StatefulSet sts-ordinals in namespace storefront, Live with All pods selected, merging lines from sts-ordinals-0, -1 and -2](../../docs/images/kubernetes-statefulset-live-logs.png)
-
-*StatefulSet live logs captured from a real local kind cluster with synthetic workloads.*
 
 ### Nodes
 
 Browse cluster nodes, readiness, and capacity. Select a node to inspect its
 scheduled Pods across namespaces; both inventories use server pagination.
 
-![Nodes list showing three Ready nodes (versus-docs-control-plane, versus-docs-worker, versus-docs-worker2), each with 8 cores and 7.65 GiB](../../docs/images/kubernetes-harness-nodes.png)
+![Nodes list showing three Ready nodes (versus-docs-control-plane, versus-docs-worker, versus-docs-worker2), each with 8 CPU cores and 7.65 GiB](../../docs/images/kubernetes-harness-nodes.png)
 
 ### Helm
 
@@ -133,14 +133,15 @@ what is unavailable instead of showing an empty successful result.
 
 > **Enterprise**
 
-See observed service-to-service request rates, error rates, latency, and
-bytes per second where the source provides them. Filter by namespace and time
-window; check the source and freshness before interpreting a flow. Without
-supported telemetry, the page shows an unavailable state rather than inventing
-connections. Individual metrics remain **Unavailable** when unsupported by
-the source.
+See the request rate, errors, P95 latency, and data rate between services.
+Filter by namespace and time window, and check the source and freshness before
+you interpret a flow.
 
-![Service traffic from Istio, Fresh, with namespace and time-window filters and a shop/checkout to payments/checkout-api flow showing rate, errors and p95 latency; Bytes/s is Unavailable](../../docs/images/kubernetes-harness-traffic.png)
+An empty cell means the traffic source doesn't send that value; it doesn't mean
+zero. If the page shows a message instead of the table, it tells you what
+the view needs.
+
+![Service traffic from Istio, Up to date, with namespace and time-window filters and a shop/checkout to payments/checkout-api flow showing rate, errors and p95 latency; the Data rate cell is empty](../../docs/images/kubernetes-harness-traffic.png)
 
 ## Settings 
 

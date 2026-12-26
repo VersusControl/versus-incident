@@ -208,12 +208,15 @@ func (m *Miner) Len() int {
 // disk so mining can resume against existing patterns). Under MaxClusters a
 // restore past the cap evicts as a new template does.
 func (m *Miner) AddCluster(id string, template string, size int) {
-	tokens := m.tokenize(template)
+	m.report(m.addCluster(id, m.tokenize(template), size))
+}
+
+func (m *Miner) addCluster(id string, tokens []string, size int) []Eviction {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	cl := &Cluster{ID: id, Tokens: tokens, Size: size}
 	if m.maxClusters > 0 && m.clusters[id] == nil && len(m.clusters) >= m.maxClusters && !m.allowEviction() {
-		m.mu.Unlock()
-		return
+		return nil
 	}
 	if previous := m.clusters[id]; previous != nil {
 		m.unfile(previous)
@@ -224,8 +227,7 @@ func (m *Miner) AddCluster(id string, template string, size int) {
 	}
 	m.clusters[id] = cl
 	m.indexCluster(cl)
-	m.mu.Unlock()
-	m.report(evicted)
+	return evicted
 }
 
 // Cluster classifies a single message and returns the matched (or newly
@@ -240,14 +242,14 @@ func (m *Miner) Cluster(message string) (id string, template string, isNew bool)
 	if len(tokens) == 0 {
 		return "", "", false
 	}
-	m.mu.Lock()
 	id, template, isNew, evicted := m.cluster(tokens)
-	m.mu.Unlock()
 	m.report(evicted)
 	return id, template, isNew
 }
 
 func (m *Miner) cluster(tokens []string) (string, string, bool, []Eviction) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.tick++
 	var leaf *node
 	if m.maxNodeChildren > 0 {

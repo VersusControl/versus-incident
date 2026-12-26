@@ -55,6 +55,16 @@ export function truncate(s: string, n = 80) {
 // Untitled incidents show their short id ("#f9b0dadc") instead of a
 // literal "(untitled)" — operators triaging several unnamed incidents
 // need SOMETHING that tells them apart.
+/**
+ * How sure the model is, such as "82%", from 0..1 or from a percentage. An alert
+ * written without AI has no confidence, which the server sends as 0 or omits.
+ */
+export function confidenceLabel(confidence?: number | null): string | undefined {
+  if (typeof confidence !== "number" || !(confidence > 0)) return undefined;
+  const percent = Math.round(confidence * (confidence <= 1 ? 100 : 1));
+  return percent === 0 ? "<1%" : `${percent}%`;
+}
+
 export function incidentTitle(i: { title?: string; id: string }) {
   const t = i.title?.trim();
   return t ? t : `#${i.id.slice(0, 8)}`;
@@ -63,7 +73,23 @@ export function incidentTitle(i: { title?: string; id: string }) {
 // "_unknown" is the agent's internal sentinel for unattributed signals
 // (pkg/agent service matcher) — never a user-facing service name.
 export function displayService(s?: string | null) {
-  return s && s !== "_unknown" ? s : "—";
+  // Every trace that an admin's own search query returns is kept under this name.
+  if (s === "_custom_") return "Your trace query";
+  return s && s !== "_unknown" ? s : "No service found";
+}
+
+/**
+ * The service of an alert or incident in a table cell. An alert that came
+ * without a service leaves the cell empty; "No service found" is only for
+ * log lines the agent searched.
+ */
+export function alertService(s?: string | null): string {
+  return s ? displayService(s) : "";
+}
+
+/** The same where a word is needed, such as a detail row or a filter. */
+export function alertServiceWords(s?: string | null): string {
+  return alertService(s) || "No service";
 }
 
 // --- learned-normal value formatting (Metrics / Traces views) --------------
@@ -115,28 +141,26 @@ function unitJoin(num: string, unit: string): string {
 }
 
 // formatNormalValue renders the learned-normal value with its unit:
-//   genuinely idle (exactly 0)   → "≈ 0 req/s (idle)"
+//   no traffic at all            → "≈ 0 req/s (idle)"
+//   any other plain zero         → "≈ 0%", such as an error rate without errors
 //   tiny but non-zero            → "< 0.01 req/s"
 //   everything else              → "≈ 0.4 req/s"
 // It never returns a bare unit-less number, so "0 ± 0" can't happen.
-export function formatNormalValue(mean: number, unit: string): string {
+export function formatNormalValue(mean: number, unit: string, kind?: string): string {
   if (!isFinite(mean)) return "—";
-  if (mean === 0) return `≈ ${unitJoin("0", unit)} (idle)`;
+  if (mean === 0) return `≈ ${unitJoin("0", unit)}${kind === "traffic" ? " (idle)" : ""}`;
   if (Math.abs(mean) < NEAR_ZERO_STEP) return `< ${unitJoin("0.01", unit)}`;
   return `≈ ${unitJoin(sig2(mean), unit)}`;
 }
 
-// formatWiggle renders the ± spread. withUnit=false is the compact list form
-// ("± 0.1"); true is the detail form ("± 0.1 req/s"). A spread that rounds
-// below the smallest step reads "± <0.01 …", never "± 0".
+// formatWiggle renders the spread with its unit ("± 0.1 req/s"). A spread that
+// rounds below the smallest step reads "± <0.01 …", never "± 0".
 export function formatWiggle(
   std: number,
   unit: string,
-  withUnit: boolean,
 ): string {
-  const u = withUnit ? unit : "";
-  if (!isFinite(std) || std < NEAR_ZERO_STEP) return `± <${unitJoin("0.01", u)}`;
-  return `± ${unitJoin(sig2(std), u)}`;
+  if (!isFinite(std) || std < NEAR_ZERO_STEP) return `± <${unitJoin("0.01", unit)}`;
+  return `± ${unitJoin(sig2(std), unit)}`;
 }
 
 // hourlyBuckets — count timestamps into `hours` hourly buckets ending at

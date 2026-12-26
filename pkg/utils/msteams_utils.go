@@ -90,6 +90,11 @@ func ContainsMarkdownSyntax(text string) bool {
 		strings.Contains(text, "1. ") // Ordered lists
 }
 
+var (
+	linkRegex        = regexp.MustCompile(`\[([^\]]+)\]\(([^)]+)\)`)
+	orderedListRegex = regexp.MustCompile(`^\d+\.\s`)
+)
+
 // ConvertMarkdownToAdaptiveCard converts Markdown-like text to an Adaptive Card
 func ConvertMarkdownToAdaptiveCard(markdown string) AdaptiveCard {
 	lines := strings.Split(markdown, "\n")
@@ -104,10 +109,6 @@ func ConvertMarkdownToAdaptiveCard(markdown string) AdaptiveCard {
 	var summary string
 	var firstHeading string
 	var firstLine string
-
-	linkRegex := regexp.MustCompile(`\[([^\]]+)\]\(([^)]+)\)`)
-	// Pre-compile the ordered list regex pattern for better performance
-	orderedListRegex := regexp.MustCompile(`^\d+\.\s`)
 
 	var fence string
 	for lineNum, raw := range lines {
@@ -139,6 +140,16 @@ func ConvertMarkdownToAdaptiveCard(markdown string) AdaptiveCard {
 		// Save first non-empty line for summary fallback
 		if lineNum == 0 || (firstLine == "" && line != "") {
 			firstLine = line
+		}
+
+		// An address that must not be a link is text beside its label.
+		if strings.Contains(line, "](") {
+			line = linkRegex.ReplaceAllStringFunc(line, func(match string) string {
+				if parts := linkRegex.FindStringSubmatch(match); LinkURL(parts[2]) == "" {
+					return parts[1] + ": " + parts[2]
+				}
+				return match
+			})
 		}
 
 		if line == "" {
@@ -250,7 +261,7 @@ func ConvertMarkdownToAdaptiveCard(markdown string) AdaptiveCard {
 		// Handle bold text (e.g., **text**)
 		if strings.Contains(line, "**") {
 			// We will process the entire line, but check if it's purely a bold line
-			if strings.HasPrefix(line, "**") && strings.HasSuffix(line, "**") && strings.Count(line, "**") == 2 {
+			if strings.HasPrefix(line, "**") && strings.HasSuffix(line, "**") && strings.Count(line, "**") == 2 && strings.Trim(line, "* ") != "" {
 				text := strings.TrimPrefix(strings.TrimSuffix(line, "**"), "**")
 				body = append(body, map[string]interface{}{
 					"type":   "TextBlock",
@@ -348,11 +359,13 @@ func StripMarkdown(text string) string {
 	text = strings.ReplaceAll(text, "**", "")
 
 	// Remove link syntax, keeping just the text
-	linkRegex := regexp.MustCompile(`\[([^\]]+)\]\([^)]+\)`)
 	text = linkRegex.ReplaceAllString(text, "$1")
 
-	return text
+	return markdownEscape.ReplaceAllString(text, "$1")
 }
+
+// markdownEscape is a character written as itself; see EscapeTeams.
+var markdownEscape = regexp.MustCompile("\\\\([\\\\`*_\\[\\]()<>#&])")
 
 // ConvertMarkdownToPlainText converts markdown to plain text for fallback
 func ConvertMarkdownToPlainText(markdown string) string {
@@ -379,12 +392,6 @@ func ConvertMarkdownToPlainText(markdown string) string {
 			// Convert list markers
 			if strings.HasPrefix(line, "- ") || strings.HasPrefix(line, "* ") {
 				line = "• " + strings.TrimPrefix(strings.TrimPrefix(line, "- "), "* ")
-			}
-
-			// Handle numbered lists
-			numberedListRegex := regexp.MustCompile(`^\d+\.\s+(.*)$`)
-			if matches := numberedListRegex.FindStringSubmatch(line); len(matches) > 1 {
-				line = matches[0] // Keep the original numbered item
 			}
 		}
 

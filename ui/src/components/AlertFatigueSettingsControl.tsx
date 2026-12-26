@@ -37,7 +37,8 @@ import {
   customFieldSetLabel,
   initialCustomChannelValues,
 } from "@/lib/alertFatigueChannel";
-import { displayService, fmtAbs, fmtRel, fmtWindowEnd } from "@/lib/format";
+import { REVIEW_LABEL, savedToast, saveError } from "@/lib/alertFatigueSettings";
+import { alertService, displayService, fmtAbs, fmtRel, fmtWindowEnd } from "@/lib/format";
 import { adminGateState } from "@/lib/role";
 import { useEffectiveRole } from "@/lib/useEffectiveRole";
 import { SeverityBadge } from "@/components/SeverityBadge";
@@ -49,6 +50,8 @@ import { CardPad, SettingsCard, SettingsFooter } from "@/components/settings/Set
 import { FormRow, NumberField, SETTINGS_INPUT, Switch } from "@/components/settings/FormControls";
 import { SkRows } from "@/components/Skeleton";
 import { useToast } from "@/components/toastContext";
+import { errorSentence } from "@/lib/plainText";
+import { passwordRequiredMessage } from "@/lib/agentChannels";
 
 // AlertFatigueSettingsControl — the Admin-page home for all alert-fatigue
 // CONFIGURATION. It consolidates the fatigue-channel form, the same-service
@@ -147,7 +150,7 @@ function ChannelCard({
       testId="alert-fatigue-custom-channel"
       icon={<BellOff size={15} />}
       title="Fatigue channel"
-      description="Send fatigued alerts to a channel instead of dropping them"
+      description="Send alerts marked as spam to a channel instead of dropping them"
       meta={meta}
       footer={footer}
       muted={muted}
@@ -199,9 +202,8 @@ function FatigueChannelForm() {
         <ChannelCard>
           <CardPad className="text-2xs text-ink-400">
             <span data-testid="alert-fatigue-custom-unavailable">
-              Sending fatigued alerts to a channel requires a Postgres backend.
-              Fatigued (“spam”) alerts are currently suppressed and not sent
-              anywhere.
+              Connect a Postgres database to send repeated (“spam”)
+              alerts to a channel. Until then they are not sent.
             </span>
           </CardPad>
         </ChannelCard>
@@ -211,9 +213,7 @@ function FatigueChannelForm() {
       <ChannelCard>
         <CardPad className="flex items-center justify-between gap-3 text-xs">
           <span className="text-sev-critical">
-            {q.error instanceof Error
-              ? q.error.message
-              : "Couldn't read the fatigue channel."}
+            {errorSentence(q.error, "Couldn't read the fatigue channel.")}
           </span>
           <button className="btn" onClick={() => q.refetch()}>
             Retry
@@ -232,7 +232,7 @@ function FatigueChannelForm() {
       }}
       onDisabled={(data) => {
         qc.setQueryData(["alert-fatigue-custom-channel"], data);
-        toast.push({ title: "Fatigued alerts suppressed", tone: "ok" });
+        toast.push({ title: "Alerts marked as spam are no longer sent", tone: "ok" });
       }}
       onCleared={() => {
         qc.invalidateQueries({ queryKey: ["alert-fatigue-custom-channel"] });
@@ -303,7 +303,9 @@ function FatigueChannelBody({
         buildCustomChannelPut(channelType, true, values),
       ),
     onSuccess: (data) => onSaved(data),
-    onError: (err) => onError(err instanceof Error ? err.message : String(err)),
+    onError: (err) => {
+      if (!passwordRequiredMessage(err)) onError(errorSentence(err)); // that one is shown at the password field
+    },
   });
 
   // disable stops sending without discarding the saved channel: PUT
@@ -316,13 +318,13 @@ function FatigueChannelBody({
         config: {},
       }),
     onSuccess: (data) => onDisabled(data),
-    onError: (err) => onError(err instanceof Error ? err.message : String(err)),
+    onError: (err) => onError(errorSentence(err)),
   });
 
   const clear = useMutation({
     mutationFn: () => api.deleteAlertFatigueCustomChannel(),
     onSuccess: () => onCleared(),
-    onError: (err) => onError(err instanceof Error ? err.message : String(err)),
+    onError: (err) => onError(errorSentence(err)),
   });
 
   const busy = save.isPending || disable.isPending || clear.isPending;
@@ -360,7 +362,7 @@ function FatigueChannelBody({
       meta={
         configured && (
           <span className="pill pill-accent" data-testid="alert-fatigue-custom-status">
-            {view.enabled ? "Channel active" : "Channel set (suppressed)"}:{" "}
+            {view.enabled ? "Channel active" : "Channel off"}:{" "}
             {customChannelLabel(view.channel_type ?? "")}
           </span>
         )
@@ -375,7 +377,7 @@ function FatigueChannelBody({
                 data-testid="alert-fatigue-custom-clear"
                 disabled={busy}
                 onClick={() => clear.mutate()}
-                title="Remove the fatigue channel — fatigued alerts are suppressed"
+                title="Remove the fatigue channel. Alerts marked as spam are then not sent."
               >
                 Remove channel
               </button>
@@ -397,7 +399,7 @@ function FatigueChannelBody({
         label="Send to a channel"
         htmlFor="alert-fatigue-send"
         align="center"
-        help={<span data-testid={open ? undefined : "alert-fatigue-suppress-note"}>Off suppresses fatigued alerts</span>}
+        help={<span data-testid={open ? undefined : "alert-fatigue-suppress-note"}>When off, alerts marked as spam are not sent</span>}
       >
         <Switch
           button
@@ -469,6 +471,8 @@ function FatigueChannelBody({
               }
               const stored = sameType ? view.fields?.[f.name] : undefined;
               const revealed = !!reveal[f.name];
+              const error = f.name === "password" && !values.password?.trim() ? passwordRequiredMessage(save.error) : null;
+              const errorId = `${inputId}-error`;
               return (
                 <FormRow
                   key={f.name}
@@ -483,7 +487,9 @@ function FatigueChannelBody({
                       )}
                     </>
                   }
-                  help={f.secret ? customFieldSetLabel(!!stored?.set, stored?.hint ?? "") : undefined}
+                  error={error ?? undefined}
+                  errorId={errorId}
+                  help={f.secret && !error ? customFieldSetLabel(!!stored?.set, stored?.hint ?? "") : undefined}
                 >
                   <div className="relative max-w-md">
                     <input
@@ -491,7 +497,9 @@ function FatigueChannelBody({
                       data-testid={inputId}
                       type={f.secret && !revealed ? "password" : "text"}
                       autoComplete="off"
-                      placeholder={f.secret && stored?.set ? "•••• stored" : ""}
+                      aria-invalid={error ? true : undefined}
+                      aria-describedby={error ? errorId : undefined}
+                      placeholder={f.secret && stored?.set && !error ? "•••• stored" : ""}
                       value={values[f.name] ?? ""}
                       disabled={busy}
                       onChange={(e) => setValues((v) => ({ ...v, [f.name]: e.target.value }))}
@@ -694,7 +702,7 @@ function CardState({ loading, error, onRetry, what }: { loading: boolean; error:
   return (
     <CardPad className="flex items-center justify-between gap-3 text-xs">
       <span className="text-sev-critical">
-        {error instanceof Error ? error.message : `Couldn't read ${what}.`}
+        {errorSentence(error, `Couldn't read ${what}.`)}
       </span>
       <button className="btn" onClick={onRetry}>
         Retry
@@ -715,8 +723,24 @@ function ErrorLine({ text }: { text: string }) {
 // Correlation (same-service grouping)
 // ---------------------------------------------------------------------------
 
+const REVIEW_IS_ON = `"${REVIEW_LABEL}" is on. Every alert is sent until you mark it as spam.`;
+
+// useFatigueState reads the settings of the Alert fatigue page. While alerts are
+// reviewed before they are marked as spam, groups and dependencies hold nothing back.
+function useFatigueState(): { off: boolean; reviewing: boolean } {
+  const config = useQuery({
+    queryKey: ["alert-fatigue-config"],
+    queryFn: () => api.getAlertFatigueConfig(),
+    retry: false,
+  });
+  const known = config.isError ? undefined : config.data;
+  return { off: known?.enabled === false, reviewing: Boolean(known?.enabled && known.pending_review) };
+}
+
 function CorrelationSection() {
   const qc = useQueryClient();
+  const toast = useToast();
+  const { off, reviewing } = useFatigueState();
   const [msg, setMsg] = useState<string | null>(null);
 
   const corr = useQuery({
@@ -727,28 +751,30 @@ function CorrelationSection() {
 
   const save = useMutation({
     mutationFn: (body: {
-      correlation_enabled: boolean;
-      correlation_window_seconds: number;
+      correlation_enabled?: boolean;
+      correlation_window_seconds?: number;
     }) => api.setAlertFatigueCorrelation(body),
+    onMutate: () => qc.cancelQueries({ queryKey: ["alert-fatigue-correlation"] }),
     onSuccess: (data) => {
       qc.setQueryData(["alert-fatigue-correlation"], data);
       setMsg(null);
+      toast.push(savedToast("Alert groups saved", !off));
     },
     onError: (err: unknown) => {
-      setMsg(err instanceof ApiError ? err.message : "Could not update correlation");
+      setMsg(saveError(err));
     },
   });
 
   const draft = useSecondsDraft(corr.data?.correlation_window_seconds ?? 0);
-  const c = corr.data;
+  const c = corr.isError ? undefined : corr.data;
   const busy = save.isPending;
 
   return (
     <SettingsCard
       testId="alert-fatigue-correlation"
       icon={<Layers size={15} />}
-      title="Correlation"
-      description="Fold a storm of same-service alerts into one parent"
+      title="Alert groups"
+      description="Send only the first of several alerts from one service"
       meta={SAVES_ON_CHANGE}
       footer={
         c?.correlation_enabled && (
@@ -757,21 +783,25 @@ function CorrelationSection() {
             saving={busy}
             applyTestId="alert-fatigue-correlation-window-apply"
             onApply={(seconds) =>
-              save.mutate({ correlation_enabled: true, correlation_window_seconds: seconds })
+              save.mutate({ correlation_window_seconds: seconds })
             }
           />
         )
       }
     >
       {!c ? (
-        <CardState loading={corr.isPending} error={corr.error} onRetry={() => corr.refetch()} what="correlation settings" />
+        <CardState loading={corr.isPending} error={corr.error} onRetry={() => corr.refetch()} what="alert group settings" />
       ) : (
         <>
           <FormRow
-            label="Same-service correlation"
+            label="Group alerts by service"
             htmlFor="alert-fatigue-correlation-switch"
             align="center"
-            help="Critical and high alerts never group"
+            help={
+              c.correlation_enabled && reviewing
+                ? `No alerts are grouped while ${REVIEW_IS_ON} To group alerts, turn that off on the Alert fatigue page.`
+                : "Alerts that name different AWS accounts, Regions, clusters, or Alertmanager or Grafana servers never group. Critical and high alerts never group either."
+            }
           >
             <Switch
               button
@@ -781,18 +811,15 @@ function CorrelationSection() {
               testId="alert-fatigue-correlation-toggle"
               onChange={(on) => {
                 draft.reset();
-                save.mutate({
-                  correlation_enabled: on,
-                  correlation_window_seconds: c.correlation_window_seconds,
-                });
+                save.mutate({ correlation_enabled: on });
               }}
             />
           </FormRow>
           {c.correlation_enabled && (
             <>
               <SecondsRow
-                label="Correlation window"
-                help="Later alerts fold in within this time"
+                label="Grouping time"
+                help="Later alerts join the group within this time"
                 draft={draft}
                 effective={c.effective_window_seconds}
                 saving={busy}
@@ -829,11 +856,11 @@ function CorrelationGroupsList() {
 
   return (
     <div data-testid="alert-fatigue-correlation-groups">
-      <Band title="Correlation groups" count={total !== undefined ? `${total.toLocaleString()} total` : undefined} />
+      <Band title="Recent groups" count={total !== undefined ? `${total.toLocaleString()} total` : undefined} />
       {q.isError ? (
         <CardPad className="flex items-center justify-between gap-3 text-xs">
           <span className="text-sev-critical">
-            {q.error instanceof Error ? q.error.message : "Couldn't load groups."}
+            {errorSentence(q.error, "Couldn't load groups.")}
           </span>
           <button className="btn" onClick={() => q.refetch()}>
             Retry
@@ -847,8 +874,8 @@ function CorrelationGroupsList() {
         </table>
       ) : groups.length === 0 ? (
         <EmptyState
-          title="No correlation groups yet"
-          hint="Same-service storms appear here as the interceptor folds them into a parent."
+          title="No alert groups"
+          hint="Alerts of one service that arrive together appear here as one group."
         />
       ) : (
         <>
@@ -857,7 +884,7 @@ function CorrelationGroupsList() {
               <tr>
                 <th className="!pl-4">Service</th>
                 <th className="w-24">Severity</th>
-                <th className="w-20 text-right">Members</th>
+                <th className="w-20 text-right">Alerts</th>
                 <th className="w-40">Window</th>
                 <th className="w-10" />
               </tr>
@@ -899,7 +926,7 @@ function CorrelationGroupRow({ group }: { group: AlertFatigueCorrelationGroup })
     <>
       <tr>
         <td className="!pl-4 font-medium text-ink-100">
-          {displayService(group.service)}
+          {alertService(group.service)}
         </td>
         <td>
           <SeverityBadge severity={group.parent_severity} />
@@ -919,7 +946,7 @@ function CorrelationGroupRow({ group }: { group: AlertFatigueCorrelationGroup })
             type="button"
             className="text-ink-300 hover:text-link"
             aria-expanded={open}
-            aria-label={open ? "Collapse members" : "Expand members"}
+            aria-label={open ? "Hide the alerts" : "Show the alerts"}
             data-testid={`alert-fatigue-group-expand-${group.id}`}
             onClick={() => setOpen((v) => !v)}
           >
@@ -937,17 +964,15 @@ function CorrelationGroupRow({ group }: { group: AlertFatigueCorrelationGroup })
             {members.isPending ? (
               <div className="flex items-center gap-2 px-3 py-2 text-2xs text-ink-400">
                 <Loader2 size={12} className="animate-spin" />
-                Loading members…
+                Loading alerts…
               </div>
             ) : members.isError ? (
               <div className="px-3 py-2 text-2xs text-sev-critical">
-                {members.error instanceof Error
-                  ? members.error.message
-                  : "Couldn't load members."}
+                {errorSentence(members.error, "Couldn't load the alerts.")}
               </div>
             ) : members.data.members.length === 0 ? (
               <div className="px-3 py-2 text-2xs text-ink-400">
-                No folded members.
+                No other alerts in this group.
               </div>
             ) : (
               <ul
@@ -986,6 +1011,8 @@ function CorrelationGroupRow({ group }: { group: AlertFatigueCorrelationGroup })
 
 function DependencySection() {
   const qc = useQueryClient();
+  const toast = useToast();
+  const { off, reviewing } = useFatigueState();
   const [msg, setMsg] = useState<string | null>(null);
 
   const dep = useQuery({
@@ -996,20 +1023,22 @@ function DependencySection() {
 
   const save = useMutation({
     mutationFn: (body: {
-      dependency_suppress_enabled: boolean;
-      dependency_lookback_seconds: number;
+      dependency_suppress_enabled?: boolean;
+      dependency_lookback_seconds?: number;
     }) => api.setAlertFatigueDependency(body),
+    onMutate: () => qc.cancelQueries({ queryKey: ["alert-fatigue-dependency"] }),
     onSuccess: (data) => {
       qc.setQueryData(["alert-fatigue-dependency"], data);
       setMsg(null);
+      toast.push(savedToast("Dependencies saved", !off));
     },
     onError: (err: unknown) => {
-      setMsg(err instanceof ApiError ? err.message : "Could not update dependency");
+      setMsg(saveError(err));
     },
   });
 
   const draft = useSecondsDraft(dep.data?.dependency_lookback_seconds ?? 0);
-  const d = dep.data;
+  const d = dep.isError ? undefined : dep.data;
   const busy = save.isPending;
 
   return (
@@ -1026,7 +1055,7 @@ function DependencySection() {
             saving={busy}
             applyTestId="alert-fatigue-dependency-lookback-apply"
             onApply={(seconds) =>
-              save.mutate({ dependency_suppress_enabled: true, dependency_lookback_seconds: seconds })
+              save.mutate({ dependency_lookback_seconds: seconds })
             }
           />
         )
@@ -1040,7 +1069,11 @@ function DependencySection() {
             label="Dependency suppression"
             htmlFor="alert-fatigue-dependency-switch"
             align="center"
-            help="A cause and escalations always page"
+            help={
+              d.dependency_suppress_enabled && reviewing
+                ? `No alerts are held back here while ${REVIEW_IS_ON} To hold alerts back, turn that off on the Alert fatigue page.`
+                : "Never holds back the cause, anything more severe, or alerts that name a different AWS account, Region, cluster, or Alertmanager or Grafana server."
+            }
           >
             <Switch
               button
@@ -1050,10 +1083,7 @@ function DependencySection() {
               testId="alert-fatigue-dependency-toggle"
               onChange={(on) => {
                 draft.reset();
-                save.mutate({
-                  dependency_suppress_enabled: on,
-                  dependency_lookback_seconds: d.dependency_lookback_seconds,
-                });
+                save.mutate({ dependency_suppress_enabled: on });
               }}
             />
           </FormRow>
@@ -1113,13 +1143,13 @@ function DependencyEdgeEditor() {
       invalidate();
     },
     onError: (err: unknown) =>
-      setMsg(err instanceof ApiError ? err.message : "Could not add edge"),
+      setMsg(errorSentence(err, "Could not add the dependency")),
   });
   const remove = useMutation({
     mutationFn: (id: number) => api.removeAlertFatigueDependencyEdge(id),
     onSuccess: invalidate,
     onError: (err: unknown) =>
-      setMsg(err instanceof ApiError ? err.message : "Could not remove edge"),
+      setMsg(errorSentence(err, "Could not remove the dependency")),
   });
 
   const canAdd =
@@ -1137,7 +1167,7 @@ function DependencyEdgeEditor() {
     <div data-testid="alert-fatigue-dependency-edges">
       <Band
         title="Dependency map"
-        count={total !== undefined ? `${total.toLocaleString()} edge${total === 1 ? "" : "s"}` : undefined}
+        count={total !== undefined ? `${total.toLocaleString()} ${total === 1 ? "dependency" : "dependencies"}` : undefined}
       />
 
       <div className="flex flex-wrap items-end gap-3 border-t border-ink-500/30 px-4 py-3">
@@ -1191,7 +1221,7 @@ function DependencyEdgeEditor() {
       {q.isError ? (
         <CardPad className="flex items-center justify-between gap-3 text-xs">
           <span className="text-sev-critical">
-            {q.error instanceof Error ? q.error.message : "Couldn't load edges."}
+            {errorSentence(q.error, "Couldn't load the dependencies.")}
           </span>
           <button className="btn" onClick={() => q.refetch()}>
             Retry
@@ -1205,7 +1235,7 @@ function DependencyEdgeEditor() {
         </table>
       ) : edges.length === 0 ? (
         <EmptyState
-          title="No dependency edges yet"
+          title="No dependencies yet"
           hint="Declare which services depend on which so their symptom pages are held behind the real cause."
         />
       ) : (
@@ -1274,10 +1304,8 @@ function DependencyEdgeEditor() {
 function LockedBody() {
   return (
     <EnterpriseLockedBody as="h4" title="Alert fatigue settings are an Enterprise capability">
-      Configure where fatigued (&ldquo;spam&rdquo;) alerts are diverted — a named
-      channel or a dedicated custom channel that overrides it — plus same-service
-      correlation and dependency-aware suppression, all at runtime without
-      editing YAML. Available on Versus Enterprise.
+      Choose which channel gets repeated (&ldquo;spam&rdquo;) alerts, group alerts of
+      one service, and hold back alerts caused by a failing dependency. Available on Versus Enterprise.
     </EnterpriseLockedBody>
   );
 }

@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { api, type KubernetesClusterSummary, type KubernetesSyncHealthReport, type KubernetesSyncProgress } from "@/lib/api";
+import { ApiError, api, type KubernetesClusterSummary, type KubernetesSyncHealthReport, type KubernetesSyncProgress } from "@/lib/api";
 import { kubernetesKey } from "@/lib/useKubernetesCluster";
 import { KubernetesFleet } from "./KubernetesFleet";
 import { MemberClusterPermissions, MembersPanel } from "./MembersPage";
@@ -75,9 +75,9 @@ describe("Kubernetes fleet", () => {
     ]);
     const built = screen.getByRole("article", { name: "Cluster built" });
     expect(within(built).getByText("Kubeconfig exec credentials are not supported.")).toBeTruthy();
-    expect(within(built).getByText("Use auth.mode eks, aks or gke.")).toBeTruthy();
+    expect(within(built).getByText("Check the cluster's address and sign-in settings in connectors.yaml, then restart Versus.")).toBeTruthy();
     expect(within(built).queryByText("The cluster did not respond.")).toBeNull();
-    expect(within(screen.getByRole("article", { name: "Cluster refused" })).getByText(/allow_private_networks/)).toBeTruthy();
+    expect(within(screen.getByRole("article", { name: "Cluster refused" })).getByText("Allow this address in the cluster's network settings in connectors.yaml, then restart Versus.")).toBeTruthy();
     expect(within(screen.getByRole("article", { name: "Cluster silent" })).getByText("The cluster did not respond.")).toBeTruthy();
   });
 
@@ -102,7 +102,7 @@ describe("Kubernetes fleet", () => {
     // A cluster with no report leads; the rest read ready and sort by name.
     expect(screen.getAllByRole("article").map((card) => card.getAttribute("aria-label"))).toEqual(["Cluster offline", "Cluster healthy", "Cluster partial"]);
     expect(screen.getByRole("link", { name: "Open cluster healthy" }).getAttribute("href")).toBe("/?cluster=healthy");
-    expect(screen.getAllByText(/Version unavailable/)).toHaveLength(3);
+    expect(screen.getAllByText(/Version unknown/)).toHaveLength(3);
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(retry).toHaveBeenCalledOnce();
   });
@@ -138,7 +138,7 @@ describe("Kubernetes fleet", () => {
     expect(within(row).getByText("Waiting for first data")).toBeTruthy();
     expect(within(row).getByText("Preparing first data")).toBeTruthy();
     const line = row.querySelector<HTMLElement>("[data-first-sync]")!;
-    expect(line.querySelector("[data-first-sync-step]")!.textContent).toBe("Listing resources");
+    expect(line.querySelector("[data-first-sync-step]")!.textContent).toBe("Reading resources");
     // A preparing row sorts after unreachable and before attention, whatever its health says.
     expect(orderIn()).toEqual(["Cluster divergent", "Cluster healthy"]);
   });
@@ -157,15 +157,15 @@ describe("Kubernetes fleet", () => {
     const line = row.querySelector<HTMLElement>("[data-first-sync]")!;
     const step = line.querySelector<HTMLElement>("[data-first-sync-step]")!;
     const chips = [...line.querySelectorAll<HTMLElement>("[data-first-sync-count]")].map((chip) => chip.textContent);
-    expect(step.textContent).toBe("Listing resources");
+    expect(step.textContent).toBe("Reading resources");
     expect(chips).toEqual(["Pods 3,214", "Deployments 412", "Namespaces 27"]);
     // Spacing only: each visible part carries no separator of its own.
     for (const part of [step, ...line.querySelectorAll<HTMLElement>("[data-first-sync-count]")]) expect(part.textContent).not.toMatch(/[.·•]/);
     // The parts read back as one phrase through the group name, and the same
     // full text is the row link's name, so nothing depends on a hover tooltip.
-    expect(screen.getByRole("group", { name: "Listing resources, Pods 3,214, Deployments 412, Namespaces 27" })).toBe(line);
+    expect(screen.getByRole("group", { name: "Reading resources, Pods 3,214, Deployments 412, Namespaces 27" })).toBe(line);
     expect(line.hasAttribute("title")).toBe(false);
-    expect(screen.getByRole("link", { name: "Open cluster prep: Preparing first data, Listing resources, Pods 3,214, Deployments 412, Namespaces 27" }).getAttribute("href")).toBe("/?cluster=prep");
+    expect(screen.getByRole("link", { name: "Open cluster prep: Preparing first data, Reading resources, Pods 3,214, Deployments 412, Namespaces 27" }).getAttribute("href")).toBe("/?cluster=prep");
   });
 
   it("keeps the progress line on its own full-width sub-row instead of the health cell", () => {
@@ -219,7 +219,7 @@ describe("Kubernetes fleet", () => {
     const header = fleetHeader();
     const chips = headerChips(header);
     expect(chips.map((chip) => chip.getAttribute("data-bucket"))).toEqual(["failed", "degraded", "not-ready", "preparing", "syncing", "ready"]);
-    expect(chips.map((chip) => chip.textContent)).toEqual(["1 failed", "0 degraded", "1 not ready", "1 preparing", "0 syncing", "1 ready"]);
+    expect(chips.map((chip) => chip.textContent)).toEqual(["1 failed", "0 incomplete", "1 not ready", "1 preparing", "0 syncing", "1 ready"]);
     expect(chips.every((chip) => chip.getAttribute("aria-hidden") === "true")).toBe(true);
     expect(chips[0].className).toContain("rounded");
     expect(chips[0].className).toContain("border");
@@ -229,7 +229,7 @@ describe("Kubernetes fleet", () => {
     // The buckets add up to the fleet size, and the sentence names each one.
     const shown = chips.map((element) => Number.parseInt(element.textContent ?? "", 10));
     expect(shown.reduce((sum, value) => sum + value, 0)).toBe(4);
-    expect(screen.getByRole("group", { name: "4 clusters, 1 failed, 0 degraded, 1 not ready, 1 preparing, 0 syncing, 1 ready" })).toBeTruthy();
+    expect(screen.getByRole("group", { name: "4 clusters, 1 failed, 0 incomplete, 1 not ready, 1 preparing, 0 syncing, 1 ready" })).toBeTruthy();
   });
 
   // The contradiction the review found: a green node-health field must not
@@ -241,7 +241,7 @@ describe("Kubernetes fleet", () => {
     expect(pill.textContent).toBe("Failed");
     expect(pill.className).toBe("pill pill-bad");
     expect(pill.className).not.toContain("pill-good");
-    expect(headerChips(fleetHeader()).map((chip) => chip.textContent)).toEqual(["1 failed", "0 degraded", "0 not ready", "0 preparing", "0 syncing", "0 ready"]);
+    expect(headerChips(fleetHeader()).map((chip) => chip.textContent)).toEqual(["1 failed", "0 incomplete", "0 not ready", "0 preparing", "0 syncing", "0 ready"]);
   });
 
   it("keeps a preparing cluster openable with its usual row actions", () => {
@@ -274,7 +274,7 @@ describe("Kubernetes fleet", () => {
     const degraded: KubernetesSyncHealthReport = { ...readyReport(4), state: "partial", partial: true, kinds: { Pod: { state: "partial", observed_at: "2026-10-09T12:00:00Z", records: 4, partial: true } }, failing_kinds: 1 };
     const { rerender } = mount([cluster], { recovering: degraded });
     const row = () => screen.getByRole("article", { name: "Cluster recovering" });
-    expect(row().querySelector("[data-sync-state-label]")?.textContent).toBe("Degraded");
+    expect(row().querySelector("[data-sync-state-label]")?.textContent).toBe("Incomplete");
     expect(within(row()).queryByRole("meter")).toBeNull();
     // The same report recovering needs no user action from this component.
     rerender(<MemoryRouter><KubernetesFleet clusters={[cluster]} reports={{ recovering: readyReport(4) }} retry={vi.fn()} retrying={false} /></MemoryRouter>);
@@ -297,13 +297,13 @@ describe("Kubernetes fleet", () => {
     // A permission gap is not a sync fault: the row is ready and shows its counts.
     expect(row.querySelector("[data-sync-state-label]")?.textContent).toBe("Ready");
     expect(within(row).getAllByRole("meter")).toHaveLength(2);
-    expect(headerChips(fleetHeader()).map((chip) => chip.textContent)).toEqual(["0 failed", "0 degraded", "0 not ready", "0 preparing", "0 syncing", "1 ready"]);
+    expect(headerChips(fleetHeader()).map((chip) => chip.textContent)).toEqual(["0 failed", "0 incomplete", "0 not ready", "0 preparing", "0 syncing", "1 ready"]);
   });
 
   it("never renders a zero snapshot time as a clock reading", () => {
     mount([{ ...summary("empty", "healthy"), observed_at: "0001-01-01T00:00:00Z" }]);
     const row = screen.getByRole("article", { name: "Cluster empty" });
-    expect(within(row).getByText("Snapshot unavailable")).toBeTruthy();
+    expect(within(row).getByText("No data yet")).toBeTruthy();
     expect(within(row).queryByText(/^\d{1,2}:\d{2}:\d{2}/)).toBeNull();
   });
 
@@ -367,7 +367,7 @@ describe("Kubernetes fleet", () => {
     expect(within(row).queryByText("0 warnings")).toBeNull();
     expect(within(row).queryByText("Not ready")).toBeNull();
     expect(orderIn()).toEqual(["Cluster rejected", "Cluster fine"]);
-    expect(screen.getByText("2 clusters, 1 failed, 0 degraded, 0 not ready, 0 preparing, 0 syncing, 1 ready")).toBeTruthy();
+    expect(screen.getByText("2 clusters, 1 failed, 0 incomplete, 0 not ready, 0 preparing, 0 syncing, 1 ready")).toBeTruthy();
     fireEvent.click(within(row).getByRole("button", { name: "Retry" }));
     expect(retry).toHaveBeenCalledOnce();
     expect(within(row).queryByRole("link", { name: "Review issues" })).toBeNull();
@@ -384,15 +384,32 @@ describe("Kubernetes fleet", () => {
     expect(within(row).getByRole("button", { name: "Retry" })).toBeTruthy();
   });
 
-  it("gives a failed row a short message and Retry before the server names the cause", () => {
+  it("gives a failed row its cause and Retry before the cluster's health has caught up", () => {
     // A credential was just revoked: the report already fails, but the cluster's health has not caught up.
     const { retry } = mount([summary("revoked", "healthy")], { revoked: failedReport });
     const row = screen.getByRole("article", { name: "Cluster revoked" });
     expect(row.querySelector("[data-sync-state-label]")!.textContent).toBe("Failed");
-    expect(within(row).getByText("Can't read this cluster right now")).toBeTruthy();
+    expect(row.querySelector("[data-failed-detail]")!.textContent).toBe("The connector has no permission to read this.");
     fireEvent.click(within(row).getByRole("button", { name: "Retry" }));
     expect(retry).toHaveBeenCalledOnce();
     expect(within(row).queryByRole("link", { name: "Review issues" })).toBeNull();
+  });
+
+  it("names an internal error in the row, and keeps the general message for mixed causes", () => {
+    const podFailed = failedReport.kinds.Pod;
+    mount([summary("stopped", "healthy"), summary("mixed", "healthy")], {
+      stopped: { ...failedReport, class: "internal_error" },
+      mixed: { ...failedReport, kinds: { Pod: podFailed, Node: { ...podFailed, error: "timeout" } } },
+    });
+    const detail = (id: string) => screen.getByRole("article", { name: `Cluster ${id}` }).querySelector("[data-failed-detail]")!.textContent;
+    expect(detail("stopped")).toBe("Reading this cluster stopped on an internal error. Versus tries again on its own. If this repeats, report it with the server log.");
+    expect(detail("mixed")).toBe("Can't read this cluster right now");
+  });
+
+  it.each([["eks", "Amazon EKS"], ["aks", "Azure AKS"], ["gke", "Google GKE"], ["generic", ""], ["in_cluster", ""]])("shows the provider %s as a name users know, or not at all", (provider, name) => {
+    mount([{ ...summary("one", "healthy"), provider, version: "v1.34.2" }]);
+    const row = screen.getByRole("article", { name: "Cluster one" });
+    expect(within(row).getByText(/v1\.34\.2/).textContent).toBe(`${name}v1.34.2`);
   });
 
   it("replaces the general failed message once the server names the cause", () => {
@@ -451,7 +468,7 @@ describe("Kubernetes fleet", () => {
     expect(within(row).queryByRole("meter")).toBeNull();
     expect(within(row).queryByText("Unavailable")).toBeNull();
     expect(within(row).queryByText(/Credential rejected/)).toBeNull();
-    expect(screen.getByText("1 clusters, 0 failed, 0 degraded, 1 not ready, 0 preparing, 0 syncing, 0 ready")).toBeTruthy();
+    expect(screen.getByText("1 clusters, 0 failed, 0 incomplete, 1 not ready, 0 preparing, 0 syncing, 0 ready")).toBeTruthy();
   });
 
   it("keeps rows horizontally scrollable and avoids readiness meters for an unreachable cluster", () => {
@@ -601,6 +618,23 @@ describe("Member cluster permissions", () => {
     await waitFor(() => expect(save).toHaveBeenCalledWith("deployment", "alice-sub", "viewer", undefined));
     expect(assignments).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: "Cluster permissions for alice" })).toBeNull();
+  });
+
+  it.each([
+    ["the code, whatever the text says", { error: "No Kubernetes cluster is connected.", code: "connector_not_configured" }, "No Kubernetes cluster is connected.", true],
+    ["an older server's text", { error: "Kubernetes connector is not configured" }, "Kubernetes connector is not configured", true],
+    ["another fault with the same words", { error: "Kubernetes connector is not configured", code: "credential_unavailable" }, "Kubernetes connector is not configured", false],
+  ])("lets a role change without a connector, told by %s", async (_name, body, message, allowed) => {
+    vi.spyOn(api, "listMembers").mockResolvedValue([{ id: "alice", name: "Alice", alias: "alice", meta: { email: "alice@example.test" } }]);
+    vi.spyOn(api, "listRbacMembers").mockResolvedValue({ org: "deployment", members: [{ subject: "alice-sub", email: "alice@example.test", role: "responder", clusters: [] }] });
+    vi.spyOn(api, "kubernetesClusters").mockRejectedValue(new ApiError(503, message, body));
+    render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><MembersPanel /></QueryClientProvider>);
+    // The role is named in the row either way; only a role that can change is a list to choose from.
+    if (allowed) expect(await screen.findByRole("combobox", { name: "Role for alice-sub" })).toBeTruthy();
+    else {
+      await waitFor(() => expect(screen.getByTestId("member-row-alice").textContent).toMatch(/responder/i));
+      expect(screen.queryByRole("combobox", { name: "Role for alice-sub" })).toBeNull();
+    }
   });
 });
 it("isolates first publication and quiet refresh classifications per fleet cluster", () => {

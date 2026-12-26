@@ -61,8 +61,8 @@ func TestAssignIncident_ReadOnlyConflictAndWritableSuccess(t *testing.T) {
 	if err := json.NewDecoder(conflict.Body).Decode(&conflictBody); err != nil {
 		t.Fatalf("decode conflict response: %v", err)
 	}
-	if conflictBody.Error != storage.ErrReadOnlyIncident.Error() {
-		t.Fatalf("conflict error = %q, want %q", conflictBody.Error, storage.ErrReadOnlyIncident)
+	if conflictBody.Error != answerReadOnlyIncident.text {
+		t.Fatalf("conflict error = %q, want %q", conflictBody.Error, answerReadOnlyIncident.text)
 	}
 
 	services.SetStorage(&assignStorage{Provider: base})

@@ -126,27 +126,27 @@ The first time, Versus reads the whole cluster. The page shows **Preparing your
 cluster** with four steps:
 
 1. Connected to the cluster
-2. Listing resources
+2. Reading resources
 3. Building issues and timeline
 4. Reading CPU and memory usage
 
-![Preparing your cluster during the first sync: Connected to the cluster is done and Listing resources is in progress with live counts](../../docs/images/kubernetes-quickstart-preparing-dark.png)
+![Preparing your cluster during the first sync: Connected to the cluster is done and Reading resources is in progress with live counts](../../docs/images/kubernetes-quickstart-preparing-dark.png)
 
-*The first sync in progress: the cluster is connected and resources are being listed.*
+*The first sync in progress: the cluster is connected and Versus is reading its resources.*
 
 When the first sync is done, the page switches to the **Overview**.
 
 ![The Kubernetes Overview after the first sync: Last synced in the top bar, two broken workloads with their changes on the timeline, CPU and memory capacity, top pod usage, Helm releases feature-flags and versus, a Topology mini-map of namespaces with counts for six resource kinds plus 14 more kinds, and Service traffic not connected](../../docs/images/kubernetes-quickstart-overview-dark.png)
 
-*The Overview after the first sync: a worker with unavailable Pods and a rollout stuck on ImagePullBackOff show up as issues on the timeline.*
+*The Overview after the first sync: a worker in CrashLoopBackOff and a Deployment in ImagePullBackOff show up as issues on the timeline.*
 
 ## Check it works
 
 - The Overview shows your namespaces and workloads.
 - The top bar says **Last synced** with how long ago, for example
   `Last synced 12s ago`.
-- Next to it, a grey info marker says **1 not collected**. Hover or press it:
-  the details say `Not collected by configuration: Secret`. This is expected,
+- Next to it, a grey info marker says **1 turned off**. Hover or press it:
+  the details say `Turned off in the connector settings: Secret`. This is expected,
   because the default role does not read Secrets.
 
 ## Next steps
@@ -179,10 +179,10 @@ helm upgrade versus-incident oci://ghcr.io/versuscontrol/charts/versus-incident 
 
 | What you see | Fix |
 | --- | --- |
-| Sign-in says **Credential rejected by the agent.** | Print the secret again with the command from step 5 of Option A, and paste the whole value. |
+| Sign-in says **That secret was not accepted. Check it and try again.** | Print the secret again with the command from step 5 of Option A, and paste the whole value. |
 | **Kubernetes connector is not configured.** | Versus was installed without `--set connectors.kubernetes.enabled=true`, so the connector is off. Turn it on: `helm upgrade versus-incident oci://ghcr.io/versuscontrol/charts/versus-incident -n versus --reset-then-reuse-values --set connectors.kubernetes.enabled=true`. |
-| The info marker next to **Last synced** says **not readable**; its details list kinds under **Not readable with this connector identity:** with a permission-denied reason | The reader role is missing or was changed, so it no longer covers those kinds. With Helm, check you did not set `kubernetesReaderRBAC.external=true` without binding your own role. Test the ServiceAccount: `kubectl auth can-i list pods -A --as=system:serviceaccount:versus:versus-incident`. |
-| The info marker's details say **Not collected by configuration: Secret** | Expected with the default role: Versus does not read Secrets. Nothing to fix. To read them, see [Helm releases need Secret access](/agent/kubernetes/configuration#helm-releases-need-secret-access). |
+| The info marker next to **Last synced** says **not readable**; its details list kinds under **The connector may not read:** with a permission-denied reason | The reader role is missing or was changed, so it no longer covers those kinds. With Helm, check you did not set `kubernetesReaderRBAC.external=true` without binding your own role. Test the ServiceAccount: `kubectl auth can-i list pods -A --as=system:serviceaccount:versus:versus-incident`. |
+| The info marker's details say **Turned off in the connector settings: Secret** | Expected with the default role: Versus does not read Secrets. Nothing to fix. To read them, see [Helm releases need Secret access](/agent/kubernetes/configuration#helm-releases-need-secret-access). |
 | The Helm tab says **Helm releases need list access to Secrets.** | Expected with the default role. See [Helm releases need Secret access](/agent/kubernetes/configuration#helm-releases-need-secret-access). |
 | **Preparing your cluster** does not finish | Read the logs: `kubectl -n versus logs deploy/versus-incident`. |
 | The pod does not start | Run `kubectl -n versus get pods`, then the logs command above. `sign-in secret is missing` means the Secret from Option A step 1 does not exist: create it, then run `kubectl -n versus rollout restart deploy/versus-incident`. |

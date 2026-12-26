@@ -36,8 +36,9 @@ type DetectEvent struct {
 	// Score is the spike z-score: how many standard deviations the tick's
 	// per-second rate sat above the learned baseline.
 	Score float64 `json:"score,omitempty"`
-	// Explanation is the deterministic human-readable spike math, e.g.
-	// "47.3/s = 4.2σ above 38.4/s ± 3.1".
+	// Explanation is the detector's own sentence, e.g. "Seen 6 times a second,
+	// usually 0.4 times a second (15 times as often), in 3 checks in a row."
+	// Records from before that wording hold it as a formula.
 	Explanation string   `json:"explanation,omitempty"`
 	Samples     []string `json:"samples,omitempty"` // up to 3, redacted
 	// RuleSeverity is the operator-declared severity floor carried from the

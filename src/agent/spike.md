@@ -11,14 +11,14 @@ usual?"**
 For every pattern, the agent learns two things while it runs:
 
 - its **normal rate**, for example `1.5/s`;
-- how much that rate usually **wobbles**, for example `± 0.3/s`.
+- how much that rate usually **wobbles**, for example by `0.3/s`.
 
 When the current rate jumps far above normal, measured in those wobbles, the
 pattern is flagged as a **spike**, even though it is known. Because the bar is
 measured against each pattern's own wobble, it works the same for a quiet
 pattern and a busy one.
 
-![Before and after spike detection: on the left, a known declined-card pattern ticking along at about 1.5 per second and then jumping to 6 per second, which the known check alone would ignore; on the right, the Decisions → Spike row for that pattern, and the Detect tab side panel showing the reason 6.0/s = 15.0σ above 1.5/s ± 0.3](../docs/images/sre-spike-concept.svg)
+![Before and after spike detection: on the left, a known declined-card pattern ticking along at about 1.5 per second and then jumping to 6 per second, which the known check alone would ignore; on the right, the Decisions → Spike row for that pattern, and the Detect tab side panel showing why it tripped: seen 6 times a second, usually 1.5 times a second](../docs/images/sre-spike-concept.svg)
 
 A few guards keep spikes meaningful:
 
@@ -35,33 +35,37 @@ A few guards keep spikes meaningful:
 `1.5/s`, give or take `0.3/s`. The pattern has been known for weeks.
 
 At 14:05 a bad deploy breaks card validation and the rate jumps to `6.0/s`.
-That is `(6.0 − 1.5) / 0.3 = 15` wobbles above normal, far past the default bar
-of 3. The agent flags a spike.
+The jump is 15 times the usual wobble, far past the default bar of 3, so the
+agent flags a spike.
 
 - In **shadow** mode, the spike is recorded as a would-have-alerted entry.
-- In **detect** mode, it becomes an incident, sent through your channels, and
-  the decision records the agent's reasoning:
+- In **detect** mode, it becomes an incident, sent through your channels.
+  Its title starts with "Spike in checkout-api:" and its summary starts with:
 
   ```text
-  6.0/s = 15.0σ above 1.5/s ± 0.3
+  Seen 6 times a second, usually 1.5 times a second (4 times as often), in the last check.
   ```
 
 ## What you see in the UI
 
 Open **AI → Decisions** and select the **Spike** tab. It lists spikes from both
-modes; the **Kind** column says whether a row came from detect (`AI-detect`) or
-from shadow (`Shadow`).
+modes; the Kind column says whether a row came from Detect or from Shadow.
 
 To see why a detect spike fired, open it on the **Detect** tab: the side panel
-shows the reasoning, such as `6.0/s = 15.0σ above 1.5/s ± 0.3`. Shadow entries
-do not store the reasoning.
+shows the same sentence under "Why it tripped". Shadow entries do not store it.
 
-![AI → Decisions, Spike tab: two jobrunner spike rows for the same pattern from loki:quickstart-loki, one of kind AI-detect with 277 signals and the sample jobrunner: error rate spike, and one of kind Shadow with 303 signals and a failed to enqueue job sample line, each with the time it was seen](../docs/images/sre-spike-ui-dark.png)
+![AI → Decisions, Spike tab: two checkout-api rows for the same declined-card pattern from loki:quickstart-loki. The Detect row has 90 signals, 3 hours ago, and the Shadow row has 180 signals, 7 days ago](../docs/images/sre-spike-ui-dark.png)
 
-Open a pattern from **Agent Learning → Logs** to see **What's normal**: its
-normal rate and its wobble, its all-time average, and a grid of 24 hour cells with the normal rate learned for each hour (UTC). An hour reads `—` until the agent has data for it, so the grid fills in over the first day.
+Open a pattern from **Agent Learning → Logs**. Under "What's normal" it shows
+three rates, and the one the agent compares against is marked "In use":
 
-![The detail page of the jobrunner failed to enqueue job pattern, What's normal section: default global baseline about 0.1/s ± 0.0/s, cumulative average about 0.1/s, and a 6 by 4 grid of hour cells from 00h to 23h where only 05h shows a rate (0.1) and every other hour reads a dash because the agent has run for less than a day](../docs/images/sre-spike-normal-ui-dark.png)
+- **Usual rate**: the rate lately, with its wobble, for example
+  `≈ 1.5/s, usually ± 0.3/s`.
+- **All-time average**: the average since the agent first saw the pattern.
+- **Time of day**: the usual rate for each hour, in UTC. An hour reads `—` until
+  the agent has data for it, so the grid fills in over the first day.
+
+![The page of the checkout-api declined-card pattern. Under What's normal: Usual rate about 1.5/s, usually ± 0.3/s, marked In use; All-time average about 1.0/s; and Time of day, with a rate for each hour from 0.4 at night to 1.7 at 10h UTC](../docs/images/sre-spike-normal-ui-dark.png)
 
 ## Turn it on
 
@@ -88,18 +92,18 @@ agent:
 `spike_abs_ceiling` is a safety net: set it, for example to `1000`, to always
 fire when one read sees that many lines, even for a pattern still warming up.
 
-### Choose which normal to compare against
+### Choose which rate to compare against
 
-Under **Settings → Agent → Spike baseline**, choose the default baseline:
+Open **Settings → Agent → Spikes**, pick a rate in **Compare log volume with**
+and click **Save**. It applies to every log pattern:
 
 | Option | Compares the current rate against |
 |---|---|
-| **Default (global baseline)** | The pattern's overall normal rate. |
-| **Average (cumulative mean)** | A plain running average of the rate. |
-| **Time of day (hour-of-day)** | The normal for the current hour (UTC). An hour without enough history falls back to the global baseline. |
+| **Usual rate** | The rate lately. The newest checks count most. |
+| **All-time average** | The average since the agent first saw the pattern. Every check counts the same. |
+| **Time of day** | The usual rate for the current hour, in UTC. An hour with fewer than 5 checks uses the usual rate. |
 
-All three are always learned, so a change takes effect at once, with no
-re-learning and no restart.
+A change takes effect at once, with no restart.
 
 ## Reference
 

@@ -1,13 +1,14 @@
-import { useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useInfiniteQuery, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
-import { Activity, ArrowDown, BookOpen, Box, CircleCheck, Columns2, GitBranch, Info, ListChecks, Zap } from "lucide-react";
+import { Activity, ArrowDown, BookOpen, Box, CircleCheck, Columns2, GitBranch, Info, ListChecks, TrendingUp, Zap } from "lucide-react";
 import { Link } from "react-router-dom";
 import { CoverageMarker } from "@/components/CoverageMarker";
 import { IconChip } from "@/components/IconChip";
 import { PeekPanel } from "@/components/PeekPanel";
-import { ApiError, kubernetesLearningFindingsLimit, type KubernetesLearningCluster, type KubernetesLearningFinding, type KubernetesLearningFindingState, type KubernetesLearningFindingValue, type KubernetesLearningLane, type KubernetesLearningLayerState, type KubernetesLearningStatus, type KubernetesLearningWarning } from "@/lib/api";
-import { amountText, anomalySettingsExample, deliveryLabel, findingNumber, findingsCountText, findingWorkloadLabel, findingValueText, isFuture, kubernetesAnomalyGuideUrl, kubernetesLearningStatusPollMs, laneName, laneOrder, laneState, layerName, layerStateLabel, layerStateTone, learningHeadline, learningLayers, learningWarnings, learningWorkerChartValue, measuredValues, notReadyPods, ownLabel, pausedReason, podNoun, ratioText, rolloutPods, scaleMax, seenText, shadowReason, subjectKindLabel, timeMs, unitWord, utcClock, utcDay, type LearningHeadline, type RolloutPods } from "@/lib/kubernetesLearning";
+import { ApiError, kubernetesLearningFindingsLimit, type KubernetesLearningCluster, type KubernetesLearningFinding, type KubernetesLearningFindingState, type KubernetesLearningFindingValue, type KubernetesLearningLane, type KubernetesLearningLayerState, type KubernetesLearningSetting, type KubernetesLearningStatus, type KubernetesLearningWarning } from "@/lib/api";
+import { againstWhat, alertLayerStep, amountLabel, amountText, anomalySettingsExample, deliveryLabel, comparedText, findingNumber, findingsCountText, findingWorkloadLabel, findingValueText, inCores, isFuture, kubernetesAnomalyGuideUrl, kubernetesFindingAlertsUrl, kubernetesLearningStatusPollMs, laneName, laneOrder, laneReason, laneState, learnedText, layerName, layerStateLabel, layerStateTone, learningHeadline, learningLayers, learningWarnings, measuredValues, notReadyPods, noAlertReason, ownLabel, podNoun, ratioText, rolloutPods, scaleMax, seenText, shownUnit, subjectKindLabel, timeMs, titleUnit, utcClock, utcDay, valueName, type LearningHeadline, type RolloutPods } from "@/lib/kubernetesLearning";
+import { serverText } from "@/lib/plainText";
 import { useAnchoredPopover } from "@/lib/useAnchoredPopover";
 import { useKubernetesCluster } from "@/lib/useKubernetesCluster";
 
@@ -46,6 +47,8 @@ function LearningGuideButton({ open, panelId, onToggle }: { open: boolean; panel
     className="inline-flex min-h-7 min-w-7 items-center justify-center rounded-control text-ink-300 hover:bg-ink-700 hover:text-ink-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-link"><BookOpen size={14} aria-hidden="true" /></button>;
 }
 
+const startLearning = "Turn on the learning worker in your Helm values.";
+
 function LearningGuidePanel({ id, status }: { id: string; status?: KubernetesLearningStatus }) {
   const { cluster, multiple } = useKubernetesCluster();
   const settingsShown = status !== undefined && status.state !== "needs_enterprise" && status.state !== "needs_postgres";
@@ -54,10 +57,10 @@ function LearningGuidePanel({ id, status }: { id: string; status?: KubernetesLea
   if (!settingsShown) return <div id={id} role="region" aria-label="Anomaly detection guide" className="min-w-0 basis-full rounded-control border border-ink-600 p-3">{guide}</div>;
   const worker = <div>
     <h5 className="font-medium text-ink-200">Learning worker</h5>
-    <p className="mt-1 text-ink-300">Set <code className="text-ink-100">{learningWorkerChartValue}: true</code> in the Helm values</p>
+    <p className="mt-1 text-ink-300">{startLearning}</p>
     <div className="mt-1">{guide}</div>
   </div>;
-  const live = status.state === "running";
+  const live = status.state === "running" || status.state === "not_learning";
   return <div id={id} role="region" aria-label="Anomaly detection guide" className="min-w-0 basis-full space-y-4 rounded-control border border-ink-600 p-3">
     {!live && worker}
     <SettingsExample example={anomalySettingsExample(multiple ? cluster : undefined)} />
@@ -87,7 +90,7 @@ export interface LaneRowInput {
   nameExtra?: ReactNode;
   /** Replaces the status reason, such as "Stops learning when you save". */
   why?: ReactNode;
-  /** What was found for the lane; shown when the worker gives no reason, or the lane is off. */
+  /** What was found for the lane; shown while the worker does not report on it, or the lane is off. */
   found?: ReactNode;
   /** A second line under the reason. */
   below?: ReactNode;
@@ -97,8 +100,7 @@ export interface LaneRowInput {
 }
 
 const stateTones: Record<string, string> = {
-  Paused: "pill-warn", Learning: "pill-accent", Detecting: "pill-good", Starting: "pill-accent", Unavailable: "pill-bad",
-  "Waiting for inventory": "pill-accent", "Waiting for first read": "pill-accent", "Inventory stale": "pill-warn",
+  Paused: "pill-warn", Learning: "pill-accent", Detecting: "pill-good", Starting: "pill-accent", "Waiting for workloads": "pill-accent", "Waiting for first read": "pill-accent", "Out of date": "pill-warn", Unavailable: "pill-bad",
 };
 
 /** A bar that is dashed when its value is unknown, never drawn as empty or zero. */
@@ -109,15 +111,15 @@ function Meter({ share, tone = "bg-accent-bright", label }: { share: number | nu
   </span>;
 }
 
-function laneStateCell(running: boolean, lanesKnown: boolean, lane: KubernetesLearningLane | undefined, on: boolean | undefined): { state?: string; share?: number | null; text?: string } {
-  if (!running) return {};
+function laneStateCell(current: boolean, lanesKnown: boolean, lane: KubernetesLearningLane | undefined, on: boolean | undefined): { state?: string; share?: number | null; text?: string } {
+  if (!current) return {};
   if (!lanesKnown) return { state: unknown, share: null, text: unknown };
   if (!lane) return on === false ? { state: "Off", share: 0, text: "Not learning" } : { state: unknown, share: null, text: unknown };
   const learned = typeof lane.learned === "number" && typeof lane.target === "number" ? lane : undefined;
   return {
     state: laneState(lane),
     share: learned ? (learned.target! > 0 ? learned.learned! / learned.target! : 0) : null,
-    text: learned ? `${learned.learned} of ${learned.target}` : unknown,
+    text: learned ? learnedText(learned.lane, learned.learned!, learned.target!) : unknown,
   };
 }
 
@@ -128,8 +130,8 @@ export function LearningCard({ status, anyLaneOn, rows }: { status: UseQueryResu
   const guideId = useId();
   const data = status.data;
   const headline = data ? learningHeadline(data, anyLaneOn, cluster) : undefined;
-  const running = headline?.kind === "running";
-  const entry = running ? headline.entry : undefined;
+  const entry = headline?.entry;
+  const current = entry !== undefined;
   const lanesKnown = Array.isArray(entry?.lanes);
   const statusLanes = entry?.lanes ?? [];
   const names = [...new Set([...rows.map((row) => row.lane), ...statusLanes.map((lane) => lane.lane)])];
@@ -146,20 +148,21 @@ export function LearningCard({ status, anyLaneOn, rows }: { status: UseQueryResu
       {guideOpen && <LearningGuidePanel id={guideId} status={data} />}
     </header>
     <div role="group" aria-label="Learning status" className="min-w-0">
-      {status.isError && <div role="alert" className="px-4 py-3 text-sev-warning-text">Learning status unavailable<button type="button" className="btn ml-2" onClick={() => void status.refetch()}>Retry</button></div>}
+      {status.isError && <div role="alert" className="px-4 py-3 text-sev-warning-text">Could not load the learning status.<button type="button" className="btn ml-2" onClick={() => void status.refetch()}>Retry</button></div>}
       {!status.isError && !data && <p role="status" className="px-4 py-3 text-ink-300">Loading learning status...</p>}
       {headline && <HeadlineDetail headline={headline} />}
       {data && headline && headline.kind !== "needs_enterprise" && headline.kind !== "needs_postgres" && <LearningStats workers={data.workers} entry={entry} now={timeMs(data.observed_at) ?? Date.now()} />}
-      <div role="region" aria-label="Lanes" tabIndex={0} className="overflow-x-auto focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-link">
-        <table className="ddt min-w-[53rem]" aria-label="Learning lanes">
+      <div role="region" aria-label="What Versus learns from" tabIndex={0} className="overflow-x-auto focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-link">
+        <table className="ddt min-w-[64rem]" aria-label="What Versus learns from">
           {/* The box never scrolls down, and a sticky head would cover its focus ring. */}
-          <thead className="!static"><tr><th className="w-14">On</th><th className="w-44">Lane</th><th className="w-44">State</th><th className="w-[17rem]">Workloads learned</th><th>Why</th></tr></thead>
+          <thead className="!static"><tr><th className="w-14">On</th><th className="w-44">Learns from</th><th className="w-44">State</th><th className="w-[19rem]">Learned</th><th>Why</th></tr></thead>
           <tbody>{names.map((name) => {
             const row = rows.find((item) => item.lane === name);
             const lane = statusLanes.find((item) => item.lane === name);
-            const cell = laneStateCell(running, lanesKnown, lane, row?.on);
-            const workerReason = row?.on !== false && lane?.reason ? (lane.paused ? pausedReason(lane.reason) : lane.reason) : undefined;
-            const reason = row?.why ?? workerReason ?? row?.found;
+            const cell = laneStateCell(current, lanesKnown, lane, row?.on);
+            const workerReason = row?.on !== false && lane ? laneReason(lane) : undefined;
+            // A lane the worker reports on explains itself; with nothing to explain the cell stays empty.
+            const reason = row?.why ?? workerReason ?? (lane && row?.on !== false ? undefined : row?.found);
             return <LaneRow key={name} name={name} row={row} cell={cell} reason={reason} />;
           })}</tbody>
         </table>
@@ -175,7 +178,7 @@ function LaneRow({ name, row, cell, reason }: { name: string; row?: LaneRowInput
       <td>{row?.control}</td>
       <td><span className="flex flex-wrap items-center gap-2"><span className="font-medium text-ink-100">{laneName(name)}</span>{row?.nameExtra}</span></td>
       <td>{cell.state && <span className={`pill ${ownLabel(stateTones, cell.state) ?? ""}`}>{cell.state}</span>}</td>
-      <td>{cell.text !== undefined && <span className="flex items-center gap-3"><span className="w-40 shrink-0"><Meter share={cell.share ?? null} tone={cell.state === "Paused" ? "bg-sev-warn-solid" : "bg-accent-bright"} label={`${laneName(name)} learned ${cell.text}`} /></span><span className="whitespace-nowrap tabular-nums text-ink-300">{cell.text}</span></span>}</td>
+      <td>{cell.text !== undefined && <span className="flex items-center gap-3"><span className="w-32 shrink-0"><Meter share={cell.share ?? null} tone={cell.state === "Paused" ? "bg-sev-warn-solid" : "bg-accent-bright"} label={`${laneName(name)} learned ${cell.text}`} /></span><span className="whitespace-nowrap tabular-nums text-ink-300">{cell.text}</span></span>}</td>
       <td className="min-w-0 [overflow-wrap:anywhere]"><div className={row?.unsaved ? "text-sev-warning-text" : "text-ink-200"}>{reason}</div>{row?.below && <div className="mt-0.5 text-2xs text-ink-300">{row.below}</div>}</td>
     </tr>
     {row?.after && <tr><td colSpan={5}>{row.after}</td></tr>}
@@ -183,14 +186,14 @@ function LaneRow({ name, row, cell, reason }: { name: string; row?: LaneRowInput
 }
 
 function HeadlinePill({ headline }: { headline: LearningHeadline }) {
-  const tone = headline.kind === "running" ? "pill-good" : headline.kind === "off" ? "" : "pill-warn";
+  const tone = headline.kind === "running" ? "pill-good" : headline.kind === "starting" ? "pill-accent" : headline.kind === "off" ? "" : "pill-warn";
   return <span role="status" className={`pill ${tone}`}>{headline.kind === "running" && <span aria-hidden="true" className="size-1.5 rounded-full bg-sev-ok" />}{headline.title}</span>;
 }
 
 function HeadlineDetail({ headline }: { headline: LearningHeadline }) {
   const lines: ReactNode[] = [];
-  if (headline.kind === "not_running") lines.push(<>Set <code className="text-ink-100">{learningWorkerChartValue}: true</code> in the Helm values</>);
-  if (headline.detail) lines.push(headline.detail);
+  if (headline.kind === "not_running") lines.push(<>{headline.detail ?? startLearning} <a href={kubernetesAnomalyGuideUrl} target="_blank" rel="noreferrer" className="text-link underline">How to turn on learning</a></>);
+  else if (headline.detail) lines.push(headline.detail);
   if (!lines.length) return null;
   return <div className="border-b border-ink-500/40 px-4 py-3 text-ink-300">{lines.map((line, index) => <p key={index}>{line}</p>)}</div>;
 }
@@ -208,19 +211,19 @@ function LearningStats({ workers, entry, now }: { workers: number | null; entry?
   const today = entry?.findings_today;
   const columns = !entry ? "" : grace ? "sm:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)_minmax(0,2fr)]" : "sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]";
   return <dl aria-label="Learning summary" className={`grid grid-cols-1 divide-ink-500/40 border-b border-ink-500/40 sm:divide-x ${columns}`}>
-    <Stat label="Workers"><span className="text-2xl font-semibold tabular-nums text-ink-50">{typeof workers === "number" ? workers : unknown}</span></Stat>
+    <Stat label="Learning workers"><span className="text-2xl font-semibold tabular-nums text-ink-50">{typeof workers === "number" ? workers : unknown}</span></Stat>
     {entry && <>
-      {grace && <Stat label="First grace ends" info={<InfoTip label="About first grace">Findings stay shadow until then</InfoTip>}>
+      {grace && <Stat label="Ready to alert" info={<InfoTip label="About Ready to alert">From this time, Versus knows enough to alert on findings. It sends alerts only for the kinds of findings you turn on.</InfoTip>}>
         <span className="text-2xl font-semibold tabular-nums text-ink-50">{utcDay(grace)}</span><span className="tabular-nums text-ink-300">{utcClock(grace)} UTC</span>
       </Stat>}
       <Stat label="Findings today">
         {today ? <>
           <span className="text-2xl font-semibold tabular-nums text-ink-50">{today.total}</span>
-          <span role="img" aria-label={`${today.shadow} shadow ${today.notified} notified`} className="flex h-1.5 w-44 overflow-hidden rounded-full bg-ink-700">
+          <span role="img" aria-label={`${today.shadow} not alerted, ${today.notified} alerted`} className="flex h-1.5 w-44 overflow-hidden rounded-full bg-ink-700">
             <span className="h-full bg-ink-400" style={{ width: `${today.total ? today.shadow / today.total * 100 : 0}%` }} />
             <span className="h-full bg-sev-ok" style={{ width: `${today.total ? today.notified / today.total * 100 : 0}%` }} />
           </span>
-          <span className="flex gap-3 text-ink-300"><span className="inline-flex items-center gap-1"><i aria-hidden="true" className="size-2 rounded-sm bg-ink-400" />{today.shadow} shadow</span><span className="inline-flex items-center gap-1"><i aria-hidden="true" className="size-2 rounded-sm bg-sev-ok" />{today.notified} notified</span></span>
+          <span className="flex gap-3 text-ink-300"><span className="inline-flex items-center gap-1"><i aria-hidden="true" className="size-2 rounded-sm bg-ink-400" />{today.shadow} not alerted</span><span className="inline-flex items-center gap-1"><i aria-hidden="true" className="size-2 rounded-sm bg-sev-ok" />{today.notified} alerted</span></span>
         </> : <><span className="text-2xl font-semibold text-ink-50">{unknown}</span><span className="w-44"><Meter share={null} label="Findings today unknown" /></span></>}
       </Stat>
     </>}
@@ -248,20 +251,25 @@ const findingKey = (finding: KubernetesLearningFinding) => `${finding.cluster}/$
  */
 export function LearningFindings({ status }: { status: UseQueryResult<KubernetesLearningStatus> }) {
   const state = status.data?.state;
-  const blocked = state === "needs_enterprise" ? "Needs Enterprise" : state === "needs_postgres" ? "Needs Postgres main storage" : state === "not_running" ? "Learning worker is not running" : undefined;
+  const blocked = state === "needs_enterprise" ? "Needs Enterprise" : state === "needs_postgres" ? "Needs a Postgres database" : state === "not_running" ? "Learning is not running" : undefined;
   const header = (tabs?: ReactNode) => <header className="card-header flex-wrap gap-3">
     <div className="flex min-w-0 flex-wrap items-center gap-3"><IconChip icon={<ListChecks size={16} />} /><h3 className="card-title">Findings</h3>{tabs}</div>
   </header>;
   if (!status.data && !status.isError) return <section aria-label="Findings" className="card min-w-0">{header()}<p role="status" className="px-4 py-3 text-ink-300">Loading...</p></section>;
   if (blocked) return <section aria-label="Findings" className="card min-w-0">{header()}<p className="px-4 py-3 text-ink-300">{blocked}</p></section>;
-  return <FindingsTabs header={header} now={timeMs(status.data?.observed_at) ?? Date.now()} graceEndsAt={learningClusterGrace(status.data)} />;
+  return <FindingsTabs header={header} now={timeMs(status.data?.observed_at) ?? Date.now()} alerts={alertContext(status.data)} />;
 }
 
-function learningClusterGrace(status?: KubernetesLearningStatus): string | null | undefined {
-  return status?.clusters?.length === 1 ? status.clusters[0].first_grace_ends_at : undefined;
+/** What the status knows about when and for what a cluster alerts; known only when it is about one cluster. */
+interface AlertContext { cluster: string; graceEndsAt?: string | null; layers?: KubernetesLearningSetting }
+
+function alertContext(status?: KubernetesLearningStatus): AlertContext | undefined {
+  if (status?.clusters?.length !== 1) return undefined;
+  const [entry] = status.clusters;
+  return { cluster: entry.cluster, graceEndsAt: entry.first_grace_ends_at, layers: status.effective_settings?.alert_layers };
 }
 
-function FindingsTabs({ header, now, graceEndsAt }: { header: (tabs?: ReactNode) => ReactNode; now: number; graceEndsAt?: string | null }) {
+function FindingsTabs({ header, now, alerts }: { header: (tabs?: ReactNode) => ReactNode; now: number; alerts?: AlertContext }) {
   const [tab, setTab] = useState<FindingsTab>("open");
   const [selected, setSelected] = useState<{ key: string; last: KubernetesLearningFinding }>();
   // Both lists are read so each tab shows its count, selected or not.
@@ -283,8 +291,8 @@ function FindingsTabs({ header, now, graceEndsAt }: { header: (tabs?: ReactNode)
   </div>;
   return <section aria-label="Findings" className="card min-w-0">
     {header(tabs)}
-    {tab === "lookup" ? <WorkloadLookup /> : <FindingsList tab={tab} findings={findings} selectedKey={selected?.key} onSelect={(finding) => setSelected({ key: findingKey(finding), last: finding })} onEnded={() => choose("ended")} now={now} />}
-    {selected && <FindingPanel finding={current ?? selected.last} listed={current !== undefined} now={now} graceEndsAt={graceEndsAt} onClose={() => setSelected(undefined)} />}
+    {tab === "lookup" ? <WorkloadLookup /> : <FindingsList tab={tab} findings={findings} selectedKey={selected?.key} onSelect={(finding) => setSelected({ key: findingKey(finding), last: finding })} onEnded={() => choose("ended")} now={now} alerts={alerts} />}
+    {selected && <FindingPanel finding={current ?? selected.last} listed={current !== undefined} now={now} alerts={alerts} onClose={() => setSelected(undefined)} />}
   </section>;
 }
 
@@ -312,112 +320,123 @@ function useFindings(state: KubernetesLearningFindingState) {
   return { query, queryKey, pages, items };
 }
 
-function FindingsList({ tab, findings, selectedKey, onSelect, onEnded, now }: { tab: KubernetesLearningFindingState; findings: ReturnType<typeof useFindings>; selectedKey?: string; onSelect: (finding: KubernetesLearningFinding) => void; onEnded: () => void; now: number }) {
+function FindingsList({ tab, findings, selectedKey, onSelect, onEnded, now, alerts }: { tab: KubernetesLearningFindingState; findings: ReturnType<typeof useFindings>; selectedKey?: string; onSelect: (finding: KubernetesLearningFinding) => void; onEnded: () => void; now: number; alerts?: AlertContext }) {
   const queryClient = useQueryClient();
   const { query, queryKey, pages, items } = findings;
   const cursorLost = query.isFetchNextPageError && errorCode(query.error) === "invalid_cursor";
   return <div className="min-w-0">
     {query.isPending && <p role="status" className="px-4 py-3 text-ink-300">Loading findings...</p>}
-    {query.isError && !pages && <p role="alert" className="px-4 py-3 text-sev-warning-text">Findings unavailable<button type="button" className="btn ml-2" onClick={() => void query.refetch()}>Retry</button></p>}
-    {pages && !items && <p className="px-4 py-3 text-ink-300">Findings {unknown.toLowerCase()}</p>}
-    {items && !items.length && (query.hasNextPage ? <p className="px-4 py-3 text-ink-300">None in the newest records</p>
+    {query.isError && !pages && <p role="alert" className="px-4 py-3 text-sev-warning-text">Could not load the findings.<button type="button" className="btn ml-2" onClick={() => void query.refetch()}>Retry</button></p>}
+    {pages && !items && <p className="px-4 py-3 text-ink-300">The findings could not be read. Check the Versus server log.</p>}
+    {items && !items.length && (query.hasNextPage ? <p className="px-4 py-3 text-ink-300">Nothing in the newest findings. Load more to see older ones.</p>
       : <div className="flex flex-col items-center gap-2 px-4 py-8 text-center">
         <CircleCheck size={24} aria-hidden="true" className="text-sev-ok-text" />
         <p className="text-sm text-ink-100">{tab === "open" ? "No open findings" : "No ended findings"}</p>
         {tab === "open" && <button type="button" className="text-link hover:underline" onClick={onEnded}>See ended findings</button>}
       </div>)}
     {items && items.length > 0 && <div className="overflow-x-auto">
-      <table className="ddt min-w-[60rem] table-fixed" aria-label={`${tab === "open" ? "Open" : "Ended"} findings`}>
-        <colgroup><col className="w-24" /><col className="w-64" /><col /><col className="w-60" /><col className="w-24" /><col className="w-32" /><col className="w-16" /></colgroup>
-        <thead><tr><th>Kind</th><th>Workload</th><th>What happened</th><th>Values</th><th>Status</th><th aria-sort="descending"><span className="inline-flex items-center gap-1 whitespace-nowrap">First seen<ArrowDown size={12} aria-hidden="true" data-sort-arrow /></span></th><th className="text-right">Times</th></tr></thead>
-        <tbody>{items.map((finding) => <FindingRow key={findingKey(finding)} finding={finding} active={findingKey(finding) === selectedKey} onSelect={() => onSelect(finding)} now={now} />)}</tbody>
+      <table className="ddt min-w-[66rem] table-fixed" aria-label={`${tab === "open" ? "Open" : "Ended"} findings`}>
+        <colgroup><col className="w-24" /><col className="w-64" /><col /><col className="w-60" /><col className="w-28" /><col className="w-32" /><col className="w-20" /></colgroup>
+        <thead><tr><th>Resource</th><th>Workload</th><th>What happened</th><th>Values</th><th><span className="inline-flex items-center gap-1">Status<InfoTip label="About the status">Alerted: Versus sent an alert. Not alerted: the finding is only listed here. Select the label to see why.</InfoTip></span></th><th aria-sort="descending"><span className="inline-flex items-center gap-1 whitespace-nowrap">First seen<ArrowDown size={12} aria-hidden="true" data-sort-arrow /></span></th><th className="text-right">Seen</th></tr></thead>
+        <tbody>{items.map((finding) => <FindingRow key={findingKey(finding)} finding={finding} active={findingKey(finding) === selectedKey} onSelect={() => onSelect(finding)} now={now} alerts={alerts} />)}</tbody>
       </table>
     </div>}
-    {cursorLost && <p role="alert" className="px-4 py-3 text-sev-warning-text">The list changed<button type="button" className="btn ml-2" onClick={() => void queryClient.resetQueries({ queryKey, exact: true })}>Reload</button></p>}
-    {query.isFetchNextPageError && !cursorLost && <p role="alert" className="px-4 py-3 text-sev-warning-text">More findings unavailable</p>}
+    {cursorLost && <p role="alert" className="px-4 py-3 text-sev-warning-text">This list changed since you opened it.<button type="button" className="btn ml-2" onClick={() => void queryClient.resetQueries({ queryKey, exact: true })}>Reload</button></p>}
+    {query.isFetchNextPageError && !cursorLost && <p role="alert" className="px-4 py-3 text-sev-warning-text">Could not load more findings. Try again.</p>}
     {items && query.hasNextPage && !cursorLost && <div className="px-4 py-3"><button type="button" className="btn" disabled={query.isFetchingNextPage} onClick={() => void query.fetchNextPage()}>{query.isFetchingNextPage ? "Loading..." : "Load more"}</button></div>}
   </div>;
 }
 
-function DeliveryPill({ finding }: { finding: KubernetesLearningFinding }) {
-  if (finding.delivery === "notified") return <span className="pill pill-good">Notified</span>;
-  return <span className="pill" title={finding.shadow_reason ? shadowReason(finding.shadow_reason) : undefined}>{deliveryLabel(finding.delivery) || unknown}</span>;
+/** Time to move the pointer from the label to its help before it closes. */
+const helpCloseMs = 200;
+
+/** Alerted, or Not alerted with the reason and what to do about it. */
+function DeliveryPill({ finding, now, alerts }: { finding: KubernetesLearningFinding; now: number; alerts?: AlertContext }) {
+  if (finding.delivery === "notified") return <span className="pill pill-good">{deliveryLabel(finding.delivery)}</span>;
+  const label = deliveryLabel(finding.delivery) || unknown;
+  if (!finding.shadow_reason) return <span className="pill whitespace-nowrap">{label}</span>;
+  return <HelpPill label={label}><NoAlertHelp finding={finding} reason={finding.shadow_reason} now={now} alerts={alerts?.cluster === finding.cluster ? alerts : undefined} /></HelpPill>;
 }
 
-function FindingRow({ finding, active, onSelect, now }: { finding: KubernetesLearningFinding; active: boolean; onSelect: () => void; now: number }) {
+/** A label that shows its help on hover, focus or tap, and never passes the click to the row it is in. */
+function HelpPill({ label, children }: { label: string; children: ReactNode }) {
+  const { open, setOpen, triggerProps, panelProps } = useAnchoredPopover({ width: 400 });
+  const closing = useRef<number>();
+  const keep = () => window.clearTimeout(closing.current);
+  useEffect(() => () => window.clearTimeout(closing.current), []);
+  const show = () => { keep(); setOpen(true); };
+  const leave = () => {
+    keep();
+    closing.current = window.setTimeout(() => { if (document.activeElement !== triggerProps.ref.current) setOpen(false); }, helpCloseMs);
+  };
+  return <span className="inline-flex" onClick={(event) => event.stopPropagation()}>
+    <span className="pill whitespace-nowrap" onClick={() => { triggerProps.ref.current?.focus(); show(); }} onMouseEnter={show} onMouseLeave={leave}>{label}
+      <button {...triggerProps} type="button" aria-label="Why no alert was sent" aria-describedby={open ? panelProps.id : undefined}
+        className="-mr-1 inline-flex size-5 shrink-0 items-center justify-center rounded-control text-ink-400 hover:text-ink-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-link">
+        <Info size={12} aria-hidden="true" />
+      </button>
+    </span>
+    {open && createPortal(<div {...panelProps} role="tooltip" onMouseEnter={keep}
+      className="fixed space-y-2 overflow-auto whitespace-normal rounded-control border border-ink-600 bg-surface-raised p-3 text-left text-xs text-ink-200 shadow-overlay">{children}</div>, document.body)}
+  </span>;
+}
+
+/** Why a finding sent no alert, then what to do when the reader can act on it. */
+function NoAlertHelp({ finding, reason, now, alerts }: { finding: KubernetesLearningFinding; reason: string; now: number; alerts?: AlertContext }) {
+  const text = noAlertReason(reason, finding.layer);
+  if (reason === "agent_mode") return <p>{text} To turn them on, choose Detect in Admin &gt; Agent mode.</p>;
+  if (reason === "first_grace") {
+    // The grace time shows only while the grace runs; a past or unknown one leaves the reason alone.
+    const ends = alerts?.graceEndsAt;
+    return <><p>{text}</p>{ends && isFuture(ends, now) && utcDay(ends) && <p className="text-ink-300">{`Ready to alert ${utcDay(ends)} ${utcClock(ends)} UTC.`}</p>}</>;
+  }
+  const step = reason === "layer_in_shadow" ? alertLayerStep(finding.layer, finding.cluster, alerts?.layers) : undefined;
+  if (!step) return <p>{text}</p>;
+  if (step.on) return <p>Alerts were off for findings from {layerName(finding.layer)} when this one was found. They are on now.</p>;
+  const code = (value: string) => <code className="break-words font-mono text-ink-50">{value}</code>;
+  return <>
+    <p>{text} To turn them on, add {code(step.value)} to {step.ownList && "this cluster's "}{code("alert_layers")} in {code("connectors.yaml")}.</p>
+    <pre className="whitespace-pre-wrap rounded-control border border-ink-700 bg-surface p-2 font-mono text-2xs text-ink-100"><code>{step.example}</code></pre>
+    {!step.complete && <p>Keep the values already in the list.</p>}
+    <p>The learning worker reads the saved file within about 30 seconds, without a restart.</p>
+    <p>With Helm, set it under {code("anomalyDetection")} in your values file, then run {code("helm upgrade")}.</p>
+  </>;
+}
+
+/** How often a finding was seen: "1 time", "20 times". */
+function seenTimes(repeats: number | null | undefined): string {
+  return typeof repeats === "number" ? `${repeats} ${repeats === 1 ? "time" : "times"}` : unknown;
+}
+
+function FindingRow({ finding, active, onSelect, now, alerts }: { finding: KubernetesLearningFinding; active: boolean; onSelect: () => void; now: number; alerts?: AlertContext }) {
   return <tr data-active={active || undefined} data-finding={finding.key} className="cursor-pointer" onClick={onSelect}>
     <td className="text-ink-300">{subjectKindLabel(finding.subject_kind)}</td>
     <td className="min-w-0"><button type="button" className="block max-w-full truncate whitespace-nowrap text-left font-medium text-ink-50 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-link" title={finding.subject} onClick={(event) => { event.stopPropagation(); onSelect(); }}>{findingWorkloadLabel(finding)}</button></td>
-    <VerdictCell text={finding.verdict} />
+    <td data-verdict className="whitespace-normal break-words text-ink-200">{serverText(finding.verdict, unknown)}</td>
     <td><FindingValuesCell values={finding.values} /></td>
-    <td><DeliveryPill finding={finding} /></td>
+    <td><DeliveryPill finding={finding} now={now} alerts={alerts} /></td>
     <td className="whitespace-nowrap tabular-nums text-ink-200">{seenText(finding.first_seen, now)}</td>
-    <td className="text-right tabular-nums text-ink-200">{typeof finding.repeats === "number" ? finding.repeats : unknown}</td>
+    <td className="whitespace-nowrap text-right tabular-nums text-ink-200">{seenTimes(finding.repeats)}</td>
   </tr>;
 }
 
-/**
- * The verdict, faded at the column edge by CSS. The fade mask sits on an
- * inner element, because a mask on the focus stop itself would clip its
- * focus ring. Its full text stays in the cell for screen readers and shows
- * on hover and on keyboard focus, in a layer over the page so the table's
- * scroll box never cuts it.
- */
-function VerdictCell({ text }: { text: string }) {
-  const [open, setOpen] = useState(false);
-  const anchor = useRef<HTMLSpanElement>(null);
-  return <td>
-    <span ref={anchor} tabIndex={0} data-verdict onMouseEnter={() => setOpen(true)} onMouseLeave={() => setOpen(false)} onFocus={() => setOpen(true)} onBlur={() => setOpen(false)}
-      className="block text-ink-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-link">
-      <span data-verdict-fade className="block overflow-hidden whitespace-nowrap [mask-image:linear-gradient(to_right,#000_80%,transparent)]">{text || unknown}</span>
-    </span>
-    {open && text && createPortal(<VerdictFull anchor={anchor} text={text} />, document.body)}
-  </td>;
-}
+const capitalLabel = (text: string) => text.slice(0, 1).toUpperCase() + text.slice(1);
 
-const verdictGap = 4, verdictMargin = 8;
-
-/** The full verdict under its cell, or above it when the window has no room below. */
-function VerdictFull({ anchor, text }: { anchor: RefObject<HTMLSpanElement | null>; text: string }) {
-  const box = useRef<HTMLSpanElement>(null);
-  const [place, setPlace] = useState<{ left: number; top: number }>();
-  useLayoutEffect(() => {
-    const measure = () => {
-      const cell = anchor.current?.getBoundingClientRect();
-      const own = box.current?.getBoundingClientRect();
-      if (!cell || !own) return;
-      const below = cell.bottom + verdictGap;
-      const top = below + own.height <= window.innerHeight - verdictMargin ? below : Math.max(verdictMargin, cell.top - verdictGap - own.height);
-      setPlace({ left: Math.max(verdictMargin, Math.min(cell.left, window.innerWidth - own.width - verdictMargin)), top });
-    };
-    measure();
-    window.addEventListener("resize", measure);
-    window.addEventListener("scroll", measure, true);
-    return () => { window.removeEventListener("resize", measure); window.removeEventListener("scroll", measure, true); };
-  }, [anchor, text]);
-  return <span ref={box} aria-hidden="true" data-verdict-full style={{ left: place?.left ?? 0, top: place?.top ?? 0, visibility: place ? undefined : "hidden" }}
-    className="pointer-events-none fixed z-dropdown block w-[28rem] max-w-[80vw] whitespace-normal rounded-control border border-ink-600 bg-surface-raised p-2 text-xs text-ink-100 shadow-overlay">{text}</span>;
-}
-
-/** Each value as its number, the usual value and the ratio; a rollout as "0 of 1 new Pod Ready". Null values are unknown. */
+/** Each value by name with its unit, the ratio and what it is compared with; a rollout as "0 of 1 new Pod ready". Null values are unknown. */
 function FindingValuesCell({ values }: { values: KubernetesLearningFindingValue[] | null | undefined }) {
   if (!Array.isArray(values)) return <span className="text-ink-300">{unknown}</span>;
   const pods = rolloutPods(values);
   const measured = measuredValues(values);
   return <div role="group" aria-label="Values" className="space-y-0.5 tabular-nums">
     {pods && (pods.ready !== null && pods.wanted !== null
-      ? <p className="flex flex-wrap gap-x-3"><span className="font-medium text-ink-50">{pods.ready} of {pods.wanted}</span><span className="text-ink-300">new {podNoun(pods.wanted)} Ready</span></p>
-      : <p className="flex flex-wrap gap-x-3"><span><span className="font-medium text-ink-50">{pods.ready ?? unknown}</span> <span className="text-ink-300">Ready</span></span><span className="text-ink-300">Not scheduled {pods.notScheduled ?? unknown}</span><span className="text-ink-300">Wanted {pods.wanted ?? unknown}</span></p>)}
+      ? <p className="flex flex-wrap gap-x-3"><span className="font-medium text-ink-50">{pods.ready} of {pods.wanted}</span><span className="text-ink-300">new {podNoun(pods.wanted)} ready</span></p>
+      : <p className="flex flex-wrap gap-x-3"><span><span className="font-medium text-ink-50">{pods.ready ?? unknown}</span> <span className="text-ink-300">ready</span></span><span className="text-ink-300">Waiting for a node {pods.notScheduled ?? unknown}</span><span className="text-ink-300">Wanted {pods.wanted ?? unknown}</span></p>)}
     {measured.map((value, index) => <p key={`${value.name}-${index}`} title={findingValueText(value)} className="flex flex-wrap gap-x-3">
-      <span className="font-medium text-ink-50">{typeof value.against === "number" && value.unit !== "m" ? findingNumberOrUnknown(value.value) : amountText(value.value, value.unit)}</span>
-      {typeof value.against === "number" ? <span className="text-ink-300">usual {amountText(value.against, value.unit)}</span> : value.against_what && <span className="text-ink-300">{value.against_what}</span>}
+      <span>{amountLabel(value) && <span className="text-ink-300">{amountLabel(value)} </span>}<span className="font-medium text-ink-50">{amountText(value.value, shownUnit(value))}</span></span>
       {ratioText(value.ratio) && <span className="text-sev-warning-text">{ratioText(value.ratio)}</span>}
+      {comparedText(value) ? <span className="basis-full text-ink-300">{comparedText(value)}</span> : value.against_what && <span className="text-ink-300">{againstWhat(value)}</span>}
     </p>)}
   </div>;
-}
-
-function findingNumberOrUnknown(value: number | null | undefined): string {
-  return typeof value === "number" ? findingNumber(value) : unknown;
 }
 
 function PanelSection({ title, trailing, children }: { title: ReactNode; trailing?: ReactNode; children: ReactNode }) {
@@ -428,21 +447,21 @@ function PanelSection({ title, trailing, children }: { title: ReactNode; trailin
 }
 
 /** The finding behind a clicked row, drawn only from what the finding stores. */
-function FindingPanel({ finding, listed, now, graceEndsAt, onClose }: { finding: KubernetesLearningFinding; listed: boolean; now: number; graceEndsAt?: string | null; onClose: () => void }) {
+function FindingPanel({ finding, listed, now, alerts, onClose }: { finding: KubernetesLearningFinding; listed: boolean; now: number; alerts?: AlertContext; onClose: () => void }) {
   const pods = rolloutPods(finding.values);
   const measured = measuredValues(finding.values);
   return <PeekPanel open onClose={onClose} size="wide" ariaLabel="Finding details"
     title={<span className="flex min-w-0 items-center gap-2"><span className="pill shrink-0">{subjectKindLabel(finding.subject_kind)}</span><span className="min-w-0 break-words" title={finding.subject} data-finding-title>{findingWorkloadLabel(finding)}</span></span>}>
     <div className="space-y-4 text-xs">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <p className="min-w-0 flex-1 text-base font-semibold text-ink-50">{finding.verdict || unknown}</p>
+        <p className="min-w-0 flex-1 text-base font-semibold text-ink-50">{serverText(finding.verdict, unknown)}</p>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
           {!listed && <span className="pill">No longer listed</span>}
-          {finding.state === "ended" && <span className="pill" title={finding.end_reason || undefined}>Ended</span>}
-          <PanelDelivery finding={finding} graceEndsAt={graceEndsAt} now={now} />
+          {finding.state === "ended" && <span className="pill">Ended{finding.end_reason && <InfoTip label="Why it ended">{serverText(finding.end_reason, "This is no longer happening.")}</InfoTip>}</span>}
+          <PanelDelivery finding={finding} alerts={alerts} now={now} />
         </div>
       </div>
-      {finding.churn && <span className="pill">{finding.churn}</span>}
+      {finding.churn && <span className="pill">During {finding.churn}</span>}
       {pods && <RolloutView pods={pods} />}
       {measured.map((value, index) => <ValueView key={`${value.name}-${index}`} value={value} />)}
       <TimelineView finding={finding} now={now} />
@@ -451,34 +470,33 @@ function FindingPanel({ finding, listed, now, graceEndsAt, onClose }: { finding:
   </PeekPanel>;
 }
 
-function PanelDelivery({ finding, graceEndsAt, now }: { finding: KubernetesLearningFinding; graceEndsAt?: string | null; now: number }) {
-  if (finding.delivery === "notified") return <span className="flex items-center gap-2"><span className="pill pill-good">Notified</span>{finding.incident_id && <Link className="text-link hover:underline" to={`/incidents/${encodeURIComponent(finding.incident_id)}`}>Incident</Link>}</span>;
-  // The grace time shows only while the grace runs; a past or unknown one leaves the reason alone.
-  const grace = finding.shadow_reason === "first_grace" && graceEndsAt && isFuture(graceEndsAt, now) && utcDay(graceEndsAt) ? `Ends ${utcDay(graceEndsAt)} ${utcClock(graceEndsAt)} UTC` : undefined;
-  return <span className="pill">{deliveryLabel(finding.delivery) || unknown}{finding.shadow_reason && <InfoTip label="Why shadow"><p>{shadowReason(finding.shadow_reason)}</p>{grace && <p className="text-ink-300">{grace}</p>}</InfoTip>}</span>;
+function PanelDelivery({ finding, alerts, now }: { finding: KubernetesLearningFinding; alerts?: AlertContext; now: number }) {
+  const pill = <DeliveryPill finding={finding} now={now} alerts={alerts} />;
+  if (finding.delivery === "notified") return <span className="flex items-center gap-2">{pill}{finding.incident_id && <Link className="text-link hover:underline" to={`/incidents/${encodeURIComponent(finding.incident_id)}`}>Incident</Link>}</span>;
+  return <span className="flex flex-wrap items-center gap-2">{pill}{finding.shadow_reason === "layer_in_shadow" && <a href={kubernetesFindingAlertsUrl} target="_blank" rel="noreferrer" className="text-link underline">How to turn on alerts</a>}</span>;
 }
 
 const podTileLimit = 12;
 
-/** "0 of 1 Ready" and one tile per new Pod that is not Ready, named by cause. */
+/** "0 of 1 ready" and one tile per new Pod that is not ready, named by cause. */
 function RolloutView({ pods }: { pods: RolloutPods }) {
   const notReady = notReadyPods(pods);
   const unschedulable = Math.min(notReady, pods.notScheduled ?? 0);
-  const tiles = Array.from({ length: Math.min(notReady, podTileLimit) }, (_, index) => index < unschedulable ? "Unschedulable" : "Not Ready");
+  const tiles = Array.from({ length: Math.min(notReady, podTileLimit) }, (_, index) => index < unschedulable ? "Waiting for a node" : "Not ready");
   return <PanelSection title={`New ${podNoun(2)}`}>
     <div className="flex flex-wrap items-start gap-6">
       <div>
-        <p className="flex items-baseline gap-2"><span className="text-3xl font-semibold tabular-nums text-ink-50">{pods.ready ?? unknown}</span><span className="text-sm text-ink-200">{pods.wanted !== null ? `of ${pods.wanted} Ready` : "Ready"}</span></p>
+        <p className="flex items-baseline gap-2"><span className="text-3xl font-semibold tabular-nums text-ink-50">{pods.ready ?? unknown}</span><span className="text-sm text-ink-200">{pods.wanted !== null ? `of ${pods.wanted} ready` : "ready"}</span></p>
         <p className="mt-2 flex flex-wrap gap-4 text-ink-300">
           <span className="inline-flex items-center gap-1.5"><i aria-hidden="true" className="size-2 rounded-full bg-sev-ok" />Ready {pods.ready ?? unknown}</span>
-          <span className="inline-flex items-center gap-1.5"><i aria-hidden="true" className="size-2 rounded-full bg-sev-warn" />Not scheduled {pods.notScheduled ?? unknown}</span>
+          <span className="inline-flex items-center gap-1.5"><i aria-hidden="true" className="size-2 rounded-full bg-sev-warn" />Waiting for a node {pods.notScheduled ?? unknown}</span>
           {pods.wanted === null && <span>Wanted {unknown}</span>}
         </p>
       </div>
-      {tiles.length > 0 && <ul aria-label={`New ${podNoun(notReady)} not Ready`} className="flex flex-wrap gap-2">
+      {tiles.length > 0 && <ul aria-label={`New ${podNoun(notReady)} not ready`} className="flex flex-wrap gap-2">
         {tiles.map((cause, index) => <li key={index} className="flex items-center gap-2 rounded-control border border-dashed border-sev-warn/60 bg-sev-warn/5 px-3 py-2">
           <Box size={16} aria-hidden="true" className="text-sev-warning-text" />
-          <span><span className="block text-ink-100">New Pod</span><span className="block font-mono text-2xs text-sev-warning-text">{cause}</span></span>
+          <span><span className="block text-ink-100">New Pod</span><span className="block text-2xs text-sev-warning-text">{cause}</span></span>
         </li>)}
         {notReady > tiles.length && <li className="self-center text-ink-300">+{notReady - tiles.length}</li>}
       </ul>}
@@ -486,10 +504,11 @@ function RolloutView({ pods }: { pods: RolloutPods }) {
   </PanelSection>;
 }
 
-/** The value against the usual value as two bars on one scale, then the ratio from 1× usual. */
-function ValueView({ value }: { value: KubernetesLearningFindingValue }) {
-  const title = <>{value.name}{value.unit && <span className="normal-case"> in {unitWord(value.unit)}</span>}</>;
-  if (typeof value.against !== "number") return <PanelSection title={title}><p className="flex flex-wrap gap-x-3"><span className="text-lg font-semibold tabular-nums text-ink-50">{amountText(value.value, value.unit)}</span>{value.against_what && <span className="text-ink-300">{value.against_what}</span>}</p></PanelSection>;
+/** The value against the usual value as two bars on one scale, then the ratio from 1×. */
+function ValueView({ value: measured }: { value: KubernetesLearningFindingValue }) {
+  const value = inCores(measured);
+  const title = <>{valueName(value.name)}<span className="normal-case">{titleUnit(value)}</span></>;
+  if (typeof value.against !== "number") return <PanelSection title={title}><p className="flex flex-wrap gap-x-3"><span className="text-lg font-semibold tabular-nums text-ink-50">{amountText(value.value, shownUnit(value))}</span>{value.against_what && <span className="text-ink-300">{againstWhat(value)}</span>}</p></PanelSection>;
   const max = scaleMax(Math.max(value.value, value.against));
   const at = (number: number) => `${Math.max(0, Math.min(1, number / max)) * 100}%`;
   const ticks = [0, max / 2, max];
@@ -499,20 +518,20 @@ function ValueView({ value }: { value: KubernetesLearningFindingValue }) {
   return <>
     <PanelSection title={title}>
       <div className="grid grid-cols-[minmax(7rem,max-content)_minmax(0,1fr)] items-center gap-x-4 gap-y-3">
-        <span className="tabular-nums text-sev-warning-text">{amountText(value.value, value.unit)}</span>
-        <span className="relative block h-2.5 rounded-full bg-ink-700"><span role="img" aria-label={`Value ${amountText(value.value, value.unit)}`} className="absolute inset-y-0 left-0 rounded-full bg-sev-warn-solid" style={{ width: at(value.value) }} /><span aria-hidden="true" className="absolute -inset-y-2 border-l border-dashed border-ink-100" style={{ left: at(value.against) }} /></span>
-        <span className="tabular-nums text-ink-300" title={value.against_what || undefined}>usual {amountText(value.against, value.unit)}</span>
-        <span className="relative block h-2.5 rounded-full bg-ink-700"><span role="img" aria-label={`Usual ${amountText(value.against, value.unit)}`} className="absolute inset-y-0 left-0 rounded-full bg-ink-400" style={{ width: at(value.against) }} /><span aria-hidden="true" className="absolute -inset-y-2 border-l border-dashed border-ink-100" style={{ left: at(value.against) }} /></span>
+        <span className="tabular-nums text-sev-warning-text">{amountText(value.value, shownUnit(value))}</span>
+        <span className="relative block h-2.5 rounded-full bg-ink-700"><span role="img" aria-label={`Value ${amountText(value.value, shownUnit(value))}`} className="absolute inset-y-0 left-0 rounded-full bg-sev-warn-solid" style={{ width: at(value.value) }} /><span aria-hidden="true" className="absolute -inset-y-2 border-l border-dashed border-ink-100" style={{ left: at(value.against) }} /></span>
+        <span className="max-w-40 tabular-nums text-ink-300"><span className="block text-2xs">{capitalLabel(againstWhat(value))}</span><span className="block">{amountText(value.against, shownUnit(value))}</span></span>
+        <span className="relative block h-2.5 rounded-full bg-ink-700"><span role="img" aria-label={`${capitalLabel(againstWhat(value))} ${amountText(value.against, shownUnit(value))}`} className="absolute inset-y-0 left-0 rounded-full bg-ink-400" style={{ width: at(value.against) }} /><span aria-hidden="true" className="absolute -inset-y-2 border-l border-dashed border-ink-100" style={{ left: at(value.against) }} /></span>
         <span />
         <span aria-hidden="true" className="flex justify-between text-2xs tabular-nums text-ink-300">{ticks.map((tick) => <span key={tick}>{findingNumber(tick)}</span>)}</span>
       </div>
     </PanelSection>
-    <PanelSection title="Against usual">
+    <PanelSection title={`Compared with ${againstWhat(value)}`}>
       <div className="grid grid-cols-[minmax(7rem,max-content)_minmax(0,1fr)] items-center gap-x-4">
-        <span className="text-3xl font-semibold tabular-nums text-sev-warning-text">{ratioText(ratio) ?? unknown}</span>
+        <span className="text-2xl font-semibold tabular-nums text-sev-warning-text">{ratioText(ratio) ?? unknown}</span>
         {ratio === null ? <Meter share={null} label="Ratio unknown" /> : <span className="block">
-          <span aria-hidden="true" className="relative mb-1 block h-4 text-2xs text-ink-300"><span className="absolute -translate-x-1/2 whitespace-nowrap" style={{ left: ratioAt(1) }}>1× usual</span><span className="absolute right-0">{ratioMax}×</span></span>
-          <span role="img" aria-label={`${ratioText(ratio)} usual`} className="relative block h-2.5 rounded-full bg-ink-700">
+          <span aria-hidden="true" className="relative mb-1 block h-4 text-2xs text-ink-300"><span className="absolute -translate-x-1/2 whitespace-nowrap" style={{ left: ratioAt(1) }}>1</span><span className="absolute right-0">{ratioMax} times</span></span>
+          <span role="img" aria-label={`${ratioText(ratio)}, compared with ${againstWhat(value)}`} className="relative block h-2.5 rounded-full bg-ink-700">
             <span className="absolute inset-y-0 left-0 rounded-l-full bg-ink-400" style={{ width: ratioAt(Math.min(1, ratio)) }} />
             {ratio > 1 && <span className="absolute inset-y-0 rounded-r-full bg-sev-warn-solid" style={{ left: ratioAt(1), width: `calc(${ratioAt(ratio)} - ${ratioAt(1)})` }} />}
             <span className="absolute -inset-y-1 border-l-2 border-ink-50" style={{ left: ratioAt(1) }} />
@@ -526,7 +545,7 @@ function ValueView({ value }: { value: KubernetesLearningFindingValue }) {
 /** One bar from first seen to last seen, a Now marker and the count; no per-occurrence marks. */
 function TimelineView({ finding, now }: { finding: KubernetesLearningFinding; now: number }) {
   const first = timeMs(finding.first_seen), last = timeMs(finding.last_seen);
-  const times = typeof finding.repeats === "number" ? `${finding.repeats} ${finding.repeats === 1 ? "time" : "times"}` : `Times ${unknown.toLowerCase()}`;
+  const times = typeof finding.repeats === "number" ? `Seen ${seenTimes(finding.repeats)}` : "Count unknown";
   if (first === undefined || last === undefined) return <PanelSection title="Timeline" trailing={<span className="font-medium text-ink-100">{times}</span>}><Meter share={null} label="Timeline unknown" /><p className="mt-2 text-ink-300">First seen {seenText(finding.first_seen, now)}</p></PanelSection>;
   // The scale runs a little past both ends, so the Now marker and its label
   // sit inside the bar's width instead of on its right edge.
@@ -569,32 +588,35 @@ function LearnedState({ finding }: { finding: KubernetesLearningFinding }) {
   const target = workloadTarget(finding.workload);
   const result = useWorkloadState(target);
   const data = result.data;
-  return <PanelSection title={<>Learned state{data && data.state !== "needs_enterprise" && <KnownPill known={data.state === "known"} />}</>}>
+  return <PanelSection title="What Versus learned">
     {!target ? <LayerTiles raised={finding.layer} />
       : result.isPending ? <p className="text-ink-300">Loading...</p>
-        : result.isError ? <p className="text-sev-warning-text">Learned state unavailable</p>
+        : result.isError ? <p className="text-sev-warning-text">Could not load what Versus learned.</p>
           : data?.state === "needs_enterprise" ? <p className="text-ink-300">Needs Enterprise</p>
-            : <LayerTiles states={data?.layer_states} raised={finding.layer} />}
+            : <>{data?.state === "unknown" && <p className="mb-3 text-ink-300">{noLearnedState}</p>}<LayerTiles states={data?.layer_states} raised={finding.layer} /></>}
   </PanelSection>;
 }
 
-function KnownPill({ known }: { known: boolean }) {
-  return <span className={`pill normal-case tracking-normal ${known ? "pill-good" : ""}`}>{known ? "Known" : unknown}</span>;
-}
+const noLearnedState = "Versus has no learning data for this workload.";
 
-const layerIcons = { baseline: Activity, sibling: Columns2, version: GitBranch } as const;
+const layerIcons = { baseline: Activity, sibling: Columns2, version: GitBranch, trend: TrendingUp } as const;
 
-/** One tile per layer with its state; the layer that raised the finding is outlined. */
+/**
+ * One tile per layer with its state; the layer that raised the finding is
+ * outlined. The server reports no state for Trend, so its tile shows when it
+ * raised the finding, or once a state is sent, and never as "Unknown".
+ */
 function LayerTiles({ states, raised }: { states?: KubernetesLearningLayerState[] | null; raised?: string }) {
   const list = Array.isArray(states) ? states : [];
-  return <ul aria-label="Layers" className="grid gap-3 sm:grid-cols-3">{learningLayers.map((layer) => {
+  const shown = learningLayers.filter((layer) => layer !== "trend" || raised === layer || list.some((item) => item?.layer === layer));
+  return <ul aria-label="Compared with" className={`grid gap-3 ${shown.length > 3 ? "sm:grid-cols-2" : "sm:grid-cols-3"}`}>{shown.map((layer) => {
     const entry = list.find((item) => item?.layer === layer);
     const Icon = layerIcons[layer];
     const isRaised = raised === layer;
     return <li key={layer} data-layer={layer} data-raised={isRaised || undefined} className={`relative rounded-control border p-3 ${isRaised ? "border-accent-bright bg-accent-subtle/30" : "border-ink-600 bg-surface-raised"}`}>
       <p className="flex items-center gap-2 font-medium text-ink-100"><Icon size={14} aria-hidden="true" className="text-ink-300" />{layerName(layer)}</p>
       {isRaised && <Zap size={12} aria-label="Raised this finding" className="absolute right-2 top-2 text-link" />}
-      <p className="mt-2 flex items-center gap-1"><span className={`pill ${layerStateTone(entry?.state)}`}>{layerStateLabel(entry?.state)}</span>{entry?.reason && <InfoTip label={`Why ${layerName(layer)} is ${layerStateLabel(entry.state).toLowerCase()}`}>{entry.reason}</InfoTip>}</p>
+      {(entry || layer !== "trend") && <p className="mt-2 flex items-center gap-1"><span className={`pill ${layerStateTone(entry?.state)}`}>{layerStateLabel(entry?.state)}</span>{entry?.reason && <InfoTip label={`About ${layerName(layer)}`}>{serverText(entry.reason, "Check the Versus server log for the cause.")}</InfoTip>}</p>}
     </li>;
   })}</ul>;
 }
@@ -620,12 +642,11 @@ function WorkloadLookup() {
     </form>
     {target && <div role="status" aria-label="Workload state" className="rounded-card border border-ink-600 p-4">
       {result.isPending && <p className="text-ink-300">Loading...</p>}
-      {result.isError && <p className="text-sev-warning-text">Workload state unavailable</p>}
-      {data && (data.state === "needs_enterprise" ? <p className="text-ink-300">Needs Enterprise</p> : <div className="space-y-3">
+      {result.isError && <p className="text-sev-warning-text">Could not load this workload.</p>}
+      {data && (data.state === "needs_enterprise" ? <p className="text-ink-300">Needs Enterprise</p> : data.state === "unknown" ? <p className="text-ink-300">{noLearnedState} Check the namespace and the name.</p> : <div className="space-y-3">
         <p className="flex flex-wrap items-center gap-3">
           <span className="font-medium text-ink-50">{target.namespace}/{target.workload}</span>
-          <KnownPill known={data.state === "known"} />
-          {typeof open !== "number" ? <span className="text-ink-300">Open findings {unknown.toLowerCase()}</span>
+          {typeof open !== "number" ? <span className="text-ink-300">Open findings unknown</span>
             : open === 0 ? <span className="text-ink-300">No open findings</span>
               : <span className="text-ink-100">{open} open {open === 1 ? "finding" : "findings"}</span>}
         </p>

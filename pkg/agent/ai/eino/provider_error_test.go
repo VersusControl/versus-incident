@@ -47,11 +47,11 @@ func TestSafeProviderErrorRejectsEntireUnsafeIdentifiers(t *testing.T) {
 
 func TestSafeProviderErrorActionableResponseClassifications(t *testing.T) {
 	empty := einowrap.SafeProviderError("claude", "model", errors.New("AI returned no content"))
-	if empty.Class != "empty_response" || !strings.Contains(empty.Diagnostic, "completion-token budget") {
+	if empty.Class != "empty_response" || !strings.Contains(empty.Diagnostic, "allow longer responses") || empty.Setting != "agent.ai.max_tokens" {
 		t.Fatalf("empty response classification = %+v", empty)
 	}
 	temperature := einowrap.SafeProviderError("claude", "model", errors.New("this model does not support temperature"))
-	if temperature.Class != "invalid_request" || !strings.Contains(temperature.Diagnostic, "AGENT_AI_TEMPERATURE=-1") {
+	if temperature.Class != "invalid_request" || !strings.Contains(temperature.Diagnostic, "Set the temperature to -1") || strings.Contains(temperature.Diagnostic, "_") || !strings.Contains(temperature.Setting, "AGENT_AI_TEMPERATURE=-1") {
 		t.Fatalf("temperature classification = %+v", temperature)
 	}
 }

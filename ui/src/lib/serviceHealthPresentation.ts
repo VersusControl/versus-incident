@@ -1,4 +1,6 @@
-import type { ServiceHealthState } from "@/lib/api";
+import { displayService } from "@/lib/format";
+import type { ServiceHealthSnapshot, ServiceHealthState } from "@/lib/api";
+import { readableLabel } from "@/lib/plainText";
 
 export function healthDataLabel(basis: string): string {
   const parts = new Set(basis.split(" + ").map((part) => part.toLowerCase()));
@@ -19,45 +21,89 @@ export function healthDataLabel(basis: string): string {
   return `${sources.slice(0, -1).join(", ")}, and ${sources.at(-1)}`;
 }
 
-// Signals no service pattern matched are grouped under this backend key.
-const UNATTRIBUTED_SERVICE = "_unknown";
-
 /** Display name for a service key; the unmatched-signal bucket reads as a word, not a key. */
 export function serviceDisplayName(service: string): string {
-  return service === UNATTRIBUTED_SERVICE ? "Unattributed" : service;
+  return displayService(service);
 }
 
 export const SERVICE_HEALTH_REASON_COPY: Record<string, string> = {
+  assessor_error: "Could not be assessed",
+  availability_is_service_scoped: "Shown per service",
+  awaiting_first_collection: "Waiting for first data",
+  internal_read_failed: "Could not be read",
+  join_truncated: "Partly read",
+  no_internal_evidence: "No recent data",
+  older_logs_dropped: "Oldest logs missing",
+  pattern_cardinality_limited: "Pattern counts too low",
+  provider_partial: "Partly read",
+  settings_changed: "Settings changed, reading again",
+  source_error: "Source did not answer",
+  source_partial: "Partly read",
+  source_stale: "Out of date",
   alert_state_unknown: "Incident state unknown",
-  assessment_withheld: "Assessment withheld",
-  authentication: "Authentication required",
-  baseline_regression: "Outside learned baseline",
+  assessment_withheld: "Not enough data to judge",
+  authentication: "Source refused the sign-in",
+  baseline_regression: "Outside the usual range",
   entitlement: "Restricted",
   enterprise_required: "Restricted",
   incident_state_unknown: "Incident state unknown",
-  incompatible_baseline: "Learning baseline",
-  insufficient_baseline: "Learning baseline",
+  incompatible_baseline: "Learning what is usual",
+  insufficient_baseline: "Learning what is usual",
   low_confidence: "Low confidence",
   missing_distribution: "Unsupported",
-  missing_service_attribution: "No service attribution",
+  missing_service_attribution: "Not linked to a service",
   missing_target: "Unsupported",
   no_observations_in_window: "No recent data",
-  no_regression: "Within learned baseline",
+  no_regression: "Within the usual range",
   permission: "Restricted",
   provider_status_unavailable: "Unavailable",
   sampled_data: "Unsupported",
-  score_withheld: "Assessment withheld",
+  score_withheld: "Not enough data to judge",
   source_not_configured: "Not connected",
   stale_baseline: "Stale",
-  timeout: "Source timeout",
+  timeout: "Source took too long",
   unsupported_measure: "Unsupported",
   zero_traffic: "No recent data",
 };
 
+/** One reason why the heatmap misses data. `readLess` offers the ways to give Versus less to keep. */
+export interface HealthGap {
+  text: string;
+  readLess: boolean;
+}
+
+const LOG_GAPS: Record<string, string> = {
+  older_logs_dropped:
+    "There were more logs than the heatmap can keep, so the oldest ones of this window are missing. Counts are too low, and a service that had problems earlier in the window can look normal or show no data.",
+  pattern_cardinality_limited:
+    "Some services had more log patterns than the heatmap can keep, so their pattern counts are too low. This doesn't change their log totals or states.",
+};
+
+/** Whether the page's warning explains this reason in full. */
+export function isLogGap(reason: string | undefined): boolean {
+  return reason !== undefined && Object.hasOwn(LOG_GAPS, reason);
+}
+
+const OTHER_GAP =
+  "Some of the data is missing, so counts can be too low and a service with a problem can look normal.";
+
+/** Why a partial heatmap is partial, each reason once. A reason without its own sentence gets the general one. */
+export function healthGaps(snapshot: ServiceHealthSnapshot): HealthGap[] {
+  if (!snapshot.coverage.partial) return [];
+  const measures = [
+    ...snapshot.services.flatMap((service) => Object.values(service.availability ?? {})),
+    ...snapshot.capabilities.flatMap((capability) => Object.values(capability.measures)),
+  ].filter((measure) => measure.state === "partial");
+  const reasons = new Set(measures.map((measure) => measure.reason_code ?? ""));
+  const known = Object.keys(LOG_GAPS).filter((reason) => reasons.has(reason));
+  const gaps = known.map((reason) => ({ text: LOG_GAPS[reason], readLess: true }));
+  return known.length < reasons.size || gaps.length === 0 ? [...gaps, { text: OTHER_GAP, readLess: false }] : gaps;
+}
+
 export function healthReasonLabel(reason: string | undefined, state: ServiceHealthState): string {
-  if (reason && SERVICE_HEALTH_REASON_COPY[reason]) return SERVICE_HEALTH_REASON_COPY[reason];
+  if (reason && Object.hasOwn(SERVICE_HEALTH_REASON_COPY, reason)) return SERVICE_HEALTH_REASON_COPY[reason];
   const stateLabels: Partial<Record<ServiceHealthState, string>> = {
-    collecting: "Learning baseline",
+    collecting: "Learning what is usual",
     no_data: "No recent data",
     stale: "Stale",
     unsupported: "Unsupported",
@@ -79,20 +125,20 @@ export function healthMeasureLabel(measure: string): string {
     silent: "No Versus incident",
     throughput: "Throughput",
   };
-  return labels[measure] ?? measure.replaceAll("_", " ");
+  return labels[measure] ?? readableLabel(measure);
 }
 
 export const SERVICE_HEALTH_STATE_COPY: Record<
   ServiceHealthState,
   { label: string; detail: string }
 > = {
-  ready: { label: "Reporting", detail: "Current evidence is available." },
-  partial: { label: "Partial", detail: "Some eligible evidence is unavailable." },
-  not_configured: { label: "Not connected", detail: "No log source is configured." },
+  ready: { label: "Reporting", detail: "Current data is available." },
+  partial: { label: "Partial", detail: "Some of the data could not be read." },
+  not_configured: { label: "Not connected", detail: "Connect a data source to see this." },
   collecting: { label: "Collecting", detail: "Waiting for the first collection to finish." },
-  no_data: { label: "No data", detail: "No observations were found in this window." },
-  unsupported: { label: "Unsupported", detail: "This measure is not supported by the current source." },
-  error: { label: "Source error", detail: "Collection failed and no current evidence is available." },
-  stale: { label: "Stale", detail: "Showing the most recent successful evidence." },
-  restricted: { label: "Restricted", detail: "This evidence is unavailable with current access." },
+  no_data: { label: "No data", detail: "No data in this time range." },
+  unsupported: { label: "Unsupported", detail: "The connected source does not provide this." },
+  error: { label: "Source error", detail: "The source did not answer, so there is no current data." },
+  stale: { label: "Stale", detail: "Showing the last data that was read." },
+  restricted: { label: "Restricted", detail: "Your role does not allow this. Ask an admin for access." },
 };

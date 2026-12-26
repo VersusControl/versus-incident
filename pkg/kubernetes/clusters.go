@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"sync"
 	"time"
+
+	"github.com/VersusControl/versus-incident/pkg/safego"
 )
 
 var clusterVersionPattern = regexp.MustCompile(`^v[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}([+.-][A-Za-z0-9.-]{1,96})?$`)
@@ -89,14 +91,14 @@ func (registry *ServiceRegistry) Summaries(ctx context.Context, orgID string, al
 	var workers sync.WaitGroup
 	for index, info := range visible {
 		workers.Add(1)
-		go func(index int, info ClusterInfo) {
+		safego.Go("kubernetes cluster summary", func() {
 			defer workers.Done()
 			unreachable := ClusterSummary{ClusterInfo: info, Health: "unreachable", ObservedAt: time.Now().UTC(), Sync: SyncStatus{State: "unavailable"}, Error: &ErrorDetail{Code: "connector_unreachable", Message: "The cluster did not respond.", Retryable: true}}
+			result[index] = unreachable
 			select {
 			case registry.summarySlots <- struct{}{}:
 				defer func() { <-registry.summarySlots }()
 			case <-ctx.Done():
-				result[index] = unreachable
 				return
 			}
 			readCtx, cancel := context.WithTimeout(ctx, registry.summaryTimeout)
@@ -177,7 +179,7 @@ func (registry *ServiceRegistry) Summaries(ctx context.Context, orgID string, al
 				registry.mu.Unlock()
 			}
 			result[index] = value
-		}(index, info)
+		})
 	}
 	workers.Wait()
 	return result

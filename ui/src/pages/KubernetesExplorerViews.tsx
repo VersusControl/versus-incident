@@ -1,3 +1,4 @@
+import { amountText } from "@/lib/kubernetesLearning";
 import { incompleteKubernetesSnapshot, kubernetesAccessLost, kubernetesFailureCode, kubernetesInventoryNotReady } from "@/lib/kubernetesContinuity";
 import { CardHeader } from "@/components/CardHeader";
 import { useKubernetesCluster, useKubernetesCrashes, useKubernetesCursorReset, useKubernetesFirstReady, useKubernetesQuery as useQuery, useOverviewChanges, type OverviewChangesPage } from "@/lib/useKubernetesCluster";
@@ -7,7 +8,7 @@ import { ResourceLogsButton } from "@/components/ResourceLogsButton";
 import { KubernetesFilterField, filterFieldControlClass, filterRowClass } from "@/components/KubernetesFilterField";
 import { isZeroTime } from "@/lib/kubernetesSyncHealth";
 import { kubernetesTimelineWindow } from "@/lib/kubernetesTime";
-import { changePageCount, counted, historyCount, overviewCount } from "@/lib/kubernetesEvidence";
+import { changePageCount, counted, historyCount, overviewCount, changeText, ruleText } from "@/lib/kubernetesEvidence";
 import { busyButtonProps } from "@/lib/busyButton";
 import { Activity, AlertTriangle, ArrowRight, Boxes, Cpu, GitBranch, History, Layers3, Loader2, Network, RotateCcw, Waypoints, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -35,7 +36,7 @@ import {
   type KubernetesTraffic,
   type KubernetesTrafficEdge,
 } from "@/lib/api";
-import { datedClock, fullClock, hourMinute, notToday } from "@/lib/kubernetesClock";
+import { datedClock, dateTimeLabel, fullClock, hourMinute, notToday } from "@/lib/kubernetesClock";
 import { CursorPagination } from "@/components/Pagination";
 import { ListChangedNotice } from "@/components/ListChangedNotice";
 import { useCursorPagination } from "@/lib/pagination";
@@ -52,6 +53,7 @@ import { historyStoreDownMessage, kubernetesHistoryStoreDown, kubernetesReconnec
 import { KubernetesTopology } from "./kubernetes/topology/KubernetesTopology";
 import type { WorkloadsFilter } from "./kubernetes/topology/KubernetesTopologyPage";
 import { OverviewTopologyMap } from "./kubernetes/topology/OverviewTopologyMap";
+import { errorSentence, readableLabel, serverText } from "@/lib/plainText";
 
 const virtualViewportHeight = 440;
 const resourceRowHeight = 58;
@@ -103,10 +105,7 @@ function Quantity({ value, kind }: { value?: string; kind: "cpu" | "memory" }) {
   if (!value) return <>Unavailable</>;
   const number = quantityValue(value);
   if (number === null) return <>{value}</>;
-  if (kind === "cpu") {
-    if (Math.abs(number) < 1) return <>{(number * 1000).toLocaleString(undefined, { maximumFractionDigits: 3 })} mCPU</>;
-    return <>{number.toLocaleString(undefined, { maximumFractionDigits: 3 })} {Math.abs(number) === 1 ? "core" : "cores"}</>;
-  }
+  if (kind === "cpu") return <>{amountText(number, "cores")}</>;
   if (kind === "memory") {
     const units = [["TiB", 2 ** 40], ["GiB", 2 ** 30], ["MiB", 2 ** 20], ["KiB", 2 ** 10], ["B", 1]] as const;
     const [unit, divisor] = units.find(([, factor]) => Math.abs(number) >= factor) ?? units[units.length - 1];
@@ -138,14 +137,6 @@ function quantityValue(value?: string): number | null {
   if (!match) return null;
   const result = Number(match[1]) * quantityFactors[match[2] ?? ""];
   return Number.isFinite(result) ? result : null;
-}
-
-function formatUsageWindow(value?: string): string {
-  if (!value) return "sample";
-  const duration = value.match(/^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s)?$/);
-  if (!duration || !duration[0]) return value;
-  const seconds = Number(duration[1] ?? 0) * 3600 + Number(duration[2] ?? 0) * 60 + Number(duration[3] ?? 0);
-  return `${Math.round(seconds)} s`;
 }
 
 export function PartialFailuresDisclosure({ failures }: { failures?: Array<{ resource_id?: string; scope?: string; class: string }> | null }) {
@@ -254,7 +245,7 @@ function OverviewTopology({ overview, indexStatus, unavailable, onFullTopology }
   const showWorkloads = workloadKinds.some((kind) => !countFor(kind).reported || /partial|stale/.test(countFor(kind).display));
   const workloadUnavailable = unavailable || !Number.isSafeInteger(overview.workloads) || overview.workloads < 0 || overview.partial_failures?.some((failure) => !failure.resource_id || workloadKinds.some((kind) => failure.resource_id === resourceIdForKind(kind))) || overview.omitted_categories?.some((category) => category === "workloads" || workloadKinds.some((kind) => category === kind || category === resourceIdForKind(kind)));
   const counts = kinds.map((kind) => ({ kind, ...countFor(kind) }));
-  if (showWorkloads) counts.push({ kind: "Workloads (aggregate)", display: workloadUnavailable ? "0" : overview.workloads.toLocaleString(), reported: !workloadUnavailable });
+  if (showWorkloads) counts.push({ kind: "All workloads", display: workloadUnavailable ? "0" : overview.workloads.toLocaleString(), reported: !workloadUnavailable });
   // The card lists a few kinds so it stays as short as its neighbours in the
   // row, the ones that say most about the cluster's shape first; any other
   // kind follows in the base order. The rest are one line that opens the
@@ -320,7 +311,7 @@ export function KubernetesOverviewTimeline({ overview, onSelectResource, onSelec
     query.set("until", countedWindow.until);
     return query;
   }) : undefined;
-  return <><TimelineCard onOpenChanges={openChanges} changes={denied || historyIsOff ? undefined : changes.data} changesLoading={changesLoading} historyOff={historyIsOff} changesAsOf={changes.isError && !warming && changes.data && !historyIsOff ? changes.dataUpdatedAt : undefined} changesError={changes.error} onRetryChanges={() => void refetchChanges()} windowEnd={Number.isFinite(windowEnd) ? windowEnd : changes.dataUpdatedAt || Date.now()} clusterId={overview.cluster_id} onSelectResource={onSelectResource} onSelectView={onSelectView} resourceFor={issueResource} warningsOwned />{changes.isError && !warming && !historyIsOff && <p role="status" className="text-xs text-sev-warning">Recent change history unavailable.<button type="button" className="ml-2 text-link underline" onClick={() => void changes.refetch()}>Retry</button></p>}</>;
+  return <><TimelineCard onOpenChanges={openChanges} changes={denied || historyIsOff ? undefined : changes.data} changesLoading={changesLoading} historyOff={historyIsOff} changesAsOf={changes.isError && !warming && changes.data && !historyIsOff ? changes.dataUpdatedAt : undefined} changesError={changes.error} onRetryChanges={() => void refetchChanges()} windowEnd={Number.isFinite(windowEnd) ? windowEnd : changes.dataUpdatedAt || Date.now()} clusterId={overview.cluster_id} onSelectResource={onSelectResource} onSelectView={onSelectView} resourceFor={issueResource} warningsOwned />{changes.isError && !warming && !historyIsOff && <p role="status" className="text-xs text-sev-warning">Could not load recent changes.<button type="button" className="ml-2 text-link underline" onClick={() => void changes.refetch()}>Retry</button></p>}</>;
 }
 
 export function KubernetesOverviewInsights({ overview, indexStatus, unavailable, onSelectView }: { overview: KubernetesOverview; indexStatus: KubernetesIndexStatus | null; unavailable: boolean; onSelectView: (tab: KubernetesExplorerTab) => void }) {
@@ -345,7 +336,7 @@ export function KubernetesOverviewInsights({ overview, indexStatus, unavailable,
         delay={40}
       >
         {(top.isPending && !top.data || metricsState(top.data) === "syncing") && <CardSkeleton label="Loading usage ranking" rows={4} />}
-        {top.isError && (!top.data || top.error instanceof ApiError && [401, 403].includes(top.error.status)) && <CardNote>Usage ranking unavailable.</CardNote>}
+        {top.isError && (!top.data || top.error instanceof ApiError && [401, 403].includes(top.error.status)) && <CardNote>Could not load the usage ranking.</CardNote>}
         {top.data && metricsState(top.data) === "forbidden" && <CardNote>Usage metrics are not readable with this access.</CardNote>}
         {top.data && !["syncing", "forbidden"].includes(metricsState(top.data) ?? "") && !(top.error instanceof ApiError && [401, 403].includes(top.error.status)) && (metricsApiMissing(top.data) ? <KubernetesMetricsServerNotice className="p-4" /> : <TopUsageRows data={top.data} compact />)}
       </OverviewCard>
@@ -360,13 +351,13 @@ export function KubernetesOverviewInsights({ overview, indexStatus, unavailable,
       >
         {releases.isPending && !releases.data && <CardSkeleton label="Loading release summary" />}
         {helmDenied && <KubernetesHelmAccessNotice access={helmDenied} className="p-4 !text-xs" />}
-        {!helmDenied && releases.isError && (!releases.data || releases.error instanceof ApiError && [401, 403].includes(releases.error.status)) && <CardNote>Release summary unavailable.</CardNote>}
-        {!helmDenied && releases.data && !(releases.error instanceof ApiError && [401, 403].includes(releases.error.status)) && (releaseList.length === 0 ? <CardNote>No Helm release labels were found.</CardNote> : (
+        {!helmDenied && releases.isError && (!releases.data || releases.error instanceof ApiError && [401, 403].includes(releases.error.status)) && <CardNote>Could not load the releases.</CardNote>}
+        {!helmDenied && releases.data && !(releases.error instanceof ApiError && [401, 403].includes(releases.error.status)) && (releaseList.length === 0 ? <CardNote>No Helm releases found.</CardNote> : (
           <ul className="divide-y divide-ink-700">
             {[...unhealthyReleases, ...releaseList.filter((release) => release.health === "healthy")].slice(0, 4).map((release) => (
               <li key={`${release.namespace}:${release.name}`} className="flex items-center gap-3 px-4 py-2.5">
                 <span className="min-w-0 flex-1"><span className="block truncate text-xs font-medium text-ink-100">{release.name}</span><span className="block truncate text-2xs text-ink-300">{release.namespace} <span aria-hidden="true">|</span> Revision {release.current.revision}</span></span>
-                <span className={`pill ${release.health === "healthy" ? "pill-good" : "pill-warn"}`}>{release.health}</span>
+                <span className={`pill ${release.health === "healthy" ? "pill-good" : "pill-warn"}`}>{readableLabel(release.health)}</span>
               </li>
             ))}
           </ul>
@@ -388,10 +379,10 @@ export function KubernetesOverviewInsights({ overview, indexStatus, unavailable,
         {traffic.data && !(traffic.error instanceof ApiError && [401, 403].includes(traffic.error.status)) && !traffic.data.available && (
           <div className="flex items-start gap-3 p-4">
             <span aria-hidden="true" className="mt-0.5 inline-flex size-8 shrink-0 items-center justify-center rounded-full border border-dashed border-ink-500 text-ink-400"><Waypoints size={14} /></span>
-            <p className="text-xs leading-5 text-ink-300">{trafficUnavailableLabel(traffic.data.reason) === "License required" ? "Service-to-service flows need a licensed telemetry source." : "Connect a flow source to see service-to-service request rates, errors, and latency."}</p>
+            <p className="text-xs leading-5 text-ink-300">{trafficUnavailableLabel(traffic.data.reason) === "License required" ? "Service traffic needs a Versus Enterprise license." : "Connect a traffic source to see request rates, errors and latency between services."}</p>
           </div>
         )}
-        {traffic.data?.available && !(traffic.error instanceof ApiError && [401, 403].includes(traffic.error.status)) && (trafficEdges.length === 0 ? <CardNote>No service flows were observed in this window.</CardNote> : (
+        {traffic.data?.available && !(traffic.error instanceof ApiError && [401, 403].includes(traffic.error.status)) && (trafficEdges.length === 0 ? <CardNote>No traffic between services in this time range.</CardNote> : (
           <ul className="divide-y divide-ink-700">
             {trafficEdges.slice(0, 4).map((edge, index) => (
               <li key={`${trafficWorkloadLabel(edge.from)}:${trafficWorkloadLabel(edge.to)}:${index}`} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 py-2.5 text-xs">
@@ -412,10 +403,10 @@ function TopUsageRows({ data, compact = false }: { data: KubernetesTopPage; comp
   const peak = Math.max(0, ...rows.map((row) => quantityValue(sort === "cpu" ? row.cpu : row.memory) ?? 0));
   return (
     <>
-      {!compact && <div className="flex items-center justify-between border-b border-ink-700 px-4 py-2"><p className="text-xs text-ink-400">{data.availability} <span aria-hidden="true">|</span> {data.fresh ? "fresh sample" : "sample may be stale"}</p><div role="group" aria-label="Usage sort" className="flex gap-1">{(["cpu", "memory"] as const).map((field) => <button type="button" aria-pressed={sort === field} onClick={() => setSort(field)} className={`rounded-control px-2 py-1 text-xs ${sort === field ? "bg-accent-subtle text-ink-50" : "text-ink-300 hover:bg-ink-800"}`} key={field}>{field === "cpu" ? "CPU" : "Memory"}</button>)}</div></div>}
-      {!data.items_available ? <p role="status" className="p-4 text-xs text-ink-300">Usage ranking unavailable; no list was returned.</p> : rows.length === 0 ? <p role="status" className="p-4 text-xs text-ink-300">Usage metrics are {data.availability}.</p> : <div className="divide-y divide-ink-700">{rows.map((row) => {
+      {!compact && <div className="flex items-center justify-between border-b border-ink-700 px-4 py-2"><p className="text-xs text-ink-400">{readableLabel(data.availability)} <span aria-hidden="true">|</span> {data.fresh ? "up to date" : "may be out of date"}</p><div role="group" aria-label="Usage sort" className="flex gap-1">{(["cpu", "memory"] as const).map((field) => <button type="button" aria-pressed={sort === field} onClick={() => setSort(field)} className={`rounded-control px-2 py-1 text-xs ${sort === field ? "bg-accent-subtle text-ink-50" : "text-ink-300 hover:bg-ink-800"}`} key={field}>{field === "cpu" ? "CPU" : "Memory"}</button>)}</div></div>}
+      {!data.items_available ? <p role="status" className="p-4 text-xs text-ink-300">Could not load the usage ranking.</p> : rows.length === 0 ? <p role="status" className="p-4 text-xs text-ink-300">Usage metrics are {data.availability}.</p> : <div className="divide-y divide-ink-700">{rows.map((row) => {
         const amount = quantityValue(sort === "cpu" ? row.cpu : row.memory);
-        return <div key={`${row.namespace}:${row.name}`} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 px-4 py-3"><span className="min-w-0"><span className="block truncate text-xs font-medium text-ink-100">{row.namespace ? `${row.namespace}/` : ""}{row.name}</span><span className="block truncate text-2xs text-ink-300">{row.owner ? `${row.owner.kind} ` : ""}{formatUsageWindow(row.window)}</span></span><span className="text-right text-xs tabular-nums text-ink-200">{compact ? <><span className="block">CPU <Quantity value={row.cpu} kind="cpu" /></span><span className="block text-2xs text-ink-300">Memory <Quantity value={row.memory} kind="memory" /></span></> : <><span className="block"><Quantity value={sort === "cpu" ? row.cpu : row.memory} kind={sort} /></span><span className="block text-2xs text-ink-300">request <Quantity value={sort === "cpu" ? row.request_cpu : row.request_memory} kind={sort} /></span></> }</span>{compact && amount !== null && peak > 0 && <span aria-hidden="true" className="col-span-2 h-1 overflow-hidden rounded-full bg-ink-600"><span className="block h-full rounded-full bg-gradient-to-r from-accent to-link transition-[width] duration-500" style={{ width: `${Math.max(3, (amount / peak) * 100)}%` }} /></span>}</div>;
+        return <div key={`${row.namespace}:${row.name}`} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 px-4 py-3"><span className="min-w-0"><span className="block truncate text-xs font-medium text-ink-100">{row.namespace ? `${row.namespace}/` : ""}{row.name}</span></span><span className="text-right text-xs tabular-nums text-ink-200">{compact ? <><span className="block"><Quantity value={row.cpu} kind="cpu" /></span><span className="block text-2xs text-ink-300">Memory <Quantity value={row.memory} kind="memory" /></span></> : <><span className="block"><Quantity value={sort === "cpu" ? row.cpu : row.memory} kind={sort} /></span><span className="block text-2xs text-ink-300">request <Quantity value={sort === "cpu" ? row.request_cpu : row.request_memory} kind={sort} /></span></> }</span>{compact && amount !== null && peak > 0 && <span aria-hidden="true" className="col-span-2 h-1 overflow-hidden rounded-full bg-ink-600"><span className="block h-full rounded-full bg-gradient-to-r from-accent to-link transition-[width] duration-500" style={{ width: `${Math.max(3, (amount / peak) * 100)}%` }} /></span>}</div>;
       })}</div>}
       {!compact && <PartialFailuresDisclosure failures={data.partial_failures} />}
     </>
@@ -442,12 +433,12 @@ const trafficWindowMilliseconds = { "5m": 5 * 60_000, "15m": 15 * 60_000, "1h": 
 
 function trafficFreshness(data: KubernetesTraffic) {
   const observedAt = isZeroTime(data.observed_at) ? Number.NaN : Date.parse(data.observed_at ?? "");
-  if (!Number.isFinite(observedAt)) return { label: "Freshness unknown", observed: "Observation time unavailable" };
+  if (!Number.isFinite(observedAt)) return { label: "Age unknown", observed: "Update time unknown" };
   const age = Math.max(0, Date.now() - observedAt);
   const stale = age > (trafficWindowMilliseconds[data.window as keyof typeof trafficWindowMilliseconds] ?? trafficWindowMilliseconds["15m"]);
   return {
-    label: stale ? "Stale" : "Fresh",
-    observed: `Observed ${new Date(observedAt).toLocaleString()}`,
+    label: stale ? "Out of date" : "Up to date",
+    observed: `Updated ${dateTimeLabel(observedAt)}`,
   };
 }
 
@@ -459,8 +450,9 @@ function trafficWorkloadLabel(workload: KubernetesTrafficEdge["from"]) {
   return `${workload.kind} ${workload.namespace ? `${workload.namespace}/` : ""}${workload.name}`;
 }
 
+/** A value the traffic source does not report leaves its cell empty. */
 function trafficMetric(value: number | null | undefined, maximumFractionDigits: number, suffix: string, multiplier = 1) {
-  if (value == null || !Number.isFinite(value)) return "Unavailable";
+  if (value == null || !Number.isFinite(value)) return "";
   return `${(value * multiplier).toLocaleString(undefined, { maximumFractionDigits })}${suffix}`;
 }
 
@@ -479,7 +471,7 @@ function KubernetesTrafficView() {
   const errorIsAccessGate = traffic.error instanceof ApiError && [402, 403].includes(traffic.error.status);
 
   return <section className="card min-w-0 overflow-hidden transition-[border-color,box-shadow] duration-200 motion-reduce:transition-none" aria-label="Kubernetes traffic flows">
-    <ExplorerHeader icon={<Activity size={15} />} title="Service traffic" description="Observed service-to-service flows" trailing={<div className="flex flex-wrap items-center gap-2">
+    <ExplorerHeader icon={<Activity size={15} />} title="Service traffic" description="Requests between services" trailing={<div className="flex flex-wrap items-center gap-2">
         <label className="sr-only" htmlFor="kubernetes-traffic-namespace">Traffic namespace</label>
         <NamespaceSelect id="kubernetes-traffic-namespace" label="Traffic namespace" value={namespace} onChange={setNamespace} />
         <label className="sr-only" htmlFor="kubernetes-traffic-window">Traffic window</label>
@@ -488,26 +480,26 @@ function KubernetesTrafficView() {
         </select>
         <button type="button" className="btn-icon" aria-label="Refresh traffic" title="Refresh traffic" onClick={() => void traffic.refetch()}><RotateCcw size={14} /></button>
       </div>} />
-    {traffic.isPending && <CardSkeleton label="Loading observed traffic flows" rows={5} />}
-    {traffic.isError && <div role="status" className="p-4"><p className="text-sm font-medium text-sev-warning">{errorIsAccessGate ? "License or access required" : "Traffic unavailable"}</p><p className="mt-1 break-words text-xs text-ink-400">{traffic.error instanceof Error ? traffic.error.message : "The traffic source could not be queried."}</p></div>}
-    {data && !data.available && <div role="status" className="p-5"><span className="pill">{trafficUnavailableLabel(data.reason)}</span><p className="mt-3 max-w-3xl break-words text-sm leading-6 text-ink-200">{data.reason || "No supported traffic source is connected."}</p></div>}
+    {traffic.isPending && <CardSkeleton label="Loading service traffic" rows={5} />}
+    {traffic.isError && <div role="status" className="p-4"><p className="text-sm font-medium text-sev-warning">{errorIsAccessGate ? "License or access required" : "Could not load the traffic"}</p><p className="mt-1 break-words text-xs text-ink-400">{errorSentence(traffic.error, "The traffic source did not answer. Try again.")}</p></div>}
+    {data && !data.available && <div role="status" className="p-5"><span className="pill">{trafficUnavailableLabel(data.reason)}</span><p className="mt-3 max-w-3xl break-words text-sm leading-6 text-ink-200">{serverText(data.reason, "Connect a traffic source to see this page.")}</p></div>}
     {data?.available && <>
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-ink-700 px-4 py-3 text-xs">
         <span className={`pill ${statusTone(freshness?.label ?? "unknown")}`}>{freshness?.label}</span>
-        <span className="text-ink-300">Source: {data.source || "not reported"}</span>
-        <span className="text-ink-400">{data.window} window</span><span className="text-ink-400">{freshness?.observed}</span>
+        <span className="text-ink-300">Source: {data.source ? readableLabel(data.source) : "unknown"}</span>
+        <span className="text-ink-400">Last {data.window}</span><span className="text-ink-400">{freshness?.observed}</span>
       </div>
       {data.edges?.length ? <div className="max-h-[min(55vh,36rem)] max-w-full overflow-auto">
         <table className="w-full min-w-[760px] text-left text-xs">
-          <thead className="border-b border-ink-700 text-2xs uppercase text-ink-400"><tr><th scope="col" className="px-4 py-2">From</th><th scope="col" className="px-4 py-2">To</th><th scope="col" className="px-4 py-2 text-right">Rate</th><th scope="col" className="px-4 py-2 text-right">Errors</th><th scope="col" className="px-4 py-2 text-right">P95</th><th scope="col" className="px-4 py-2 text-right">Bytes/s</th></tr></thead>
-          <tbody className="divide-y divide-ink-700">{data.edges.map((edge, index) => <tr key={`${edge.from.namespace}/${edge.from.name}:${edge.to.namespace}/${edge.to.name}:${index}`}><th scope="row" className="max-w-64 truncate px-4 py-3 font-medium text-ink-100">{trafficWorkloadLabel(edge.from)}</th><td className="max-w-64 truncate px-4 py-3 text-ink-200">{trafficWorkloadLabel(edge.to)}</td><td className="px-4 py-3 text-right tabular-nums text-ink-200">{trafficMetric(edge.rate_per_sec, 2, " req/s")}</td><td className="px-4 py-3 text-right tabular-nums text-ink-200">{trafficMetric(edge.error_rate, 2, "%", 100)}</td><td className="px-4 py-3 text-right tabular-nums text-ink-200">{trafficMetric(edge.p95_ms, 1, " ms")}</td><td className="px-4 py-3 text-right tabular-nums text-ink-200">{trafficMetric(edge.bytes_per_sec, 1, "")}</td></tr>)}</tbody>
+          <thead className="border-b border-ink-700 text-2xs uppercase text-ink-400"><tr><th scope="col" className="px-4 py-2">From</th><th scope="col" className="px-4 py-2">To</th><th scope="col" className="px-4 py-2 text-right">Rate</th><th scope="col" className="px-4 py-2 text-right">Errors</th><th scope="col" className="px-4 py-2 text-right">P95</th><th scope="col" className="px-4 py-2 text-right">Data rate</th></tr></thead>
+          <tbody className="divide-y divide-ink-700">{data.edges.map((edge, index) => <tr key={`${edge.from.namespace}/${edge.from.name}:${edge.to.namespace}/${edge.to.name}:${index}`}><th scope="row" className="max-w-64 truncate px-4 py-3 font-medium text-ink-100">{trafficWorkloadLabel(edge.from)}</th><td className="max-w-64 truncate px-4 py-3 text-ink-200">{trafficWorkloadLabel(edge.to)}</td><td className="px-4 py-3 text-right tabular-nums text-ink-200">{trafficMetric(edge.rate_per_sec, 2, " req/s")}</td><td className="px-4 py-3 text-right tabular-nums text-ink-200">{trafficMetric(edge.error_rate, 2, "%", 100)}</td><td className="px-4 py-3 text-right tabular-nums text-ink-200">{trafficMetric(edge.p95_ms, 1, " ms")}</td><td className="px-4 py-3 text-right tabular-nums text-ink-200">{trafficMetric(edge.bytes_per_sec, 1, " B/s")}</td></tr>)}</tbody>
         </table>
-      </div> : <p role="status" className="p-5 text-sm text-ink-300">No service flows were observed in this window.</p>}
-      <footer className="flex flex-wrap gap-x-5 gap-y-2 border-t border-ink-700 px-4 py-3 text-2xs text-ink-300">
-        <span>{data.unmapped} unmapped flows</span>
+      </div> : <p role="status" className="p-5 text-sm text-ink-300">No traffic between services in this time range.</p>}
+      {(data.unmapped > 0 || Boolean(data.external?.length) || data.truncated) && <footer className="flex flex-wrap gap-x-5 gap-y-2 border-t border-ink-700 px-4 py-3 text-2xs text-ink-300">
+        {data.unmapped > 0 && <span>{counted(data.unmapped, "connection")} from unknown workloads</span>}
         {data.external?.length ? <span>External destinations: {data.external.join(", ")}</span> : null}
-        {data.truncated && <span className="text-sev-warning">Flow results are truncated.</span>}
-      </footer>
+        {data.truncated && <span className="text-sev-warning">Only the first connections are shown. Choose a namespace or a shorter time range.</span>}
+      </footer>}
     </>}
   </section>;
 }
@@ -552,7 +544,7 @@ function IssuesView({ onSelectResource, clusterId, onPageWarnings }: { onSelectR
   useEffect(() => () => onPageWarnings?.([]), [onPageWarnings]);
   return (
     <section className="card overflow-hidden transition-[border-color,box-shadow] duration-200 motion-reduce:transition-none" aria-label="Kubernetes issues">
-      <ExplorerHeader icon={<AlertTriangle size={15} />} title="Issues" trailing={!denied && issues.data && (issuesFault || !historyMissing) && <span className={`pill ${statusTone(issuesFault ? "error" : issues.data.sync.state)}`}>{issuesFault ? "unavailable" : issues.data.sync.state}</span>} />
+      <ExplorerHeader icon={<AlertTriangle size={15} />} title="Issues" trailing={!denied && issues.data && (issuesFault || !historyMissing) && <span className={`pill ${statusTone(issuesFault ? "error" : issues.data.sync.state)}`}>{issuesFault ? "Unavailable" : readableLabel(issues.data.sync.state)}</span>} />
       <KubernetesIssueAlerts />
       <div className={`${filterRowClass} border-b border-ink-700 p-3`}>
         <KubernetesFilterField label="Severity"><select aria-label="Issue severity" className={filterFieldControlClass} value={severity} onChange={(event) => setSeverity(event.target.value)}><option value="">All severities</option><option value="critical">Critical</option><option value="warning">Warning</option><option value="info">Info</option></select></KubernetesFilterField>
@@ -560,14 +552,13 @@ function IssuesView({ onSelectResource, clusterId, onPageWarnings }: { onSelectR
       </div>
       {issues.isPending && <CardSkeleton label="Loading grouped issues" rows={5} />}
       {(issues.unpublished || issues.data?.sync.state === "syncing") && !firstReadyAt && <div className="p-3"><KubernetesPreparingPanel progress={issues.data?.sync.progress} /></div>}
-      {issuesFault && <p role="status" className="p-4 text-sm text-ink-300">Grouped issues are unavailable.</p>}
+      {issuesFault && <p role="status" className="p-4 text-sm text-ink-300">Could not load the issues.</p>}
       {issuesReset === "notice" && <ListChangedNotice onBack={paging.resetPage} className="border-b border-ink-700" />}
       {/* A resync after the first publication keeps the grouped issues on
           screen; only a cluster that has never published has nothing to keep. */}
       {!denied && issues.data && (Boolean(firstReadyAt) || issues.data.sync.state !== "syncing") && <>
         <KubernetesHistorySaveNotice pages={[issues.data]} className="border-b border-ink-700 px-4 py-2" />
         <div className="flex flex-wrap gap-2 border-b border-ink-700 px-4 py-3">{(severity ? [severity] : ["critical", "warning", "info"]).map((key) => <span className={`pill inline-flex gap-1.5 ${severityTone(key)}`} key={key}><span>{key}</span><span aria-label={`${key} count`}>{totalsKnown ? historyCount(totals[key] ?? 0, current?.count_capped) : "Unknown"}</span></span>)}</div>
-        {current?.count_capped && <p className="px-4 py-2 text-xs text-ink-300">Counts are lower bounds from a bounded sample.</p>}
         <div className="max-h-[min(55vh,36rem)] divide-y divide-ink-700 overflow-y-auto">{issues.data.items.map((issue, index) => <BreakRow key={`${issue.rule}:${issue.root.uid ?? issue.root.name}:${index}`} issue={issue} resource={issueResource(issue)} onSelectResource={onSelectResource} clusterId={clusterId} warningScope={JSON.stringify([namespace, severity, paging.cursor])} sourceSync={issuesFault ? undefined : issues.data?.sync} sourceFailures={issues.data?.partial_failures} collapsed />)}</div>
         {issues.data.items.length === 0 && !issues.data.next && !incompleteKubernetesSnapshot(issues.data) && !issuesFault && <p className="p-6 text-center text-sm text-ink-400">No issues match these filters.</p>}
         <PartialFailuresDisclosure failures={issues.data.partial_failures?.filter((failure) => !breakHistoryUnavailable([failure]))} />
@@ -587,12 +578,12 @@ function ResourcesView({ onSelectResource }: { onSelectResource: ResourceSelecti
   const resources = asArray(inventory.data?.items);
   const kinds = ["Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob", "Pod"];
   return <section className="card overflow-hidden transition-[border-color,box-shadow] duration-200 motion-reduce:transition-none" aria-label="Kubernetes resources">
-    <ExplorerHeader icon={<Boxes size={15} />} title="Resource inventory" />
+    <ExplorerHeader icon={<Boxes size={15} />} title="Resources" />
     <div className="grid gap-2 border-b border-ink-700 p-3 sm:grid-cols-[minmax(0,1fr)_14rem]"><input aria-label="Filter resources" className="input w-full" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Filter resource names"/><select aria-label="Resource kind" className="input w-full" value={kind} onChange={(event) => setKind(event.target.value)}><option>All</option>{kinds.map((value) => <option key={value}>{value}</option>)}</select></div>
     {inventory.isPending && <CardSkeleton label="Loading Kubernetes resources" rows={5} />}
-    {inventory.isError && !inventoryReset && <CardNote>Resource inventory is unavailable.</CardNote>}
+    {inventory.isError && !inventoryReset && <CardNote>Could not load the resources.</CardNote>}
     {inventoryReset === "notice" && <ListChangedNotice onBack={paging.resetPage} />}
-    {inventory.data && <><VirtualList ariaLabel="Virtualized Kubernetes resources" items={resources} itemHeight={resourceRowHeight} renderItem={(item) => <div className="flex h-full min-w-0 items-center border-b border-ink-700"><button type="button" onClick={() => onSelectResource(item)} className="grid h-full w-full min-w-0 flex-1 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 text-left transition-colors duration-150 motion-reduce:transition-none hover:bg-ink-800/60 sm:grid-cols-[minmax(0,1fr)_minmax(0,0.7fr)_9rem]"><span className="min-w-0"><span className="block truncate text-xs font-medium text-ink-100">{item.name}</span><span className="block truncate text-2xs text-ink-300 sm:hidden">{item.namespace || "Cluster scope"}</span></span><span className="hidden truncate text-xs text-ink-300 sm:block">{item.namespace || "Cluster scope"}</span><span className={`pill ${resourceKindTone(item.kind)}`}>{item.kind}</span></button><div className="px-2"><ResourceLogsButton resource={item} onSelect={onSelectResource} /></div></div>} />
+    {inventory.data && <><VirtualList ariaLabel="Kubernetes resources" items={resources} itemHeight={resourceRowHeight} renderItem={(item) => <div className="flex h-full min-w-0 items-center border-b border-ink-700"><button type="button" onClick={() => onSelectResource(item)} className="grid h-full w-full min-w-0 flex-1 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 text-left transition-colors duration-150 motion-reduce:transition-none hover:bg-ink-800/60 sm:grid-cols-[minmax(0,1fr)_minmax(0,0.7fr)_9rem]"><span className="min-w-0"><span className="block truncate text-xs font-medium text-ink-100">{item.name}</span><span className="block truncate text-2xs text-ink-300 sm:hidden">{item.namespace || "Cluster scope"}</span></span><span className="hidden truncate text-xs text-ink-300 sm:block">{item.namespace || "Cluster scope"}</span><span className={`pill ${resourceKindTone(item.kind)}`}>{item.kind}</span></button><div className="px-2"><ResourceLogsButton resource={item} onSelect={onSelectResource} /></div></div>} />
     {resources.length === 0 && <p role="status" className="p-6 text-center text-sm text-ink-300">No resources match these filters.</p>}
     <CursorPagination state={paging} next={inventory.data.next} total={inventory.data.total} limit={inventory.data.limit} count={resources.length} />
     <PartialFailuresDisclosure failures={inventory.data.partial_failures} />
@@ -618,18 +609,18 @@ function ReleasesView() {
   const releases = useQuery({ queryKey: ["kubernetes-releases", paging.cursor], queryFn: () => api.kubernetesReleases({ limit: 20, cursor: paging.cursor }), retry: false });
   const releasesReset = useKubernetesCursorReset(paging, releases);
   const helmDenied = helmAccessDenial(releases.data, releases.error);
-  return <section className="card overflow-hidden transition-[border-color,box-shadow] duration-200 motion-reduce:transition-none" aria-label="Helm releases"><ExplorerHeader icon={<Layers3 size={15} />} title="Helm releases" trailing={<span className="text-xs text-ink-400">Label metadata only</span>} />
-    {releases.isPending && <CardSkeleton label="Loading release metadata" rows={5} />}
+  return <section className="card overflow-hidden transition-[border-color,box-shadow] duration-200 motion-reduce:transition-none" aria-label="Helm releases"><ExplorerHeader icon={<Layers3 size={15} />} title="Helm releases" />
+    {releases.isPending && <CardSkeleton label="Loading releases" rows={5} />}
     {helmDenied ? <KubernetesHelmAccessNotice access={helmDenied} /> : <>
-    {releases.isError && !releasesReset && <p role="status" className="p-4 text-sm text-ink-300">Release metadata is unavailable.</p>}{releasesReset === "notice" && <ListChangedNotice onBack={paging.resetPage} />}
-    {releases.data && <><div className="max-h-[min(55vh,36rem)] divide-y divide-ink-700 overflow-y-auto">{releases.data.items.map((release) => <ReleaseRow release={release} key={`${release.namespace}:${release.name}`} />)}</div>{releases.data.items.length === 0 && <p className="p-6 text-center text-sm text-ink-400">No Helm release labels were found.</p>}<CursorPagination state={paging} next={releases.data.next} total={releases.data.total} limit={releases.data.limit} count={releases.data.items.length}/><PartialFailuresDisclosure failures={releases.data.partial_failures}/></>}
+    {releases.isError && !releasesReset && <p role="status" className="p-4 text-sm text-ink-300">Could not load the releases.</p>}{releasesReset === "notice" && <ListChangedNotice onBack={paging.resetPage} />}
+    {releases.data && <><div className="max-h-[min(55vh,36rem)] divide-y divide-ink-700 overflow-y-auto">{releases.data.items.map((release) => <ReleaseRow release={release} key={`${release.namespace}:${release.name}`} />)}</div>{releases.data.items.length === 0 && <p className="p-6 text-center text-sm text-ink-400">No Helm releases found.</p>}<CursorPagination state={paging} next={releases.data.next} total={releases.data.total} limit={releases.data.limit} count={releases.data.items.length}/><PartialFailuresDisclosure failures={releases.data.partial_failures}/></>}
     </>}
   </section>;
 }
 
 function ReleaseRow({ release }: { release: KubernetesHelmRelease }) {
   const [expanded, setExpanded] = useState(false);
-  return <article className="border-b border-ink-700/70"><button type="button" aria-expanded={expanded} onClick={() => setExpanded((value) => !value)} className="grid w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 py-3 text-left transition-colors duration-150 motion-reduce:transition-none hover:bg-ink-800/60 sm:grid-cols-[minmax(0,1fr)_minmax(0,0.7fr)_8rem_7rem]"><span className="min-w-0"><span className="block truncate text-sm font-medium text-ink-100">{release.name}</span><span className="block text-2xs text-ink-300">{release.namespace}</span></span><span className={`pill w-fit justify-self-start ${statusTone(release.current.status || "unknown")}`}>{release.current.status || "unknown"}</span><span className="hidden text-xs text-ink-300 sm:block">Revision {release.current.revision}</span><span className={`pill w-fit justify-self-start ${statusTone(release.health)}`}>{release.health}</span></button>{expanded && <ol className="divide-y divide-ink-700 border-t border-ink-700 bg-ink-900/30 px-4">{release.history.map((revision) => <li className="flex justify-between gap-3 py-2 text-xs" key={revision.revision}><span className="text-ink-200">Revision {revision.revision}</span><span className={`pill ${statusTone(revision.status)}`}>{revision.status}</span><time className="text-ink-400">{revision.created ? new Date(revision.created).toLocaleString() : "Time unavailable"}</time></li>)}</ol>}</article>;
+  return <article className="border-b border-ink-700/70"><button type="button" aria-expanded={expanded} onClick={() => setExpanded((value) => !value)} className="grid w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-4 py-3 text-left transition-colors duration-150 motion-reduce:transition-none hover:bg-ink-800/60 sm:grid-cols-[minmax(0,1fr)_minmax(0,0.7fr)_8rem_7rem]"><span className="min-w-0"><span className="block truncate text-sm font-medium text-ink-100">{release.name}</span><span className="block text-2xs text-ink-300">{release.namespace}</span></span><span className={`pill w-fit justify-self-start ${statusTone(release.current.status || "unknown")}`}>{readableLabel(release.current.status || "unknown")}</span><span className="hidden text-xs text-ink-300 sm:block">Revision {release.current.revision}</span><span className={`pill w-fit justify-self-start ${statusTone(release.health)}`}>{readableLabel(release.health)}</span></button>{expanded && <ol className="divide-y divide-ink-700 border-t border-ink-700 bg-ink-900/30 px-4">{release.history.map((revision) => <li className="flex justify-between gap-3 py-2 text-xs" key={revision.revision}><span className="text-ink-200">Revision {revision.revision}</span><span className={`pill ${statusTone(revision.status)}`}>{readableLabel(revision.status)}</span><time className="text-ink-400">{revision.created ? dateTimeLabel(revision.created) : "Time unavailable"}</time></li>)}</ol>}</article>;
 }
 
 /** A failure class that says what the identity may read, not that a read broke. */
@@ -657,15 +648,15 @@ function GitOpsView() {
   const appsRefused = refusedMessage(apps.data, "GitOps applications are not readable with this access.");
   const rolloutsRefused = refusedMessage(rollouts.data, "Rollouts are not readable with this access.");
   return <div className="space-y-4"><PartialFailuresDisclosure failures={[...(apps.data?.partial_failures ?? []), ...(rollouts.data?.partial_failures ?? [])]} /><section className="card overflow-hidden transition-[border-color,box-shadow] duration-200 motion-reduce:transition-none" aria-label="GitOps applications"><ExplorerHeader icon={<GitBranch size={15} />} title="GitOps applications" trailing={apps.data && <span className={`pill ${appsRefused ? "" : apps.data.available ? "pill-good" : "pill-warn"}`}>{appsRefused ? "Not readable" : apps.data.available ? "Detected" : "Not detected"}</span>} />
-    {apps.isPending && <CardSkeleton label="Loading GitOps applications" rows={5} />}{apps.isError && !appsReset && <p role="status" className="p-4 text-sm text-sev-warning">GitOps status is unavailable.</p>}{appsReset === "notice" && <ListChangedNotice onBack={appsPaging.resetPage} />}{apps.data && <>{!apps.data.available && !appsRefused && <p role="status" className="p-4 text-sm text-ink-300">{apps.data.reason || "No GitOps APIs detected."}</p>}<div className="max-h-[min(55vh,36rem)] divide-y divide-ink-700 overflow-y-auto">{apps.data.items.map((app) => <article className="grid gap-2 px-4 py-3 sm:grid-cols-[minmax(0,1fr)_8rem_8rem_8rem]" key={`${app.tool}:${app.namespace}:${app.name}`}><span className="min-w-0"><span className="block truncate text-sm font-medium text-ink-100">{app.name}</span><span className="flex flex-wrap gap-x-2 text-2xs text-ink-300"><span>{app.namespace}</span><span>{app.tool}</span><span>{app.kind}</span></span></span><span className="pill w-fit">{app.sync}</span><span className="pill w-fit">{app.health}</span><span className="truncate text-xs text-ink-400" title={app.revision}>{app.revision || "Revision unavailable"}</span>{app.message && <p className="break-words text-xs text-ink-300 sm:col-span-4">{app.message}</p>}</article>)}</div>{apps.data.items.length === 0 && (apps.data.available || appsRefused) && <p role="status" data-gitops-refused={appsRefused ? "" : undefined} className="p-6 text-center text-sm text-ink-400">{appsRefused ?? "No GitOps applications were returned."}</p>}<CursorPagination state={appsPaging} next={apps.data.next} total={apps.data.total} limit={apps.data.limit} count={apps.data.items.length}/></>}</section>
+    {apps.isPending && <CardSkeleton label="Loading GitOps applications" rows={5} />}{apps.isError && !appsReset && <p role="status" className="p-4 text-sm text-sev-warning">Could not load the GitOps applications.</p>}{appsReset === "notice" && <ListChangedNotice onBack={appsPaging.resetPage} />}{apps.data && <>{!apps.data.available && !appsRefused && <p role="status" className="p-4 text-sm text-ink-300">{serverText(apps.data.reason, "Argo CD and Flux were not found in this cluster.")}</p>}<div className="max-h-[min(55vh,36rem)] divide-y divide-ink-700 overflow-y-auto">{apps.data.items.map((app) => <article className="grid gap-2 px-4 py-3 sm:grid-cols-[minmax(0,1fr)_8rem_8rem_8rem]" key={`${app.tool}:${app.namespace}:${app.name}`}><span className="min-w-0"><span className="block truncate text-sm font-medium text-ink-100">{app.name}</span><span className="flex flex-wrap gap-x-2 text-2xs text-ink-300"><span>{app.namespace}</span><span>{readableLabel(app.tool)}</span><span>{app.kind}</span></span></span><span className="pill w-fit">{app.sync}</span><span className="pill w-fit">{app.health}</span><span className="truncate text-xs text-ink-400" title={app.revision}>{app.revision || "Revision unknown"}</span>{app.message && <p className="break-words text-xs text-ink-300 sm:col-span-4">{app.message}</p>}</article>)}</div>{apps.data.items.length === 0 && (apps.data.available || appsRefused) && <p role="status" data-gitops-refused={appsRefused ? "" : undefined} className="p-6 text-center text-sm text-ink-400">{appsRefused ?? "No GitOps applications were returned."}</p>}<CursorPagination state={appsPaging} next={apps.data.next} total={apps.data.total} limit={apps.data.limit} count={apps.data.items.length}/></>}</section>
     <section className="card overflow-hidden transition-[border-color,box-shadow] duration-200 motion-reduce:transition-none" aria-label="Argo Rollouts"><ExplorerHeader icon={<RotateCcw size={15} />} title="Argo Rollouts" />
-      {rollouts.isPending && <CardSkeleton label="Loading Argo Rollouts" rows={5} />}{rollouts.isError && !rolloutsReset && <p role="status" className="p-4 text-sm text-sev-warning">Rollout inventory is unavailable.</p>}{rolloutsReset === "notice" && <ListChangedNotice onBack={rolloutsPaging.resetPage} />}{rollouts.data && <>{!rollouts.data.available && !rolloutsRefused && <p role="status" className="p-4 text-sm text-ink-300">{rollouts.data.reason || "Argo Rollouts are not available."}</p>}<div className="max-h-[min(55vh,36rem)] divide-y divide-ink-700 overflow-y-auto">{rollouts.data.items.map((rollout) => <article className="space-y-2 px-4 py-3" key={`${rollout.namespace}:${rollout.name}`}><div className="flex flex-wrap items-center gap-2"><h3 className="min-w-0 flex-1 break-all text-sm font-medium text-ink-100">{rollout.namespace}/{rollout.name}</h3><span className="pill">{rollout.phase}</span></div><dl className="grid gap-2 text-xs sm:grid-cols-2"><div><dt className="text-ink-400">Strategy</dt><dd className="mt-1 text-ink-200">{rollout.strategy || "Unavailable"}</dd></div><div><dt className="text-ink-400">Step</dt><dd className="mt-1 text-ink-200">{rollout.total_steps > 0 ? `${rollout.step} of ${rollout.total_steps}` : "Unavailable"}</dd></div><div><dt className="text-ink-400">Canary weight</dt><dd className="mt-1 text-ink-200">{rollout.weight === undefined ? "Unavailable" : `${rollout.weight}%`}</dd></div><div><dt className="text-ink-400">Stable and canary ReplicaSets</dt><dd className="mt-1 break-words text-ink-200">{rollout.stable_rs || "Unavailable"} / {rollout.canary_rs || "Unavailable"}</dd></div></dl>{rollout.message && <p className="break-words text-xs text-ink-300">{rollout.message}</p>}</article>)}</div>{rollouts.data.items.length === 0 && (rollouts.data.available || rolloutsRefused) && <p role="status" className="p-6 text-center text-sm text-ink-300">{rolloutsRefused ?? "No Rollouts were returned."}</p>}<CursorPagination state={rolloutsPaging} next={rollouts.data.next}/></>}
+      {rollouts.isPending && <CardSkeleton label="Loading Argo Rollouts" rows={5} />}{rollouts.isError && !rolloutsReset && <p role="status" className="p-4 text-sm text-sev-warning">Could not load the rollouts.</p>}{rolloutsReset === "notice" && <ListChangedNotice onBack={rolloutsPaging.resetPage} />}{rollouts.data && <>{!rollouts.data.available && !rolloutsRefused && <p role="status" className="p-4 text-sm text-ink-300">{serverText(rollouts.data.reason, "Argo Rollouts was not found in this cluster.")}</p>}<div className="max-h-[min(55vh,36rem)] divide-y divide-ink-700 overflow-y-auto">{rollouts.data.items.map((rollout) => <article className="space-y-2 px-4 py-3" key={`${rollout.namespace}:${rollout.name}`}><div className="flex flex-wrap items-center gap-2"><h3 className="min-w-0 flex-1 break-all text-sm font-medium text-ink-100">{rollout.namespace}/{rollout.name}</h3><span className="pill">{rollout.phase}</span></div><dl className="grid gap-2 text-xs sm:grid-cols-2"><div><dt className="text-ink-400">Strategy</dt><dd className="mt-1 text-ink-200">{rollout.strategy || "Unavailable"}</dd></div><div><dt className="text-ink-400">Step</dt><dd className="mt-1 text-ink-200">{rollout.total_steps > 0 ? `${rollout.step} of ${rollout.total_steps}` : "Unavailable"}</dd></div><div><dt className="text-ink-400">Canary weight</dt><dd className="mt-1 text-ink-200">{rollout.weight === undefined ? "Unavailable" : `${rollout.weight}%`}</dd></div><div><dt className="text-ink-400">Stable and canary ReplicaSets</dt><dd className="mt-1 break-words text-ink-200">{rollout.stable_rs || "Unavailable"} / {rollout.canary_rs || "Unavailable"}</dd></div></dl>{rollout.message && <p className="break-words text-xs text-ink-300">{rollout.message}</p>}</article>)}</div>{rollouts.data.items.length === 0 && (rollouts.data.available || rolloutsRefused) && <p role="status" className="p-6 text-center text-sm text-ink-300">{rolloutsRefused ?? "No Rollouts were returned."}</p>}<CursorPagination state={rolloutsPaging} next={rollouts.data.next}/></>}
     </section>
   </div>;
 }
 
 type TimelineMinutes = 0 | 15 | 60 | 360 | 1440 | 10080 | 43200 | 129600;
-const timelineRanges: ReadonlyArray<readonly [TimelineMinutes, string]> = [[15, "15m"], [60, "1h"], [360, "6h"], [1440, "24h"], [10080, "7d"], [43200, "30d"], [129600, "90d"], [0, "All retained"]];
+const timelineRanges: ReadonlyArray<readonly [TimelineMinutes, string]> = [[15, "15m"], [60, "1h"], [360, "6h"], [1440, "24h"], [10080, "7d"], [43200, "30d"], [129600, "90d"], [0, "All saved"]];
 
 function TimelineRangeControl({ minutes, onChange, loading, compact = false }: { minutes: TimelineMinutes; onChange: (minutes: TimelineMinutes) => void; loading: boolean; compact?: boolean }) {
   return <div role="group" aria-label="Timeline window" aria-busy={loading} className={`flex min-w-0 max-w-full flex-wrap items-center ${compact ? "rounded-control border border-ink-500 bg-surface" : "gap-1"}`}>
@@ -724,7 +715,7 @@ function RootTimelineView({ rootUID, focus, onSelectResource }: { rootUID: strin
         || namespace && (context.root.namespace !== namespace || context.occurrence.root.namespace !== namespace)
         || context.root.kind !== context.occurrence.root.kind || context.root.name !== context.occurrence.root.name
         || context.root.namespace !== context.occurrence.root.namespace)) {
-        throw new ApiError(502, "Retained root context does not match this selection", { code: "root_context_mismatch" });
+        throw new ApiError(502, "The saved history is for another resource. Reload the page.", { code: "root_context_mismatch" });
       }
       const selected = page.selected_occurrence;
       if (selected && (!context || page.selection_status !== "resolved" || selected.root.uid !== rootUID
@@ -856,8 +847,8 @@ function RootTimelineView({ rootUID, focus, onSelectResource }: { rootUID: strin
   const gaps = [...(data?.gaps ?? []), ...(historicalIssue?.gaps ?? [])];
   const failures = rootAuthorityLost ? [] : [...(rootContext.data?.partial_failures ?? []), ...(breaks.data?.partial_failures ?? []), ...(data?.partial_failures ?? [])];
   const warnings: Array<{ id: string; content: ReactNode }> = [...issueWarnings(selection ? { ...selection, gaps: [] } : undefined), ...failureWarnings(failures)];
-  if ([rootContext.data?.sync.state, breaks.data?.sync.state, data?.sync.state].includes("stale")) warnings.push({ id: "snapshot-stale", content: "Timeline evidence includes stale snapshots." });
-  if (gaps.length) warnings.push({ id: "history-gaps", content: "Change capture does not cover the whole range" });
+  if ([rootContext.data?.sync.state, breaks.data?.sync.state, data?.sync.state].includes("stale")) warnings.push({ id: "snapshot-stale", content: "Some of this data is out of date." });
+  if (gaps.length) warnings.push({ id: "history-gaps", content: "Changes are missing for part of this time range" });
   const unfocusedQuery = new URLSearchParams(focus);
   for (const name of ["root_uid", "occurrence_id", "crash_id", "center", "namespace", "kind"]) unfocusedQuery.delete(name);
   if (namespace) unfocusedQuery.set("namespace", namespace);
@@ -871,23 +862,23 @@ function RootTimelineView({ rootUID, focus, onSelectResource }: { rootUID: strin
   const selectedOffRange = verifiedTime && (Date.parse(verifiedTime) < Date.parse(since) || Date.parse(verifiedTime) > Date.parse(until));
   return <KubernetesBreakLogsProvider issue={issue} onSelectResource={onSelectResource} onAccessLost={setLogAuthorityError}><section className="card overflow-clip" aria-label="Kubernetes change timeline">
     <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 border-b border-ink-700 px-4 py-2">
-      <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs"><span className="text-ink-300">Filtered</span><span className="pill max-w-full"><span className="truncate" title={rootUID}>{issue ? `${issue.root.kind} ${issue.root.namespace ? `${issue.root.namespace}/` : ""}${issue.root.name}` : rootUID}</span><Link to={`?${unfocusedQuery}`} className="ml-2" aria-label="Clear root filter" title="Clear root filter"><X size={12} aria-hidden="true" /></Link></span>{centered && <time className="pill pill-accent font-mono" dateTime={new Date(centerTime).toISOString()}>centred {datedClock(centerTime, fullClock)}</time>}</div>
+      <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs"><span className="text-ink-300">Filtered</span><span className="pill max-w-full"><span className="truncate" title={rootUID}>{issue ? `${issue.root.kind} ${issue.root.namespace ? `${issue.root.namespace}/` : ""}${issue.root.name}` : rootUID}</span><Link to={`?${unfocusedQuery}`} className="ml-2" aria-label="Clear root filter" title="Clear root filter"><X size={12} aria-hidden="true" /></Link></span>{centered && <time className="pill pill-accent font-mono" dateTime={new Date(centerTime).toISOString()}>Around {datedClock(centerTime, fullClock)}</time>}</div>
       <TimelineRangeControl minutes={minutes} onChange={setMinutes} loading={rangeLoading} compact />
     </div>
-    {!rootAuthorityLost && !breaks.isError && evidenceLoading(historicalIssue?.pending, breaks.data?.sync.pending) && <div className="border-b border-ink-700 px-2"><KubernetesPendingNote label="Evidence loading" /></div>}
+    {!rootAuthorityLost && !breaks.isError && evidenceLoading(historicalIssue?.pending, breaks.data?.sync.pending) && <div className="border-b border-ink-700 px-2"><KubernetesPendingNote label="Loading" /></div>}
     {!rootAuthorityLost && !authorityHeld && <KubernetesHistorySaveNotice pages={[rootContext.data, breaks.data, changes.data, crashes.data]} className="border-b border-ink-700 px-4 py-2" />}
     <div data-timeline-chart-area aria-busy={loadingHistory || rangeLoading} className={`min-h-60 transition-opacity duration-150 motion-reduce:transition-none ${rangeLoading ? "opacity-60" : ""}`}>
-    {loadingHistory && <CardSkeleton label="Loading related root change history" rows={5} />}
-    {issue && rootContext.isError && <p role="status" className="p-4 text-sm text-sev-warning">Couldn't refresh — showing stored break evidence{rootContext.dataUpdatedAt ? ` from ${datedClock(rootContext.dataUpdatedAt)}` : ""}.<button type="button" className="ml-2 text-link aria-disabled:cursor-not-allowed" {...busyButtonProps(checkingContext || awaitingWindowProof || rootContext.isFetching, () => void retryRootContext())}>Retry root context</button></p>}
-    {(!issue && rootContext.isError || rootAuthorityLost || authorityHeld) && <p role="status" className="p-4 text-sm text-sev-warning">Retained root context is unavailable.<button type="button" className="ml-2 text-link aria-disabled:cursor-not-allowed" {...busyButtonProps(checkingContext || awaitingWindowProof || rootContext.isFetching, () => void retryRootContext())}>Retry root context</button></p>}
-    {rootContext.data && !rootContext.isError && !context && <p role="status" className="p-4 text-sm text-ink-300">{incompleteKubernetesSnapshot(rootContext.data) ? "Retained root context is incomplete." : "No retained root context for this selection."}{incompleteKubernetesSnapshot(rootContext.data) && <button type="button" className="ml-2 text-link aria-disabled:cursor-not-allowed" {...busyButtonProps(checkingContext || rootContext.isFetching, () => void retryRootContext())}>Retry root context</button>}</p>}
-    {(breaks.isError || breaks.unpublished) && <p role="status" className="p-4 text-sm text-sev-warning">Root history unavailable.</p>}
-    {changes.isError && <p role="status" className="p-4 text-sm text-sev-warning">Related change history is unavailable.<button type="button" className="ml-2 text-link" disabled={checkingContext || awaitingWindowProof} onClick={() => void (rootAuthorityLost || authorityHeld ? retryRootContext() : changes.refetch())}>Retry</button></p>}
+    {loadingHistory && <CardSkeleton label="Loading related changes" rows={5} />}
+    {issue && rootContext.isError && <p role="status" className="p-4 text-sm text-sev-warning">Couldn't refresh — showing the saved break{rootContext.dataUpdatedAt ? ` from ${datedClock(rootContext.dataUpdatedAt)}` : ""}.<button type="button" className="ml-2 text-link aria-disabled:cursor-not-allowed" {...busyButtonProps(checkingContext || awaitingWindowProof || rootContext.isFetching, () => void retryRootContext())}>Retry history</button></p>}
+    {(!issue && rootContext.isError || rootAuthorityLost || authorityHeld) && <p role="status" className="p-4 text-sm text-sev-warning">Could not load the saved history of this resource.<button type="button" className="ml-2 text-link aria-disabled:cursor-not-allowed" {...busyButtonProps(checkingContext || awaitingWindowProof || rootContext.isFetching, () => void retryRootContext())}>Retry history</button></p>}
+    {rootContext.data && !rootContext.isError && !context && <p role="status" className="p-4 text-sm text-ink-300">{incompleteKubernetesSnapshot(rootContext.data) ? "The saved history of this resource is incomplete." : "No saved history for this resource."}{incompleteKubernetesSnapshot(rootContext.data) && <button type="button" className="ml-2 text-link aria-disabled:cursor-not-allowed" {...busyButtonProps(checkingContext || rootContext.isFetching, () => void retryRootContext())}>Retry history</button>}</p>}
+    {(breaks.isError || breaks.unpublished) && <p role="status" className="p-4 text-sm text-sev-warning">Break history unavailable.</p>}
+    {changes.isError && <p role="status" className="p-4 text-sm text-sev-warning">Could not load the related changes.<button type="button" className="ml-2 text-link" disabled={checkingContext || awaitingWindowProof} onClick={() => void (rootAuthorityLost || authorityHeld ? retryRootContext() : changes.refetch())}>Retry</button></p>}
     {issue && <>
       <BreakTimelineLane scope={JSON.stringify([cluster, rootUID, minutes, namespace, kind, occurrenceID, center])} warningsOwned issue={{ ...issue, changes: [] }} crashes={crashes.isError ? [] : crashes.data?.items ?? []} changes={data?.items ?? []} since={since} until={until} onSelectChange={(change) => { const resource_id = resourceIdForKind(change.kind); if (resource_id) onSelectResource({ resource_id, kind: change.kind, namespace: change.namespace, name: change.name, uid: change.uid }, "timeline"); }} />
-      {data?.incomplete_range && <p role="status" className="p-4 text-sm text-sev-warning">Change evidence is incomplete for this range. Narrow the timeline window to inspect more evidence.</p>}
+      {data?.incomplete_range && <p role="status" className="p-4 text-sm text-sev-warning">Not every change in this range is shown. Choose a shorter range to see the rest.</p>}
       {selectedOffRange && <p role="status" className="px-4 py-2 text-xs text-ink-300">The selected break time is outside this timeline range. Its log window remains selected.</p>}
-      {noMarkers && <p role="status" className="p-4 text-sm text-ink-300">No captured markers in this range.</p>}
+      {noMarkers && <p role="status" className="p-4 text-sm text-ink-300">No breaks or changes in this range.</p>}
     </>}
     </div>
     <KubernetesBreakLogs mounted={Boolean(context) && !rootAuthorityLost && !authorityHeld} pending={!context && rootContext.isPending || Boolean(crashID && !pinnedCrash.current && crashes.isPending)} />
@@ -1031,8 +1022,8 @@ function UnfocusedTimelineView({ onSelectResource }: { onSelectResource: Resourc
   const rangeLoading = Boolean(data) && timeline.isPlaceholderData && shownMinutes !== minutes;
   const warnings = failureWarnings(data?.partial_failures);
   if (timelineFault && data && !timelinePassing) warnings.push({ id: "refresh-failed", content: `Couldn't refresh — showing data from ${datedClock(timeline.dataUpdatedAt)}` });
-  if (data?.sync.state === "stale") warnings.push({ id: "timeline-stale", content: "Timeline evidence includes stale snapshots." });
-  if (data?.gaps?.length) warnings.push({ id: "history-gaps", content: "History capture does not cover the whole range" });
+  if (data?.sync.state === "stale") warnings.push({ id: "timeline-stale", content: "Some of this data is out of date." });
+  if (data?.gaps?.length) warnings.push({ id: "history-gaps", content: "History is missing for part of this time range" });
   if (timelineFault && !timelinePassing || ["error", "partial"].includes(data?.sync.state ?? "")) warnings.push({ id: "history-unavailable", content: "Some history could not be read" });
   const openChange = (change: KubernetesChange) => {
     const resource_id = resourceIdForKind(change.kind);
@@ -1054,13 +1045,13 @@ function UnfocusedTimelineView({ onSelectResource }: { onSelectResource: Resourc
     const description = `timeline-row-${entry.id}`;
     if (entry.type === "change") {
       const change = entry.change;
-      return { ...entry, kind: change.kind, name: change.name, namespace: change.namespace, summary: change.type.replaceAll("_", " "),
+      return { ...entry, kind: change.kind, name: change.name, namespace: change.namespace, summary: changeText(change.type),
         content: <button type="button" aria-describedby={description} className="block h-full w-full text-left" onClick={() => openChange(change)}>Open change details</button> };
     }
     if (entry.type === "break") {
       const issue = entry.issue;
       const center = issue.broke_at && !isZeroTime(issue.broke_at) ? issue.broke_at : entry.at;
-      return { ...entry, kind: issue.root.kind, name: issue.root.name, namespace: issue.root.namespace, summary: issue.rule.replaceAll(/[._]/g, " "),
+      return { ...entry, kind: issue.root.kind, name: issue.root.name, namespace: issue.root.namespace, summary: ruleText(issue.rule),
         content: <Link aria-describedby={description} className="block h-full w-full" onClick={() => cacheSeed(issue, center)} to={focusedLink(issue.root.uid ?? "", center, issue.root.namespace, issue.occurrence_id)}>Open break details</Link> };
     }
     const crash = entry.crash;
@@ -1079,27 +1070,26 @@ function UnfocusedTimelineView({ onSelectResource }: { onSelectResource: Resourc
   // Opened from the change card, the card's own change count leads it.
   const countText = !firstPage || firstPage.unknown ? "Count unknown"
     : breaksOnly ? `${counted(firstPage.breaks, "break", firstPage.capped)} in ${timelineRanges.find(([value]) => value === minutes)?.[1]}`
-      : firstPage.capped ? fixedChangeCount ? `${fixedChangeCount.text} change${fixedChangeCount.count === 1 && !fixedChangeCount.text.endsWith("+") ? "" : "s"} · ${overviewCount(firstPage.total, true)} events in this window` : `${overviewCount(firstPage.total, true)} events`
+      : firstPage.capped ? fixedChangeCount ? `${fixedChangeCount.text} change${fixedChangeCount.count === 1 && !fixedChangeCount.text.endsWith("+") ? "" : "s"}, ${overviewCount(firstPage.total, true)} events in this time range` : `${overviewCount(firstPage.total, true)} events`
       : firstPage.changes !== undefined ? kindCountText({ ...firstPage, changes: firstPage.changes })
         : `${counted(firstPage.total, "event", firstPage.capped)} and ${counted(firstPage.crashes, "crash", firstPage.capped)}`;
   return <section className="card overflow-clip transition-[border-color,box-shadow] duration-200 motion-reduce:transition-none" aria-label="Kubernetes change timeline">
     <ExplorerHeader icon={<History size={15} />} title="Breaks and changes" trailing={<span className="flex flex-wrap items-center gap-2">{data && !historyIsOff && (data.items.length > 0 || !timelineFault && !incompleteKubernetesSnapshot(data)) && <span data-timeline-count className="text-2xs text-ink-300">{countText}</span>}<SegmentedControl param="breaks" aria-label="Timeline events" defaultValue="all" options={[{ value: "all", label: "All" }, { value: "1", label: "Breaks only" }]} /></span>} />
-    {data?.count_capped && <p className="px-4 py-2 text-xs text-ink-300">Counts are lower bounds from a bounded sample.</p>}
     <div className="flex flex-wrap items-end justify-between gap-3 border-b border-ink-700 p-3">
       <TimelineRangeControl minutes={minutes} onChange={chooseMinutes} loading={rangeLoading} />
       <div className={filterRowClass}><KubernetesFilterField label="Namespace"><NamespaceSelect label="Timeline namespace" value={namespace} onChange={setNamespace} className={filterFieldControlClass} /></KubernetesFilterField><KubernetesFilterField label="Kind"><select aria-label="Timeline kind" className={filterFieldControlClass} value={kind} onChange={(event) => setKind(event.target.value)}><option value="">All kinds</option>{["Pod", "Deployment", "StatefulSet", "DaemonSet", "Job", "Node"].map((value) => <option key={value}>{value}</option>)}</select></KubernetesFilterField></div>
     </div>
-    {timeline.isPending && <CardSkeleton label="Loading projected change history" rows={5} />}
+    {timeline.isPending && <CardSkeleton label="Loading change history" rows={5} />}
     {historyIsOff ? <KubernetesHistoryOffNotice /> : <>
     {(timeline.unpublished || data?.sync.state === "syncing") && !firstReadyAt && <div className="p-3"><KubernetesPreparingPanel progress={data?.sync.progress} /></div>}
-    {!data && !timeline.isPending && !timelineFault && (firstReadyAt || !timeline.unpublished) && <p role="status" className="p-4 text-sm text-ink-300">Timeline unavailable.</p>}
+    {!data && !timeline.isPending && !timelineFault && (firstReadyAt || !timeline.unpublished) && <p role="status" className="p-4 text-sm text-ink-300">Could not load the timeline.</p>}
     {timelineReset === "notice" && <ListChangedNotice onBack={paging.resetPage} className="border-b border-ink-700" />}
     {timelineFault && timelinePassing && <p role="status" data-calm-failure className="p-4 text-sm text-ink-300">{timelinePassing} <button type="button" className="text-link" onClick={() => void refetchTimeline()}>Retry Timeline</button></p>}
-    {timelineFault && !timelinePassing && <p role="status" className="p-4 text-sm text-ink-300">Timeline unavailable. <button type="button" className="text-link" onClick={() => { paging.resetPage(); setGeneration((value) => value + 1); }}>{paging.cursor && timeline.error instanceof ApiError && timeline.error.status === 400 ? "Restart Timeline" : "Retry Timeline"}</button></p>}
+    {timelineFault && !timelinePassing && <p role="status" className="p-4 text-sm text-ink-300">Could not load the timeline. <button type="button" className="text-link" onClick={() => { paging.resetPage(); setGeneration((value) => value + 1); }}>{paging.cursor && timeline.error instanceof ApiError && timeline.error.status === 400 ? "Back to the first page" : "Retry Timeline"}</button></p>}
     <KubernetesHistorySaveNotice pages={[data]} className="border-b border-ink-700 px-4 py-2" />
     <div aria-busy={timeline.isFetching} data-timeline-list className={`transition-opacity duration-150 motion-reduce:transition-none ${rangeLoading ? "opacity-60" : ""}`}>
       <VirtualList ariaLabel="Breaks and changes" items={rows} itemKey={(row) => row.id} itemHeight={resourceRowHeight} renderItem={(row) => <article className={`relative grid h-full ${datedRows ? "grid-cols-[7.5rem_minmax(0,1fr)]" : "grid-cols-[5rem_minmax(0,1fr)]"} items-center gap-3 border-b border-ink-700 px-4 text-xs`}>
-        <time dateTime={row.at} title={new Date(row.at).toLocaleString()} className="whitespace-nowrap tabular-nums text-ink-300">{datedClock(row.at, hourMinute, now) ?? "Time unavailable"}</time>
+        <time dateTime={row.at} title={dateTimeLabel(row.at)} className="whitespace-nowrap tabular-nums text-ink-300">{datedClock(row.at, hourMinute, now) ?? "Time unavailable"}</time>
         <div id={`timeline-row-${row.id}`} className="min-w-0"><p className="truncate" title={`${row.kind} ${row.namespace ? `${row.namespace}/` : ""}${row.name}`}><span className="text-ink-400">{row.kind}</span> {row.name}</p><p className="truncate text-ink-400">{row.summary}</p></div>
         <div className="absolute inset-0 rounded-control text-transparent hover:bg-ink-500/10 focus-within:ring-2 focus-within:ring-inset focus-within:ring-link">{row.content}</div>
       </article>} />

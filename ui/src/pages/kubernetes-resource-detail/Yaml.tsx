@@ -49,9 +49,9 @@ export function ResourceYaml({ resource }: { resource: KubernetesResource }) {
     );
   };
   return (
-    <section aria-label="Projected YAML" className="resource-yaml space-y-3">
+    <section aria-label="YAML" className="resource-yaml space-y-3">
       <div className="yaml-toolbar flex flex-wrap items-center gap-2">
-        <span className="pill">Projected, read-only</span>
+        <span className="pill">Read only, shortened</span>
         <div className="yaml-find flex items-center gap-1"><Search size={13} aria-hidden="true" />
           <input className="input min-w-0 flex-1" aria-label="Find in YAML" placeholder="Find in YAML" value={find} onChange={(event) => { setFind(event.target.value); setMatch(0); }} onKeyDown={(event) => { if (event.key === "Enter" && matches.length) { goTo(matches[match % matches.length]); setMatch((value) => value + 1); } }} />
           <span aria-live="polite" className="yaml-find-count">{find ? `${matches.length}` : ""}</span>
@@ -118,7 +118,7 @@ export function ResourceYaml({ resource }: { resource: KubernetesResource }) {
                 className={`flex min-w-max ${matches.includes(index) ? "bg-accent/10" : ""}`}
               >
                 <span
-                  className="inline-block w-10 shrink-0 pr-2 text-right text-ink-500"
+                  className="inline-block w-10 shrink-0 pr-2 text-right text-ink-400"
                   aria-hidden="true"
                 >
                   {index + 1}

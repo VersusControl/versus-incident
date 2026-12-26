@@ -26,6 +26,9 @@ Versus listens on port 3000 by default and exposes:
 
 - `POST /api/incidents` — webhook endpoint for monitoring tools.
 
+When other people can reach Versus, let only your own senders in. See
+[Ask senders for a token](../configuration/configuration.md#ask-senders-for-a-token).
+
 ## Universal Alert Template Support
 
 Our default template automatically handles alerts from multiple sources, including:
@@ -165,14 +168,16 @@ alert:
 
 Create your Slack message template, for example `config/slack_message.tmpl`:
 
-```
-🔥 *Critical Error in {{.ServiceName}}*
+````
+🔥 *Critical Error in {{ escapeSlack .ServiceName }}*
 
 ❌ Error Details:
-```{{.Logs}}```
+```{{ escapeSlack (codeBlock .Logs) }}```
+````
 
-Owner <@{{.UserID}}> please investigate
-```
+Escape every field you take from the alert, so it shows as text in the message.
+[Template Syntax](./template-syntax.md#escape-alert-text) lists the function for
+each channel.
 
 **Run with volume mount** from the folder that contains the `config/` folder
 you just created:
@@ -195,8 +200,7 @@ curl -X POST http://localhost:3000/api/incidents \
   -H "Content-Type: application/json" \
   -d '{
     "Logs": "[ERROR] This is an error log from User Service that we can obtain using Fluent Bit.",
-    "ServiceName": "order-service",
-    "UserID": "SLACK_USER_ID"
+    "ServiceName": "order-service"
   }'
 ```
 
@@ -275,20 +279,22 @@ Here's a sample FluentBit configuration to send logs to Versus:
 
 **FluentBit Slack Template (`config/slack_message.tmpl`):**
 
-```
-🚨 *Error in {{.kubernetes.labels.app}}* 🚨
-*Environment:* {{.kubernetes.labels.environment}}
-*Pod:* {{.kubernetes.pod_name}}
-*Container:* {{.kubernetes.container_name}}
+````
+{{- $pod := fields .kubernetes -}}
+{{- $labels := fields $pod.labels -}}
+🚨 *Error in {{ escapeSlack $labels.app }}* 🚨
+*Environment:* {{ escapeSlack $labels.environment }}
+*Pod:* {{ escapeSlack $pod.pod_name }}
+*Container:* {{ escapeSlack $pod.container_name }}
 
 *Error Details:*
-```{{.log}}```
+```{{ escapeSlack (codeBlock .log) }}```
 
-*Time:* {{.time}}
-*Host:* {{.kubernetes.host}}
+*Time:* {{ escapeSlack .time }}
+*Host:* {{ escapeSlack $pod.host }}
 
 <@SLACK_ONCALL_USER_ID> Please investigate!
-```
+````
 
 ### Other Templates
 
@@ -297,47 +303,47 @@ Here's a sample FluentBit configuration to send logs to Versus:
 For Telegram, you can use HTML formatting. Create your Telegram message template, for example `config/telegram_message.tmpl`:
 ```
 🚨 <b>Critical Error Detected!</b> 🚨
-📌 <b>Service:</b> {{.ServiceName}}
+📌 <b>Service:</b> {{ escapeHTML (or .ServiceName "unknown") }}
 ⚠️ <b>Error Details:</b>
-{{.Logs}}
+{{ escapeHTML (or .Logs "No details.") }}
 ```
 
-This template will be parsed with HTML tags when sending the alert to Telegram.
+Telegram shows the HTML tags of the template as formatting. Escape alert text with
+`escapeHTML`.
 
 **Email Template**
 
 Create your email message template, for example `config/email_message.tmpl`:
 
-```
-Subject: Critical Error Alert - {{.ServiceName}}
+```html
+<h1>Critical error in {{ .ServiceName }}</h1>
 
-Critical Error Detected in {{.ServiceName}}
-----------------------------------------
+<p>Error details:</p>
+<pre>{{ .Logs }}</pre>
 
-Error Details:
-{{.Logs}}
-
-Please investigate this issue immediately.
-
-Best regards,
-Versus Incident Management System
+<p>Please investigate this issue immediately.</p>
 ```
 
-This template supports both plain text and HTML formatting for email notifications.
+Write the template in HTML. Versus escapes the fields of the alert in an email for
+you. Set the subject with `subject` in the `email` settings.
 
 **Microsoft Teams Template**
 
 Create your Teams message template, for example `config/msteams_message.tmpl`:
 
-```
-**Critical Error in {{.ServiceName}}**
- 
+````
+**Critical Error in {{ escapeTeams .ServiceName }}**
+
 **Error Details:**
 
-```{{.Logs}}```
+```
+{{ codeBlock .Logs }}
+```
 
 Please investigate immediately
-```
+````
+
+Escape alert text with `escapeTeams`, and with `codeBlock` between code fences.
 
 ## SNS Usage
 ```bash
@@ -359,7 +365,7 @@ Send test message using AWS CLI:
 ```
 aws sns publish \
   --topic-arn $SNS_TOPIC_ARN \
-  --message '{"ServiceName":"test-service","Logs":"[ERROR] Test error","UserID":"U12345"}' \
+  --message '{"ServiceName":"test-service","Logs":"[ERROR] Test error"}' \
   --region $AWS_REGION
 ```
 
@@ -367,6 +373,6 @@ aws sns publish \
 
 ## Next steps
 
-- [Configuration](./configuration.md) — every config key, env var, and
+- [Configuration](../configuration/configuration.md) — every config key, env var, and
   per-request query parameter.
 - [Advanced Template Tips](./advanced-template-tips.md) - learn how to write template

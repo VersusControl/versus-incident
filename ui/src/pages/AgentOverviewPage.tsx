@@ -3,12 +3,14 @@ import { Link, useSearchParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { Activity, ArrowUpRight, Layers, Radio } from "lucide-react";
 import { api, ApiError } from "@/lib/api";
-import { fmtAbs, fmtRel } from "@/lib/format";
+import { alertService, fmtAbs, fmtRel } from "@/lib/format";
 import { TopBar } from "@/components/TopBar";
-import { Pill } from "@/components/Pill";
-import { EmptyValue } from "@/components/feedback";
+import { VerdictPill } from "@/components/Pill";
+import { sentOrAddedCount, verdictLabel } from "@/lib/decisionLabels";
+import { readableLabel } from "@/lib/plainText";
 import { RetryableError } from "@/components/RetryableError";
 import { ServiceHealthSection } from "@/components/ServiceHealthSection";
+import { ServiceHealthWarning } from "@/components/ServiceHealthWarning";
 import "./AgentOverviewPage.css";
 
 const views = [
@@ -41,7 +43,7 @@ export function AgentOverviewPage() {
   };
 
   return <>
-    <TopBar title="Agent Overview" />
+    <TopBar title="Agent Overview" warning={view === "services" && <ServiceHealthWarning />} />
     <main className="agent-overview flex-1 overflow-auto">
       <div className="agent-overview-navigation">
         <div role="tablist" aria-label="Overview views" className="agent-overview-tabs" onKeyDown={onKeyDown}>
@@ -69,13 +71,13 @@ function AgentActivity() {
   const shadowStats = useQuery({ queryKey: ["shadow-stats"], queryFn: api.shadowStats });
   const shadow = useQuery({ queryKey: ["shadow"], queryFn: api.listShadow });
   const counters = detect.data;
-  const groups = (prefix: string) => Object.entries(counters ?? {})
+  const groups = (prefix: string, label: (value: string) => string) => Object.entries(counters ?? {})
     .filter(([key]) => key.startsWith(prefix))
-    .map(([key, value]) => [decisionLabel(key.slice(prefix.length)), value] as [string, number])
+    .map(([key, value]) => [label(key.slice(prefix.length)), value] as [string, number])
     .sort((left, right) => right[1] - left[1]);
   const totals = [
-    { label: "Incidents created", value: counters ? counters.outcome_emitted ?? 0 : undefined, failed: detect.isError },
-    { label: "Analysis errors", value: counters ? (counters.outcome_ai_error ?? 0) + (counters.outcome_send_error ?? 0) : undefined, failed: detect.isError },
+    { label: "Alerts sent or added", value: counters ? sentOrAddedCount(counters) : undefined, failed: detect.isError },
+    { label: "AI or alert failures", value: counters ? (counters.outcome_emitted_basic_error ?? 0) + (counters.outcome_ai_error ?? 0) + (counters.outcome_send_error ?? 0) : undefined, failed: detect.isError },
     { label: "Reused analyses", value: counters ? counters.outcome_cached ?? 0 : undefined, failed: detect.isError },
     { label: "Preview events", value: shadowStats.data?.events, failed: shadowStats.isError },
   ];
@@ -86,8 +88,8 @@ function AgentActivity() {
     {detect.isError && <RetryableError error={detect.error} onRetry={() => detect.refetch()} retrying={detect.isFetching} context="Couldn't load decisions" />}
     {shadowStats.isError && <RetryableError error={shadowStats.error} onRetry={() => shadowStats.refetch()} retrying={shadowStats.isFetching} context="Couldn't load preview totals" />}
     <div className="overview-analysis-grid">
-      <DecisionDistribution title="Detection results" rows={groups("verdict_")} loading={detect.isPending} failed={detect.isError} />
-      <DecisionDistribution title="Severity" rows={groups("severity_")} loading={detect.isPending} failed={detect.isError} />
+      <DecisionDistribution title="Detection results" rows={groups("verdict_", verdictLabel)} loading={detect.isPending} failed={detect.isError} />
+      <DecisionDistribution title="Severity" rows={groups("severity_", severityLabel)} loading={detect.isPending} failed={detect.isError} />
     </div>
     <section className="mt-8" aria-labelledby="recent-preview-title">
       <div className="overview-section-heading"><h3 id="recent-preview-title">Recent preview events</h3><Link to="/agent/decisions?tab=shadow">View all <ArrowUpRight size={13} aria-hidden /></Link></div>
@@ -98,8 +100,8 @@ function AgentActivity() {
           <thead><tr><th>Message</th><th className="w-28">Type</th><th className="w-40">Service</th><th className="w-28 text-right">Last seen</th></tr></thead>
           <tbody>{shadow.data.slice(0, 6).map((event) => <tr key={`${event.pattern_id}-${event.first_seen}`}>
             <td className="w-full max-w-0"><Link to={`/agent/decisions/shadow/${encodeURIComponent(event.pattern_id)}`} className="block truncate text-ink-100 hover:text-link" title={event.sample_message || undefined}>{event.sample_message || "Log event"}</Link></td>
-            <td data-label="Type" className="whitespace-nowrap"><Pill tone={verdictTone(event.verdict)}>{decisionLabel(event.verdict)}</Pill></td>
-            <td data-label="Service">{event.service && event.service !== "_unknown" ? <span className="block max-w-40 truncate" title={event.service}>{event.service}</span> : <EmptyValue label="Unknown" />}</td>
+            <td data-label="Type" className="whitespace-nowrap"><VerdictPill verdict={event.verdict} /></td>
+            <td data-label="Service">{event.service && <span className="block max-w-40 truncate" title={alertService(event.service)}>{alertService(event.service)}</span>}</td>
             <td data-label="Last seen" className="whitespace-nowrap text-right text-ink-300"><time dateTime={event.last_seen} title={fmtAbs(event.last_seen)}>{fmtRel(event.last_seen)}</time></td>
           </tr>)}</tbody>
         </table></div>}
@@ -107,17 +109,12 @@ function AgentActivity() {
   </section>;
 }
 
-function verdictTone(value: string): "bad" | "warn" | "good" | "default" {
-  return value === "spike" ? "bad" : value === "unknown" ? "warn" : value === "known" || value === "known_pattern" ? "good" : "default";
-}
-
-function decisionLabel(value: string) {
+function severityLabel(value: string) {
   const labels: Record<string, string> = {
-    spike: "Log spike", unknown: "New behavior", known: "Recognized", known_pattern: "Recognized",
     normal: "Normal", critical: "Critical", high: "High", medium: "Medium", low: "Low",
     warning: "Warning", error: "Error", info: "Information",
   };
-  return labels[value] ?? value.replaceAll("_", " ");
+  return labels[value] ?? readableLabel(value);
 }
 
 function DecisionDistribution({ title, rows, loading, failed }: { title: string; rows: Array<[string, number]>; loading: boolean; failed: boolean }) {
@@ -152,11 +149,11 @@ function AgentLearning() {
     <div className="overview-section-heading"><h2 id="agent-learning-title"><Layers size={17} aria-hidden />Learning</h2><Link to="/agent/logs">All log patterns <ArrowUpRight size={13} aria-hidden /></Link></div>
     <dl className="overview-stat-strip overview-stat-strip-three">
       <div><dt>Log patterns</dt><dd>{recordedNumber(status.data?.patterns, status.isError)}</dd></div>
-      <div><dt>Metric baselines</dt><dd>{counts("metric")}</dd></div>
-      <div><dt>Trace baselines</dt><dd>{counts("trace")}</dd></div>
+      <div><dt>Metrics learned</dt><dd>{counts("metric")}</dd></div>
+      <div><dt>Traces learned</dt><dd>{counts("trace")}</dd></div>
     </dl>
     {status.isError && <RetryableError error={status.error} onRetry={() => status.refetch()} retrying={status.isFetching} context="Couldn't load learning totals" />}
-    {baselines.isError && <RetryableError error={baselines.error} onRetry={() => baselines.refetch()} retrying={baselines.isFetching} context="Couldn't load baselines" />}
+    {baselines.isError && <RetryableError error={baselines.error} onRetry={() => baselines.refetch()} retrying={baselines.isFetching} context="Couldn't load what the agent learned" />}
     <div className="overview-section-heading mt-7"><h3>Frequent log patterns</h3><span className="text-xs text-ink-400">Recorded sightings</span></div>
     {patterns.isPending ? <p className="overview-empty">Loading patterns</p> : patterns.isError ?
       <RetryableError error={patterns.error} onRetry={() => patterns.refetch()} retrying={patterns.isFetching} context="Couldn't load log patterns" /> :
@@ -165,7 +162,7 @@ function AgentLearning() {
         <thead><tr><th>Log pattern</th><th>Status</th><th className="text-right">Sightings</th><th className="text-right">Usual rate</th></tr></thead>
         <tbody>{top.map((pattern) => <tr key={pattern.id}>
           <td><Link className="block max-w-md truncate text-link" to={`/agent/logs/${encodeURIComponent(pattern.id)}`} title={pattern.template}>{pattern.template}</Link></td>
-          <td data-label="Status" className="whitespace-nowrap">{pattern.verdict === "known" ? "Recognized" : "Learning"}</td>
+          <td data-label="Status" className="whitespace-nowrap">{verdictLabel(pattern.verdict)}</td>
           <td data-label="Sightings" className="text-right tabular-nums">{pattern.count.toLocaleString()}</td>
           <td data-label="Usual rate" className="text-right tabular-nums">{pattern.baseline_frequency.toFixed(1)}/s</td>
         </tr>)}</tbody>

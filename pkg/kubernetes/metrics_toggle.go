@@ -25,14 +25,14 @@ const (
 
 // MetricsNotServedMessage is the sentence shown next to a metrics toggle the
 // cluster cannot back.
-const MetricsNotServedMessage = "metrics-server not found in this cluster"
+const MetricsNotServedMessage = "Metrics Server was not found in this cluster. Install it, then turn Metrics on."
 
 // metricsAPIGroup is the API group metrics-server serves.
 const metricsAPIGroup = "metrics.k8s.io"
 
 // ErrMetricsNotServed refuses turning metrics learning on in a cluster that
 // does not serve the Metrics API.
-var ErrMetricsNotServed = fmt.Errorf("%w: metrics learning cannot be turned on: %s", ErrInvalidArguments, MetricsNotServedMessage)
+var ErrMetricsNotServed = fmt.Errorf("%w: metrics learning cannot be turned on: metrics-server not found in this cluster", ErrInvalidArguments)
 
 // MetricsToggleGate says whether the metrics learning toggle may be turned on.
 type MetricsToggleGate struct {
@@ -58,18 +58,18 @@ func (gate MetricsToggleGate) BlocksTurningOn() bool { return gate.State == Metr
 // that was denied, failed or has not run leaves the answer unknown.
 func MetricsToggle(discovery *Discovery) MetricsToggleGate {
 	if discovery == nil || len(discovery.Resources) == 0 && len(discovery.Partial) == 0 {
-		return MetricsToggleGate{State: MetricsToggleUnknown, Reason: MetricsToggleNotRead, Message: "metrics-server not checked yet"}
+		return MetricsToggleGate{State: MetricsToggleUnknown, Reason: MetricsToggleNotRead, Message: "Versus looks for Metrics Server the next time it reads this cluster."}
 	}
 	for _, definition := range discovery.Resources {
 		if definition.Group == metricsAPIGroup && definition.Available {
-			return MetricsToggleGate{State: MetricsToggleEnabled, Reason: MetricsToggleServed, Message: "metrics-server found in this cluster"}
+			return MetricsToggleGate{State: MetricsToggleEnabled, Reason: MetricsToggleServed, Message: "Metrics Server was found in this cluster."}
 		}
 	}
 	if class, failed := metricsDiscoveryFailure(*discovery); failed {
 		if class == "forbidden" || class == "unauthorized" {
-			return MetricsToggleGate{State: MetricsToggleUnknown, Reason: MetricsToggleDiscoveryDenied, Message: "cannot check for metrics-server: API discovery was denied"}
+			return MetricsToggleGate{State: MetricsToggleUnknown, Reason: MetricsToggleDiscoveryDenied, Message: "Versus is not allowed to look for Metrics Server. Let its Kubernetes role read API discovery."}
 		}
-		return MetricsToggleGate{State: MetricsToggleUnknown, Reason: MetricsToggleDiscoveryFailed, Message: "cannot check for metrics-server: API discovery failed"}
+		return MetricsToggleGate{State: MetricsToggleUnknown, Reason: MetricsToggleDiscoveryFailed, Message: "Versus could not look for Metrics Server. Check the cluster connection."}
 	}
 	return MetricsToggleGate{State: MetricsToggleDisabled, Reason: MetricsToggleNotServed, Message: MetricsNotServedMessage}
 }

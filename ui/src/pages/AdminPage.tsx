@@ -1,4 +1,4 @@
-import { AgentModeControl } from "@/components/AgentModeControl";
+import { AgentModeControl, AgentModeWarning } from "@/components/AgentModeControl";
 import { AgentAISettingsControl } from "@/components/AgentAISettingsControl";
 import { AgentChannelsSettingsControl } from "@/components/AgentChannelsSettingsControl";
 import { AlertFatigueSettingsControl } from "@/components/AlertFatigueSettingsControl";
@@ -30,6 +30,7 @@ export function AdminPage() {
         )
       }
       renderSection={renderAdminSection}
+      sectionWarning={(id) => id === "mode" && <AgentModeWarning />}
     />
   );
 }

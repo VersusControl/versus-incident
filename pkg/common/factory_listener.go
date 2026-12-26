@@ -5,6 +5,7 @@ import (
 
 	"github.com/VersusControl/versus-incident/pkg/config"
 	"github.com/VersusControl/versus-incident/pkg/core"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 // Listener Factory
@@ -60,7 +61,7 @@ func (f *ListenerFactory) createSNSListener() (core.QueueListener, error) {
 	}
 
 	endpointURL := f.cfg.Queue.SNS.Endpoint + f.cfg.Queue.SNS.EndpointPath
-	fmt.Printf("SNS endpoint subscription %s\n", endpointURL)
+	fmt.Printf("SNS endpoint subscription %s\n", utils.RedactSecrets(f.cfg.Queue.SNS.Endpoint)+utils.RedactSecrets(f.cfg.Queue.SNS.EndpointPath))
 
 	return NewSNSListener(config.SNSConfig{
 		TopicARN: sc.TopicARN,

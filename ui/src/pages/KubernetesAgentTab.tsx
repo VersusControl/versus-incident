@@ -5,6 +5,7 @@ import { ApiError, type KubernetesAgentSettings } from "@/lib/api";
 import { applyLearningEdits, emptiesInclude, excludeEdits, hasEdits, includeEdits, learningEditCount, pendingLearningEdits, type LearningEdits } from "@/lib/kubernetesSettingsEdits";
 import { useKubernetesCluster, useKubernetesQuery } from "@/lib/useKubernetesCluster";
 import { LearningCard, LearningFindings, LearningWarnings, type LaneRowInput } from "./KubernetesAgentLearning";
+import { codeText, errorSentence, readableLabel, sentenceFor, serverText } from "@/lib/plainText";
 import { useLearningStatus } from "@/lib/useLearningStatus";
 import { useStoreAgentSettings } from "@/lib/useStoreAgentSettings";
 
@@ -12,16 +13,24 @@ function namespaceList(text: string): string[] {
   return text.split(/[\s,]+/).map((name) => name.trim()).filter(Boolean);
 }
 
+function foundBackend(match: { kind: string; namespace: string }): string {
+  return `Found ${readableLabel(match.kind)} in the ${match.namespace} namespace.`;
+}
+
+const noTraceBackend = "No tracing backend was found in this cluster. Link one as a trace data source.";
+
 // The lines under the Traces row. A server without the toggle gate gets the
 // single preferred match it always sent; a disabled gate or a linked source
-// that answered shows the gate's message; detected backends show one line per
+// that answered shows the gate's sentence; detected backends show one line per
 // kind and namespace.
 function traceLines(detected: KubernetesAgentSettings["detected"]): string[] {
   const gate = detected.trace_toggle;
-  if (!gate) return [detected.traces ? `${detected.traces.kind} found in ${detected.traces.namespace}` : "No tracing backend found"];
-  if (gate.state === "disabled" || gate.reason === "linked_source_answers") return [gate.message];
-  const lines = [...new Set((detected.trace_detection?.matches ?? []).map((match) => `${match.kind} found in ${match.namespace}`))];
-  return lines.length ? lines : [gate.message];
+  if (!gate) return [detected.traces ? foundBackend(detected.traces) : noTraceBackend];
+  if (gate.state === "disabled" || gate.reason === "linked_source_answers") return [serverText(gate.message, noTraceBackend)];
+  const matches = detected.trace_detection?.matches?.length ? detected.trace_detection.matches : detected.traces ? [detected.traces] : [];
+  const lines = [...new Set(matches.map(foundBackend))];
+  if (!lines.length) return [serverText(gate.message, "Found a tracing backend in this cluster.")];
+  return gate.linked_source?.name ? lines : [...lines, `Link ${readableLabel((matches.find((match) => "store" in match && match.store) ?? matches[0]).kind)} as a trace data source to learn from it.`];
 }
 
 // The linked trace source's last answer, unless the gate's own line already
@@ -30,19 +39,17 @@ function linkedTraceLine(detected: KubernetesAgentSettings["detected"]): string 
   const gate = detected.trace_toggle;
   const linked = gate?.linked_source;
   if (!linked?.name || gate?.reason === "linked_source_answers") return undefined;
-  return linked.answered ? `Linked source ${linked.name} answered` : `Linked source ${linked.name} did not answer${linked.class ? `: ${linked.class}` : ""}`;
+  return linked.answered ? `${linked.name} answers.` : `${linked.name} did not answer. ${sentenceFor("linkedSource", linked.class.replace(/_/g, " "), "Check its address and credentials.")}`;
 }
 
 const learningLanes = ["logs", "events", "metrics", "traces"] as const;
 type LearningLane = typeof learningLanes[number];
 const laneLabels: Record<LearningLane, string> = { logs: "Logs learning", events: "Events learning", metrics: "Metrics learning", traces: "Traces learning" };
 
-/** The server's own words for a save it refused because the cluster does not serve metrics; undefined for any other failure. */
-function metricsRefusal(error: unknown): { error: string; action?: string } | undefined {
+/** Why a save was refused because the cluster has no CPU and memory data; undefined for any other failure. */
+function metricsRefusal(error: unknown): string | undefined {
   if (!(error instanceof ApiError) || !error.body || typeof error.body !== "object") return undefined;
-  const body = error.body as { code?: unknown; error?: unknown; action?: unknown };
-  if (body.code !== "metrics_not_served" || typeof body.error !== "string" || !body.error) return undefined;
-  return { error: body.error, action: typeof body.action === "string" && body.action ? body.action : undefined };
+  return "code" in error.body && error.body.code === "metrics_not_served" ? codeText.request.metrics_not_served : undefined;
 }
 
 export function KubernetesAgentTab({ clusterName }: { clusterName?: string }) {
@@ -56,10 +63,10 @@ export function KubernetesAgentTab({ clusterName }: { clusterName?: string }) {
       <h2 className="text-lg font-semibold text-ink-50">Agent</h2>
       <span className="pill">cluster {cluster ?? clusterName ?? "Unavailable"}</span>
       {settings.data && !settings.data.can_write && <span className="pill">Read only</span>}
-      {(settings.data || !settings.isError) && <LearningWarnings warnings={status.data?.warnings} general={settings.isError ? ["Settings could not be refreshed"] : []} />}
+      {(settings.data || !settings.isError) && <LearningWarnings warnings={status.data?.warnings} general={settings.isError ? ["The settings shown may be out of date. Reload the page to read them again."] : []} />}
     </header>
     {settings.isPending && <p role="status">Loading Agent settings...</p>}
-    {settings.isError && !settings.data && <p role="alert" className="text-sev-warning-text">Agent settings unavailable.<button type="button" className="btn ml-2" onClick={() => void settings.refetch()}>Retry</button></p>}
+    {settings.isError && !settings.data && <p role="alert" className="text-sev-warning-text">Could not load the Agent settings.<button type="button" className="btn ml-2" onClick={() => void settings.refetch()}>Retry</button></p>}
     {settings.data && <AgentSettings key={cluster ?? "default"} settings={settings.data} />}
   </section>;
 }
@@ -188,7 +195,7 @@ function AgentSettings({ settings }: { settings: KubernetesAgentSettings }) {
   const linkedTrace = linkedTraceLine(settings.detected);
   const refusal = metricsRefusal(save.error);
   const tracesFound = <div id={tracesStatusId}>{traceLines(settings.detected).map((line) => <p key={line} className="break-words">{line}</p>)}</div>;
-  const metricsFound = metricsGate && <p id={metricsStatusId} className="break-words">{metricsGate.message}</p>;
+  const metricsFound = metricsGate && <p id={metricsStatusId} className="break-words">{serverText(metricsGate.message, codeText.request.metrics_not_served)}</p>;
   const rows: LaneRowInput[] = [
     {
       lane: "logs", ...logs,
@@ -210,7 +217,7 @@ function AgentSettings({ settings }: { settings: KubernetesAgentSettings }) {
       // A locked switch is described by the gate's line, so that line always shows.
       why: traces.why ?? (tracesGated ? tracesFound : undefined),
       found: tracesFound,
-      below: (linkedTrace || tracesKept) && <>{linkedTrace && <p>{linkedTrace}</p>}{tracesKept && <p id={tracesKeptId}>Saved setting kept: on</p>}</>,
+      below: (linkedTrace || tracesKept) && <>{linkedTrace && <p>{linkedTrace}</p>}{tracesKept && <p id={tracesKeptId}>Traces is on. Learning starts when a trace data source answers.</p>}</>,
     },
   ];
   return <div ref={root} data-agent-settings className="flex flex-col gap-5">
@@ -220,7 +227,7 @@ function AgentSettings({ settings }: { settings: KubernetesAgentSettings }) {
     {/* mt-auto takes the free height of a short tab, so the bar starts at the bottom of the scroll area. The negative bottom margin reaches over the padding below the bar (this section's and the explorer column's), so at the end of the page the bar still rests on the window bottom. */}
     {changes > 0 && <div role="region" aria-label="Unsaved changes" className="sticky bottom-0 z-sticky -mx-1 -mb-4 mt-auto flex flex-wrap items-center gap-3 border-t border-ink-600 bg-surface-raised px-4 py-3 shadow-overlay sm:-mx-4 sm:-mb-10">
       <span className="inline-flex items-center gap-2 text-ink-100"><i aria-hidden="true" className="size-2 rounded-full bg-sev-warn" />{changes} unsaved {changes === 1 ? "change" : "changes"}</span>
-      {save.isError && <span role="alert" className="flex min-w-0 flex-wrap gap-x-3 text-sev-critical-text">{refusal ? <><span>{refusal.error}</span>{refusal.action && <span>{refusal.action}</span>}</> : save.error instanceof IncludesAllNamespaces ? "This includes all namespaces. Save again to confirm." : "Save failed"}</span>}
+      {save.isError && <span role="alert" className="flex min-w-0 flex-wrap gap-x-3 text-sev-critical-text">{refusal ?? (save.error instanceof IncludesAllNamespaces ? "This includes all namespaces. Save again to confirm." : `Changes not saved. ${errorSentence(save.error)}`)}</span>}
       <span className="ml-auto flex gap-2">
         <button type="button" className="btn" disabled={save.isPending} onClick={discard}>Discard</button>
         <button type="button" className="btn btn-primary" disabled={save.isPending} onClick={() => save.mutate()}>{save.isPending ? "Saving..." : "Save changes"}</button>

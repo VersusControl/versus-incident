@@ -27,7 +27,7 @@ type fakeAIResolver struct {
 }
 
 func (f *fakeAIResolver) EffectiveKey(context.Context) (string, bool)   { return "", false }
-func (f *fakeAIResolver) EffectiveEnabled(context.Context) (bool, bool) { return false, false }
+func (f *fakeAIResolver) EffectiveEnabled(context.Context) (bool, bool) { return f.enabled, f.ok }
 func (f *fakeAIResolver) EffectiveAISettingsForOrg(org string) (bool, string, bool) {
 	f.sawOrg = org
 	return f.enabled, f.provider, f.ok

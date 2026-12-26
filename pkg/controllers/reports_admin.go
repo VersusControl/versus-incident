@@ -51,7 +51,7 @@ type reportSendRequest struct {
 func (rc *ReportsAdminController) send(c *fiber.Ctx) error {
 	window, ok := validReportWindow(c.Query("window"))
 	if !ok {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid window (want today|24h|7d)"})
+		return answerReportWindow.send(c)
 	}
 	var body reportSendRequest
 	_ = c.BodyParser(&body)
@@ -78,7 +78,7 @@ func (rc *ReportsAdminController) send(c *fiber.Ctx) error {
 func (rc *ReportsAdminController) reportPNG(c *fiber.Ctx) error {
 	window, ok := validReportWindow(c.Query("window"))
 	if !ok {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid window (want today|24h|7d)"})
+		return answerReportWindow.send(c)
 	}
 	img, err := services.RenderIncidentsReport(c.UserContext(), window)
 	if err != nil {
@@ -88,6 +88,8 @@ func (rc *ReportsAdminController) reportPNG(c *fiber.Ctx) error {
 	c.Set(fiber.HeaderContentDisposition, "inline; filename=\""+img.Filename+"\"")
 	return c.Status(fiber.StatusOK).Send(img.Data)
 }
+
+var answerReportWindow = refusal{fiber.StatusBadRequest, "invalid_window", "Choose today, the last 24 hours or the last 7 days for this report."}
 
 // validReportWindow enforces the window contract at the HTTP boundary: an
 // absent/empty window is allowed (the service defaults it to today), a
@@ -117,7 +119,7 @@ func (rc *ReportsAdminController) getSettings(c *fiber.Ctx) error {
 func (rc *ReportsAdminController) putSettings(c *fiber.Ctx) error {
 	var s services.ReportSettings
 	if err := c.BodyParser(&s); err != nil {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid settings body"})
+		return answerBadBody.send(c)
 	}
 	// Copy the strings off the pooled request buffer before they outlive the
 	// request.
@@ -130,16 +132,16 @@ func (rc *ReportsAdminController) putSettings(c *fiber.Ctx) error {
 	// a non-empty value must be well-formed: send_time must be "HH:MM" 24h and
 	// timezone must be "UTC" or a loadable IANA name.
 	if s.SendTime != "" && !services.ValidSendTime(s.SendTime) {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid send_time (want HH:MM, 24-hour)"})
+		return refusal{fiber.StatusBadRequest, "invalid_send_time", "Enter the send time as hours and minutes, such as 09:00 or 17:30."}.send(c)
 	}
 	if s.Timezone != "" && !services.ValidTimezone(s.Timezone) {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid timezone (want UTC or an IANA name like Asia/Ho_Chi_Minh)"})
+		return refusal{fiber.StatusBadRequest, "invalid_timezone", "This time zone is not known. Enter UTC or a name such as Europe/Paris."}.send(c)
 	}
 	if err := services.SaveReportSettings(services.Storage(), s); err != nil {
 		if errors.Is(err, services.ErrReportNoStorage) {
-			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "storage not configured"})
+			return answerNoStorage.send(c)
 		}
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		return answerInternal.sendFailure(c, "save the report settings", err)
 	}
 	// Return the effective (sanitized) settings after the write.
 	return c.JSON(services.LoadReportSettings(services.Storage()))
@@ -152,16 +154,16 @@ func (rc *ReportsAdminController) putSettings(c *fiber.Ctx) error {
 func reportError(c *fiber.Ctx, err error) error {
 	switch {
 	case errors.Is(err, services.ErrReportDisabled):
-		return c.Status(fiber.StatusNotImplemented).JSON(fiber.Map{"error": "report feature disabled"})
+		return refusal{fiber.StatusNotImplemented, "reports_disabled", "Reports are off. Turn on the report action in the report settings, then try again."}.send(c)
 	case errors.Is(err, services.ErrReportRateLimited):
-		return c.Status(fiber.StatusTooManyRequests).JSON(fiber.Map{"error": "rate limited — try again shortly"})
+		return refusal{fiber.StatusTooManyRequests, "rate_limited", "Too many reports were made in a short time. Wait a minute, then try again."}.send(c)
 	case errors.Is(err, services.ErrReportNoStorage):
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "storage not configured"})
+		return answerNoStorage.send(c)
 	case errors.Is(err, services.ErrReportNoRenderer):
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "report renderer not available"})
+		return refusal{fiber.StatusInternalServerError, "renderer_unavailable", "Versus could not prepare the report image when it started. Check the server log for the cause, then restart Versus."}.send(c)
 	case errors.Is(err, services.ErrReportNoChannel):
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "no enabled channel resolved for this report"})
+		return refusal{fiber.StatusBadRequest, "no_channel", "The channel for this report is not turned on. Choose another channel, or turn this one on."}.send(c)
 	default:
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		return answerInternal.sendFailure(c, "make the report", err)
 	}
 }

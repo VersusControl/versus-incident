@@ -168,7 +168,7 @@ func TestPermissionGuardsAnswerAStableDenialBody(t *testing.T) {
 			if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
 				t.Fatal(err)
 			}
-			want := map[string]string{"error": string(test.permission) + " permission is required", "code": "permission_required", "permission": string(test.permission)}
+			want := map[string]string{"error": "Your role doesn't allow this. Ask an admin for access.", "code": "permission_required", "permission": string(test.permission)}
 			if response.StatusCode != fiber.StatusForbidden || len(body) != len(want) {
 				t.Fatalf("status %d body %v, want 403 %v", response.StatusCode, body, want)
 			}

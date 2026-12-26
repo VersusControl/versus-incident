@@ -32,6 +32,16 @@ export function YamlHint({ docsUrl }: { docsUrl?: string }) {
   );
 }
 
+// ReadOnlyPill marks a card or a switch the signed-in user can't change.
+export function ReadOnlyPill() {
+  return (
+    <span className="pill">
+      <Lock size={10} aria-hidden />
+      Read only
+    </span>
+  );
+}
+
 // ValueList holds read-only rows. It lines up with FormRow, so read-only and
 // editable sections share one grid.
 export function ValueList({ children }: { children: ReactNode }) {

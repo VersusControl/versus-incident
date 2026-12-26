@@ -44,7 +44,7 @@ func TestMetricsToggleServedIsEnabled(t *testing.T) {
 
 func TestMetricsToggleNotServedIsDisabledWithReason(t *testing.T) {
 	gate := MetricsToggle(metricsNotServedDiscovery())
-	if gate.State != MetricsToggleDisabled || gate.Reason != MetricsToggleNotServed || gate.Message != "metrics-server not found in this cluster" || gate.Enabled() || !gate.BlocksTurningOn() {
+	if gate.State != MetricsToggleDisabled || gate.Reason != MetricsToggleNotServed || gate.Message != MetricsNotServedMessage || gate.Enabled() || !gate.BlocksTurningOn() {
 		t.Fatalf("a cluster without the Metrics API answered %+v, want disabled with the reason", gate)
 	}
 	// A resource the group lists but the cluster cannot serve is not served.
@@ -139,7 +139,7 @@ func TestSaveAgentSettingsRefusesTurningMetricsOnWhenNotServed(t *testing.T) {
 		t.Fatalf("the refusal does not name the reason: %v", err)
 	}
 	detail := DiagnoseError(err)
-	if detail.Code != "metrics_not_served" || detail.Message != "Metrics learning cannot be turned on: metrics-server not found in this cluster." || detail.Retryable {
+	if detail.Code != "metrics_not_served" || detail.Message != "Metrics learning needs Metrics Server, which was not found in this cluster." || detail.Retryable {
 		t.Fatalf("the refusal is reported as %+v", detail)
 	}
 	// A refused save writes nothing, the other settings of the request included.
@@ -207,11 +207,11 @@ func TestSaveAgentSettingsUnknownMetricsStateDoesNotDisable(t *testing.T) {
 func TestAgentSettingsServesMetricsToggleGate(t *testing.T) {
 	service, with := metricsToggleService(t)
 	for want, discovery := range map[string]*Discovery{
-		`{"state":"enabled","reason":"served","message":"metrics-server found in this cluster"}`:                                metricsServedDiscovery(),
-		`{"state":"disabled","reason":"not_served","message":"metrics-server not found in this cluster"}`:                       metricsNotServedDiscovery(),
-		`{"state":"unknown","reason":"discovery_denied","message":"cannot check for metrics-server: API discovery was denied"}`: metricsDeniedDiscovery(),
-		`{"state":"unknown","reason":"discovery_failed","message":"cannot check for metrics-server: API discovery failed"}`:     metricsFailedDiscovery(),
-		`{"state":"unknown","reason":"not_read","message":"metrics-server not checked yet"}`:                                    nil,
+		`{"state":"enabled","reason":"served","message":"Metrics Server was found in this cluster."}`:                                                               metricsServedDiscovery(),
+		`{"state":"disabled","reason":"not_served","message":"Metrics Server was not found in this cluster. Install it, then turn Metrics on."}`:                    metricsNotServedDiscovery(),
+		`{"state":"unknown","reason":"discovery_denied","message":"Versus is not allowed to look for Metrics Server. Let its Kubernetes role read API discovery."}`: metricsDeniedDiscovery(),
+		`{"state":"unknown","reason":"discovery_failed","message":"Versus could not look for Metrics Server. Check the cluster connection."}`:                       metricsFailedDiscovery(),
+		`{"state":"unknown","reason":"not_read","message":"Versus looks for Metrics Server the next time it reads this cluster."}`:                                  nil,
 	} {
 		value, err := service.AgentSettings(with(discovery))
 		if err != nil {

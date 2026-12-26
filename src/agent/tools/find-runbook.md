@@ -17,34 +17,19 @@ the exact `SELECT` and `pg_terminate_backend` steps your team trusts.
 > never executes a remediation, triggers on-call, or sends a
 > notification. The agent reads your runbook; a human still runs it.
 
-## When the tool is available
+## What you need
 
-`find_runbook` registers only when **both** conditions hold:
+- **AI turned on**, with an API key (`ollama` needs none). Runbook search uses the
+  same key as the other AI features. See [AI settings](../configuration.md).
+- **An embedding model** from `openai`, `gemini` or `ollama`, or from the
+  OpenAI-compatible server set in `agent.ai.base_url`. Claude, DeepSeek and Qwen
+  can't be used for runbook search.
 
-1. An embedding model is configured (`tools.find_runbook.embedding_model`).
-2. A storage backend is available to persist the embedded corpus.
+_Enterprise:_ to use Claude, DeepSeek or Qwen for the other AI features, choose it
+in Admin > AI provider. Keep `openai` or `gemini` with its key in the config file;
+runbook search uses that one.
 
-With no embedding model the tool is omitted and analyses proceed without
-runbook grounding — so the default community build is unaffected. You can
-still upload and manage runbooks from the admin UI before configuring
-embeddings; they become searchable once an embedding model is set and the
-corpus is re-ingested.
-
-> **Note:** `find_runbook` also requires AI to be enabled
-> (`AGENT_AI_ENABLE=true`) — it runs inside the
-> [AI Analyze mode](../ai-analyze-mode.md). The same
-> `agent.ai.api_key` is reused for the embeddings call.
-
-Runtime AI settings are resolved for every upload and query. OpenAI uses
-`Authorization: Bearer`, Gemini uses `x-goog-api-key`, and Ollama sends no AI
-credential. Key rotation is visible on the next embedding request.
-
-Embedding support is intentionally narrower than chat support: OpenAI, Gemini,
-and Ollama are registered. If a runtime switch selects a chat-only provider
-such as Claude, DeepSeek, or Qwen, runbook embedding stays on the configured
-embedding provider and the runtime key is not applied. The configured YAML key
-for that embedding provider remains the fallback. This prevents a key selected
-for one provider from reaching another provider's embedding endpoint.
+Without an embedding model, analyses run without your runbooks.
 
 ## What the agent sees
 
@@ -121,22 +106,37 @@ the finding.
 
 ## Setup
 
-There are two steps: configure the embedding model, then drop your
-runbooks in the corpus directory.
+### 1. Turn on AI and choose an embedding model
 
-### 1. Configure the embedding model
-
-In [`tools.yaml`](../../configuration/configuration.md):
+Set `AGENT_AI_ENABLE=true` and `AGENT_AI_API_KEY`. Then name the embedding model
+in `tools.yaml`, and restart Versus:
 
 ```yaml
 tools:
   find_runbook:
-    embedding_model: text-embedding-3-small   # empty = tool omitted
+    embedding_model: text-embedding-3-small
 ```
 
-### 2. Add your runbooks
+### 2. Upload your runbooks
 
-Place your `*.md` runbooks in the data folder under `runbooks/`:
+1. Go to AI > Connectors & Tools and open **Find runbook**.
+2. Click **Open tool**. The Runbooks page opens.
+3. Click **Upload .md** and choose one or more Markdown files, up to 1 MiB each.
+
+The agent can search them right away, without a restart. On the same page you can
+view or delete a runbook. Uploading a file with the same name replaces the old one.
+
+The Searchable column shows "Yes" when the agent can find a runbook. If it shows
+"Not yet", check that AI is on and `embedding_model` is set. The runbook becomes
+searchable the next time the agent searches or you upload a file.
+
+If the page says "Runbooks are off", turn on the agent and its AI, then restart
+Versus.
+
+### Load runbooks from a folder
+
+To keep runbooks in Git or deploy them with Versus, put the `*.md` files in the
+`runbooks/` folder of the data directory:
 
 ```text
 data/
@@ -146,8 +146,7 @@ data/
     └── api-5xx-spike.md
 ```
 
-Mount that `data/` folder into the container so the agent sees the corpus
-at `/app/data/runbooks`:
+Mount the data directory at `/app/data`:
 
 ```bash
 docker run -d --name versus-incident \
@@ -161,28 +160,17 @@ docker run -d --name versus-incident \
   ghcr.io/versuscontrol/versus-incident:latest
 ```
 
-The `-v "$PWD/data:/app/data"` mount maps your host `./data/runbooks`
-straight to `/app/data/runbooks`. With Docker Compose it's the same volume:
-
-```yaml
-services:
-  versus:
-    image: ghcr.io/versuscontrol/versus-incident:latest
-    volumes:
-      - ./config:/app/config
-      - ./data:/app/data       # runbooks live in ./data/runbooks
-```
-
-The server auto-ingests them at boot — it scans `*.md` files, embeds any that
-are new or edited, and persists the vectors to the same storage backend
-it reads at boot.
-
-On a successful boot you'll see both lines in the log:
+Versus loads new and edited files each time it starts. The log shows how many:
 
 ```text
-agent: find_runbook: ingested 6 runbook(s) from ./data/runbooks
+agent: find_runbook: ingested 6 runbook(s) from data/runbooks
 agent: find_runbook enabled model=text-embedding-3-small runbooks=6
 ```
+
+To remove a runbook, delete it on the Runbooks page and delete its file too.
+Otherwise it comes back at the next start.
+
+Runbooks added while AI is off become searchable once AI is on.
 
 ## Runbook format
 
@@ -216,42 +204,40 @@ Front-matter fields, all optional:
 > When an incident is on `api`, a `service: api` filter keeps the search
 > focused on the runbooks that actually apply.
 
-## Security posture
+## What is sent to the AI provider
 
-Embedding a query is an external trust boundary — identical to the
-chat-completion call. The query the agent builds may carry
-incident-derived text, so it is scrubbed through the same redactor
-(`redaction.*` in `config.yaml`) **before** it is embedded. Returned
-excerpts are scrubbed on the way out too. Incident-derived text never
-egresses raw.
+- **Your runbooks**, as written. Keep passwords and keys out of them.
+- **The search query**, which can hold text from the incident. Versus masks
+  secrets in it first, and also in the excerpts the agent gets back.
 
-To keep embeddings fully inside your own network, set `agent.ai.provider`
-to `ollama` (or `gemini`) — the embedder selects its backend from the same
-provider as the chat path. No code change is required.
+To keep both inside your own network, set `agent.ai.provider` to `ollama`, or
+point `agent.ai.base_url` at an OpenAI-compatible server there.
 
-Boot ingestion is pinned to the server's boot scope. Uploads use the trusted
-middleware write org, and query embedding inherits the decorated Chat or
-Analyze context. A missing or mismatched scope fails before an embedding
-request is sent.
+## Prepare runbooks before Versus starts (optional)
 
-## Pre-baking the corpus (optional)
-
-You usually don't need this — the server auto-ingests at boot. But for
-CI pipelines or air-gapped image builds, the `runbook-ingest` command
-builds the corpus out-of-band so the server starts with it already
-populated:
+Use this in a CI pipeline, or when you build an image for a network without
+internet access. You need Go and a clone of the repository:
 
 ```bash
-runbook-ingest -config config/config.yaml
+git clone https://github.com/VersusControl/versus-incident.git
+cd versus-incident
 ```
 
-It reads the same `data/runbooks` directory.
+1. Put your `*.md` files in `data/runbooks/`.
+2. Set `embedding_model` in `config/tools.yaml`.
+3. Run the command with AI turned on:
 
-## Managing runbooks from the admin UI
+   ```bash
+   AGENT_AI_ENABLE=true AGENT_AI_API_KEY=sk-... \
+     go run ./cmd/runbook-ingest -config config/config.yaml
+   ```
 
-Beyond the corpus directory, you can upload, view, and delete runbooks
-from the **Runbooks** page in the. Uploads atomically rebuild the search index, so newly
-uploaded runbooks become searchable without a restart.
+It prints how many runbooks it prepared, and saves them in the storage set in
+that config file. With file storage, that is the `data/` folder: ship it with
+Versus. With AI off, the command stops with an error and sends nothing.
+
+The command reads the AI settings from the config file and environment variables
+only. _Enterprise_ settings saved in Admin > AI provider don't apply to it.
 
 ---
 

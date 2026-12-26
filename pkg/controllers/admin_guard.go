@@ -27,7 +27,7 @@ func adminGatewayGuard(c *fiber.Ctx) error {
 		return c.Next()
 	}
 	if !middleware.GatewayAuthEnabled() {
-		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "unauthorized"})
+		return answerSignedOut.send(c)
 	}
 	cfg := config.GetConfig()
 	expected := cfg.GatewaySecret
@@ -37,13 +37,30 @@ func adminGatewayGuard(c *fiber.Ctx) error {
 		return c.Next()
 	}
 	if !validGatewaySession(c.Cookies(gatewaySessionCookieName), expected, time.Now()) {
-		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "unauthorized"})
+		return answerSignedOut.send(c)
 	}
 	if !requestIsSafe(c.Method()) && !requestHasSameOrigin(c) {
-		return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "invalid request origin"})
+		return answerOtherOrigin.send(c)
 	}
 	grantCommunityPermissions(c)
 	return c.Next()
+}
+
+// AdminGuard is the guard of the admin API, for an admin route that another
+// module serves.
+func AdminGuard(c *fiber.Ctx) error { return adminGatewayGuard(c) }
+
+// SignedIn reports whether the request carries a credential adminGatewayGuard
+// would accept. It only reads headers, so it can run before the body is read.
+func SignedIn(c *fiber.Ctx) bool {
+	if middleware.RequestAuthorized(c) {
+		return true
+	}
+	if !middleware.GatewayAuthEnabled() {
+		return false
+	}
+	expected := config.GetConfig().GatewaySecret
+	return expected != "" && (secureEqual(c.Get("X-Gateway-Secret"), expected) || validGatewaySession(c.Cookies(gatewaySessionCookieName), expected, time.Now()))
 }
 
 func grantCommunityPermissions(c *fiber.Ctx) {
@@ -80,7 +97,7 @@ func callerContext(c *fiber.Ctx, parent context.Context) context.Context {
 // stable denial state to render instead of a load error.
 func refusePermission(c *fiber.Ctx, permission core.Permission) error {
 	return c.Status(fiber.StatusForbidden).JSON(fiber.Map{
-		"error":      string(permission) + " permission is required",
+		"error":      "Your role doesn't allow this. Ask an admin for access.",
 		"code":       "permission_required",
 		"permission": string(permission),
 	})

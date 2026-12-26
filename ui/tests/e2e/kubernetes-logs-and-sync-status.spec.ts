@@ -416,7 +416,7 @@ test.describe("Kubernetes Pod logs while describing, and the sync failure status
     test(`${sync}: the top bar dates the data and its details popover opens on hover and focus`, async ({ page }) => {
       test.setTimeout(300_000);
       const failed = sync === "failed-with-data";
-      const head = failed ? "Sync failed" : "Sync degraded";
+      const head = failed ? "Sync failed" : "Sync incomplete";
       for (const viewport of viewports) {
         for (const theme of themes) {
           await page.unrouteAll({ behavior: "ignoreErrors" });
@@ -456,10 +456,10 @@ test.describe("Kubernetes Pod logs while describing, and the sync failure status
             await expect(problems).toHaveCount(2);
             await expect(details.locator('[data-sync-problem="Node"]')).toContainText("permission denied");
             await expect(details.locator('[data-sync-problem="Node"]')).toContainText(/since 1[12] minutes ago/);
-            await expect(details.locator('[data-sync-problem="Secret"]')).toContainText("cluster credentials are unavailable or rejected");
+            await expect(details.locator('[data-sync-problem="Secret"]')).toContainText("The cluster credentials are missing or were rejected.");
           } else {
             await expect(problems).toHaveCount(1);
-            await expect(details.locator('[data-sync-problem="Node"]')).toContainText("some objects could not be indexed");
+            await expect(details.locator('[data-sync-problem="Node"]')).toContainText("Some objects could not be read");
             await expect(details.locator('[data-sync-problem="Node"]')).toContainText("2 objects skipped");
           }
           await expect(details.getByRole("button", { name: "Retry sync" })).toBeVisible();

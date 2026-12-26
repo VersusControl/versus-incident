@@ -73,6 +73,12 @@ oncall:
 	if c.Storage.File.MaxIncidents != 1000 {
 		t.Errorf("Storage.File.MaxIncidents = %d, want 1000 (default)", c.Storage.File.MaxIncidents)
 	}
+	if c.Storage.File.MaxHistoryBytes != 48<<20 {
+		t.Errorf("Storage.File.MaxHistoryBytes = %d, want 48 MiB (default)", c.Storage.File.MaxHistoryBytes)
+	}
+	if c.Alert.SendTimeout != DefaultSendTimeout {
+		t.Errorf("Alert.SendTimeout = %s, want %s (default)", c.Alert.SendTimeout, DefaultSendTimeout)
+	}
 	if c.Agent.Mode != "training" {
 		t.Errorf("Agent.Mode = %q, want training (default)", c.Agent.Mode)
 	}

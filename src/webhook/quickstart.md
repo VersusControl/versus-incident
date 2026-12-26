@@ -69,6 +69,10 @@ curl -X POST http://localhost:3000/api/incidents \
 What you'll see: `{"incident_id":"<id>","notify_status":"none","status":"Incident created"}`,
 with HTTP status 201. `notify_status` is `none` because no channel is on yet.
 
+This stack takes alerts from your machine only. Before you open Versus to other
+machines, set up a token for your senders: see
+[Ask senders for a token](../configuration/configuration.md#ask-senders-for-a-token).
+
 ## 3. See the alert in the UI
 
 Browse to `http://localhost:3000`, enter the gateway secret `change-me`, and
@@ -79,14 +83,14 @@ then the **All** filter. Webhook alerts are notifications, so Versus files them
 as resolved right away and they do not show under **Open**. To keep them open
 instead, clear the **Auto-resolve** checkbox on the same page.
 
-![The Incidents page on the Webhook / Alerts tab with the All filter: one HighErrorRate incident, notify sent, status resolved](../docs/images/quickstart-webhook-incident-list-dark.png)
+![The Incidents page on the Webhook / Alerts tab with the All filter: one HighErrorRate incident, severity CRITICAL, notify nothing sent, status resolved](../docs/images/quickstart-webhook-incident-list-dark.png)
 
 *The sample alert on the Webhook / Alerts tab.*
 
 Open `HighErrorRate` to see the incident: severity **CRITICAL**, status
-**resolved**, source **webhook**, and the alert body under **Raw payload**.
+**resolved**, source **webhook**, and the alert body under **Alert as received**.
 
-![The HighErrorRate incident page: CRITICAL and resolved badges, via webhook, a timeline with created and resolved, and the Sample log and Raw payload sections](../docs/images/quickstart-webhook-incident-dark.png)
+![The HighErrorRate incident page: CRITICAL and resolved badges, via webhook, a timeline with created and resolved, and the Sample log and Alert as received sections](../docs/images/quickstart-webhook-incident-dark.png)
 
 *The incident page for the sample alert.*
 
@@ -123,8 +127,8 @@ curl -X POST http://localhost:3000/api/incidents \
 What you'll see in the channel, formatted by `templates/slack_message.tmpl`:
 
 ```text
-🔥 *FIRING* · HighErrorRate (1 alert)
-• *CRITICAL* on `checkout-api:8080`: 5xx error rate above 5% for 5 minutes
+🔥 *FIRING: HighErrorRate* (1 alert)
+*CRITICAL* on `checkout-api:8080`: 5xx error rate above 5% for 5 minutes
   _checkout-api is returning 503 on POST /api/orders._
 ```
 
@@ -143,13 +147,16 @@ retry it.
 The `templates/` folder is mounted into Versus, and the template is read for
 every alert. Edits apply to the next alert, with no restart.
 
-Open `templates/slack_message.tmpl` and change the first line that is not a
-comment, the one starting with `{{ $icon }}`. For example, add a `[checkout]`
+Open `templates/slack_message.tmpl` and change the line that starts
+with `{{ $icon }}`. For example, add a `[checkout]`
 tag before the alert name:
 
 ```text
-{{ $icon }} *{{ upper .status }}* · [checkout] {{ .commonLabels.alertname }} ({{ len .alerts }} alert{{ if gt (len .alerts) 1 }}s{{ end }})
+{{ $icon }} *{{ $status }}: [checkout] {{ escapeSlack $name }}* ({{ $count }} alert{{ if ne $count 1 }}s{{ end }})
 ```
+
+When you add a field of the alert, escape it as the template does: `escapeSlack`
+for text, `slackURL` for a link.
 
 Save the file and send the same curl again:
 
@@ -161,7 +168,7 @@ curl -X POST http://localhost:3000/api/incidents \
 
 The new message shows your change:
 
-![The same Slack message after the template edit: the first line now reads FIRING · [checkout] HighErrorRate (1 alert)](../docs/images/quickstart-webhook-slack-edited.svg)
+![The same Slack message after the template edit: the first line now has [checkout] before HighErrorRate](../docs/images/quickstart-webhook-slack-edited.svg)
 
 *An illustration of the Slack message after the template edit.*
 
@@ -218,6 +225,10 @@ that keeps repeating and stops it from interrupting on-call. This step runs the
 Enterprise image with Postgres, and needs a license key. See
 [Running the Enterprise Agent](/enterprise/getting-started) for how to get one.
 
+Set up Slack first ([step 4](#_4-get-the-alert-in-slack-optional)) and keep its
+variables exported in the same terminal. A repeat is held back once the first
+alert has reached every channel it goes to.
+
 **1. Start the Enterprise stack.** The overlay file swaps in the Enterprise
 image and adds Postgres:
 
@@ -239,31 +250,41 @@ the feature on from `127.0.0.1` fails with `CSRF validation failed`) and sign
 in as `admin` with that password.
 
 **3. Turn it on.** Open **AI → Alert fatigue** and switch on **Enable alert
-fatigue**.
+fatigue**. Wait 30 seconds.
 
-**4. Send a warning alert 5 times.** `payloads/alertmanager-warning.json` is a
-warning `DiskSpaceLow` alert:
+**4. Send a warning alert.** `payloads/alertmanager-warning.json` is a warning
+`DiskSpaceLow` alert:
 
 ```bash
-for i in 1 2 3 4 5; do
+curl -s -X POST http://localhost:3000/api/incidents \
+  -H 'Content-Type: application/json' \
+  -d @payloads/alertmanager-warning.json
+```
+
+Wait until the message shows in Slack.
+
+**5. Send the same alert 4 more times:**
+
+```bash
+for i in 1 2 3 4; do
   curl -s -X POST http://localhost:3000/api/incidents \
     -H 'Content-Type: application/json' \
     -d @payloads/alertmanager-warning.json
 done
 ```
 
-What you'll see: refresh the **Alert fatigue** screen. The **Fingerprints**
-table has one row: severity **WARN**, **Repeats** 5, status **Fatigued**, and
-routed channel **suppressed**. **Service** and **Source** show `—`, and the
-table does not show the alert name. Select **Details** on the row to see the
-alert's content.
+What you'll see: Slack keeps its one message. Refresh the **Alert fatigue** screen. The **Repeating
+alerts** table has one row: severity WARN, 5 repeats, status Spam and
+"Not sent" under **Sent to**. Select **Details** on the row to see the alert's content.
 
-![The Alert fatigue screen with the feature on: Noise analytics shows 1 alert tracked and 1 suppressed, and the Fingerprints table has one WARN row with 5 repeats, status Fatigued, routed channel suppressed](../docs/images/quickstart-webhook-alert-fatigue-dark.png)
+![The Alert fatigue screen with the feature on: Noise analytics shows 1 alert tracked and 1 suppressed, and the Repeating alerts table has one WARN row with 5 repeats, status Spam, Sent to: Not sent](../docs/images/quickstart-webhook-alert-fatigue-dark.png)
 
 *The repeated warning alert on the Alert fatigue screen.*
 
-Critical and high alerts always reach on-call and are never quieted. Without
-`LICENSE_KEY` the Enterprise image runs in community mode and the screen stays
+If the alert stays away for 10 minutes, the next one is sent again. Critical and
+high alerts are always sent.
+
+Without `LICENSE_KEY` the Enterprise image runs in community mode and the screen stays
 locked.
 
 ## Check it works

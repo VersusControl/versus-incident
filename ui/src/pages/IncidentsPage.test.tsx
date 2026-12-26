@@ -222,12 +222,30 @@ describe("partial notification delivery", () => {
     })]));
     renderPage();
     const expand = await screen.findByRole("button", { name: "Show notification failure detail" });
-    expect(within(expand).getByText("partial")).toBeTruthy();
+    expect(within(expand).getByText("Partly sent")).toBeTruthy();
     fireEvent.click(expand);
-    expect(await screen.findByText("msteams: API returned 500")).toBeTruthy();
+    expect(await screen.findByText("Microsoft Teams: The channel's service had a problem. Try again later.")).toBeTruthy();
     fireEvent.click(screen.getByLabelText(/View incident/));
-    expect((await screen.findAllByText(/msteams: API returned 500/)).length).toBe(2);
+    expect((await screen.findAllByText(/^Microsoft Teams: The channel's service had a problem/)).length).toBe(2);
   });
+});
+
+it("hints at a delivery note in the list and shows it in the drawer", async () => {
+  vi.mocked(api.listIncidentsIndex).mockResolvedValue(index([incident({ notify_status: "sent", channels_notified: ["lark"], notify_notes: { lark: "Sent as a short version." } })]));
+  renderPage();
+  expect(await screen.findByRole("img", { name: "Lark: Sent as a short version." })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Show notification failure detail" })).toBeNull();
+  fireEvent.click(screen.getByLabelText(/View incident/));
+  expect(await screen.findByText("Sent as a short version.")).toBeTruthy();
+});
+
+it("says in the drawer why channels still wait, and not as a failure", async () => {
+  vi.mocked(api.listIncidentsIndex).mockResolvedValue(index([incident({ notify_status: "pending", notify_error: "Some channels may be missing. They get this alert later." })]));
+  renderPage();
+  expect(await screen.findByText("Waiting")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Show notification failure detail" })).toBeNull();
+  fireEvent.click(screen.getByLabelText(/View incident/));
+  expect((await screen.findByText(/They get this alert later/)).className).not.toContain("sev-critical");
 });
 
 // renderPageAt renders the page at a specific URL so the origin tab under test
@@ -269,8 +287,8 @@ describe("IncidentsPage row actions", () => {
       detection_last_seen: new Date().toISOString(),
     })]));
     renderPage();
-    const metadata = await screen.findByText(/500 occurrences/);
-    expect(metadata.textContent).toContain("last seen");
+    const metadata = await screen.findByText("500 occurrences");
+    expect(metadata.parentElement?.textContent).toContain("last seen");
   });
 
   it("renders cumulative typed severity", async () => {
@@ -294,12 +312,21 @@ describe("IncidentsPage row actions", () => {
     expect(await screen.findByText("WARN")).toBeTruthy();
   });
 
-  it("reads an unattributed service as Unknown and an empty channel list as None", async () => {
-    vi.mocked(api.listIncidentsIndex).mockResolvedValue(index([incident({ service: "_unknown", channels_notified: [] })]));
+  it.each([
+    ["_unknown", "No service found", "No service found"],
+    ["", "", "No service"],
+  ])("shows the service %j as %j in the row and %j in the details", async (service, cell, detail) => {
+    vi.mocked(api.listIncidentsIndex).mockResolvedValue(index([incident({ service, channels_notified: [] })]));
     renderPage();
     const row = (await screen.findByLabelText(/View incident/)).closest("tr") as HTMLTableRowElement;
     const labels = [...row.querySelectorAll("[data-empty-value] .sr-only")].map((node) => node.textContent);
-    expect(labels).toEqual(expect.arrayContaining(["Unknown", "None"]));
+    expect(labels).toContain("None");
+    expect(labels).not.toContain("Unknown");
+    const column = [...document.querySelectorAll("thead th")].findIndex((th) => th.textContent?.trim() === "Service");
+    expect(row.cells[column].textContent).toBe(cell);
+    fireEvent.click(within(row).getByLabelText(/View incident/));
+    const field = within(await screen.findByRole("dialog")).getByText("Service").parentElement;
+    expect(field?.textContent).toBe(`Service${detail}`);
     expect(row.textContent).not.toContain("_unknown");
     expect(row.querySelector("[aria-label='none']")).toBeNull();
   });
@@ -407,7 +434,7 @@ describe("IncidentsPage — tab counts come from server by_status", () => {
     renderPage();
 
     const badge = await screen.findByTitle(/7 open in the last 24h window/);
-    expect(within(badge).getByText("AI: 3 · Webhook: 4")).toBeTruthy();
+    expect(within(badge).getByText("AI: 3, Webhook: 4")).toBeTruthy();
     expect(within(badge).queryByText("last 24h")).toBeNull();
     expect(api.getCountSettings).not.toHaveBeenCalled();
   });

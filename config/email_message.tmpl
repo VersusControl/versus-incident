@@ -1,19 +1,85 @@
 <!DOCTYPE html>
+{{- /* Shows an alert from any sender: Alertmanager, Grafana, CloudWatch, Sentry, Fluent Bit, or a webhook of your own. */ -}}
+{{- $status := alertStatus . -}}
+{{- $alerts := describeAlerts . -}}
+{{- $title := or (describeAlert .).Title "Alert" -}}
+{{- $color := "#d9534f" -}}
+{{- $icon := "🚨" -}}
+{{- if eq $status "Resolved" -}}
+  {{- $color = "#2e7d32" -}}
+  {{- $icon = "✅" -}}
+{{- else if eq $status "No data" -}}
+  {{- $color = "#b26a00" -}}
+  {{- $icon = "⚠️" -}}
+{{- end }}
 <html>
 <head>
     <meta charset="UTF-8">
-    <title>Incident Alert</title>
+    <title>{{ $status }}: {{ $title }}</title>
 </head>
-<body style="font-family: Arial, sans-serif;">
+<body style="font-family: Arial, sans-serif; color: #333;">
     <div style="max-width: 600px; margin: 0 auto; padding: 20px;">
-        <h1 style="color: #d9534f;">🚨 Critical Error Detected!</h1>
-        <div style="background-color: #f8f9fa; padding: 15px; border-radius: 4px;">
-            <h2 style="color: #333;">Service: {{.ServiceName}}</h2>
-            <div style="background-color: #fff; padding: 15px; border-radius: 4px; margin-top: 10px;">
-                <h3 style="color: #666;">Error Details:</h3>
-                <pre style="background-color: #f5f5f5; padding: 10px; border-radius: 4px;">{{.Logs}}</pre>
-            </div>
+        <h1 style="color: {{ $color }}; font-size: 22px;">{{ $icon }} {{ $status }}: {{ $title }}</h1>
+        {{- if eq $status "Resolved" }}
+        <p>The problem is over.</p>
+        {{- else if eq $status "No data" }}
+        <p>The sender has no data, so it cannot tell whether there is a problem.</p>
+        {{- end }}
+        {{- with entriesNote .alerts }}
+        <p>{{ . }}</p>
+        {{- end }}
+        {{- range $item := $alerts }}
+        <div style="background-color: #f8f9fa; padding: 15px; border-radius: 4px; margin-top: 10px;">
+            {{- if gt (len $alerts) 1 }}
+            <h2 style="font-size: 17px; margin-top: 0;">{{ $item.Status }}: {{ or $item.Title "Alert" }}</h2>
+            {{- end }}
+            <table cellpadding="4" style="border-collapse: collapse;">
+                <tr><td><b>Status</b></td><td>{{ $item.Status }}</td></tr>
+                {{- if $item.Severity }}
+                <tr><td><b>Severity</b></td><td>{{ $item.Severity }}</td></tr>
+                {{- end }}
+                {{- if $item.Service }}
+                <tr><td><b>Service</b></td><td>{{ $item.Service }}</td></tr>
+                {{- end }}
+                {{- if $item.Resource }}
+                <tr><td><b>Resource</b></td><td>{{ $item.Resource }}</td></tr>
+                {{- end }}
+                {{- if $item.Time }}
+                <tr><td><b>Time</b></td><td>{{ $item.Time }}</td></tr>
+                {{- end }}
+            </table>
+            {{- if $item.Text }}
+            <div style="background-color: #fff; padding: 10px; border-radius: 4px; margin-top: 10px; white-space: pre-wrap;">{{ $item.Text }}</div>
+            {{- else if not $item.Logs }}
+            <p>The alert has no text of its own. Open the incident in Versus to see what was sent.</p>
+            {{- end }}
+            {{- if $item.Logs }}
+            <pre style="background-color: #f5f5f5; padding: 10px; border-radius: 4px; white-space: pre-wrap;">{{ $item.Logs }}</pre>
+            {{- end }}
+            {{- if or $item.Runbook $item.Links $item.Addresses }}
+            <p>
+                {{- if linkURL $item.Runbook }}
+                <a href="{{ linkURL $item.Runbook }}" style="margin-right: 16px;">Runbook</a>
+                {{- else if $item.Runbook }}
+                <span style="margin-right: 16px;">Runbook: {{ $item.Runbook }}</span>
+                {{- end }}
+                {{- range $link := $item.Links }}
+                <a href="{{ linkURL $link.URL }}" style="margin-right: 16px;">{{ $link.Label }}</a>
+                {{- end }}
+                {{- range $address := $item.Addresses }}
+                <span style="margin-right: 16px;">{{ $address.Label }}: {{ $address.URL }}</span>
+                {{- end }}
+            </p>
+            {{- end }}
         </div>
+        {{- end }}
+        {{- if and .AckURL (not (linkURL .AckURL)) }}
+        <p style="margin-top: 20px;">Acknowledge: {{ .AckURL }}</p>
+        {{- else if .AckURL }}
+        <p style="margin-top: 20px;">
+            <a href="{{ linkURL .AckURL }}" style="display: inline-block; padding: 10px 18px; background-color: {{ $color }}; color: #fff; text-decoration: none; border-radius: 4px;">Acknowledge alert</a>
+        </p>
+        {{- end }}
     </div>
 </body>
-</html> 
+</html>

@@ -211,8 +211,11 @@ type LogHealthObservation struct {
 // SourceHealthObservation records one worker pull outcome without its raw
 // backend error or provider-specific delivery state.
 type SourceHealthObservation struct {
-	OrgID       string
-	SourceID    string
+	OrgID    string
+	SourceID string
+	// Family is what the source reads: "logs", "metrics" or "traces". Empty
+	// means logs.
+	Family      string
 	AttemptedAt time.Time
 	Succeeded   bool
 	ErrorClass  string

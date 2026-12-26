@@ -1,6 +1,8 @@
 package utils
 
 import (
+	"bytes"
+	"encoding/base64"
 	"errors"
 	"net/url"
 	"regexp"
@@ -35,11 +37,43 @@ const redacted = "[redacted]"
 // redactAWS). The second pass only replaces more text with the marker, so
 // everything the first pass removes stays removed. Applying it again
 // changes nothing, except where a URL's host was itself cut to the marker.
+// Last, see redactCredentials.
 func RedactSecrets(s string) string {
 	if s == "" {
 		return s
 	}
-	return redactAWS(redactSecretsFirstPass(s))
+	return redactCredentials(redactAWS(redactSecretsFirstPass(s)))
+}
+
+var (
+	// A quoted value of a connection string: password='a b'.
+	quotedSecretRE = regexp.MustCompile(`(?i)\b(password|passwd)=('[^']*'|"[^"]*")`)
+	// An Authorization value. Its length keeps "Bearer token" in a sentence.
+	authorizationRE = regexp.MustCompile(`\b(Bearer|Basic) [A-Za-z0-9._~+/=\-]{12,}`)
+	// A mail login a server repeats in its answer: AUTH PLAIN AHVzZXIAcGFzcw==.
+	mailLoginRE = regexp.MustCompile(`(?i)\b(AUTH PLAIN) ([A-Za-z0-9+/]{4,}={0,2})`)
+	// An API key that an AI provider repeats in its answer.
+	providerKeyRE = regexp.MustCompile(`\bsk-[A-Za-z0-9_\-]{8,}`)
+)
+
+// redactCredentials replaces the credentials that databases, HTTP APIs and AI
+// providers repeat in their errors.
+func redactCredentials(s string) string {
+	s = quotedSecretRE.ReplaceAllString(s, "${1}="+redacted)
+	s = authorizationRE.ReplaceAllString(s, "${1} "+redacted)
+	s = mailLoginRE.ReplaceAllStringFunc(s, redactMailLogin)
+	return providerKeyRE.ReplaceAllString(s, redacted)
+}
+
+// redactMailLogin replaces the login after AUTH PLAIN. A login has a zero byte
+// between the user and the password, which tells it from a word of a sentence.
+func redactMailLogin(match string) string {
+	at := strings.LastIndexByte(match, ' ') + 1
+	login, err := base64.RawStdEncoding.DecodeString(strings.TrimRight(match[at:], "="))
+	if err != nil || !bytes.ContainsRune(login, 0) {
+		return match
+	}
+	return match[:at] + redacted
 }
 
 // redactSecretsFirstPass is the URL, bot token and name=value redaction
@@ -75,7 +109,8 @@ func (e *safeError) Unwrap() error { return e.err }
 
 // SafeError returns err with its message passed through RedactSecrets, so
 // anything that formats it (storage, API responses, logs, %w wrapping) gets
-// the redacted text. A *url.Error is reduced to its operation, host and
+// the redacted text. What a service answers can be any bytes, so they are
+// made valid text as well. A *url.Error is reduced to its operation, host and
 // cause. Nil stays nil, and an already-safe error is returned as is.
 func SafeError(err error) error {
 	if err == nil {
@@ -85,7 +120,7 @@ func SafeError(err error) error {
 	if errors.As(err, &already) && already == err {
 		return err
 	}
-	return &safeError{msg: RedactSecrets(err.Error()), err: err}
+	return &safeError{msg: RedactSecrets(ValidText(err.Error())), err: err}
 }
 
 // SafeErrorText is SafeError(err).Error(), or "" for a nil error.

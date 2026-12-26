@@ -327,8 +327,8 @@ func TestDeleteAnalysis_StorageErrorResponses(t *testing.T) {
 		wantBody   string
 		hidden     string
 	}{
-		{"read-only archive", storage.ErrReadOnlyAnalysis, fiber.StatusConflict, storage.ErrReadOnlyAnalysis.Error(), ""},
-		{"not found", storage.ErrNotFound, fiber.StatusNotFound, "not found", ""},
+		{"read-only archive", storage.ErrReadOnlyAnalysis, fiber.StatusConflict, "read_only", storage.ErrReadOnlyAnalysis.Error()},
+		{"not found", storage.ErrNotFound, fiber.StatusNotFound, "not_found", ""},
 		{"backend error", errors.New(backendDetail), fiber.StatusInternalServerError, internalServerErrorMessage, backendDetail},
 	}
 

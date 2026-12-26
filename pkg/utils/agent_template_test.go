@@ -2,6 +2,7 @@ package utils
 
 import (
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"text/template"
@@ -79,6 +80,34 @@ func TestAgentTemplatesShowTheBaselineOnlyWhenSet(t *testing.T) {
 				if c.want != "" && !strings.Contains(text, c.want) {
 					t.Errorf("%s %s (%s): want %q in:\n%s", path, c.name, form, c.want, text)
 				}
+			}
+		}
+	}
+}
+
+// The alert calls a verdict what the app does. A code with no word is left
+// out, and the content itself keeps the code.
+func TestAgentTemplatesShowTheVerdictInWords(t *testing.T) {
+	line := regexp.MustCompile(`Verdict[^A-Za-z]+(?:(?:b|td)\W+)*([A-Za-z]*)`)
+	for _, path := range []string{AgentSlackTemplatePath, AgentTelegramTemplatePath, AgentMSTeamsTemplatePath, AgentLarkTemplatePath, AgentViberTemplatePath, AgentEmailTemplatePath} {
+		for _, tc := range []struct {
+			verdict interface{}
+			want    string
+		}{{"unknown", "New"}, {"spike", "Spike"}, {"known", "Known"}, {"known_pattern", "Known"}, {"SPIKE", "Spike"}, {"", "Learning"}, {"invalid", ""}, {"some_code", ""}, {7, ""}, {nil, ""}} {
+			content := map[string]interface{}{"AlertName": "Down", "PatternID": "p", "Verdict": tc.verdict}
+			if tc.verdict == nil {
+				delete(content, "Verdict")
+			}
+			text := renderAgentTemplate(t, path, content)
+			got := ""
+			if m := line.FindStringSubmatch(text); m != nil {
+				got = m[1]
+			}
+			if got != tc.want || strings.Contains(text, "Verdict") != (tc.want != "") {
+				t.Errorf("%s shows %v as %q, want %q:\n%s", path, tc.verdict, got, tc.want, text)
+			}
+			if content["Verdict"] != tc.verdict {
+				t.Errorf("the content now holds %v", content["Verdict"])
 			}
 		}
 	}

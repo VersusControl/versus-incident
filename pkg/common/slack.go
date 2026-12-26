@@ -6,10 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
-	"path/filepath"
 	"strings"
-	"text/template"
 
 	"github.com/VersusControl/versus-incident/pkg/config"
 	"github.com/VersusControl/versus-incident/pkg/core"
@@ -20,8 +19,8 @@ import (
 )
 
 type SlackProvider struct {
+	sendScope
 	token                       string
-	publicHost                  string
 	kubernetesIssueTemplatePath string
 	client                      *slack.Client
 	channelID                   string
@@ -33,10 +32,19 @@ func NewSlackProvider(cfg config.SlackConfig) *SlackProvider {
 	return &SlackProvider{
 		token:                       cfg.Token,
 		kubernetesIssueTemplatePath: cfg.KubernetesIssueTemplatePath,
-		client:                      slack.New(cfg.Token),
+		client:                      slack.New(cfg.Token, slack.OptionHTTPClient(slackHTTPClient())),
 		channelID:                   cfg.ChannelID,
 		templatePath:                cfg.TemplatePath,
 		msgProps:                    cfg.MessageProperties,
+	}
+}
+
+// slackHTTPClient is the client for the Slack library, which has no timeout and
+// reads whole replies on its own.
+func slackHTTPClient() *http.Client {
+	return &http.Client{
+		Transport: limitedReplies{http.DefaultTransport, maxSlackReplyBytes},
+		Timeout:   utils.ClientTimeout,
 	}
 }
 
@@ -60,7 +68,8 @@ func (s *SlackProvider) SendAttachment(i *m.Incident, att core.Attachment) error
 	if len(att.Data) == 0 {
 		return fmt.Errorf("slack: empty attachment")
 	}
-	ctx := context.Background()
+	ctx, cancel := s.beginUpload()
+	defer cancel()
 
 	// Best-effort auto-join: ignore the error. Joining only works for public
 	// channels when the bot holds the channels:join scope; it legitimately
@@ -79,7 +88,7 @@ func (s *SlackProvider) SendAttachment(i *m.Incident, att core.Attachment) error
 		if isNotInChannel(err) {
 			return fmt.Errorf("slack upload failed: the bot is not a member of channel %s — invite it in Slack (\"/invite @<bot>\") or grant the channels:join scope so it can upload report files (alerts post messages and don't need this)", s.channelID)
 		}
-		return fmt.Errorf("slack upload: %w", err)
+		return fmt.Errorf("slack upload: %w", core.SendError(ctx, err))
 	}
 	return nil
 }
@@ -99,43 +108,93 @@ func isNotInChannel(err error) bool {
 	return strings.Contains(err.Error(), "not_in_channel")
 }
 
-// SendAlert determines whether to process a resolved or unresolved incident
+// SendAlert implements core.AlertProvider.
 func (s *SlackProvider) SendAlert(i *m.Incident) error {
+	_, err := s.SendAlertWithNote(i)
+	return err
+}
+
+// SendAlertWithNote sends an alert. The note is what the incident says of an
+// alert that arrived in another form than its template makes, or "".
+func (s *SlackProvider) SendAlertWithNote(i *m.Incident) (note string, err error) {
 	if i.Resolved {
 		return s.sendResolvedAlert(i)
-	} else {
-		return s.sendUnresolvedAlert(i)
 	}
+	return s.sendUnresolvedAlert(i)
 }
 
 // sendResolvedAlert handles messaging for resolved incidents
-func (s *SlackProvider) sendResolvedAlert(i *m.Incident) error {
-	// Render the template with the original content
-	messageText, err := s.renderTemplateWithContent(*i.Content)
-	if err != nil {
-		return err
-	}
-
+func (s *SlackProvider) sendResolvedAlert(i *m.Incident) (note string, err error) {
 	// Use green color for resolved incidents
-	color := "#36A64F"
+	return s.sendFor(i, contentOf(i), "#36A64F", ackAddress(i), nil)
+}
 
-	// Send standard message
-	return s.sendStandardMessage(messageText, color)
+// sendFor renders content and sends it, with buttons when there are actions.
+// ackURL is the acknowledge link of the incident, or empty when it was left out
+// as not valid.
+func (s *SlackProvider) sendFor(i *m.Incident, content map[string]interface{}, color, ackURL string, actions []slackURLAction) (note string, err error) {
+	path := s.templateFor(content)
+	last := s.lastMoment()
+	alert := s.renderAlertText(s.Name(), path, utils.SlackStyle, i, content)
+	return s.sendOnceMore(last, s.Name(), path, alert.note, func(ctx context.Context) error {
+		text := shortenForSlack(alert, ackURL)
+		if len(actions) > 0 {
+			return s.sendMessageWithActions(ctx, text, color, actions, i.ID)
+		}
+		return s.sendStandardMessage(ctx, text, color)
+	}, func(ctx context.Context) error {
+		text, err := s.plainVersion(utils.SlackStyle, alert, i, ackURL)
+		if err != nil {
+			return err
+		}
+		return s.sendPlainMessage(ctx, text)
+	})
+}
+
+// SendShortVersion implements ShortSender.
+func (s *SlackProvider) SendShortVersion(i *m.Incident) (note string, err error) {
+	ackURL := ackAddress(i)
+	if utils.IsKubernetesIssueIncident(contentOf(i)) && !validAckAddress(ackURL, s.publicHost) {
+		ackURL = ""
+	}
+	color := "#C70039"
+	if i.Resolved {
+		color = "#36A64F"
+	}
+	return s.sendOnceMore(s.lastMoment(), s.Name(), "", NoteStopped, func(ctx context.Context) error {
+		return s.sendStandardMessage(ctx, s.shortVersion(s.Name(), utils.SlackStyle, i, stoppedText, ackURL, false), color)
+	}, func(ctx context.Context) error {
+		return s.sendPlainMessage(ctx, s.shortVersion(s.Name(), utils.PlainStyle, i, stoppedText, ackURL, true))
+	})
+}
+
+// validAckAddress reports whether an acknowledge address leads to this Versus.
+func validAckAddress(address, publicHost string) bool {
+	return len(validIssueActions([]map[string]string{{"id": ackActionID, "label": "Acknowledge", "url": address}}, publicHost)) > 0
 }
 
 // sendUnresolvedAlert handles messaging for unresolved incidents
-func (s *SlackProvider) sendUnresolvedAlert(i *m.Incident) error {
+func (s *SlackProvider) sendUnresolvedAlert(i *m.Incident) (note string, err error) {
 	// Extract and remove AckURL from content if button acknowledgment is enabled
 	contentToUse, ackURL := s.processAckURL(i)
 	validLinks := []slackURLAction{}
-	if i.Content != nil {
-		validLinks = validIssueActions((*i.Content)["Links"], s.publicHost)
+	made := utils.IsInternalAlert(contentOf(i))
+	if made {
+		for _, link := range validIssueActions((*i.Content)["Links"], s.publicHost) {
+			if link.ID != ackActionID { // only the incident has that link
+				validLinks = append(validLinks, link)
+			}
+		}
 	}
 	safeContent := make(map[string]interface{}, len(contentToUse))
 	for key, value := range contentToUse {
 		safeContent[key] = value
 	}
-	if i.Content != nil && (*i.Content)["Links"] != nil {
+	if !made {
+		for _, key := range []string{"Links", "TimelineURL", "AgentURL"} {
+			delete(safeContent, key)
+		}
+	} else if (*i.Content)["Links"] != nil {
 		links := []map[string]string{}
 		for _, link := range validLinks {
 			links = append(links, map[string]string{"id": link.ID, "label": link.Label, "url": link.URL})
@@ -155,7 +214,7 @@ func (s *SlackProvider) sendUnresolvedAlert(i *m.Incident) error {
 		}
 	}
 	if utils.IsKubernetesIssueIncident(safeContent) && ackURL != "" {
-		if len(validIssueActions([]map[string]string{{"id": "ack_incident", "label": "Acknowledge", "url": ackURL}}, s.publicHost)) == 0 {
+		if !validAckAddress(ackURL, s.publicHost) {
 			ackURL = ""
 			delete(safeContent, "AckURL")
 		}
@@ -163,12 +222,14 @@ func (s *SlackProvider) sendUnresolvedAlert(i *m.Incident) error {
 	contentToUse = safeContent
 	actions := []slackURLAction{}
 	if !s.msgProps.DisableButton {
-		if ackURL != "" {
+		// Slack refuses the whole message for a button with no web address or
+		// one that is too long.
+		if utils.MarkdownURL(ackURL) != "" && len(ackURL) <= maxSlackButtonURL {
 			label := s.msgProps.ButtonText
 			if label == "" {
 				label = "Acknowledge Alert"
 			}
-			actions = append(actions, slackURLAction{"ack_incident", label, ackURL})
+			actions = append(actions, slackURLAction{ackActionID, label, ackURL})
 		}
 		actions = append(actions, validLinks...)
 		if len(actions) > 3 {
@@ -186,26 +247,13 @@ func (s *SlackProvider) sendUnresolvedAlert(i *m.Incident) error {
 		}
 	}
 
-	// Render the template with the processed content
-	messageText, err := s.renderTemplateWithContent(contentToUse)
-	if err != nil {
-		return err
-	}
-
 	// Red color for unresolved incidents
 	color := "#C70039"
 	if utils.IsKubernetesIssueIncident(contentToUse) && contentToUse["Severity"] != "critical" {
 		color = "#D99A00"
 	}
 
-	// Determine whether to use button or standard message format
-	if !s.msgProps.DisableButton && len(actions) > 0 {
-		// Send message with interactive button
-		return s.sendMessageWithActions(messageText, color, actions, i.ID)
-	} else {
-		// Send standard message
-		return s.sendStandardMessage(messageText, color)
-	}
+	return s.sendFor(i, contentToUse, color, ackURL, actions)
 }
 
 // processAckURL extracts and optionally removes the AckURL from incident content
@@ -247,40 +295,20 @@ func (s *SlackProvider) processAckURL(i *m.Incident) (map[string]interface{}, st
 	return *i.Content, ackURL
 }
 
-// renderTemplateWithContent renders the template with the given content map.
-// Agent-emitted incidents (detect mode) are rendered through the shared
-// agent template instead of the per-channel one.
-func (s *SlackProvider) renderTemplateWithContent(content map[string]interface{}) (string, error) {
-	funcMaps := utils.GetTemplateFuncMaps()
-
-	tplPath := s.templatePath
+// templateFor is the template of a content. Agent-emitted incidents (detect
+// mode) are rendered through the shared agent template instead of the
+// per-channel one.
+func (s *SlackProvider) templateFor(content map[string]interface{}) string {
 	if utils.IsKubernetesIssueIncident(content) {
-		tplPath = utils.KubernetesIssueTemplatePath(s.kubernetesIssueTemplatePath, utils.KubernetesIssueSlackTemplatePath)
+		return utils.KubernetesIssueTemplatePath(s.kubernetesIssueTemplatePath, utils.KubernetesIssueSlackTemplatePath)
 	} else if utils.IsAgentIncident(content) {
-		tplPath = utils.AgentSlackTemplatePath
+		return utils.AgentSlackTemplatePath
 	}
-
-	tmpl, err := template.New(filepath.Base(tplPath)).Funcs(funcMaps).ParseFiles(tplPath)
-	if err != nil {
-		return "", fmt.Errorf("failed to parse template: %w", err)
-	}
-
-	var message strings.Builder
-	if err := tmpl.Execute(&message, content); err != nil {
-		return "", fmt.Errorf("failed to execute template: %w", err)
-	}
-
-	return message.String(), nil
+	return s.templatePath
 }
 
-// sendMessageWithButton sends a message with an interactive button for acknowledgment
-func (s *SlackProvider) sendMessageWithButton(messageText, color, ackURL, incidentID string) error {
-	label := s.msgProps.ButtonText
-	if label == "" {
-		label = "Acknowledge Alert"
-	}
-	return s.sendMessageWithActions(messageText, color, []slackURLAction{{"ack_incident", label, ackURL}}, incidentID)
-}
+// ackActionID is the button that acknowledges an incident.
+const ackActionID = "ack_incident"
 
 type slackURLAction struct{ ID, Label, URL string }
 
@@ -305,7 +333,7 @@ func validIssueActions(value interface{}, publicHost string) []slackURLAction {
 	seen := map[string]bool{}
 	for _, link := range links {
 		u, err := url.Parse(link.URL)
-		if err != nil || len(link.URL) > 3000 || len(link.Label) == 0 || len(link.Label) > 75 || len(link.ID) == 0 || len(link.ID) > 100 || seen[link.ID] || u.User != nil || !strings.EqualFold(u.Scheme, origin.Scheme) || !strings.EqualFold(u.Host, origin.Host) || strings.ContainsAny(link.URL, "\\\r\n") {
+		if err != nil || len(link.URL) > maxSlackButtonURL || len(link.Label) == 0 || len(link.Label) > 75 || len(link.ID) == 0 || len(link.ID) > 100 || seen[link.ID] || u.User != nil || !strings.EqualFold(u.Scheme, origin.Scheme) || !strings.EqualFold(u.Host, origin.Host) || strings.ContainsAny(link.URL, "\\\r\n") {
 			continue
 		}
 		actions = append(actions, slackURLAction{link.ID, link.Label, link.URL})
@@ -317,10 +345,12 @@ func validIssueActions(value interface{}, publicHost string) []slackURLAction {
 	return actions
 }
 
-func (s *SlackProvider) sendMessageWithActions(messageText, color string, actions []slackURLAction, incidentID string) error {
-	// Create text block for the main message content
-	headerText := slack.NewTextBlockObject("mrkdwn", messageText, false, false)
-	headerSection := slack.NewSectionBlock(headerText, nil, nil)
+func (s *SlackProvider) sendMessageWithActions(ctx context.Context, messageText, color string, actions []slackURLAction, incidentID string) error {
+	// The message content, over as many sections as its length needs.
+	blocks := []slack.Block{}
+	for _, part := range utils.SplitSlack(messageText, maxSlackSectionChars) {
+		blocks = append(blocks, slack.NewSectionBlock(slack.NewTextBlockObject("mrkdwn", part, false, false), nil, nil))
+	}
 
 	elements := []slack.BlockElement{}
 	for _, action := range actions {
@@ -337,26 +367,28 @@ func (s *SlackProvider) sendMessageWithActions(messageText, color string, action
 	actionBlock := slack.NewActionBlock("incident_actions", elements...)
 
 	// Build the message with blocks
-	_, _, err := s.client.PostMessage(
+	_, _, err := s.client.PostMessageContext(
+		ctx,
 		s.channelID,
 		slack.MsgOptionAttachments(slack.Attachment{
 			Color: color,
 			Blocks: slack.Blocks{
-				BlockSet: []slack.Block{headerSection, actionBlock},
+				BlockSet: append(blocks, actionBlock),
 			},
 		}),
 	)
 
 	if err != nil {
-		return fmt.Errorf("failed to post message with button: %w", err)
+		return fmt.Errorf("failed to post message with button: %w", core.SendError(ctx, slackError(err)))
 	}
 
 	return nil
 }
 
 // sendStandardMessage sends a message using standard Slack attachments
-func (s *SlackProvider) sendStandardMessage(messageText, color string) error {
-	_, _, err := s.client.PostMessage(
+func (s *SlackProvider) sendStandardMessage(ctx context.Context, messageText, color string) error {
+	_, _, err := s.client.PostMessageContext(
+		ctx,
 		s.channelID,
 		slack.MsgOptionAttachments(slack.Attachment{
 			Text:  messageText,
@@ -365,8 +397,17 @@ func (s *SlackProvider) sendStandardMessage(messageText, color string) error {
 	)
 
 	if err != nil {
-		return fmt.Errorf("failed to post standard message: %w", err)
+		return fmt.Errorf("failed to post standard message: %w", core.SendError(ctx, slackError(err)))
 	}
 
+	return nil
+}
+
+// sendPlainMessage posts a text with no block, attachment or markup.
+func (s *SlackProvider) sendPlainMessage(ctx context.Context, text string) error {
+	_, _, err := s.client.PostMessageContext(ctx, s.channelID, slack.MsgOptionText(utils.EscapeSlack(text), false), slack.MsgOptionDisableMarkdown(), slack.MsgOptionDisableLinkUnfurl())
+	if err != nil {
+		return fmt.Errorf("failed to post plain message: %w", core.SendError(ctx, slackError(err)))
+	}
 	return nil
 }

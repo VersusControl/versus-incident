@@ -20,6 +20,7 @@ import { SkRows } from "@/components/Skeleton";
 import { FilterBar } from "@/components/FilterBar";
 import { SearchInput } from "@/components/SearchInput";
 import { useToast } from "@/components/toastContext";
+import { errorSentence } from "@/lib/plainText";
 
 // TeamsPanel lets operators group members into named teams. Teams hold
 // an ordered MemberIDs list — the order is preserved by the backend and
@@ -79,7 +80,7 @@ export function TeamsPanel() {
       toast.push({
         tone: "error",
         title: `Couldn't delete team "${t.name}"`,
-        description: err.message,
+        description: errorSentence(err),
         action: { label: "Retry", onClick: () => del.mutate(t) },
       });
     },
@@ -343,7 +344,7 @@ function TeamEditor({
       toast.push({
         tone: "error",
         title: isNew ? "Couldn't create team" : "Couldn't save team",
-        description: err.message,
+        description: errorSentence(err),
       });
     },
   });
@@ -422,7 +423,7 @@ function TeamEditor({
               Members
             </div>
             <div className="text-2xs text-ink-400">
-              {memberIDs.length} selected · order preserved
+              {memberIDs.length} selected
             </div>
           </div>
           {members.length === 0 ? (

@@ -18,6 +18,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/VersusControl/versus-incident/pkg/logging"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 )
 
 // Log reads are the two system reads of a Pod's log: an open follow of the
@@ -472,7 +473,7 @@ func (reads *SystemReads) openLog(gate, ctx context.Context, admission *systemAd
 	}
 	request, cancelRequest := context.WithCancel(systemRead(ctx, 0))
 	var timedOut atomic.Bool
-	timer := time.AfterFunc(systemReadTimeout, func() {
+	timer := safego.AfterFunc(systemReadTimeout, "kubernetes log open", func() {
 		timedOut.Store(true)
 		cancelRequest()
 	})
@@ -555,13 +556,18 @@ func (reads *SystemReads) FollowPodLogWith(ctx context.Context, clusterID, names
 	}
 	streamCtx, cancel := context.WithCancel(ctx)
 	bound, cancelIdentity := admission.service.credentialContext(streamCtx)
+	following := false
+	defer func() {
+		if !following {
+			cancelIdentity()
+			cancel()
+			release()
+		}
+	}()
 	var tally systemTally
 	tally.requests = 1
 	body, err := reads.openLog(gate, bound, admission, systemLogPath(namespace, pod, query), false)
 	if err != nil {
-		cancelIdentity()
-		cancel()
-		release()
 		class := systemLogCause(err)
 		tally.cause = class
 		return nil, reads.finish(admission, tally, &SystemReadError{Class: class})
@@ -577,22 +583,33 @@ func (reads *SystemReads) FollowPodLogWith(ctx context.Context, clusterID, names
 	}
 	run.lastRecheck.Store(admittedAt.UnixNano())
 	reads.countLogStream(admission.key, 1)
-	go run.recheckLoop(streamCtx)
-	go run.watchdog(streamCtx)
-	go func() {
-		reason, failure := run.follow(streamCtx, body)
+	safego.Go("kubernetes log access check", func() {
+		safego.Loop(streamCtx, "kubernetes log access check", func() { run.recheckLoop(streamCtx) })
+	})
+	safego.Go("kubernetes log access watchdog", func() {
+		safego.Loop(streamCtx, "kubernetes log access watchdog", func() { run.watchdog(streamCtx) })
+	})
+	following = true
+	safego.Go("kubernetes log follow", func() {
+		// The slot is free before Lines closes, so a reader that reopens as
+		// soon as the stream ends is not refused for a slot still held.
+		defer close(stream.done)
+		defer close(stream.lines)
+		defer release()
+		defer cancelIdentity()
+		defer cancel()
+		reason := SystemLogFailed
+		failure := safego.Call("kubernetes log follow", func() (err error) {
+			reason, err = run.follow(streamCtx, body)
+			return err
+		})
 		stream.end(reason, failure)
 		reason, failure = stream.endedWith()
 		_ = body.Close()
 		cancel()
 		cancelIdentity()
 		reads.closeLogStream(admission.key, run, reason, failure)
-		// The slot is free before Lines closes, so a reader that reopens as
-		// soon as the stream ends is not refused for a slot still held.
-		release()
-		close(stream.lines)
-		close(stream.done)
-	}()
+	})
 	return stream, nil
 }
 

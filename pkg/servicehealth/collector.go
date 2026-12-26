@@ -5,18 +5,19 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/core"
+	"github.com/VersusControl/versus-incident/pkg/signalsources"
 	"github.com/VersusControl/versus-incident/pkg/storage"
-	"github.com/VersusControl/versus-incident/pkg/tenancy"
 )
 
 const (
-	maxIncidentJoinRows      = 2000
 	MaxEvidencePerService    = 64
 	maxEvidenceIdentityBytes = 512
 )
@@ -64,9 +65,12 @@ type CollectorOptions struct {
 	SourceIDs         []string
 	Providers         []core.HealthProvider
 	ProviderSourceIDs []string
-	Assessor          HealthAssessor
-	EnrichmentAccess  EnrichmentAccess
-	Now               func() time.Time
+	// FamilySourceIDs names the configured "metrics" and "traces" sources, as
+	// their reads are recorded, so that a family without data has a true state.
+	FamilySourceIDs  map[string][]string
+	Assessor         HealthAssessor
+	EnrichmentAccess EnrichmentAccess
+	Now              func() time.Time
 }
 
 // Collector builds and persists OSS snapshots without external reads.
@@ -78,6 +82,7 @@ type Collector struct {
 	sourceIDs         []string
 	providers         []core.HealthProvider
 	providerSourceIDs []string
+	familySourceIDs   map[string][]string
 	assessor          HealthAssessor
 	enrichmentAccess  EnrichmentAccess
 	now               func() time.Time
@@ -94,6 +99,7 @@ func NewCollector(options CollectorOptions) *Collector {
 		patterns: options.Patterns, sourceIDs: append([]string(nil), options.SourceIDs...),
 		providers:         append([]core.HealthProvider(nil), options.Providers...),
 		providerSourceIDs: append([]string(nil), options.ProviderSourceIDs...),
+		familySourceIDs:   maps.Clone(options.FamilySourceIDs),
 		assessor:          options.Assessor, enrichmentAccess: options.EnrichmentAccess, now: now,
 	}
 }
@@ -110,12 +116,13 @@ func (collector *Collector) Collect(ctx context.Context, orgID string) (Snapshot
 	now := collector.now().UTC()
 	interval := time.Duration(settings.IntervalSeconds) * time.Second
 	windowEnd := now.Truncate(interval)
-	rows, statuses, err := collector.manager.QueryWindow(orgID, windowEnd, time.Duration(settings.WindowSeconds)*time.Second)
+	rows, statuses, dropped, err := collector.manager.queryWindow(orgID, windowEnd, time.Duration(settings.WindowSeconds)*time.Second)
 	if err != nil {
 		return SnapshotEnvelope{}, err
 	}
-	snapshot := collector.build(orgID, settings, windowEnd, rows, statuses)
-	collector.enrich(ctx, orgID, settings, &snapshot)
+	logStatuses, familyStatuses := splitByFamily(statuses)
+	snapshot := collector.build(ctx, orgID, settings, windowEnd, rows, logStatuses, dropped)
+	collector.enrich(ctx, orgID, settings, familyStatuses, &snapshot)
 	if collector.enrichmentAccess != nil && !safeEnrichmentAccess(ctx, collector.enrichmentAccess, orgID) {
 		stripAccessControlledSnapshot(&snapshot)
 	}
@@ -131,7 +138,7 @@ type evidenceCandidate struct {
 	providerOrder int
 }
 
-func (collector *Collector) enrich(ctx context.Context, orgID string, settings Settings, snapshot *SnapshotEnvelope) {
+func (collector *Collector) enrich(ctx context.Context, orgID string, settings Settings, statuses map[string]SourceStatus, snapshot *SnapshotEnvelope) {
 	if len(collector.providers) == 0 && collector.assessor == nil {
 		return
 	}
@@ -143,7 +150,14 @@ func (collector *Collector) enrich(ctx context.Context, orgID string, settings S
 		serviceIndex[snapshot.Services[index].Service] = index
 		serviceIDs = append(serviceIDs, snapshot.Services[index].Service)
 	}
+	sources := collector.familySourceStates(statuses, windowEnd, windowEnd.Sub(windowStart))
 	if len(serviceIDs) == 0 {
+		for _, provider := range collector.providers {
+			if provider != nil {
+				mergeCapabilities(snapshot, safeProviderCapabilities(ctx, provider, orgID))
+			}
+		}
+		applySourceStates(snapshot, sources, nil)
 		return
 	}
 	sourceIDs := append([]string(nil), collector.providerSourceIDs...)
@@ -223,7 +237,8 @@ func (collector *Collector) enrich(ctx context.Context, orgID string, settings S
 	validated := make([]core.SignalEvidence, 0, len(selected))
 	assessmentInputs := make([]core.HealthAssessmentInput, 0, len(selected))
 	perService := map[string]int{}
-	evidenceCapabilities := map[string]map[string]core.MeasureAvailability{}
+	evidenceStates := map[string]map[string][]core.MeasureAvailability{}
+	serviceStates := map[string][]core.MeasureAvailability{}
 	for _, candidate := range selected {
 		evidence := candidate.evidence
 		if perService[evidence.Service] >= MaxEvidencePerService {
@@ -233,23 +248,165 @@ func (collector *Collector) enrich(ctx context.Context, orgID string, settings S
 		perService[evidence.Service]++
 		index := serviceIndex[evidence.Service]
 		snapshot.Services[index].Evidence = append(snapshot.Services[index].Evidence, evidence)
-		snapshot.Services[index].Availability[evidence.Family+"."+evidence.Measure] = evidence.Availability
+		serviceMeasure := evidence.Service + "\x00" + evidence.Family + "." + evidence.Measure
+		serviceStates[serviceMeasure] = append(serviceStates[serviceMeasure], evidence.Availability)
+		snapshot.Services[index].Availability[evidence.Family+"."+evidence.Measure] = combinedState(evidence.Family, serviceStates[serviceMeasure], core.MeasureAvailability{})
 		snapshot.Services[index].AssessmentBasis = appendAssessmentBasis(snapshot.Services[index].AssessmentBasis, evidence.Family)
-		if evidenceCapabilities[evidence.Family] == nil {
-			evidenceCapabilities[evidence.Family] = map[string]core.MeasureAvailability{}
+		if evidenceStates[evidence.Family] == nil {
+			evidenceStates[evidence.Family] = map[string][]core.MeasureAvailability{}
 		}
-		evidenceCapabilities[evidence.Family][evidence.Measure] = evidence.Availability
+		evidenceStates[evidence.Family][evidence.Measure] = append(evidenceStates[evidence.Family][evidence.Measure], evidence.Availability)
 		validated = append(validated, evidence)
 		if candidate.input != nil {
 			assessmentInputs = append(assessmentInputs, *candidate.input)
 		}
 	}
-	capabilityAdditions := make([]core.HealthCapability, 0, len(evidenceCapabilities))
-	for family, measures := range evidenceCapabilities {
-		capabilityAdditions = append(capabilityAdditions, core.HealthCapability{Family: family, Measures: measures})
-	}
-	mergeCapabilities(snapshot, capabilityAdditions)
+	applySourceStates(snapshot, sources, evidenceStates)
 	collector.assess(providerCtx, orgID, windowStart, windowEnd, validated, assessmentInputs, snapshot, serviceIndex)
+}
+
+// splitByFamily separates the reads of log sources from those of metric and
+// trace sources.
+func splitByFamily(statuses []SourceStatus) (logs []SourceStatus, others map[string]SourceStatus) {
+	others = map[string]SourceStatus{}
+	for _, status := range statuses {
+		if status.Family == "" {
+			logs = append(logs, status)
+		} else {
+			others[status.SourceID] = status
+		}
+	}
+	return logs, others
+}
+
+// familySourceStates is the state of the reads of each family's configured
+// sources, for the families whose sources are known.
+func (collector *Collector) familySourceStates(statuses map[string]SourceStatus, now time.Time, window time.Duration) map[string]core.MeasureAvailability {
+	states := map[string]core.MeasureAvailability{}
+	for family, sourceIDs := range collector.familySourceIDs {
+		if len(sourceIDs) == 0 {
+			continue
+		}
+		state := sourceAvailability(recordedSourceIDs(sourceIDs, statuses), statuses, now, window)
+		if state.ActionID != "" {
+			state.ActionID = reviewSourceAction(family)
+		}
+		states[family] = state
+	}
+	return states
+}
+
+// recordedSourceIDs replaces each configured source name by the ID its reads
+// are recorded under, which can have the source type in front ("loki:prod").
+// Of several, the one read last is the source in use.
+func recordedSourceIDs(names []string, statuses map[string]SourceStatus) []string {
+	ids := make([]string, 0, len(names))
+	for _, name := range names {
+		id := name
+		if _, exact := statuses[name]; !exact {
+			for _, recorded := range slices.Sorted(maps.Keys(statuses)) {
+				if signalsources.MatchesConfiguredName(recorded, name) && (id == name || statuses[recorded].LatestAttempt.After(statuses[id].LatestAttempt)) {
+					id = recorded
+				}
+			}
+		}
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+func reviewSourceAction(family string) string {
+	if family == "traces" {
+		return "review_trace_source"
+	}
+	return "review_metric_source"
+}
+
+// applySourceStates sets the state of every metric and trace measure from the
+// states of all services and of the family's sources. A measure no service has
+// shows how its source reads instead of waiting for data for ever.
+func applySourceStates(snapshot *SnapshotEnvelope, sources map[string]core.MeasureAvailability, evidence map[string]map[string][]core.MeasureAvailability) {
+	additions := make([]core.HealthCapability, 0, len(evidence))
+	for family, measures := range evidence {
+		combined := make(map[string]core.MeasureAvailability, len(measures))
+		for measure, states := range measures {
+			combined[measure] = combinedState(family, states, sources[family])
+			if state := combined[measure].State; state == core.HealthError || state == core.HealthPartial {
+				snapshot.Coverage.Partial = true
+			}
+		}
+		additions = append(additions, core.HealthCapability{Family: family, Measures: combined})
+	}
+	for _, capability := range snapshot.Capabilities {
+		source, known := sources[capability.Family]
+		if !known {
+			continue
+		}
+		waiting := false
+		for measure, availability := range capability.Measures {
+			if availability.State != core.HealthCollecting {
+				continue
+			}
+			waiting = true
+			if len(evidence[capability.Family][measure]) == 0 {
+				capability.Measures[measure] = source
+			}
+		}
+		if waiting && (source.State == core.HealthError || source.State == core.HealthPartial || source.State == core.HealthStale) {
+			snapshot.Coverage.Partial = true
+		}
+	}
+	mergeCapabilities(snapshot, additions)
+}
+
+// combinedState is one state for many: that of several services, or of one
+// service's operations. Data in the period decides: one ready is ready, since
+// the others only have to learn or were quiet, and partial when a source or a
+// service could not be read. Without data the source's own state is the truer
+// one. A zero source is not known. The order of states does not matter.
+func combinedState(family string, states []core.MeasureAvailability, source core.MeasureAvailability) core.MeasureAvailability {
+	find := func(state core.HealthState) (core.MeasureAvailability, bool) {
+		var found core.MeasureAvailability
+		ok := false
+		for _, candidate := range states {
+			if candidate.State == state && (!ok || candidate.ReasonCode < found.ReasonCode) {
+				found, ok = candidate, true
+			}
+		}
+		return found, ok
+	}
+	failed, hasFailed := find(core.HealthError)
+	incomplete, hasIncomplete := find(core.HealthPartial)
+	for _, state := range []core.HealthState{core.HealthReady, core.HealthCollecting} {
+		data, ok := find(state)
+		if !ok {
+			continue
+		}
+		if hasFailed || hasIncomplete || source.State == core.HealthError || source.State == core.HealthPartial || source.State == core.HealthStale {
+			return core.MeasureAvailability{State: core.HealthPartial, ReasonCode: "source_partial", ActionID: reviewSourceAction(family)}
+		}
+		return data
+	}
+	if hasFailed {
+		return failed
+	}
+	if hasIncomplete {
+		return incomplete
+	}
+	for _, state := range []core.HealthState{core.HealthStale, core.HealthNoData} {
+		if quiet, ok := find(state); ok {
+			if source.State != "" && source.State != core.HealthCollecting {
+				return source
+			}
+			return quiet
+		}
+	}
+	for _, state := range []core.HealthState{core.HealthNotConfigured, core.HealthRestricted, core.HealthUnsupported} {
+		if found, ok := find(state); ok {
+			return found
+		}
+	}
+	return source
 }
 
 func appendAssessmentBasis(basis, family string) string {
@@ -345,7 +502,7 @@ func safeEnrichmentAccess(ctx context.Context, access EnrichmentAccess, orgID st
 	return access(ctx, orgID) == nil
 }
 
-func (collector *Collector) build(orgID string, settings Settings, now time.Time, rows []WindowAggregate, statuses []SourceStatus) SnapshotEnvelope {
+func (collector *Collector) build(ctx context.Context, orgID string, settings Settings, now time.Time, rows []WindowAggregate, statuses []SourceStatus, dropped bool) SnapshotEnvelope {
 	orgID = storage.NormalizeOrgID(orgID)
 	services := map[string]*ServiceSnapshot{}
 	ensure := func(name string) *ServiceSnapshot {
@@ -408,12 +565,18 @@ func (collector *Collector) build(orgID string, settings Settings, now time.Time
 			item.Logs.SeverityCounts[severity] += count
 		}
 	}
-	incidentReadOK, incidentPartial := collector.joinIncidents(orgID, ensure)
+	// Every service known so far is configured or measured; the rest are named
+	// by incidents alone and only fill the places left.
+	known := make(map[string]struct{}, len(services))
+	for name := range services {
+		known[name] = struct{}{}
+	}
+	incidentReadOK, incidentPartial := collector.joinIncidents(ctx, orgID, slices.Sorted(maps.Keys(known)), ensure)
 	statusBySource := make(map[string]SourceStatus, len(statuses))
 	for _, status := range statuses {
 		statusBySource[status.SourceID] = status
 	}
-	configured := append([]string(nil), collector.sourceIDs...)
+	configured := recordedSourceIDs(collector.sourceIDs, statusBySource)
 	if len(configured) == 0 {
 		for sourceID := range statusBySource {
 			configured = append(configured, sourceID)
@@ -443,6 +606,9 @@ func (collector *Collector) build(orgID string, settings Settings, now time.Time
 			item.Availability["logs"] = core.MeasureAvailability{State: core.HealthNotConfigured, ReasonCode: "source_not_configured", ActionID: "connect_log_source"}
 		} else {
 			item.Availability["logs"] = sourceAvailability(configured, statusBySource, now, time.Duration(settings.WindowSeconds)*time.Second)
+			if dropped && item.Availability["logs"].State == core.HealthNoData {
+				item.Availability["logs"] = core.MeasureAvailability{State: core.HealthPartial, ReasonCode: reasonOlderLogsDropped}
+			}
 		}
 		hasPatternEvidence := internalPatterns[item.Service] > 0
 		if hasPatternEvidence {
@@ -454,7 +620,9 @@ func (collector *Collector) build(orgID string, settings Settings, now time.Time
 		}
 		if !incidentReadOK {
 			item.Availability["internal"] = core.MeasureAvailability{State: core.HealthError, ReasonCode: "internal_read_failed"}
-		} else if incidentPartial {
+		} else if incidentPartial && item.ActiveIncidents == nil && len(known) > MaxServicesPerSnapshot {
+			// With fewer known services the count covers all of them, so one
+			// without a count has no open incident.
 			item.Availability["internal"] = core.MeasureAvailability{State: core.HealthPartial, ReasonCode: "join_truncated"}
 		} else if hasPatternEvidence || (item.ActiveIncidents != nil && *item.ActiveIncidents > 0) {
 			item.Availability["internal"] = core.MeasureAvailability{State: core.HealthReady}
@@ -469,8 +637,18 @@ func (collector *Collector) build(orgID string, settings Settings, now time.Time
 	for _, item := range services {
 		list = append(list, *item)
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].Service < list[j].Service })
-	partial := incidentPartial
+	sort.Slice(list, func(i, j int) bool {
+		_, knownI := known[list[i].Service]
+		_, knownJ := known[list[j].Service]
+		if knownI != knownJ {
+			return knownI
+		}
+		if !knownI && *list[i].ActiveIncidents != *list[j].ActiveIncidents {
+			return *list[i].ActiveIncidents > *list[j].ActiveIncidents
+		}
+		return list[i].Service < list[j].Service
+	})
+	partial := incidentPartial || dropped
 	for _, item := range list {
 		partial = partial || item.Logs.Truncated
 	}
@@ -478,9 +656,14 @@ func (collector *Collector) build(orgID string, settings Settings, now time.Time
 		list = list[:MaxServicesPerSnapshot]
 		partial = true
 	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Service < list[j].Service })
 	globalAvailability := sourceAvailability(configured, statusBySource, now, time.Duration(settings.WindowSeconds)*time.Second)
 	if globalAvailability.State == core.HealthPartial || globalAvailability.State == core.HealthError || globalAvailability.State == core.HealthStale {
 		partial = true
+	}
+	logState := logSourceNotConfigured
+	if len(configured) > 0 {
+		logState = logCapability(globalAvailability, rows)
 	}
 	domains := aggregateDomains(list)
 	facets := map[string]int{}
@@ -498,7 +681,7 @@ func (collector *Collector) build(orgID string, settings Settings, now time.Time
 		NextCollectionAt: now.Add(time.Duration(settings.IntervalSeconds) * time.Second), SettingsRevision: settings.Revision,
 		WindowSeconds: settings.WindowSeconds, Services: list, Domains: domains, Facets: facets,
 		Coverage:     CoverageSummary{TotalServices: len(services), ObservedServices: observed, Partial: partial},
-		Capabilities: capabilities(len(configured) > 0),
+		Capabilities: capabilities(logState),
 	}
 }
 
@@ -544,49 +727,26 @@ func sourceAvailability(sourceIDs []string, statuses map[string]SourceStatus, no
 	}
 }
 
-func (collector *Collector) joinIncidents(orgID string, ensure func(string) *ServiceSnapshot) (bool, bool) {
+// joinIncidents adds each service's unresolved incidents, counted inside the
+// store, those of the known services first. ok is false when they could not be
+// read; partial is true when some services were left out.
+func (collector *Collector) joinIncidents(ctx context.Context, orgID string, known []string, ensure func(string) *ServiceSnapshot) (ok, partial bool) {
 	if collector.store == nil {
 		return false, true
 	}
-	const pageSize = 500
-	records := make([]*storage.IncidentRecord, 0, maxIncidentJoinRows)
-	for offset := 0; offset < maxIncidentJoinRows; offset += pageSize {
-		var page []*storage.IncidentRecord
-		var err error
-		paged := true
-		if pager, ok := collector.store.(storage.ScopedIncidentPager); ok {
-			page, err = pager.ListIncidentsPageForScope(tenancy.NewOrgScope(orgID), "", offset, pageSize)
-		} else if pager, ok := collector.store.(storage.IncidentPager); ok {
-			page, err = pager.ListIncidentsPage("", offset, pageSize)
-		} else {
-			page, err = collector.store.ListIncidents(maxIncidentJoinRows)
-			paged = false
-		}
-		if err != nil {
-			return false, true
-		}
-		records = append(records, page...)
-		if len(page) < pageSize || !paged {
-			break
-		}
-	}
-	partial := len(records) >= maxIncidentJoinRows
-	if partial {
-		return true, true
-	}
-	counts := map[string]int{}
-	for _, record := range records {
-		if storage.NormalizeOrgID(record.OrgID) != orgID || record.Service == "" || record.Resolved {
-			continue
-		}
-		counts[record.Service]++
+	counts, more, err := storage.CountOpenIncidentsByService(ctx, collector.store, orgID, known, MaxServicesPerSnapshot)
+	if err != nil {
+		return false, true
 	}
 	for service, count := range counts {
 		value := count
 		ensure(service).ActiveIncidents = &value
 	}
+	if more && len(known) > MaxServicesPerSnapshot {
+		return true, true
+	}
 	for _, item := range collector.serviceListForIncidents(orgID) {
-		if item.Name == "" {
+		if item.Name == "" || (more && !slices.Contains(known, item.Name)) {
 			continue
 		}
 		if ensure(item.Name).ActiveIncidents == nil {
@@ -594,7 +754,7 @@ func (collector *Collector) joinIncidents(orgID string, ensure func(string) *Ser
 			ensure(item.Name).ActiveIncidents = &zero
 		}
 	}
-	return true, false
+	return true, more
 }
 
 func (collector *Collector) serviceListForIncidents(orgID string) []ServiceMetadata {
@@ -959,10 +1119,7 @@ func markProviderCapabilities(snapshot *SnapshotEnvelope, capabilities []core.He
 	marked := make([]core.HealthCapability, 0, len(capabilities))
 	for _, capability := range capabilities {
 		measures := make(map[string]core.MeasureAvailability, len(capability.Measures))
-		actionID := "review_metric_source"
-		if capability.Family == "traces" {
-			actionID = "review_trace_source"
-		}
+		actionID := reviewSourceAction(capability.Family)
 		for measure := range capability.Measures {
 			measures[measure] = core.MeasureAvailability{State: state, ReasonCode: reason, ActionID: actionID}
 		}
@@ -1067,11 +1224,23 @@ func recomputeDerived(snapshot *SnapshotEnvelope) {
 	}
 }
 
-func capabilities(logsConfigured bool) []Capability {
-	logState := core.MeasureAvailability{State: core.HealthNotConfigured, ReasonCode: "source_not_configured", ActionID: "connect_log_source"}
-	if logsConfigured {
-		logState = core.MeasureAvailability{State: core.HealthCollecting, ReasonCode: "availability_is_service_scoped"}
+var logSourceNotConfigured = core.MeasureAvailability{State: core.HealthNotConfigured, ReasonCode: "source_not_configured", ActionID: "connect_log_source"}
+
+// logCapability is the state of all log sources together: that of their reads,
+// or, when the window holds logs, ready or partial if a source failed or
+// stopped.
+func logCapability(sources core.MeasureAvailability, rows []WindowAggregate) core.MeasureAvailability {
+	if !slices.ContainsFunc(rows, func(row WindowAggregate) bool { return row.MatchedLogs > 0 }) {
+		return sources
 	}
+	switch sources.State {
+	case core.HealthError, core.HealthPartial, core.HealthStale:
+		return core.MeasureAvailability{State: core.HealthPartial, ReasonCode: "source_partial", ActionID: "review_log_source"}
+	}
+	return core.MeasureAvailability{State: core.HealthReady}
+}
+
+func capabilities(logState core.MeasureAvailability) []Capability {
 	return []Capability{
 		{Family: "logs", Measures: map[string]core.MeasureAvailability{"activity": logState, "patterns": logState, "anomalies": logState}},
 		{Family: "internal", Measures: map[string]core.MeasureAvailability{"incidents": {State: core.HealthReady}, "patterns": {State: core.HealthReady}}},

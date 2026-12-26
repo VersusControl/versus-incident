@@ -12,6 +12,7 @@ import (
 
 	"github.com/VersusControl/versus-incident/pkg/config"
 	"github.com/VersusControl/versus-incident/pkg/core"
+	"github.com/VersusControl/versus-incident/pkg/redisconn"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
@@ -819,5 +820,37 @@ func TestAttachTailDedupBackend_OnlyBindsTailingSources(t *testing.T) {
 	}
 	if NewRedisTailDedupBackend(nil) != nil {
 		t.Error("NewRedisTailDedupBackend(nil) must yield no backend, not a nil-client wrapper")
+	}
+}
+
+// While Redis is down, reading goes on with the ids in memory, and the ids
+// that could not be saved are saved after it is back.
+func TestTailDedup_SavesLaterWhatRedisMissed(t *testing.T) {
+	ctx := context.Background()
+	backend := newFakeDedupBackend()
+	backend.loadErr = redisconn.ErrUnavailable
+	backend.saveErr = redisconn.ErrUnavailable
+	dedup := NewTailDedup("logs")
+	dedup.SetBackend(backend)
+	if err := dedup.Load(ctx); err != nil {
+		t.Fatalf("load while Redis is down: %v", err)
+	}
+	now := time.Now()
+	dedup.Stage([]DedupRow{{ID: "a", TS: now}}, now.Add(-time.Minute))
+	if err := dedup.Commit(ctx); err != nil {
+		t.Fatalf("commit while Redis is down: %v", err)
+	}
+	if !dedup.Has("a") || backend.size("logs") != 0 {
+		t.Fatalf("known = %v, saved = %d; want the id in memory only", dedup.Has("a"), backend.size("logs"))
+	}
+	backend.loadErr, backend.saveErr = nil, nil
+	if err := dedup.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := dedup.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if backend.size("logs") != 1 {
+		t.Fatalf("saved = %d, want the id saved after Redis is back", backend.size("logs"))
 	}
 }

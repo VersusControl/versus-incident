@@ -6,35 +6,31 @@ Agent learning watches how your workloads normally behave and reports what alert
 
 Each problem it reports is a **finding**. Findings only appear in the UI at first. You decide when they start sending alerts.
 
-![Kubernetes Agent tab for the cluster production: one worker, first grace ending Dec 17, 7 findings today all shadow, four lanes switched on, and four open findings](../../docs/images/kubernetes-learning-agent-tab.png)
+![Kubernetes Agent tab for the cluster production: one learning worker, the Ready to alert date, today's findings all not alerted, learning from logs, events, metrics and traces switched on, and four open findings](../../docs/images/kubernetes-learning-agent-tab.png)
 
 *The Agent tab: what is being learned at the top, what was found below.*
 
-## Before you start
+## Quick start
 
-| You need | Why |
-| --- | --- |
-| Versus already running | With Helm, the commands here use the release `versus-incident` in the namespace `versus`; change them if yours differ. See [Helm](/configuration/helm). |
-| A Versus Enterprise license and image | Learning doesn't run in the open source image. See [Getting Started](/enterprise/getting-started). |
-| PostgreSQL as the main storage | Learned state and findings are saved there. See [PostgreSQL Storage](/configuration/postgres-storage). |
-| The Kubernetes connector | It gives read access to your clusters. See [Configuration](configuration.md). |
-| metrics-server in the cluster | Only for the Metrics lane. |
-| Grafana Tempo or SigNoz, added as a data source | Only for the Traces lane. See [Link a tracing backend](#link-a-tracing-backend). |
+You need:
 
-## 1. Run the learning worker
-
-Learning runs in its own process, the learning worker, next to your main Versus.
-
-### With Helm
+- Versus installed with Helm and connected to your cluster: see [Kubernetes Quickstart](quickstart.md). The commands use the release `versus-incident` in the namespace `versus`.
+- A Versus Enterprise license key: see [Getting Started](/enterprise/getting-started).
+- A PostgreSQL database: see [PostgreSQL Storage](/configuration/postgres-storage).
+- metrics-server in the cluster.
+- Helm 3.14 or newer. To run without Helm, see [Run without Helm](#run-without-helm).
 
 1. Store the license key and the database address in Secrets:
 
    ```bash
+   export LICENSE_KEY='<your license key>'
+   export POSTGRES_DSN='postgres://versus:<password>@<host>:5432/versus?sslmode=require'
+
    kubectl -n versus create secret generic versus-license --from-literal=license_key="$LICENSE_KEY"
    kubectl -n versus create secret generic versus-pg --from-literal=postgres_dsn="$POSTGRES_DSN"
    ```
 
-2. Save these values as `learning-worker.yaml`. Set the tag to the Enterprise version you run:
+2. Save these values as `learning-worker.yaml`. Set `tag` to the Enterprise version you run:
 
    ```yaml
    image:
@@ -55,10 +51,9 @@ Learning runs in its own process, the learning worker, next to your main Versus.
 
    learningWorker:
      enabled: true
-     replicas: 1
    ```
 
-3. Apply them (needs Helm 3.14 or newer):
+3. Apply them:
 
    ```bash
    helm upgrade versus-incident \
@@ -66,91 +61,57 @@ Learning runs in its own process, the learning worker, next to your main Versus.
      -n versus --reset-then-reuse-values -f learning-worker.yaml
    ```
 
-4. Wait until the worker is ready:
+4. Wait until Versus and the learning worker are ready:
 
    ```bash
+   kubectl -n versus rollout status deploy/versus-incident
    kubectl -n versus rollout status deploy/versus-incident-learning-worker
    ```
 
-### Without Helm
+5. Open Versus and sign in as an owner or admin. On the first start with Enterprise, the log shows the password of the built-in `admin` account:
 
-Run a second container from the same Enterprise image, with the same environment and config files as your main Versus. Add one variable, `VERSUS_ROLE`:
+   ```bash
+   kubectl -n versus logs deploy/versus-incident | grep -A6 "DEFAULT ADMIN CREDENTIALS"
+   ```
 
-```yaml
-services:
-  learning-worker:
-    image: ghcr.io/versuscontrol/versus-enterprise:v1.0.0
-    environment:
-      VERSUS_ROLE: learning-worker
-      LICENSE_KEY: ${LICENSE_KEY}
-      STORAGE_TYPE: postgres
-      POSTGRES_DSN: ${POSTGRES_DSN}
-    volumes:
-      - ./config.yaml:/app/config/config.yaml:ro
-      - ./connectors.yaml:/app/config/connectors.yaml:ro
-```
+6. Go to Connectors > Kubernetes, select your cluster, and open the **Agent** tab.
+7. Switch on **Events** and **Metrics**.
+8. Click **Save changes** at the bottom of the page.
 
-Mount `agent_sources.yaml` the same way if you use data sources. The worker has no UI, so check it from inside its container:
+Within a few minutes, both rows show the state Learning, and the Learned column starts to fill. That means it works.
 
-```bash
-docker compose exec learning-worker wget -qO- http://localhost:3000/readyz
-```
+In a workload with 4 or more Pods, one that behaves unlike the others can be reported after about 20 minutes. Changes from a workload's usual level are reported after about 2 hours of data. A healthy cluster may show no findings.
 
-### Replicas and resources
+Findings stay in the UI until you choose which ones send alerts: see [To start alerting](#to-start-alerting).
 
-| Setting | Default | When to change it |
+## What Versus learns from
+
+Learning is off until you switch it on, for each cluster separately.
+
+| Learns from | What it learns | Needs |
 | --- | --- | --- |
-| `replicas` | `1` | Set 2 or more so another worker takes over when one stops, or when you have more than 8 clusters. Each cluster is learned by one worker at a time. |
-| `resources.requests` | 50m CPU, 128Mi memory | Raise them for large clusters. |
-| `resources.limits` | 500m CPU, 512Mi memory | Raise memory if the worker is OOMKilled. |
+| Logs | Log and error rates, and new error messages, for about 24 workloads in each cluster. See [What to expect](#what-to-expect). | Nothing extra |
+| Events | Kubernetes Warning events | Nothing extra |
+| Metrics | CPU and memory of each workload | metrics-server |
+| Traces | Latency and error rate of each operation | A linked tracing backend |
 
-### Cloud identity
-
-By default the worker uses the same ServiceAccount as the main pod, so it needs no extra setup. To give it its own, set `create: true`:
-
-```yaml
-learningWorker:
-  serviceAccount:
-    create: true
-    annotations:
-      eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/versus-learning-worker
-```
-
-Leave `annotations` out to copy the main ServiceAccount's annotations. On EKS, the role's trust policy must also allow the new ServiceAccount, `versus-incident-learning-worker`.
-
-## 2. Turn learning on
-
-Every lane is off until you turn it on, for each cluster separately.
-
-1. Open Connectors > Kubernetes, select a cluster, then open the **Agent** tab.
-2. Switch on the lanes you want:
-
-   | Lane | What it learns | Needs |
-   | --- | --- | --- |
-   | Logs | Log and error rates, and new error messages, for about 24 workloads in each cluster. See [What to expect](#what-to-expect). | Nothing extra |
-   | Events | Kubernetes Warning events | Nothing extra |
-   | Metrics | CPU and memory of each workload | metrics-server |
-   | Traces | Latency and error rate of each operation | A linked tracing backend |
-
-3. To learn only some namespaces, click **Edit scope** next to Logs. The scope applies to all four lanes.
-4. Click **Save changes** at the bottom of the page. If another admin saved in the meantime, both changes are kept; if together they would leave Include namespaces empty, the page asks you to save again to confirm learning all namespaces.
+To learn only some namespaces, click **Edit scope** next to Logs. The scope applies to logs, events, metrics and traces.
 
 ![Save bar reading 1 unsaved change, with Discard and Save changes](../../docs/images/kubernetes-learning-save-bar-close-up.png)
 
-The worker picks up the change within about 30 seconds. If you're not sure where to start, turn on Events and Metrics.
+Changes start when you click **Save changes**; the worker picks them up within about 30 seconds. If another admin saved in the meantime, both changes are kept. If together they would leave Include namespaces empty, the page asks you to save again to confirm learning all namespaces.
 
 ### When a switch is locked
 
-![Agent learning card with the Metrics switch locked off and the reason metrics-server not found in this cluster](../../docs/images/kubernetes-learning-metrics-locked.png)
+![Agent learning card with the Metrics switch locked off and a Why column saying Metrics Server was not found in this cluster](../../docs/images/kubernetes-learning-metrics-locked.png)
 
 *The Why column says what is missing.*
 
 | Locked | Why | Fix |
 | --- | --- | --- |
-| Metrics | metrics-server not found in this cluster | Install metrics-server. |
-| Traces | No tracing backend found in this cluster | Link a tracing backend, below. |
-| Traces | collector found, no trace store | A collector only forwards traces. Link the backend that stores them. |
-| All four | The page shows Read only, or Needs Enterprise | Ask an admin for permission to change infrastructure settings, or add the license. |
+| Metrics | Metrics Server was not found in this cluster. Install it, then turn Metrics on. | Install metrics-server. |
+| Traces | No tracing backend was found in this cluster. Link one as a trace data source. | Link a tracing backend, below. |
+| Traces | Traces are collected here, but not stored in this cluster. Link the place they go to as a trace data source. | Link the backend that stores the traces, below. |
 
 ### Link a tracing backend
 
@@ -185,35 +146,21 @@ agent:
         allow_private_networks: true   # Tempo is on a private address
 ```
 
-With Helm, add this to `learning-worker.yaml` and run the `helm upgrade` command again. Without Helm, restart Versus and the worker.
+See more in [Traces](/agent/data-sources/traces).
 
-The switch can unlock as soon as Versus sees Tempo in the cluster, but the lane stays Paused until you link it. The Why column names the backend to link, for example "Link tempo in monitoring as a trace data source".
+## Read the Agent tab
 
-If the linked backend can't be read, the lane shows Unavailable and Why gives the reason, for example "cannot read tempo: timeout". For tokens and SigNoz options, see [Traces](/agent/data-sources/traces).
-
-## 3. Read the Agent tab
-
-### Agent learning card
-
-| You see | What it means |
-| --- | --- |
-| Workers | How many learning workers are running. |
-| First grace ends | Until this time, no finding from this cluster sends an alert. It disappears once the time has passed. |
-| Findings today | Findings since 00:00 UTC, split into shadow and notified. |
-| Workloads learned | How much of the cluster the lane covers. Traces counts service operations instead. If some are left out, Why usually says what limits the lane; it can also show a note, such as the source Traces reads from. |
-| Warnings icon next to the title | Limits the worker hit. Hover it for details. |
-
-### Lane states
+### Learning states
 
 | State | What it means |
 | --- | --- |
-| Starting, Waiting for inventory or Waiting for first read | The worker is about to read this lane for the first time. |
-| Learning | Working normally. A lane stays in this state and raises findings at the same time. |
+| Starting, Waiting for workloads or Waiting for first read | The worker is about to read this data for the first time. |
+| Learning | Working normally. It stays in this state and raises findings at the same time. |
 | Paused | Something is missing. The Why column says what, or what to do. |
 | Unavailable | The last read failed. The Why column says why, and the worker keeps retrying. |
-| Inventory stale | The main Versus has stopped updating the cluster's workload list. Check that it is running. |
-| Not in this version | The worker's version can't learn this lane. Run the worker and the main Versus on the same version. |
-| Off | The lane is switched off. |
+| Out of date | The main Versus has stopped updating the cluster's workload list. Check that it is running. |
+| Versions differ | The worker and the main Versus run different versions. Run the worker and the main Versus on the same version. |
+| Off | Learning from this data is switched off. |
 
 ### Findings
 
@@ -223,64 +170,69 @@ To see why a finding ended, open it and hover its **Ended** label. The usual rea
 
 | Reason | What it means |
 | --- | --- |
-| back to normal | The workload was back to normal for about 10 minutes. |
-| still raised; now learned as the usual level | Warning events or log errors stayed high for about 30 minutes, so that level now counts as usual. The finding ends about 45 minutes after it opened. The problem may still be there and isn't reported again at that level, so check the workload. |
+| Back to normal | The workload was back to normal for about 10 minutes. |
+| Still high, and now learned as the usual level | Warning events or log errors stayed high for about 30 minutes, so that level now counts as usual. The finding ends about 45 minutes after it opened. The problem may still be there and isn't reported again at that level, so check the workload. |
 
-![Detail panel for checkout/checkout-api: median CPU at 420m against a usual 110m, 3.82 times usual, 4 Pods, a timeline of 8 sightings, and the Baseline layer outlined](../../docs/images/kubernetes-learning-panel-cpu.png)
+![Detail panel for checkout/checkout-api: CPU of a typical Pod at 0.42 cores against a usual level of 0.11 cores, 3.8 times as high, 4 Pods running, a timeline of 8 sightings, and Usual level outlined](../../docs/images/kubernetes-learning-panel-cpu.png)
 
-*The value, the usual value, when it was seen, and the layer that raised it (outlined).*
+*The value, the usual value, when it was seen, and the layer that raised it (outlined). The Trend tile appears only when Trend raised the finding.*
 
-A **layer** is one way of spotting a problem. Its name is what you use later to choose which findings alert.
+### What to expect
 
-| Layer | Finds | Can start judging |
-| --- | --- | --- |
-| Sibling | One Pod that behaves unlike the other Pods of its workload | Once Pods are 10 to 20 minutes old. Comparing CPU and memory between Pods needs 4 or more. |
-| Version | A new release that is worse than the previous one, or a stalled rollout | During a rollout |
-| Baseline | A workload away from its own usual level | After about 2 hours of data; by hour of the week after a week |
-| Trend | Memory climbing toward its limit, or a container held at its CPU limit | Memory: after 3 hours. CPU: after 15 minutes. |
+- Memory is reported only when it rises. A drop is never a finding. CPU is reported in both directions by the Usual level layer.
+- Node changes don't count against a DaemonSet. Warning events from a node shutting down, or from a node that joined in the last 10 minutes, are ignored for its DaemonSet Pods.
+- Scaling resets part of the usual level. At a Pod count it hasn't seen, a workload's CPU and memory are learned again before they are judged.
+- Logs are learned for about 24 workloads in each cluster. To choose which ones, narrow the namespaces in Edit scope; this changes which workloads are followed and doesn't add more. To cover more, [add a log source](../data-sources.md#add-a-source) and turn the main agent on. Events and Metrics don't have this limit.
+- Log capture is a separate feature. It's in the cluster's Settings, behind the gear at the right of the tab bar.
 
-### Look up
-
-To check a workload that has no finding, click **Look up**. Enter its namespace and name to see whether each layer has learned it.
-
-![Look up tab for payments/payment-service: Known, 1 open finding, Baseline and Sibling Learned, Version Watching rollout](../../docs/images/kubernetes-learning-lookup-result.png)
-
-## 4. Turn findings into alerts
-
-With the default settings, no finding ever sends an alert. Waiting for the first grace to end is not enough, because `alert_layers` starts empty.
+## Turn findings into alerts
 
 A finding sends an alert only when all of these are true:
 
-| Check | Default | What to do | Shadow reason if it fails |
+| Check | Default | What to do | What you see if it fails |
 | --- | --- | --- | --- |
-| The agent mode is Detect | Training | Switch the mode in Admin > Runtime mode | Agent in shadow mode |
-| Its layer is in `alert_layers` | No layers | Add the layer, as shown below | Layer in shadow |
-| The cluster's first grace is over | 24 hours | Wait, or change `first_grace` | First grace |
-| No linked data source has already alerted on that workload | | Nothing | Covered by a data source |
+| The agent mode is Detect | Training | Switch the mode in Admin > Agent mode | The agent is not in Detect mode, so it sends no alerts. To turn them on, choose Detect in Admin > Agent mode. |
+| Its layer is in `alert_layers` | No layers | Add the layer, as shown below | Alerts are off for findings from Last version. To turn them on, add `version` to `alert_layers` in `connectors.yaml`. |
+| The Ready to alert time has passed | 24 hours after learning starts | Wait, or change `first_grace` | Found while Versus was still learning this cluster, so no alert was sent. |
 
-A finding that fails a check is marked Shadow: recorded, but silent. To see why, open it and hover the icon on its Shadow label.
+Each finding comes from one **layer**, a way of spotting a problem. The `alert_layers` setting lists the layers that may send alerts. It starts empty, so no finding alerts until you add a layer by its name in settings:
 
-![Open findings: the Pod and Rollout rows are Shadow, the two Workload rows are Notified](../../docs/images/kubernetes-learning-findings-open.png)
+| Layer | Name in settings | Finds | Can start judging |
+| --- | --- | --- | --- |
+| Other Pods | `sibling` | One Pod that behaves unlike the other Pods of its workload | Once Pods are 10 to 20 minutes old. Comparing CPU and memory between Pods needs 4 or more. |
+| Last version | `version` | A new release that is worse than the previous one, or a stalled rollout | During a rollout |
+| Usual level | `baseline` | A workload away from its own usual level | After about 2 hours of data; by hour of the week after a week |
+| Trend | `trend` | Memory climbing toward its limit, or a container held at its CPU limit | Memory: after 3 hours. CPU: after 15 minutes. |
 
-*Here only the Baseline layer may alert, so the other two findings stay Shadow.*
+![Open findings: the Pod and Rollout rows are Not alerted, the two Workload rows are Alerted](../../docs/images/kubernetes-learning-findings-open.png)
 
-To start alerting:
+*Here only the Usual level layer may alert, so the other two findings stay Not alerted.*
 
-1. Leave everything in shadow for a few days and review the findings.
-2. Pick a layer whose findings you trust, and add it to `alert_layers`.
+### To start alerting
 
-   `connectors.yaml`:
+> **Warning:** Detect mode is shared. It also lets the agent alert on your other data sources, such as Loki or Prometheus. Check that you want those alerts before step 2.
+
+1. Review the findings for a few days.
+2. In Admin > Agent mode, choose **Detect**, then click **Turn on Detect**. Kubernetes findings still send no alerts, because `alert_layers` is empty. An AI key is optional; see [Switch the agent mode](/enterprise/getting-started#_6-switch-the-agent-mode).
+3. In the cluster's **Agent** tab, find an open finding you want alerts for.
+4. Hover its **Not alerted** label. It names the value to add to `alert_layers`.
+
+   ![Findings table with one Rollout finding for payments/payment-service and the help box of its Not alerted label open: alerts are off for findings from Last version, add version to alert_layers in connectors.yaml, with a YAML example and a line for Helm](../../docs/images/kubernetes-learning-not-alerted-help.png)
+
+   *Hover Not alerted to see what to add to your settings.*
+
+5. Add that value to your settings. This example adds `version`.
+
+   Without Helm, in `connectors.yaml`:
 
    ```yaml
    connectors:
      kubernetes:
-       auth:
-         mode: in_cluster
        anomaly_detection:
          alert_layers: [version]
    ```
 
-   Helm: add this to `learning-worker.yaml`, then run the `helm upgrade` command from step 1 again.
+   With Helm, in `learning-worker.yaml`:
 
    ```yaml
    connectors:
@@ -289,26 +241,26 @@ To start alerting:
          alert_layers: [version]
    ```
 
-   During a cluster's first 24 hours of learning, no finding sends an alert, even from a layer you add here.
+   To alert on more layers, list them all: `[version, baseline]`. If a cluster has its own `alert_layers`, add the value to that list, because it replaces the shared one.
 
-3. In Admin > Runtime mode, choose **Detect**. In the "Arm detect mode?" dialog, click **Arm detect**. This needs an AI key; see [Switch the agent mode](/enterprise/getting-started#_6-switch-the-agent-mode).
-4. Add more layers when you're ready.
+6. Apply the change. With Helm, run the `helm upgrade` command from the [Quick start](#quick-start) again. Without Helm, save the file; the worker reads it within about 30 seconds.
+7. Check the finding again. If it was seen in the last 10 minutes, its label changes to **Alerted** and it links to its incident. Otherwise, it alerts when the problem is seen again.
 
-> **Warning:** The mode is shared. Detect also lets the agent alert on your other data sources, such as Loki or Prometheus.
+If the label still says Not alerted, hover it again: it shows the next check that fails. During a cluster's first 24 hours of learning, that is usually the Ready to alert time.
 
-Alerts open an incident and use your notification channels and on-call. A finding seen in the last 10 minutes alerts as soon as the last check passes. Each finding alerts once.
+Each finding alerts once. Alerts open an incident and go to your notification channels; high and critical ones also page on-call, if on-call is turned on.
 
 Crash loops and other failures on the Issues tab have their own switch and don't depend on any of this. See [Auto Detect Issue](auto-detect-issue.md#alerts).
 
-## 5. Customize a cluster
+## Customize a cluster
 
 You only need the keys you want to change. When you have several clusters, set shared values at the top and override single settings for one cluster. A list replaces the shared list; it isn't added to it.
 
-### With Helm
+### Settings with Helm
 
 Add an `anomalyDetection` block to `learning-worker.yaml`. The keys inside it are written in snake_case.
 
-One cluster:
+One cluster, with alerts on for Last version (`version`):
 
 ```yaml
 connectors:
@@ -320,7 +272,7 @@ connectors:
         exclude: [kube-system, monitoring]
 ```
 
-Several clusters:
+Several clusters, with alerts on for Last version everywhere, and for Trend (`trend`) as well in production:
 
 ```yaml
 connectors:
@@ -345,19 +297,11 @@ connectors:
           eks: {clusterName: staging, region: eu-west-1}
 ```
 
-Apply it with the same command as before:
+Run the `helm upgrade` command from the [Quick start](#quick-start) again. Versus and the worker restart with the new settings. To go back to a default, set the key to its default value; deleting the line keeps the old value.
 
-```bash
-helm upgrade versus-incident \
-  oci://ghcr.io/versuscontrol/charts/versus-incident \
-  -n versus --reset-then-reuse-values -f learning-worker.yaml
-```
+### Settings without Helm
 
-Versus and the worker restart with the new settings. To go back to a default, set the key to its default value; deleting the line keeps the old value.
-
-### Without Helm
-
-Add an `anomaly_detection` block to `connectors.yaml`. For one cluster, put it directly under `kubernetes`, as in [Turn findings into alerts](#_4-turn-findings-into-alerts). For several:
+Add an `anomaly_detection` block to `connectors.yaml`. For one cluster, put it directly under `kubernetes`, as in [To start alerting](#to-start-alerting). For several, with the same alerts as the Helm example:
 
 ```yaml
 connectors:
@@ -396,8 +340,8 @@ anomaly_detection:   # anomalyDetection in Helm values
 
 | Key | Default | Allowed | What it changes |
 | --- | --- | --- | --- |
-| `first_grace` | `24h` | `0s` to `30d` | How long a newly learned cluster stays silent. It runs once, and doesn't restart when you switch lanes off and on. |
-| `alert_layers` | `[]` | `sibling`, `version`, `baseline`, `trend` | Layers that may send alerts. None of them alert during `first_grace`. |
+| `first_grace` | `24h` | `0s` to `30d` | How long a newly learned cluster stays silent. It runs once, and doesn't restart when you switch learning off and on. |
+| `alert_layers` | `[]` | `sibling` (Other Pods), `version` (Last version), `baseline` (Usual level), `trend` (Trend) | Layers that may send alerts. None of them alert during `first_grace`. |
 | `namespaces.include` | `[]` (all) | Up to 64 names | Learn only these namespaces. |
 | `namespaces.exclude` | `[kube-system]` | Up to 64 names | Never learn these. A namespace must pass both this and the scope in the UI. |
 
@@ -413,8 +357,8 @@ anomaly_detection:   # anomalyDetection in Helm values
 | `logs.skip_containers` | Common proxies and log shippers | Up to 64 names | Containers whose logs aren't learned. |
 | `metrics.interval` | `60s` | `15s` to `15m` | How often CPU and memory are read. |
 | `metrics.response_limit` | `16MiB` | `1MiB` to `256MiB` | Largest metrics response accepted. |
-| `metrics.max_pods` | `5000` | 1 to 100000 | Pods learned, for all lanes. |
-| `metrics.max_workloads` | `2000` | 1 to 50000 | Workloads learned, for all lanes. The Baseline layer stops at 2,000. |
+| `metrics.max_pods` | `5000` | 1 to 100000 | Pods learned, for logs, events, metrics and traces. |
+| `metrics.max_workloads` | `2000` | 1 to 50000 | Workloads learned, for logs, events, metrics and traces. The Usual level layer stops at 2,000. |
 | `events.interval` | `60s` | `15s` to `15m` | How often events are read. |
 
 The default list of skipped containers is below. Your own list replaces it, so copy the names you want to keep:
@@ -429,7 +373,7 @@ anomaly_detection:   # anomalyDetection in Helm values
 
 #### Sensitivity
 
-Raise a value for fewer findings, except where noted. Shares are fractions: `0.25` means 25%.
+Raise a value for fewer findings, except where noted. Shares are fractions: `0.25` means 25%. In the keys, `sibling` is the Other Pods layer, `version` is Last version, and `baseline` is Usual level.
 
 | Key | Default | Allowed | What it changes |
 | --- | --- | --- | --- |
@@ -445,14 +389,60 @@ Raise a value for fewer findings, except where noted. Shares are fractions: `0.2
 | `detection.baseline_min_shift` | `0.25` | 0 to 10 | Smallest move from the usual level that is reported. |
 | `detection.rollout_stall_after` | `30m` | `1m` to `24h` | How long a rollout may take before it is reported as stalled. |
 
-## 6. Keep a history (optional)
+## Run the learning worker
+
+### Run without Helm
+
+Learning runs in its own process, the learning worker. Run it as a second container from the same Enterprise image, with the same environment and config files as your main Versus. Add one variable, `VERSUS_ROLE`:
+
+```yaml
+services:
+  learning-worker:
+    image: ghcr.io/versuscontrol/versus-enterprise:v1.0.0
+    environment:
+      VERSUS_ROLE: learning-worker
+      LICENSE_KEY: ${LICENSE_KEY}
+      STORAGE_TYPE: postgres
+      POSTGRES_DSN: ${POSTGRES_DSN}
+    volumes:
+      - ./config.yaml:/app/config/config.yaml:ro
+      - ./connectors.yaml:/app/config/connectors.yaml:ro
+```
+
+Mount `agent_sources.yaml` the same way if you use data sources. Check the worker from inside its container:
+
+```bash
+docker compose exec learning-worker wget -qO- http://localhost:3000/readyz
+```
+
+### Replicas and resources
+
+| Setting | Default | When to change it |
+| --- | --- | --- |
+| `replicas` | `1` | Set 2 or more so another worker takes over when one stops, or when you have more than 8 clusters. Each cluster is learned by one worker at a time. |
+| `resources.requests` | 50m CPU, 128Mi memory | Raise them for large clusters. |
+| `resources.limits` | 500m CPU, 512Mi memory | Raise memory if the worker is OOMKilled. |
+
+### Cloud identity
+
+By default the worker uses the same ServiceAccount as the main pod, so it needs no extra setup. To give it its own, set `create: true`:
+
+```yaml
+learningWorker:
+  serviceAccount:
+    create: true
+    annotations:
+      eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/versus-learning-worker
+```
+
+## Keep a history (optional)
 
 Learning works fully without this. A history store keeps the numbers behind it in an S3 bucket, or in an S3-compatible store such as MinIO.
 
 | | Without history | With history |
 | --- | --- | --- |
 | Findings and alerts | The same | The same |
-| An outage was learned as normal | Wait for the baseline to relearn | Rebuild the CPU and memory baseline without the bad days, once you have 7 days of history |
+| An outage was learned as normal | Wait for the usual level to be learned again | Rebuild the CPU and memory baseline without the bad days, once you have 7 days of history |
 | Data outside PostgreSQL | None | Workload, Pod and node names, values and counts. Never log text. |
 | Cost | None | One bucket to pay for and look after, and up to 10 MiB more worker memory |
 
@@ -556,7 +546,7 @@ worker:
 
 ### Rebuild a baseline
 
-There's no button for this yet, so use the API. The Metrics lane must be on. Run all the steps in the same terminal.
+A baseline is the usual level Versus has learned for each workload. Use the API to rebuild it for CPU and memory. Metrics must be switched on in the Agent tab. Run all the steps in the same terminal.
 
 1. Sign in as the built-in admin. If your team turned that account off, an owner or admin must first click **Enable default admin user** in Admin > Members & roles; its password is unchanged. Use the address you open Versus at, without a trailing slash:
 
@@ -611,44 +601,23 @@ There's no button for this yet, so use the API. The Metrics lane must be on. Run
 | `coverage` | Share of the period that has history, from 0 to 1. |
 | `after` | How many workloads are ready to judge, how many changed, and the largest change. |
 
-## What to expect
-
-- Memory is reported only when it rises. A drop is never a finding. CPU is reported in both directions by the Baseline layer.
-- Node changes don't count against a DaemonSet. Warning events from a node shutting down, or from a node that joined in the last 10 minutes, are ignored for its DaemonSet Pods.
-- Scaling resets part of the baseline. At a Pod count it hasn't seen, a workload's CPU and memory are learned again before they are judged.
-- Logs are learned for about 24 workloads in each cluster. A cluster has at most 32 log streams, and a quarter of them are kept for comparing Pods and versions. To cover more, [link a log source](#when-a-data-source-is-linked) and turn the main agent on. Events and Metrics don't have this limit.
-- Log capture is a separate feature. It's in the cluster's Settings, behind the gear at the right of the tab bar.
-
-### When a data source is linked
-
-If the main agent already learns from a data source linked to the cluster, the worker leaves part of the Baseline layer to it, so you don't get two alerts for one problem:
-
-| Linked source | The main agent takes over | The worker keeps |
-| --- | --- | --- |
-| Metrics, such as Prometheus | The usual CPU and memory of each workload | Warning events of each workload, comparing Pods and versions, and the Trend layer |
-| Logs, linked in the cluster's Settings | Usual log rates and new error messages | Comparing Pods and versions, including new errors in a release |
-| Traces, such as Tempo | The usual latency and error rate of each operation | Comparing versions |
-
-This happens only when the main agent is on (`enable: true` under `agent`) and can use the source. If it's off, or the source's settings are incomplete, the worker keeps learning everything itself.
-
 ## Troubleshooting
 
 | What you see | Cause | Fix |
 | --- | --- | --- |
-| Learning worker is not running | No worker has started | Set `learningWorker.enabled: true`, then check the logs: `kubectl -n versus logs deploy/versus-incident-learning-worker`. |
-| Needs Postgres main storage | Versus uses file storage | Switch to PostgreSQL. |
+| Learning is not running | No worker has started | Set `learningWorker.enabled: true`, then check the logs: `kubectl -n versus logs deploy/versus-incident-learning-worker`. |
+| Needs a Postgres database | Versus uses file storage | Switch to PostgreSQL. |
 | `helm upgrade` fails with a `learningWorker.enabled=true needs` message | The image, license or storage setting is missing | The message names the value to set. |
-| No worker owns this cluster | Each worker takes at most 8 clusters, or the cluster's settings are invalid | Hover the warnings icon for the reason. Add a replica, or fix the settings. |
-| Status is stale | The worker stopped reporting | Check that its pod is running, and read its log. |
-| Traces is Paused with "Link tempo in monitoring as a trace data source" | The backend was found but not linked | [Link a tracing backend](#link-a-tracing-backend). |
-| Traces is Unavailable with "cannot read tempo: …" | The linked backend didn't answer or refused the request. The text after the name says which. | Check the data source's address and token, and that the worker can reach it. |
-| Every finding stays Shadow | One of the four alert checks fails | Open a finding and hover its Shadow icon, then see [Turn findings into alerts](#_4-turn-findings-into-alerts). |
+| Waiting for a learning worker | Each worker takes at most 8 clusters, or the cluster's settings are invalid | Hover the warnings icon for the reason. Add a replica, or fix the settings. |
+| Status is out of date | The worker stopped reporting | Check that its pod is running, and read its log. |
+| Traces is Paused with "Found tempo in namespace monitoring. Link it as a trace data source to learn from it." | The backend was found but not linked | [Link a tracing backend](#link-a-tracing-backend). |
+| Traces is Unavailable with "Cannot read traces from tempo: …" | The linked backend didn't answer or refused the request. The text after the name says which, and what to check. | Check the data source's address and token, and that the worker can reach it. |
+| Every finding is Not alerted | One of the alert checks fails | Hover the Not alerted label to see which one, then see [To start alerting](#to-start-alerting). |
 | A settings change has no effect | The block has an unknown key or a value out of range | Look for `has invalid anomaly settings` in the worker's log. It names the key. Until you fix it, the cluster isn't learned after a restart, which includes every Helm change. Without a restart, the last valid settings stay in use. |
-| A layer says Too few replicas | The workload has too few Pods to compare | Nothing to fix. The other layers still watch it. |
+| A layer says Too few Pods | The workload has too few Pods to compare | Nothing to fix. The other layers still watch it. |
 
 ## See also
 
 - [Auto Detect Issue](auto-detect-issue.md): crashes, failed rollouts and the changes before them
 - [Multi-Cluster](multi-cluster.md): connect more clusters
 - [Shadow Mode](/agent/shadow-mode) and [AI Detect Mode](/agent/ai-detect-mode): what the agent modes do
-- [How anomaly detection works](/in-development/kubernetes-anomaly-detection): the methods behind each layer

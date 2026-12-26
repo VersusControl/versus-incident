@@ -7,9 +7,10 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/config"
+	"github.com/VersusControl/versus-incident/pkg/core"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 // PagerDuty API v2 payload structures
@@ -36,7 +37,7 @@ type PagerDutyProvider struct {
 func NewPagerDutyProvider(routingKey string) *PagerDutyProvider {
 	return &PagerDutyProvider{
 		routingKey: routingKey,
-		httpClient: &http.Client{Timeout: 10 * time.Second},
+		httpClient: &http.Client{Timeout: utils.ClientTimeout},
 	}
 }
 
@@ -83,7 +84,7 @@ func (p *PagerDutyProvider) TriggerOnCall(ctx context.Context, incidentID string
 
 	// Check response
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("PagerDuty API returned non-success status: %d", resp.StatusCode)
+		return core.RateLimited(resp, fmt.Errorf("PagerDuty API returned non-success status: %d", resp.StatusCode))
 	}
 
 	log.Printf("PagerDuty incident escalated: %s", incidentID)

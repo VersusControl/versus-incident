@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/VersusControl/versus-incident/pkg/config"
+	"github.com/VersusControl/versus-incident/pkg/core"
 	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
@@ -102,7 +103,7 @@ func (p *ServiceNowProvider) TriggerOnCall(ctx context.Context, incidentID strin
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("ServiceNow API returned non-success status: %d", resp.StatusCode)
+		return core.RateLimited(resp, fmt.Errorf("ServiceNow API returned non-success status: %d", resp.StatusCode))
 	}
 
 	log.Printf("ServiceNow record created for incident: %s", incidentID)

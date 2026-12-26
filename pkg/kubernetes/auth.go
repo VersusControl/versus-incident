@@ -19,6 +19,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/VersusControl/versus-incident/pkg/safego"
 )
 
 const maxCredentialFileBytes = int64(1 << 20)
@@ -75,14 +77,14 @@ func lockContext(ctx context.Context, mu *sync.Mutex) error {
 	const waiting, taken, abandoned = 0, 1, 2
 	var state atomic.Int32
 	acquired := make(chan struct{})
-	go func() {
+	safego.Go("kubernetes credential lock", func() {
 		mu.Lock()
 		if state.CompareAndSwap(waiting, taken) {
 			close(acquired)
 			return
 		}
 		mu.Unlock()
-	}()
+	})
 	select {
 	case <-acquired:
 		return nil
@@ -855,15 +857,20 @@ func (source *expiringBearerSource) startRefreshLocked(now time.Time) {
 	ctx, cancel := context.WithTimeout(source.lifetime, timeout)
 	done := make(chan struct{})
 	source.inflight = done
-	go func() {
+	safego.Go("kubernetes token refresh", func() {
 		defer cancel()
-		token, expires, err := source.refresh(ctx)
+		var token string
+		var expires time.Time
+		err := safego.Call("kubernetes token refresh", func() (err error) {
+			token, expires, err = source.refresh(ctx)
+			return err
+		})
 		source.mu.Lock()
 		defer close(done)
 		defer source.mu.Unlock()
 		source.inflight = nil
 		source.recordLocked(ctx, token, expires, err)
-	}()
+	})
 }
 
 // recordLocked records a refresh outcome. A refresh the source's Close ended

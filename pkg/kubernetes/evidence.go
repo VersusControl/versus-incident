@@ -18,7 +18,9 @@ import (
 	kubechanges "github.com/VersusControl/versus-incident/pkg/kubernetes/changes"
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
 	"github.com/VersusControl/versus-incident/pkg/logging"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/VersusControl/versus-incident/pkg/storage"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 type inventoryReadContextKey struct{}
@@ -84,7 +86,7 @@ func evidenceReadFailure(stage evidenceReadStage, err error) error {
 		cause = next
 	}
 	if stage != evidenceIdentityProof || identityProofLog.allow(class) {
-		logging.Debugf("kubernetes: historical evidence failed stage=%s class=%s cause_type=%T", stage, class, cause)
+		logging.Debugf("kubernetes: historical evidence failed stage=%s class=%s cause_type=%T", stage, class, utils.SafeErrorText(cause))
 	}
 	return &evidenceReadError{stage: stage, cause: err}
 }
@@ -1588,7 +1590,7 @@ func identityProofFailure(err error) error {
 	// The identity read is the proof's first request, so an exhausted operation
 	// budget here means its time ran out before the cluster answered.
 	switch errorClass(err) {
-	case "unavailable", "timeout", "throttled", "budget_exhausted":
+	case "unavailable", "timeout", "throttled", "budget_exhausted", classInternalError:
 		return restoreProofUnanswered{err}
 	}
 	return inventoryPayloadError{err}
@@ -1912,7 +1914,7 @@ func (service *Service) proveStoredKinds(ctx context.Context, checks []storedKin
 	var workers sync.WaitGroup
 	for worker := 0; worker < min(restoreProofParallel, len(checks)); worker++ {
 		workers.Add(1)
-		go func() {
+		safego.Go("kubernetes access check", func() {
 			defer workers.Done()
 			for {
 				if failed.Load() || ctx.Err() != nil {
@@ -1923,7 +1925,9 @@ func (service *Service) proveStoredKinds(ctx context.Context, checks []storedKin
 					return
 				}
 				check := checks[position]
-				if err := service.authorizeEvidenceKind(ctx, check.namespace, check.id); err != nil {
+				if err := safego.Call("kubernetes access check", func() error {
+					return service.authorizeEvidenceKind(ctx, check.namespace, check.id)
+				}); err != nil {
 					failures[position] = err
 					failed.Store(true)
 					if errors.Is(err, ErrUnauthorized) {
@@ -1933,7 +1937,7 @@ func (service *Service) proveStoredKinds(ctx context.Context, checks []storedKin
 				}
 				passed.Add(1)
 			}
-		}()
+		})
 	}
 	workers.Wait()
 	// A read stopped because another failed carries only the cancellation;

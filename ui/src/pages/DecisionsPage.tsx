@@ -12,8 +12,10 @@ import {
   Eraser,
   Eye,
   EyeOff,
+  Layers,
   Send,
   Timer,
+  type LucideIcon,
 } from "lucide-react";
 import clsx from "clsx";
 import {
@@ -22,7 +24,7 @@ import {
   type DetectStats,
   type ShadowEvent,
 } from "@/lib/api";
-import { fmtAbs, fmtRel, truncate } from "@/lib/format";
+import { alertService, alertServiceWords, fmtAbs, fmtRel, formatDuration, truncate } from "@/lib/format";
 import { useTableKeys } from "@/lib/hooks";
 import { buildSpikeRows, type SpikeRow } from "@/lib/spikeRows";
 import { useBulkSelection } from "@/lib/useBulkSelection";
@@ -36,6 +38,7 @@ import { SkRows } from "@/components/Skeleton";
 import { RetryableError } from "@/components/RetryableError";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Pagination } from "@/components/Pagination";
+import { PatternLink } from "@/components/PatternLink";
 import { PeekPanel, PeekField } from "@/components/PeekPanel";
 import { SortHeader } from "@/components/SortHeader";
 import { tsValue, useSortableRows } from "@/lib/sortRows";
@@ -45,8 +48,25 @@ import {
   SelectAllCheckbox,
 } from "@/components/BulkActionBar";
 import { usePagination } from "@/lib/pagination";
+import { usePermission } from "@/lib/usePermission";
 import { useToast } from "@/components/toastContext";
 import { EmptyState, EmptyValue } from "@/components/feedback";
+import { serverError, errorSentence } from "@/lib/plainText";
+import { incidentSourceLabel } from "@/lib/incidentPresentation";
+import {
+  addedToIncident,
+  checksLabel,
+  matchesOutcome,
+  outcomeFilters,
+  outcomeLabel,
+  outcomeReason,
+  patternPlace,
+  seenLabel,
+  usualLevel,
+  verdictLabel,
+  type Decided,
+  type OutcomeFilter,
+} from "@/lib/decisionLabels";
 
 type Tab = "detect" | "shadow" | "spike";
 
@@ -58,6 +78,7 @@ type Tab = "detect" | "shadow" | "spike";
 export function DecisionsPage() {
   const [params] = useSearchParams();
   const [outcomeFilter, setOutcomeFilter] = useState<OutcomeFilter>("all");
+  const canManage = usePermission("runtime:manage");
   const raw = params.get("tab");
   const tab: Tab =
     raw === "shadow" ? "shadow" : raw === "spike" ? "spike" : "detect";
@@ -70,6 +91,9 @@ export function DecisionsPage() {
     queryKey: ["detect-stats"],
     queryFn: api.detectStats,
   });
+  // The Detect tab loads every event in the log. The filters count them here,
+  // since the server's counters don't tell a new alert from a repeat.
+  const detectEvents = useQuery({ queryKey: ["detect"], queryFn: api.listDetect, enabled: tab === "detect" });
   const shadowStats = useQuery({
     queryKey: ["shadow-stats"],
     queryFn: api.shadowStats,
@@ -95,7 +119,7 @@ export function DecisionsPage() {
           ? `${spikeCount} spikes detected`
           : undefined
         : shadowStats.data
-          ? `${shadowStats.data.events} entries · ${shadowStats.data.total_signals} signals`
+          ? `${shadowStats.data.events} entries, ${shadowStats.data.total_signals} signals`
           : undefined;
 
   return (
@@ -145,12 +169,8 @@ export function DecisionsPage() {
                       aria-label="Outcome filter"
                       className="inline-flex flex-wrap gap-0.5 rounded-control border border-ink-500 bg-surface-raised p-0.5 text-xs"
                     >
-                      {OUTCOMES.map((filter) => {
-                        const count = detectStats.data
-                          ? filter === "all"
-                            ? (detectStats.data.events ?? 0)
-                            : (detectStats.data[`outcome_${filter}`] ?? 0)
-                          : undefined;
+                      {outcomeFilters.map(({ id: filter, label }) => {
+                        const count = detectEvents.data?.filter((event) => matchesOutcome(filter, event)).length;
                         return (
                           <button
                             key={filter}
@@ -163,7 +183,7 @@ export function DecisionsPage() {
                                 : "text-ink-300 hover:text-ink-100",
                             )}
                           >
-                            {OUTCOME_LABELS[filter]}
+                            {label}
                             {count !== undefined && (
                               <span className="ml-1 text-2xs opacity-70">
                                 ({count})
@@ -175,9 +195,9 @@ export function DecisionsPage() {
                     </div>
                   }
                 />
-                <LogActions key={tab} tab={tab} />
+                {canManage && <LogActions key={tab} tab={tab} />}
               </>
-            ) : tab !== "spike" ? (
+            ) : canManage && tab !== "spike" ? (
               // key={tab} resets confirm/mutation state when the tab flips so a
               // pending Clear dialog can never target the other log.
               <LogActions key={tab} tab={tab} />
@@ -224,7 +244,7 @@ function LogActions({ tab }: { tab: "detect" | "shadow" }) {
       toast.push({
         tone: "ok",
         title: `${name} log cleared`,
-        description: `${r.cleared} events removed from disk.`,
+        description: `${r.cleared} events removed.`,
       });
     },
     onError: (err) => {
@@ -232,8 +252,8 @@ function LogActions({ tab }: { tab: "detect" | "shadow" }) {
       // failure visible even if the operator already closed it.
       toast.push({
         tone: "error",
-        title: `Couldn't clear the ${tab} log`,
-        description: err instanceof Error ? err.message : String(err),
+        title: `Couldn't clear the ${name} log`,
+        description: errorSentence(err),
       });
     },
   });
@@ -252,13 +272,12 @@ function LogActions({ tab }: { tab: "detect" | "shadow" }) {
       </button>
       {confirmClear && (
         <ConfirmDialog
-          title={`Clear ${tab} log`}
+          title={`Clear ${name} log`}
           message={
             <>
-              This permanently removes every {tab} event from disk — the audit
-              trail of what the agent{" "}
-              {tab === "detect" ? "decided" : "would have decided"} is lost.
-              This cannot be undone.
+              This removes every {name} event, and you lose the record of what
+              the agent {tab === "detect" ? "decided" : "would have decided"}.
+              You can't undo this.
             </>
           }
           confirmLabel="Clear"
@@ -278,28 +297,6 @@ function LogActions({ tab }: { tab: "detect" | "shadow" }) {
 // filter strip (counts double as the stats strip) and empty copy preserved.
 // ---------------------------------------------------------------------------
 
-const OUTCOMES = [
-  "all",
-  "emitted",
-  "cached",
-  "dry",
-  "quota",
-  "ai_error",
-  "send_error",
-] as const;
-type OutcomeFilter = (typeof OUTCOMES)[number];
-
-// Filter labels are humanized; the raw snake_case key stays the API value.
-const OUTCOME_LABELS: Record<OutcomeFilter, string> = {
-  all: "All",
-  emitted: "Emitted",
-  cached: "Cached",
-  dry: "Dry",
-  quota: "Quota",
-  ai_error: "AI error",
-  send_error: "Send error",
-};
-
 const DETECT_COLS = 11;
 
 function DetectTab({
@@ -315,8 +312,7 @@ function DetectTab({
 
   const list = useMemo(() => {
     if (!events.data) return [];
-    if (filter === "all") return events.data;
-    return events.data.filter((e) => e.outcome === filter);
+    return events.data.filter((e) => matchesOutcome(filter, e));
   }, [events.data, filter]);
 
   // Click-to-sort on When (by the real decision timestamp). Default: newest
@@ -356,7 +352,7 @@ function DetectTab({
             error={events.error}
             onRetry={() => events.refetch()}
             retrying={events.isRefetching}
-            context="Couldn't load detect decisions"
+            context="Couldn't load Detect decisions"
           />
         </div>
       )}
@@ -366,7 +362,7 @@ function DetectTab({
             error={stats.error}
             onRetry={() => stats.refetch()}
             retrying={stats.isRefetching}
-            context="Couldn't load detect stats — filter counts hidden meanwhile"
+            context="Couldn't load the Detect totals"
           />
         </div>
       )}
@@ -403,13 +399,13 @@ function DetectTab({
                   label="When"
                   {...sorted.headerProps("when")}
                 />
-                <th className="w-28">Outcome</th>
+                <th className="w-56 min-w-40">Outcome</th>
                 <th className="w-24">Verdict</th>
                 <th className="w-24">Severity</th>
                 <th className="w-32">Pattern</th>
-                <th>Title / Sample</th>
-                <th className="w-16 text-right">Freq</th>
-                <th className="w-16 text-right">ms</th>
+                <th className="min-w-72">Title / Sample</th>
+                <th className="w-24 text-right">Seen</th>
+                <th className="w-20 whitespace-nowrap text-right">AI time</th>
               </tr>
             </thead>
             <tbody>
@@ -423,8 +419,8 @@ function DetectTab({
                         selected outcome. */}
                     {(events.data?.length ?? 0) === 0 ? (
                       <EmptyState
-                        title="No detect events yet"
-                        hint="Switch the agent to detect mode and let it call the AI SRE."
+                        title="No Detect events yet"
+                        hint="Switch the agent to Detect mode. Each problem it finds is listed here, with or without AI."
                         action={
                           <Link to="/settings?section=agent-runtime" className="btn">
                             View agent settings
@@ -433,8 +429,8 @@ function DetectTab({
                       />
                     ) : (
                       <EmptyState
-                        title={`No ${OUTCOME_LABELS[filter].toLowerCase()} events`}
-                        hint="Try a different outcome filter."
+                        title="No events match this filter"
+                        hint="Choose another filter to see the other decisions."
                       />
                     )}
                   </td>
@@ -459,7 +455,7 @@ function DetectTab({
       <PeekPanel
         open={!!peek}
         onClose={() => setPeekId(null)}
-        title={peek ? peek.finding?.Title || peek.pattern_id : ""}
+        title={peek ? peek.finding?.Title || patternPlace(peek.pattern_id).name : ""}
         footer={
           peek ? (
             <Link
@@ -475,15 +471,16 @@ function DetectTab({
         {peek && (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center gap-2">
-              <OutcomePill outcome={peek.outcome} />
+              <OutcomePill event={peek} />
               <VerdictPill verdict={peek.verdict} />
               <SeverityBadge severity={peek.finding?.Severity} />
             </div>
+            {outcomeReason(peek) && (
+              <p className="text-xs text-ink-300">{outcomeReason(peek)}</p>
+            )}
             <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
               <PeekField label="Service">
-                {peek.service && peek.service !== "_unknown"
-                  ? peek.service
-                  : "—"}
+                {alertServiceWords(peek.service)}
               </PeekField>
               <PeekField label="When">
                 <span title={fmtAbs(peek.timestamp)}>
@@ -491,31 +488,17 @@ function DetectTab({
                 </span>
               </PeekField>
               <PeekField label="Pattern">
-                <Link
-                  to={`/agent/logs/${encodeURIComponent(peek.pattern_id)}`}
-                  className="font-mono text-2xs text-link hover:underline"
-                  onClick={() => setPeekId(null)}
-                >
-                  {peek.pattern_id}
-                </Link>
+                <PatternLink id={peek.pattern_id} onClick={() => setPeekId(null)} />
               </PeekField>
-              <PeekField label="Frequency">
-                <span className="tabular-nums">{peek.frequency}/s</span>
+              <PeekField label="Seen">
+                <span className="tabular-nums">{seenLabel(peek)}</span>
               </PeekField>
-              <PeekField label="Baseline">
-                <span className="tabular-nums">
-                  {peek.baseline.toFixed(1)}/s
-                  {peek.baseline_std !== undefined && (
-                    <span className="text-ink-300">
-                      {" "}
-                      ± {peek.baseline_std.toFixed(1)}
-                    </span>
-                  )}
-                </span>
+              <PeekField label={usualLevel(peek).label}>
+                <span className="tabular-nums">{usualLevel(peek).value}</span>
               </PeekField>
-              <PeekField label="Duration">
+              <PeekField label="AI time">
                 {peek.duration_ms !== undefined
-                  ? `${peek.duration_ms} ms`
+                  ? formatDuration(peek.duration_ms)
                   : "—"}
               </PeekField>
             </dl>
@@ -524,7 +507,7 @@ function DetectTab({
                 <div className="mb-1 text-2xs uppercase tracking-wide text-ink-400">
                   Why it tripped
                 </div>
-                <p className="min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere] font-mono text-2xs text-ink-100">
+                <p className="min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere] text-xs text-ink-100">
                   {peek.explanation}
                 </p>
               </div>
@@ -539,7 +522,7 @@ function DetectTab({
             </div>
             {peek.error && (
               <div className="rounded-control border border-sev-critical/40 bg-sev-critical/5 p-2 text-2xs text-sev-critical">
-                <span className="font-semibold">Error:</span> {peek.error}
+                <span className="font-semibold">Error:</span> {serverError(peek.error)}
               </div>
             )}
           </div>
@@ -566,7 +549,7 @@ function DetectRow({
     e.finding?.Title ||
     (e.samples && e.samples[0]) ||
     e.template ||
-    e.error ||
+    (e.error && serverError(e.error)) ||
     "—";
   const href = `/agent/decisions/detect/${encodeURIComponent(e.id)}`;
   return (
@@ -575,7 +558,7 @@ function DetectRow({
         <RowSelectCheckbox
           checked={selected}
           onChange={onToggleSelect}
-          label={`Select detect event ${e.id}`}
+          label={`Select Detect event ${e.id}`}
         />
       </td>
       <td>
@@ -583,7 +566,7 @@ function DetectRow({
           <button
             type="button"
             className="btn p-1"
-            aria-label={`View detect event ${e.id}`}
+            aria-label={`View Detect event ${e.id}`}
             title="View details"
             onClick={onPeek}
           >
@@ -592,13 +575,13 @@ function DetectRow({
         </div>
       </td>
       <td className="text-2xs text-ink-200">
-        {e.service && e.service !== "_unknown" ? e.service : <EmptyValue label="Unknown" />}
+        {alertService(e.service)}
       </td>
       <td className="text-2xs text-ink-300" title={fmtAbs(e.timestamp)}>
         {fmtRel(e.timestamp)}
       </td>
       <td>
-        <OutcomePill outcome={e.outcome} />
+        <OutcomePill event={e} />
       </td>
       <td>
         <VerdictPill verdict={e.verdict} />
@@ -606,80 +589,56 @@ function DetectRow({
       <td>
         <SeverityBadge severity={e.finding?.Severity} />
       </td>
-      <td className="font-mono text-2xs">
-        <Link
-          to={`/agent/logs/${encodeURIComponent(e.pattern_id)}`}
-          className="text-link hover:underline"
-          title={`Open pattern ${e.pattern_id}`}
-        >
-          {truncate(e.pattern_id, 14)}
-        </Link>
+      <td className="text-2xs">
+        <PatternLink id={e.pattern_id} max={14} />
       </td>
       <td className="font-mono text-2xs text-ink-200">
         <Link to={href} className="hover:text-link hover:underline">
           {truncate(titleOrSample, 120)}
         </Link>
       </td>
-      <td className="text-right tabular-nums">{e.frequency}</td>
-      <td className="text-right tabular-nums text-ink-400">
-        {e.duration_ms ?? <EmptyValue />}
+      <td className="whitespace-nowrap text-right tabular-nums">{seenLabel(e)}</td>
+      <td className="whitespace-nowrap text-right tabular-nums text-ink-400">
+        {e.duration_ms === undefined ? <EmptyValue /> : formatDuration(e.duration_ms)}
       </td>
     </tr>
   );
 }
 
-// OutcomePill — icon + tone pairs so the outcome is never conveyed by color
-// alone (§2.1): emitted=accent/Send, cached=neutral/Database, dry=neutral,
-// noise_filtered=warn/EyeOff, rate_limited|quota=warn/Timer,
-// ai_error|send_error=bad/AlertTriangle. Also consumed by DetectDetailPage.
-// Labels share PILL_LABELS with the filter strip — a row chipped
-// "ai_error" under a filter reading "AI error" is the same enum twice.
-const PILL_LABELS: Record<string, string> = {
-  emitted: "Emitted",
-  cached: "Cached",
-  dry: "Dry",
-  quota: "Quota",
-  noise_filtered: "Noise filtered",
-  rate_limited: "Rate limited",
-  ai_error: "AI error",
-  send_error: "Send error",
-};
+// OutcomePill — an icon goes with every tone, so the result is never told by
+// color alone. Also used by DetectDetailPage.
+export function OutcomePill({ event }: { event: Decided }) {
+  const { tone, icon: Icon } = addedToIncident(event)
+    ? { tone: "default" as const, icon: Layers }
+    : outcomeLook((event.outcome || "").toLowerCase());
+  return (
+    <Pill tone={tone} title={outcomeReason(event)}>
+      {Icon && <Icon size={11} className="shrink-0" aria-hidden />} {outcomeLabel(event)}
+    </Pill>
+  );
+}
 
-export function OutcomePill({ outcome }: { outcome: string }) {
-  const o = (outcome || "").toLowerCase();
-  const label = PILL_LABELS[o] ?? outcome;
-  if (o === "emitted")
-    return (
-      <Pill tone="accent">
-        <Send size={11} aria-hidden /> {label}
-      </Pill>
-    );
-  if (o === "cached")
-    return (
-      <Pill>
-        <Database size={11} aria-hidden /> {label}
-      </Pill>
-    );
-  if (o === "dry") return <Pill>{label}</Pill>;
-  if (o === "noise_filtered")
-    return (
-      <Pill tone="warn">
-        <EyeOff size={11} aria-hidden /> {label}
-      </Pill>
-    );
-  if (o === "rate_limited" || o === "quota")
-    return (
-      <Pill tone="warn">
-        <Timer size={11} aria-hidden /> {label}
-      </Pill>
-    );
-  if (o === "ai_error" || o === "send_error")
-    return (
-      <Pill tone="bad">
-        <AlertTriangle size={11} aria-hidden /> {label}
-      </Pill>
-    );
-  return <Pill>{outcome || "—"}</Pill>;
+function outcomeLook(outcome: string): { tone: "default" | "accent" | "warn" | "bad"; icon?: LucideIcon } {
+  switch (outcome) {
+    case "emitted":
+    case "emitted_basic":
+      return { tone: "accent", icon: Send };
+    case "emitted_basic_quota":
+    case "quota":
+    case "rate_limited":
+      return { tone: "warn", icon: Timer };
+    case "emitted_basic_error":
+      return { tone: "warn", icon: AlertTriangle };
+    case "cached":
+      return { tone: "default", icon: Database };
+    case "noise_filtered":
+      return { tone: "warn", icon: EyeOff };
+    case "ai_error":
+    case "send_error":
+      return { tone: "bad", icon: AlertTriangle };
+    default:
+      return { tone: "default" };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -775,8 +734,8 @@ function ShadowEventsTable({
               <th className="w-28">Source</th>
               <th className="w-24">Rule</th>
               <th className="w-20 text-right">Signals</th>
-              <th className="w-20 text-right">Ticks</th>
-              <th>Sample</th>
+              <th className="w-20 text-right">Seen in</th>
+              <th className="min-w-72">Sample</th>
               <SortHeader
                 className="w-32"
                 label="Last seen"
@@ -800,7 +759,7 @@ function ShadowEventsTable({
                     <RowSelectCheckbox
                       checked={bulk.isSelected(key)}
                       onChange={() => bulk.toggle(key)}
-                      label={`Select shadow event ${e.pattern_id}`}
+                      label={`Select Shadow event ${patternPlace(e.pattern_id).name}`}
                     />
                   </td>
                   <td>
@@ -808,7 +767,7 @@ function ShadowEventsTable({
                       <button
                         type="button"
                         className="btn p-1"
-                        aria-label={`View shadow event ${e.pattern_id}`}
+                        aria-label={`View Shadow event ${patternPlace(e.pattern_id).name}`}
                         title="View details"
                         onClick={() => setPeekKey(key)}
                       >
@@ -817,30 +776,20 @@ function ShadowEventsTable({
                     </div>
                   </td>
                   <td className="text-2xs text-ink-200">
-                    {e.service && e.service !== "_unknown" ? (
-                      e.service
-                    ) : (
-                      <EmptyValue label="Unknown" />
-                    )}
+                    {alertService(e.service)}
                   </td>
                   <td>
                     <VerdictPill verdict={e.verdict} />
                   </td>
-                  <td className="font-mono text-2xs">
-                    <Link
-                      to={`/agent/logs/${encodeURIComponent(e.pattern_id)}`}
-                      className="text-link hover:underline"
-                      title={`Open pattern ${e.pattern_id}`}
-                    >
-                      {e.pattern_id}
-                    </Link>
+                  <td className="text-2xs">
+                    <PatternLink id={e.pattern_id} />
                   </td>
-                  <td className="text-2xs text-ink-200">{e.source}</td>
+                  <td className="text-2xs text-ink-200">{incidentSourceLabel(e.source)}</td>
                   <td className="text-2xs text-ink-200">
                     {e.rule_name ? e.rule_name : <EmptyValue />}
                   </td>
                   <td className="text-right tabular-nums">{e.count}</td>
-                  <td className="text-right tabular-nums">{e.occurrences}</td>
+                  <td className="whitespace-nowrap text-right tabular-nums">{checksLabel(e.occurrences)}</td>
                   <td className="font-mono text-2xs text-ink-200">
                     <Link
                       to={href}
@@ -866,7 +815,7 @@ function ShadowEventsTable({
       <PeekPanel
         open={!!peek}
         onClose={() => setPeekKey(null)}
-        title={peek ? peek.pattern_id : ""}
+        title={peek ? patternPlace(peek.pattern_id).name : ""}
         footer={
           peek ? (
             <Link
@@ -883,22 +832,18 @@ function ShadowEventsTable({
           <div className="space-y-4">
             <div className="flex flex-wrap items-center gap-2">
               <VerdictPill verdict={peek.verdict} />
-              <span className="text-2xs text-ink-400">
-                {peek.rule_name || "no rule"}
-              </span>
+              {peek.rule_name && <span className="text-2xs text-ink-400">{peek.rule_name}</span>}
             </div>
             <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
               <PeekField label="Service">
-                {peek.service && peek.service !== "_unknown"
-                  ? peek.service
-                  : "—"}
+                {alertServiceWords(peek.service)}
               </PeekField>
-              <PeekField label="Source">{peek.source || "—"}</PeekField>
+              <PeekField label="Source">{incidentSourceLabel(peek.source) || "—"}</PeekField>
               <PeekField label="Signals">
                 <span className="tabular-nums">{peek.count}</span>
               </PeekField>
-              <PeekField label="Ticks">
-                <span className="tabular-nums">{peek.occurrences}</span>
+              <PeekField label="Seen in">
+                <span className="tabular-nums">{checksLabel(peek.occurrences)}</span>
               </PeekField>
               <PeekField label="First seen">
                 <span title={fmtAbs(peek.first_seen)}>
@@ -967,7 +912,7 @@ function ShadowTab() {
               ? "All"
               : f === "spike"
                 ? `Spikes${verdictCount("spike")}`
-                : `Unknown${verdictCount("unknown")}`}
+                : `${verdictLabel("unknown")}${verdictCount("unknown")}`}
           </button>
         ))}
       </div>
@@ -978,7 +923,7 @@ function ShadowTab() {
             error={events.error}
             onRetry={() => events.refetch()}
             retrying={events.isRefetching}
-            context="Couldn't load shadow decisions"
+            context="Couldn't load Shadow decisions"
           />
         </div>
       )}
@@ -988,7 +933,7 @@ function ShadowTab() {
             error={stats.error}
             onRetry={() => stats.refetch()}
             retrying={stats.isRefetching}
-            context="Couldn't load shadow stats — filter counts hidden meanwhile"
+            context="Couldn't load Shadow stats — filter counts hidden meanwhile"
           />
         </div>
       )}
@@ -999,8 +944,8 @@ function ShadowTab() {
         resetKey={filter}
         empty={
           <EmptyState
-            title="No shadow events match this filter."
-            hint="Switch to shadow mode and inject some traffic."
+            title="No Shadow events match this filter."
+            hint="Switch to Shadow mode. Events appear as the agent reads logs."
           />
         }
       />
@@ -1029,9 +974,7 @@ function SpikeTab() {
   return (
     <>
       <p className="mb-3 max-w-3xl text-xs text-ink-300">
-        Every spike the agent flagged — the AI-detect events it acted on and the
-        shadow-mode “would have alerted” surges, in one place. Open one to see
-        the pattern and why it tripped.
+        Spikes the agent found in Detect mode and in Shadow mode.
       </p>
 
       {failed && (
@@ -1052,11 +995,11 @@ function SpikeTab() {
 
 const SPIKE_COLS = 9;
 
-// SpikeKindPill labels which decision log a spike came from — AI-detect (the
+// SpikeKindPill labels which decision log a spike came from — Detect (the
 // agent acted) vs Shadow (would have alerted). Text, never color alone.
 function SpikeKindPill({ kind }: { kind: SpikeRow["kind"] }) {
   return kind === "detect" ? (
-    <Pill tone="accent">AI-detect</Pill>
+    <Pill tone="accent">Detect</Pill>
   ) : (
     <Pill tone="warn">Shadow</Pill>
   );
@@ -1128,7 +1071,7 @@ function SpikeTable({
               <th className="w-24">Kind</th>
               <th className="w-32">Pattern</th>
               <th className="w-28">Source</th>
-              <th>Sample</th>
+              <th className="min-w-72">Sample</th>
               <th className="w-20 text-right">Signals</th>
               <SortHeader
                 className="w-32"
@@ -1144,7 +1087,7 @@ function SpikeTable({
                 <td colSpan={SPIKE_COLS}>
                   <EmptyState
                     title="No spikes yet"
-                    hint="When a pattern surges past its baseline in shadow or detect mode, it shows up here."
+                    hint="When a pattern comes much more often than usual in Shadow or Detect mode, it shows up here."
                   />
                 </td>
               </tr>
@@ -1155,7 +1098,7 @@ function SpikeTable({
                   <RowSelectCheckbox
                     checked={bulk.isSelected(r.key)}
                     onChange={() => bulk.toggle(r.key)}
-                    label={`Select spike ${r.patternId}`}
+                    label={`Select spike ${patternPlace(r.patternId).name}`}
                   />
                 </td>
                 <td>
@@ -1163,7 +1106,7 @@ function SpikeTable({
                     <button
                       type="button"
                       className="btn p-1"
-                      aria-label={`View spike ${r.patternId}`}
+                      aria-label={`View spike ${patternPlace(r.patternId).name}`}
                       title="View details"
                       onClick={() => setPeekKey(r.key)}
                     >
@@ -1172,25 +1115,15 @@ function SpikeTable({
                   </div>
                 </td>
                 <td className="text-2xs text-ink-200">
-                  {r.service && r.service !== "_unknown" ? (
-                    r.service
-                  ) : (
-                    <EmptyValue label="Unknown" />
-                  )}
+                  {alertService(r.service)}
                 </td>
                 <td>
                   <SpikeKindPill kind={r.kind} />
                 </td>
-                <td className="font-mono text-2xs">
-                  <Link
-                    to={`/agent/logs/${encodeURIComponent(r.patternId)}`}
-                    className="text-link hover:underline"
-                    title={`Open pattern ${r.patternId}`}
-                  >
-                    {truncate(r.patternId, 14)}
-                  </Link>
+                <td className="text-2xs">
+                  <PatternLink id={r.patternId} max={14} />
                 </td>
-                <td className="text-2xs text-ink-200">{r.source}</td>
+                <td className="text-2xs text-ink-200">{incidentSourceLabel(r.source)}</td>
                 <td className="font-mono text-2xs text-ink-200">
                   <Link to={r.href} className="hover:text-link hover:underline">
                     {r.sample ? truncate(r.sample, 120) : <EmptyValue />}
@@ -1210,7 +1143,7 @@ function SpikeTable({
       <PeekPanel
         open={!!peek}
         onClose={() => setPeekKey(null)}
-        title={peek ? peek.patternId : ""}
+        title={peek ? patternPlace(peek.patternId).name : ""}
         footer={
           peek ? (
             <Link
@@ -1230,11 +1163,9 @@ function SpikeTable({
             </div>
             <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
               <PeekField label="Service">
-                {peek.service && peek.service !== "_unknown"
-                  ? peek.service
-                  : "—"}
+                {alertServiceWords(peek.service)}
               </PeekField>
-              <PeekField label="Source">{peek.source || "—"}</PeekField>
+              <PeekField label="Source">{incidentSourceLabel(peek.source) || "—"}</PeekField>
               <PeekField label="Signals">
                 <span className="tabular-nums">{peek.count}</span>
               </PeekField>

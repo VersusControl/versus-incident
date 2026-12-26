@@ -9,6 +9,7 @@ import (
 	"net/http"
 
 	"github.com/VersusControl/versus-incident/pkg/config"
+	"github.com/VersusControl/versus-incident/pkg/core"
 	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
@@ -97,7 +98,7 @@ func (p *IncidentioProvider) TriggerOnCall(ctx context.Context, incidentID strin
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("incident.io API returned non-success status: %d", resp.StatusCode)
+		return core.RateLimited(resp, fmt.Errorf("incident.io API returned non-success status: %d", resp.StatusCode))
 	}
 
 	log.Printf("incident.io alert created for incident: %s", incidentID)

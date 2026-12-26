@@ -85,8 +85,8 @@ describe("Kubernetes learning status under clock skew", () => {
     vi.setSystemTime(new Date("2031-06-01T00:00:00Z"));
     mount(async () => running);
     await screen.findByText("Running");
-    expect(screen.getByRole("table", { name: "Learning lanes" }).textContent).toContain("212 of 331");
-    expect(screen.queryByText("Status is stale")).toBeNull();
+    expect(screen.getByRole("table", { name: "What Versus learns from" }).textContent).toContain("212 of 331");
+    expect(screen.queryByText("Status is out of date")).toBeNull();
     cleanup();
     vi.restoreAllMocks();
 
@@ -94,10 +94,10 @@ describe("Kubernetes learning status under clock skew", () => {
     // stale, even though by the browser it looks seconds old or newer.
     vi.setSystemTime(new Date("2026-12-16T09:59:31Z"));
     mount(async () => ({ ...running, clusters: [{ ...running.clusters![0], stale: true }] }));
-    await screen.findByText("Status is stale");
+    await screen.findByText("Status is out of date");
     expect(screen.queryByText("Running")).toBeNull();
     // The lane rows stay for their switches, but a stale record's lane state is withheld.
-    expect(within(screen.getByRole("table", { name: "Learning lanes" })).queryByText("Learning")).toBeNull();
+    expect(within(screen.getByRole("table", { name: "What Versus learns from" })).queryByText("Learning")).toBeNull();
     expect(screen.queryByText("212 of 331")).toBeNull();
     expect(learning().textContent ?? "").not.toMatch(/[·•∙]| \. /);
   });

@@ -111,8 +111,8 @@ Optional variables, from your shell or a `.env` file (see `.env.example`):
 ## Without a license
 
 Without `LICENSE_KEY` the stack still starts, and each replica still logs its
-place in the set, so you can see the topology. There is no built-in admin, and
-the Enterprise screens stay locked.
+place in the set, so you can see the topology. To get the built-in admin and
+unlock the Enterprise screens, set `LICENSE_KEY`.
 
 ## Troubleshooting
 

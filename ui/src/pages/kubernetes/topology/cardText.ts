@@ -1,3 +1,4 @@
+import { readableLabel } from "@/lib/plainText";
 import type { KubernetesResource } from "@/lib/api";
 import { isOtherNamespaces, UNATTACHED_GROUP, type KubernetesTopologyCard, type KubernetesTopologyEdge, type KubernetesTopologyView } from "@/lib/kubernetesTopologyApi";
 
@@ -23,7 +24,7 @@ export function countsLine(counts?: Record<string, number> | null, max = 3): str
     .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
     .slice(0, max)
     .map(([k, n]) => kindCount(k, n))
-    .join(" · ");
+    .join(", ");
 }
 
 /** "Pods" or "Jobs": the kind a `more` card counts, in the plural. */
@@ -155,17 +156,17 @@ export function cardSubtitle(c: KubernetesTopologyCard, edges: KubernetesTopolog
   if (isOtherNamespaces(c)) return `Links ${linkCount(c.id, edges).toLocaleString()}`;
   if (c.type === "not_read") return "Not read";
   if (c.type === "namespace" || c.type === "group" || c.type === "shared_config") return countsLine(c.counts);
-  if (c.type === "older_revisions") return `${c.kind || "ReplicaSet"} · 0 replicas`;
+  if (c.type === "older_revisions") return `${c.kind || "ReplicaSet"}, 0 replicas`;
   if (c.type === "more") return "";
   const where = c.external && c.namespace ? [c.namespace] : [];
   const replicas = replicaText(c);
-  if (replicas) return [c.kind ?? "", ...where, replicas.text].join(" · ");
-  if (c.kind === "Pod") return [c.kind, ...where, ...podText(c)].filter(Boolean).join(" · ");
+  if (replicas) return [c.kind ?? "", ...where, replicas.text].join(", ");
+  if (c.kind === "Pod") return [c.kind, ...where, ...podText(c)].filter(Boolean).join(", ");
   const folded = Object.entries(c.collapsed?.kinds ?? {})
     .filter(([, n]) => n > 0)
     .sort((a, b) => (a[0] < b[0] ? -1 : 1))
     .map(([k, n]) => kindCount(k, n));
-  return [c.kind ?? "", ...where, ...folded].filter(Boolean).join(" · ");
+  return [c.kind ?? "", ...where, ...folded].filter(Boolean).join(", ");
 }
 
 /** A Focus card that stands for several resources the chain folds or the cluster shares: drawn muted. */
@@ -178,6 +179,11 @@ export function cardHealth(c: KubernetesTopologyCard): string | undefined {
   if (c.collapsed?.health === "critical" || c.health === "critical") return "critical";
   if (c.collapsed?.health === "warning" || c.health === "warning") return "warning";
   return c.health || undefined;
+}
+
+/** A card's health as a word. */
+export function healthText(health: string | undefined): string {
+  return health === "ok" ? "Healthy" : health ? readableLabel(health) : "";
 }
 
 const RESOURCE_TYPE_IDS: Record<string, string> = {

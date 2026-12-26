@@ -172,13 +172,16 @@ func (service *Service) Propose(ctx context.Context, input ProposalInput) (Propo
 	nonce := base64.RawURLEncoding.EncodeToString(nonceBytes)
 	approval := Approval{ID: uuid.NewString(), Proposal: proposal, State: "pending", ExpiresAt: proposal.ExpiresAt}
 	record := proposalRecord{Approval: approval, NonceHash: digest([]byte(nonce + proposal.BindingHash))}
-	service.mu.Lock()
-	err = service.save(record)
-	service.mu.Unlock()
-	if err != nil {
+	if err := service.saveProposal(record); err != nil {
 		return ProposalResult{}, err
 	}
 	return ProposalResult{Proposal: &proposal, Approval: &approval, Nonce: nonce}, nil
+}
+
+func (service *Service) saveProposal(record proposalRecord) error {
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	return service.save(record)
 }
 
 func (service *Service) Approvals(ctx context.Context, pendingOnly bool) ([]Approval, error) {

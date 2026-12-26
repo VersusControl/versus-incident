@@ -170,8 +170,8 @@ func TestRunbookEmbeddingUsesScopedRuntimeSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	resolver.set("claude", "claude-chat-only-secret")
-	if _, err := bundle.Runbooks.Embedder().Embed(ctx, []string{"fallback query"}); err != nil {
-		t.Fatal(err)
+	if _, err := bundle.Runbooks.Embedder().Embed(ctx, []string{"no usable key"}); err == nil {
+		t.Fatal("a query was embedded without a key")
 	}
 
 	beforeForeign := len(authorizations)
@@ -182,10 +182,10 @@ func TestRunbookEmbeddingUsesScopedRuntimeSettings(t *testing.T) {
 	captureMu.Lock()
 	got := append([]string(nil), authorizations...)
 	captureMu.Unlock()
-	if len(got) != beforeForeign || len(got) != 4 {
-		t.Fatalf("embedding calls = %q, want four and no foreign call", got)
+	if len(got) != beforeForeign || len(got) != 3 {
+		t.Fatalf("embedding calls = %q, want three and none without a key or for a foreign scope", got)
 	}
-	want := []string{"Bearer " + firstKey, "Bearer " + firstKey, "Bearer " + rotatedKey, ""}
+	want := []string{"Bearer " + firstKey, "Bearer " + firstKey, "Bearer " + rotatedKey}
 	for index := range want {
 		if got[index] != want[index] {
 			t.Fatalf("Authorization call %d = %q, want %q", index+1, got[index], want[index])

@@ -45,19 +45,19 @@ func (cc *CountSettingsController) getSettings(c *fiber.Ctx) error {
 func (cc *CountSettingsController) putSettings(c *fiber.Ctx) error {
 	var s agent.CountSettings
 	if err := c.BodyParser(&s); err != nil {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid settings body"})
+		return answerBadBody.send(c)
 	}
 	// Copy off the pooled request buffer before it outlives the request.
 	w := strings.Clone(strings.TrimSpace(s.Window))
 	if !agent.KnownCountWindow(w) {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid count window (want 24h|7d|30d|90d|all)"})
+		return refusal{fiber.StatusBadRequest, "invalid_window", "Choose to count the last 24 hours, 7 days, 30 days, 90 days, or all incidents."}.send(c)
 	}
 	s.Window = w
 	if err := agent.SaveCountSettings(services.Storage(), s); err != nil {
 		if errors.Is(err, agent.ErrCountNoStorage) {
-			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "storage not configured"})
+			return answerNoStorage.send(c)
 		}
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		return answerInternal.sendFailure(c, "save the count settings", err)
 	}
 	// Counts on this process use the new window from the next request; other
 	// replicas pick it up within services.CountSettingsTTL.

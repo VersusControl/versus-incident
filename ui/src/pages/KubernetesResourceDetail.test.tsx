@@ -39,6 +39,7 @@ import { KubernetesFirstReadyContext } from "@/lib/useKubernetesCluster";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { dateTimeLabel } from "@/lib/kubernetesClock";
 
 const now = "2026-10-21T08:00:00Z";
 const pod: KubernetesResource = {
@@ -203,7 +204,7 @@ describe("Resource detail surfaces", () => {
       ],
     });
     const { container } = mount(<ResourceMetrics resource={pod} workload={{ ...pod, truncated: false, containers: [{ name: "app", requests: { cpu: "250m", memory: "256Mi" }, limits: { cpu: "1", memory: "512Mi" } }] }} liveSamples={[]} onCrash={vi.fn()} />);
-    await screen.findByLabelText("500 mCPU");
+    await screen.findByLabelText("0.5 CPU cores");
     const cpu = container.querySelector('[data-series="cpu"]')!;
     const memory = container.querySelector('[data-series="memory"]')!;
     expect(cpu.getAttribute("d")).toBe(memory.getAttribute("d"));
@@ -223,7 +224,7 @@ describe("Resource detail surfaces", () => {
       ],
     });
     const { container } = mount(<ResourceMetrics resource={pod} liveSamples={[]} onCrash={vi.fn()} />);
-    await screen.findByLabelText("500 mCPU");
+    await screen.findByLabelText("0.5 CPU cores");
     expect(container.querySelectorAll("[data-memory-area]")).toHaveLength(0);
     expect(container.querySelector('[data-series="memory"]')?.getAttribute("d")?.match(/M/g)).toHaveLength(2);
     expect(container.querySelectorAll('[data-reference="request"],[data-reference="limit"]')).toHaveLength(0);
@@ -296,10 +297,10 @@ describe("Resource detail surfaces", () => {
     vi.mocked(api.kubernetesRelated).mockRejectedValue(new ApiError(503, "unavailable"));
     await act(async () => { await client.invalidateQueries(); });
     expect(container.querySelector('[data-relationship-node="pod"]')).toBeTruthy();
-    await screen.findByText("Relationship health is unavailable; projected references are shown.");
+    await screen.findByText("The health of related resources is unknown.");
     vi.mocked(api.kubernetesRelated).mockRejectedValue(new ApiError(403, "permission reduced"));
     await act(async () => { await client.invalidateQueries(); });
-    await screen.findByText("Relationship health is unavailable.");
+    await screen.findByText("Could not load the related resources.");
     expect(container.querySelector("[data-relationship-node]")).toBeNull();
     expect(screen.queryByText("checkout-config")).toBeNull();
   });
@@ -307,7 +308,7 @@ describe("Resource detail surfaces", () => {
   it("keeps projected references when the relationship graph request fails", async () => {
     vi.mocked(api.kubernetesRelated).mockRejectedValue(new ApiError(503, "unavailable"));
     mount(<ResourceRelations resource={pod} related={[{ kind: "ConfigMap", name: "checkout-config" }, { kind: "Service", name: "checkout-svc" }]} onOpen={vi.fn()} />);
-    expect(await screen.findByText("Relationship health is unavailable; projected references are shown.")).toBeTruthy();
+    expect(await screen.findByText("The health of related resources is unknown.")).toBeTruthy();
     const section = screen.getByRole("region", { name: "Related resources" });
     const references = within(section).getByRole("heading", { name: "References" }).closest("section")!;
     expect(within(references).getByText("checkout-config")).toBeTruthy();
@@ -461,8 +462,8 @@ describe("Resource detail surfaces", () => {
     // gap, pruning, a permission limit or a stale read, "none" holds only for
     // the covered part, and the one marker says why.
     const incomplete = !["complete", "next"].includes(kind);
-    expect(Boolean(screen.queryByText("No changes recorded in this window."))).toBe(kind === "complete");
-    expect(Boolean(screen.queryByText("No changes recorded in the covered part of this window."))).toBe(incomplete);
+    expect(Boolean(screen.queryByText("No changes in this time range."))).toBe(kind === "complete");
+    expect(Boolean(screen.queryByText("No changes in the part of this time range Versus recorded."))).toBe(incomplete);
     expect(screen.queryByText(/Partial history; capture gaps or bounded results/)).toBeNull();
     expect(screen.queryAllByRole("button", { name: "Incomplete data" })).toHaveLength(incomplete ? 1 : 0);
     expect(screen.queryByText(/^No history before/)).toBeNull();
@@ -638,14 +639,14 @@ describe("Resource detail surfaces", () => {
       </QueryClientProvider>
     );
     const { rerender } = render(view(resource, workload));
-    await screen.findByLabelText("250 mCPU");
+    await screen.findByLabelText("0.25 CPU cores");
     const rollout = {
       ...workload,
       pods: [...workload.pods!, { name: "new-pod", restart_count: 0 }],
     };
     rerender(view(resource, rollout));
     expect(await screen.findAllByText("Available samples 1 of 2 tracked Pods")).toHaveLength(2);
-    expect(screen.getByLabelText("250 mCPU")).toBeTruthy();
+    expect(screen.getByLabelText("0.25 CPU cores")).toBeTruthy();
     expect(screen.queryByText(/%/)).toBeNull();
     expect(screen.queryByText("since opened")).toBeNull();
     expect(
@@ -660,7 +661,7 @@ describe("Resource detail surfaces", () => {
     await waitFor(() =>
       expect(screen.getAllByText("Usage samples (2)")).toHaveLength(2),
     );
-    expect(screen.getByLabelText("400 mCPU")).toBeTruthy();
+    expect(screen.getByLabelText("0.4 CPU cores")).toBeTruthy();
     rerender(
       view(resource, {
         ...workload,
@@ -683,7 +684,7 @@ describe("Resource detail surfaces", () => {
     await waitFor(() =>
       expect(screen.getAllByText("Usage samples (1)")).toHaveLength(2),
     );
-    expect(screen.queryByLabelText("250 mCPU")).toBeNull();
+    expect(screen.queryByLabelText("0.25 CPU cores")).toBeNull();
     expect(screen.queryByText(/Partial history/)).toBeNull();
   });
   it("renders history, allocations, threshold colour, uptime and clickable journal crashes", async () => {
@@ -710,12 +711,12 @@ describe("Resource detail surfaces", () => {
         onCrash={onCrash}
       />,
     );
-    expect(await screen.findByLabelText("950 mCPU")).toBeTruthy();
-    expect(screen.getByLabelText("950 mCPU").className).toContain(
+    expect(await screen.findByLabelText("0.95 CPU cores")).toBeTruthy();
+    expect(screen.getByLabelText("0.95 CPU cores").className).toContain(
       "text-sev-critical",
     );
     expect(within(screen.getByLabelText("CPU metric tile")).getByText("95%")).toBeTruthy();
-    expect(screen.getByText("of 1 core")).toBeTruthy();
+    expect(screen.getByText("of 1 CPU core")).toBeTruthy();
     expect(container.querySelectorAll('[data-reference="limit"]')).toHaveLength(
       2,
     );
@@ -742,9 +743,9 @@ describe("Resource detail surfaces", () => {
     });
     const tile = (name: string) => screen.getByLabelText(`${name} metric tile`);
     const { rerender } = mount(<ResourceMetrics resource={pod} workload={workload()} liveSamples={[]} onCrash={vi.fn()} />);
-    expect(await screen.findByLabelText("950 mCPU")).toBeTruthy();
-    expect(within(tile("CPU")).getByText("· no limit")).toBeTruthy();
-    expect(within(tile("Memory")).getByText("· no limit")).toBeTruthy();
+    expect(await screen.findByLabelText("0.95 CPU cores")).toBeTruthy();
+    expect(within(tile("CPU")).getByText("no limit")).toBeTruthy();
+    expect(within(tile("Memory")).getByText("no limit")).toBeTruthy();
     expect(within(tile("CPU")).queryByText(/Unavailable/)).toBeNull();
 
     // A limit that is set but cannot be read stays unknown.
@@ -754,7 +755,7 @@ describe("Resource detail surfaces", () => {
       </QueryClientProvider>,
     );
     expect(await within(tile("CPU")).findByText("of Unavailable")).toBeTruthy();
-    expect(within(tile("CPU")).queryByText("· no limit")).toBeNull();
+    expect(within(tile("CPU")).queryByText("no limit")).toBeNull();
   });
   it("never says a workload has no limit: its Pod template may still get one at admission", async () => {
     const deployment = { ...pod, kind: "Deployment", name: "checkout", resource_id: "apps~v1~deployments" };
@@ -767,7 +768,7 @@ describe("Resource detail surfaces", () => {
     const cpu = await screen.findByLabelText("CPU metric tile");
     await waitFor(() => expect(within(cpu).queryByText("Unavailable")).toBeNull());
     expect(within(cpu).getByText("of Unavailable")).toBeTruthy();
-    expect(screen.queryByText("· no limit")).toBeNull();
+    expect(screen.queryByText("no limit")).toBeNull();
   });
   it("falls back to since-opened live samples instead of inventing empty history", async () => {
     vi.mocked(api.kubernetesUsageHistory).mockRejectedValue(
@@ -786,7 +787,7 @@ describe("Resource detail surfaces", () => {
         onCrash={vi.fn()}
       />,
     );
-    expect(await screen.findByLabelText("200 mCPU")).toBeTruthy();
+    expect(await screen.findByLabelText("0.2 CPU cores")).toBeTruthy();
     expect(screen.getByText("since opened")).toBeTruthy();
   });
   it("groups events by reason, filters severity and search, and shows source and histogram", () => {
@@ -821,7 +822,7 @@ describe("Resource detail surfaces", () => {
       },
     ];
     mount(<ResourceEvents events={events} />);
-    expect(screen.getByRole("img", { name: /Event histogram/ })).toBeTruthy();
+    expect(screen.getByRole("img", { name: /Events over time/ })).toBeTruthy();
     expect(screen.getByText("kubelet node-a")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Warnings 3" }));
     expect(screen.queryByRole("heading", { name: "Started" })).toBeNull();
@@ -843,9 +844,9 @@ describe("Resource detail surfaces", () => {
         }}
       />,
     );
-    expect(screen.getByText("Projected, read-only")).toBeTruthy();
+    expect(screen.getByText("Read only, shortened")).toBeTruthy();
     expect(
-      screen.getByRole("region", { name: "Projected YAML" }).textContent,
+      screen.getByRole("region", { name: "YAML" }).textContent,
     ).not.toContain("never-show-this");
     fireEvent.click(screen.getByRole("button", { name: "Fold all" }));
     expect(screen.queryByText(/checkout:v2/)).toBeNull();
@@ -904,7 +905,7 @@ describe("Resource detail surfaces", () => {
       capture: { mode: "continuous", behind: true, history_save: { code: "history_save_delayed", message: "The cluster was read, but the latest capture could not be saved to history.", action: "History catches up automatically.", retryable: true, saved_through: savedThrough } },
     }));
     mount(<ResourceTimeline resource={pod} onCrash={vi.fn()} />);
-    const time = new Date(savedThrough).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const time = new Date(savedThrough).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
     const notice = await screen.findByText(`History is temporarily not saving to the database — showing data from ${time}`);
     const status = notice.closest("[role=status]") as HTMLElement;
     expect(status.dataset.historySaveNotice).toBe("delayed");
@@ -920,7 +921,7 @@ describe("Resource detail surfaces", () => {
       capture: { mode: "continuous", behind: true, history_save: { code: "history_save_rejected", message: "The history store refused the latest capture.", action: "Check the history store; saved history will not catch up on its own.", retryable: false, saved_through: savedThrough } },
     }));
     mount(<ResourceTimeline resource={pod} onCrash={vi.fn()} />);
-    const time = new Date(savedThrough).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const time = new Date(savedThrough).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
     const label = await screen.findByText(`History could not save the latest data to the database — showing data from ${time}`);
     const notice = label.closest("[role=status]") as HTMLElement;
     expect(notice.dataset.historySaveNotice).toBe("rejected");
@@ -960,14 +961,14 @@ describe("Resource detail surfaces", () => {
     await act(async () => { await client.invalidateQueries(); });
     await screen.findByText("History unavailable.");
     expect(screen.queryByRole("button", { name: "View logs before crash" })).toBeNull();
-    expect(screen.queryByText("No changes recorded in this window.")).toBeNull();
+    expect(screen.queryByText("No changes in this time range.")).toBeNull();
   });
 
   it("uses the existing drawer time selector for all retained evidence without unbounding the page", async () => {
     vi.mocked(api.kubernetesTimeline).mockResolvedValue(timelinePage([{ type: "crash", id: crash.id, at: crash.at, crash }], { next: "retained-position" }));
     mount(<ResourceTimeline resource={pod} onCrash={vi.fn()} />);
     await screen.findByRole("button", { name: "View logs before crash" });
-    fireEvent.click(screen.getByRole("button", { name: "All retained" }));
+    fireEvent.click(screen.getByRole("button", { name: "All saved" }));
     await waitFor(() => expect(api.kubernetesTimeline).toHaveBeenLastCalledWith(expect.objectContaining({ since: "1970-01-01T00:00:00.000Z", limit: 100, resource_uid: pod.uid, namespace: pod.namespace }), expect.any(AbortSignal)));
     const lane = await screen.findByLabelText("Resource timeline lane");
     expect(lane.textContent).toContain(new Date(0).toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" }));
@@ -981,7 +982,7 @@ describe("Resource detail surfaces", () => {
     const { client } = mount(<ResourceTimeline resource={pod} onCrash={vi.fn()} />);
     await waitFor(() => expect(client.getQueryCache().getAll().find((query) => query.queryKey.includes("resource-detail-timeline"))?.state.status).toBe("success"));
     expect(screen.getByText("Loading resource history.")).toBeTruthy();
-    expect(screen.queryByText("No changes recorded in this window.")).toBeNull();
+    expect(screen.queryByText("No changes in this time range.")).toBeNull();
   });
   it("restarts an expired resource snapshot without reusing a continuation or changing its filters", async () => {
     const first = timelinePage([{ type: "crash", id: crash.id, at: crash.at, crash }], { next: "expired-snapshot" });
@@ -1007,7 +1008,7 @@ describe("Resource detail surfaces", () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = new URL(String(input), "http://localhost");
       cursors.push(url.searchParams.get("cursor"));
-      if (url.searchParams.get("cursor")) return new Response(JSON.stringify({ error: "The list changed since this page was loaded.", code: "cursor_expired" }), { status: 400 });
+      if (url.searchParams.get("cursor")) return new Response(JSON.stringify({ error: "This list changed since you opened it. since this page was loaded.", code: "cursor_expired" }), { status: 400 });
       return new Response(JSON.stringify(first), { status: 200 });
     });
     mount(<ResourceTimeline resource={pod} onCrash={vi.fn()} />);
@@ -1028,15 +1029,15 @@ describe("Resource detail surfaces", () => {
     expect(api.kubernetesCrashes).toHaveBeenCalledTimes(1);
     const request = vi.mocked(api.kubernetesCrashes).mock.calls[0][0]!;
     expect(request).toMatchObject({ pod_uid: pod.uid, limit: 50, cursor: undefined });
-    expect(screen.getByText("2400 captured crashes in the last 24h")).toBeTruthy();
-    const pager = screen.getByRole("navigation", { name: "Captured crash pages" });
+    expect(screen.getByText("2400 crashes in the last 24h")).toBeTruthy();
+    const pager = screen.getByRole("navigation", { name: "Crash pages" });
     fireEvent.click(within(pager).getByRole("button", { name: "Next page" }));
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     expect(api.kubernetesCrashes).toHaveBeenCalledTimes(2);
     expect(vi.mocked(api.kubernetesCrashes).mock.calls[1][0]).toEqual({ ...request, cursor: "opaque-next" });
     await act(async () => { await vi.advanceTimersByTimeAsync(30000); });
     expect(api.kubernetesCrashes).toHaveBeenCalledTimes(2);
-    expect(screen.getByText("2400 captured crashes in the last 24h")).toBeTruthy();
+    expect(screen.getByText("2400 crashes in the last 24h")).toBeTruthy();
     fireEvent.click(within(pager).getByRole("button", { name: "Prev page" }));
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     await act(async () => { await vi.advanceTimersByTimeAsync(30000); });
@@ -1050,19 +1051,19 @@ describe("Resource detail surfaces", () => {
       return first as never;
     });
     mount(<ResourceMetrics resource={pod} liveSamples={[]} onCrash={vi.fn()} />);
-    const pager = await screen.findByRole("navigation", { name: "Captured crash pages" });
-    expect(screen.queryByRole("button", { name: "Restart crashes" })).toBeNull();
+    const pager = await screen.findByRole("navigation", { name: "Crash pages" });
+    expect(screen.queryByRole("button", { name: "Back to the first page" })).toBeNull();
     const original = vi.mocked(api.kubernetesCrashes).mock.calls[0][0]!;
     fireEvent.click(within(pager).getByRole("button", { name: "Next page" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Restart crashes" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Back to the first page" }));
     // The button removes itself, so focus lands on the Restarts tile, not the body.
     expect(document.activeElement?.textContent).toBe("Restarts");
-    await screen.findByRole("navigation", { name: "Captured crash pages" });
-    await waitFor(() => expect(screen.queryByRole("button", { name: "Restart crashes" })).toBeNull());
+    await screen.findByRole("navigation", { name: "Crash pages" });
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Back to the first page" })).toBeNull());
     const cursors = vi.mocked(api.kubernetesCrashes).mock.calls.map(([options]) => options?.cursor);
     expect(cursors.slice(0, 2)).toEqual([undefined, "expired-crash-page"]);
     expect(cursors.slice(2).every((cursor) => cursor === undefined)).toBe(true);
-    expect(screen.getByText("120 captured crashes in the last 24h")).toBeTruthy();
+    expect(screen.getByText("120 crashes in the last 24h")).toBeTruthy();
     expect(vi.mocked(api.kubernetesCrashes).mock.calls.at(-1)![0]).toMatchObject({ pod_uid: original.pod_uid, namespace: original.namespace, limit: 50 });
   });
   it("returns the crash pager to page 1 when the server reports a later page's link expired", async () => {
@@ -1073,20 +1074,20 @@ describe("Resource detail surfaces", () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = new URL(String(input), "http://localhost");
       cursors.push(url.searchParams.get("cursor"));
-      if (url.searchParams.get("cursor")) return new Response(JSON.stringify({ error: "The list changed since this page was loaded.", code: "cursor_expired" }), { status: 400 });
+      if (url.searchParams.get("cursor")) return new Response(JSON.stringify({ error: "This list changed since you opened it. since this page was loaded.", code: "cursor_expired" }), { status: 400 });
       return new Response(JSON.stringify(first), { status: 200 });
     });
     mount(<ResourceMetrics resource={pod} liveSamples={[]} onCrash={vi.fn()} />);
-    const pager = await screen.findByRole("navigation", { name: "Captured crash pages" });
+    const pager = await screen.findByRole("navigation", { name: "Crash pages" });
     fireEvent.click(within(pager).getByRole("button", { name: "Next page" }));
     await waitFor(() => expect(cursors).toContain("crash-page-2"));
-    await waitFor(() => expect((within(screen.getByRole("navigation", { name: "Captured crash pages" })).getByRole("button", { name: "Prev page" }) as HTMLButtonElement).disabled).toBe(true));
-    expect(screen.getByRole("navigation", { name: "Captured crash pages" }).textContent).not.toMatch(/Page 2/);
+    await waitFor(() => expect((within(screen.getByRole("navigation", { name: "Crash pages" })).getByRole("button", { name: "Prev page" }) as HTMLButtonElement).disabled).toBe(true));
+    expect(screen.getByRole("navigation", { name: "Crash pages" }).textContent).not.toMatch(/Page 2/);
     // The expired link is asked for once and never retried as page 1 by the reader.
     expect(cursors.filter(Boolean)).toEqual(["crash-page-2"]);
-    expect(screen.queryByRole("button", { name: "Restart crashes" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Back to the first page" })).toBeNull();
   });
-  it("offers Restart crashes for a later page that fails for another reason, without reloading page 1 behind it", async () => {
+  it("offers Back to the first page for a later page that fails for another reason, without reloading page 1 behind it", async () => {
     vi.mocked(api.kubernetesCrashes).mockRestore();
     const first = { items: [crash], crash_count: 120, since: "2026-10-20T08:00:00Z", until: now, started_at: now, retention_from: now, retention_basis: "capture", gaps: [], capture_gaps: [], coverage: {}, limitations: [], capture: { mode: "continuous", behind: false }, sync: { state: "ready", age_s: 0, partial: false }, next: "crash-page-2" };
     const cursors: Array<string | null> = [];
@@ -1097,23 +1098,23 @@ describe("Resource detail surfaces", () => {
       return new Response(JSON.stringify(first), { status: 200 });
     });
     mount(<ResourceMetrics resource={pod} liveSamples={[]} onCrash={vi.fn()} />);
-    const pager = await screen.findByRole("navigation", { name: "Captured crash pages" });
+    const pager = await screen.findByRole("navigation", { name: "Crash pages" });
     const before = cursors.length;
     fireEvent.click(within(pager).getByRole("button", { name: "Next page" }));
-    expect(await screen.findByRole("button", { name: "Restart crashes" })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "Back to the first page" })).toBeTruthy();
     expect(cursors.slice(before)).toEqual(["crash-page-2"]);
   });
   it("hides the crash section when nothing crashed and pages only when there is another page", async () => {
     const page = { items: [], crash_count: 0, since: "2026-10-20T08:00:00Z", until: now, started_at: now, retention_from: now, retention_basis: "capture", gaps: [], capture_gaps: [], coverage: {}, limitations: [], capture: { mode: "continuous", behind: false }, sync: { state: "ready", age_s: 0, partial: false } };
     vi.mocked(api.kubernetesCrashes).mockResolvedValue(page as never);
     const quiet = mount(<ResourceMetrics resource={pod} liveSamples={[]} onCrash={vi.fn()} />);
-    await waitFor(() => expect(screen.queryByText("Loading captured crashes")).toBeNull());
-    expect(screen.queryByRole("navigation", { name: "Captured crash pages" })).toBeNull();
+    await waitFor(() => expect(screen.queryByText("Loading crashes")).toBeNull());
+    expect(screen.queryByRole("navigation", { name: "Crash pages" })).toBeNull();
     expect(screen.queryByText(/captured crashes/)).toBeNull();
     quiet.unmount();
     vi.mocked(api.kubernetesCrashes).mockResolvedValue({ ...page, items: [crash], crash_count: 3 } as never);
     mount(<ResourceMetrics resource={pod} liveSamples={[]} onCrash={vi.fn()} />);
-    expect(await screen.findByText("3 captured crashes in the last 24h")).toBeTruthy();
+    expect(await screen.findByText("3 crashes in the last 24h")).toBeTruthy();
     // One page of crashes needs no pager.
     expect(screen.queryByRole("button", { name: "Next page" })).toBeNull();
   });
@@ -1126,17 +1127,17 @@ describe("Resource detail surfaces", () => {
     vi.mocked(api.kubernetesCrashes).mockResolvedValue(page as never);
     mount(<ResourceMetrics resource={deployment} liveSamples={[]} onCrash={vi.fn()} />);
     const tile = screen.getByLabelText("Restarts metric tile");
-    await waitFor(() => expect(tile.querySelector("[data-crash-journal-count]")?.textContent).toBe("1 captured crash in the last 24h"));
+    await waitFor(() => expect(tile.querySelector("[data-crash-journal-count]")?.textContent).toBe("1 crash in the last 24h"));
     expect(tile.querySelector("p")?.textContent).toBe("0in current Pods");
     expect(tile.textContent).not.toMatch(/No captured crash|page/);
     // The count is said once, in the card, not again under the cards.
-    expect(screen.getAllByText("1 captured crash in the last 24h")).toHaveLength(1);
+    expect(screen.getAllByText("1 crash in the last 24h")).toHaveLength(1);
   });
   it.each([
-    ["a capture gap and a known zero", { crash_count: 0, capture_gaps: [{ from: "2026-10-21T01:00:00Z", to: "2026-10-21T02:00:00Z" }] }, "None captured in the covered part of the last 24h"],
-    ["a history gap and a count", { crash_count: 3, gaps: [{ from: "2026-10-21T01:00:00Z", to: "2026-10-21T02:00:00Z" }] }, "3 captured crashes in the covered part of the last 24h"],
-    ["a capped count", { crash_count: 1000, count_capped: true }, "1,000+ captured crashes in the last 24h"],
-    ["a capped count with a gap", { crash_count: 1000, count_capped: true, capture_gaps: [{ from: "2026-10-21T01:00:00Z", to: "2026-10-21T02:00:00Z" }] }, "1,000+ captured crashes in the covered part of the last 24h"],
+    ["a capture gap and a known zero", { crash_count: 0, capture_gaps: [{ from: "2026-10-21T01:00:00Z", to: "2026-10-21T02:00:00Z" }] }, "No crashes in the part of the last 24h Versus recorded"],
+    ["a history gap and a count", { crash_count: 3, gaps: [{ from: "2026-10-21T01:00:00Z", to: "2026-10-21T02:00:00Z" }] }, "3 crashes in the part of the last 24h Versus recorded"],
+    ["a capped count", { crash_count: 1000, count_capped: true }, "1,000+ crashes in the last 24h"],
+    ["a capped count with a gap", { crash_count: 1000, count_capped: true, capture_gaps: [{ from: "2026-10-21T01:00:00Z", to: "2026-10-21T02:00:00Z" }] }, "1,000+ crashes in the part of the last 24h Versus recorded"],
   ] as const)("scopes the captured crash line for %s", async (_name, extra, line) => {
     const page = { items: [], crash_count: 0, since: "2026-10-20T08:00:00Z", until: now, started_at: now, retention_from: now, retention_basis: "capture", gaps: [], capture_gaps: [], coverage: {}, limitations: [], capture: { mode: "continuous", behind: false }, sync: { state: "ready", age_s: 0, partial: false }, ...extra };
     vi.mocked(api.kubernetesCrashes).mockResolvedValue(page as never);
@@ -1150,7 +1151,7 @@ describe("Resource detail surfaces", () => {
     mount(<ResourceMetrics resource={pod} liveSamples={[]} onCrash={vi.fn()} />);
     const tile = screen.getByLabelText("Restarts metric tile");
     await waitFor(() => expect(tile.querySelector("[data-crash-journal-count]")?.textContent).toBe("Crash count unknown"));
-    expect(document.body.textContent).not.toContain("None captured");
+    expect(document.body.textContent).not.toContain("No crashes in the last 24h");
   });
   it("shows one Unavailable per card when memory, CPU and uptime are unknown", () => {
     const unknown: KubernetesResource = { ...pod, created_at: undefined, summary: {} };
@@ -1173,12 +1174,12 @@ describe("Resource detail surfaces", () => {
     expect(resourceDetailCss).toContain(".metric-tile:nth-child(4) > .metric-uptime-since {");
     expect(resourceDetailCss).not.toMatch(/\.metric-tile:nth-child\(4\) > p:last-child/);
   });
-  it("says one captured crash in the singular", async () => {
+  it("says one crash in the singular", async () => {
     const page = { items: [crash], crash_count: 1, since: "2026-10-20T08:00:00Z", until: now, started_at: now, retention_from: now, retention_basis: "capture", gaps: [], capture_gaps: [], coverage: {}, limitations: [], capture: { mode: "continuous", behind: false }, sync: { state: "ready", age_s: 0, partial: false } };
     vi.mocked(api.kubernetesCrashes).mockResolvedValue(page as never);
     mount(<ResourceMetrics resource={pod} liveSamples={[]} onCrash={vi.fn()} />);
-    expect(await screen.findByText("1 captured crash in the last 24h")).toBeTruthy();
-    expect(screen.queryByText("1 captured crashes in the last 24h")).toBeNull();
+    expect(await screen.findByText("1 crash in the last 24h")).toBeTruthy();
+    expect(screen.queryByText("1 crashes in the last 24h")).toBeNull();
   });
 
   it("keeps missing projected facts honest", () => {
@@ -1259,10 +1260,10 @@ describe("Resource detail surfaces", () => {
       "1h 0m",
     );
     expect(document.querySelector("time")?.title).toBe(
-      new Date(real).toLocaleString(),
+      dateTimeLabel(real),
     );
     expect(screen.getByText(/Last state/).textContent).toContain(
-      `at ${new Date(real).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })}`,
+      `at ${new Date(real).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" })}`,
     );
   });
   it("uses muted unknown values and neutral normal values instead of healthy green", async () => {
@@ -1303,7 +1304,7 @@ describe("Resource detail surfaces", () => {
         onCrash={vi.fn()}
       />,
     );
-    expect(screen.getByLabelText("200 mCPU").className).toContain(
+    expect(screen.getByLabelText("0.2 CPU cores").className).toContain(
       "text-ink-50",
     );
     expect(screen.getByText(/20%/, { selector: "span" }).className).toContain(
@@ -1445,7 +1446,7 @@ describe("Resource detail surfaces", () => {
         .parentElement?.querySelector(".pill")?.textContent,
     ).toBe("×9");
     expect(screen.getByTitle("9 warnings, 4 normal")).toBeTruthy();
-    expect(screen.getByText(/Counts are occurrences/)).toBeTruthy();
+    expect(screen.getByText(/Each Event is drawn at the time it was last seen/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Warnings 9" }));
     expect(screen.getByTitle("9 warnings, 0 normal")).toBeTruthy();
   });

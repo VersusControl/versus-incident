@@ -132,8 +132,8 @@ demo stream never produces that line, so the agent has never seen it.
 ## 7. See the incident
 
 Within one or two poll ticks (15 seconds each), the agent raises an incident
-titled `Anomaly: checkout-api — service = checkout-api message = " checkout
-error: payment processor acme-pay …`:
+titled `New log message in checkout-api: service = checkout-api message = "
+checkout error: payment processor acme-pay …`:
 
 - UI: **Incidents** lists it; **AI → Decisions** shows the detect decision.
 - API:
@@ -146,9 +146,8 @@ error: payment processor acme-pay …`:
 - Slack, if you exported the Slack variables in step 5.
 
 Without an AI key the incident is a templated alert: title, severity and
-sample lines, with the note
-`Heuristic detection — AI enrichment not configured or unavailable.` The
-frequency in the summary is how many of the burst's lines the agent counted.
+sample lines, with the note `This text was written without AI.` The number in
+the summary is how many of the burst's lines the agent counted.
 
 ## Settings
 
@@ -159,7 +158,7 @@ frequency in the summary is how many of the burst's lines the agent counted.
 | `AGENT_MODE` | `training` | `training`, `shadow` or `detect` |
 | `REDIS_PASSWORD` | `versus` | Redis password |
 | `SLACK_ENABLE` / `SLACK_TOKEN` / `SLACK_CHANNEL_ID` | off | Slack delivery |
-| `AGENT_AI_ENABLE` / `AGENT_AI_API_KEY` / `AGENT_AI_MODEL` / `AGENT_AI_PROVIDER` | off | AI enrichment |
+| `AGENT_AI_ENABLE` / `AGENT_AI_API_KEY` / `AGENT_AI_MODEL` / `AGENT_AI_PROVIDER` | off | AI-written summaries and next steps |
 
 Variables are read when a container is created, so export them before
 `docker compose up -d`.

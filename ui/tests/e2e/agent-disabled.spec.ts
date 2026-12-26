@@ -35,13 +35,13 @@ test("disabled agent routes show guidance instead of endpoint 404 errors", async
 
   for (const path of ["/agent", "/agent/chat", "/agent/services", "/agent/logs", "/agent/decisions", "/analyses"]) {
     await page.goto(path);
-    await expect(page.getByRole("heading", { name: "AI Agent is disabled" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "AI Agent is off" })).toBeVisible();
     await expect(page.getByText(/AGENT_ENABLE=true/)).toBeVisible();
     await expect(page.getByText(/HTTP 404/)).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Check again" })).toBeVisible();
   }
 
   await page.goto("/agent/tools");
-  await expect(page.getByRole("heading", { name: "AI Agent is disabled" })).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "AI Agent is off" })).toHaveCount(0);
   await expect(page.getByRole("heading", { name: /Tool catalog/i })).toBeVisible();
 });

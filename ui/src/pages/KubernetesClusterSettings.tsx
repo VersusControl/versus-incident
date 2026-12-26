@@ -1,3 +1,4 @@
+import { errorSentence } from "@/lib/plainText";
 import { useId, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { CoverageMarker } from "@/components/CoverageMarker";
@@ -28,7 +29,7 @@ export function KubernetesClusterSettings({ clusterName }: { clusterName?: strin
       {(settings.data || !settings.isError) && <CoverageMarker reasons={warnings} label={<>Warnings{" "}<span className="tabular-nums">{warnings.length}</span></>} heading={null} regionLabel="Settings warning details" listLabel="Settings warnings" />}
     </header>
     {settings.isPending && <p role="status">Loading settings...</p>}
-    {settings.isError && !settings.data && <p role="alert" className="text-sev-warning-text">Settings unavailable.<button type="button" className="btn ml-2" onClick={() => void settings.refetch()}>Retry</button></p>}
+    {settings.isError && !settings.data && <p role="alert" className="text-sev-warning-text">Could not load the settings.<button type="button" className="btn ml-2" onClick={() => void settings.refetch()}>Retry</button></p>}
     {settings.data && <LogCapture key={cluster ?? "default"} settings={settings.data} />}
   </section>;
 }
@@ -67,8 +68,8 @@ function LogCapture({ settings }: { settings: KubernetesAgentSettings }) {
   });
   const delay = settings.can_write
     ? <>
-      <div className="flex items-center gap-1 text-ink-300"><label htmlFor={delayID}>Ingestion delay override (seconds)</label><InfoTip label="About the ingestion delay">Leave empty to use the built-in source delay.</InfoTip></div>
-      <input id={delayID} type="number" min={0} max={3600} step={1} value={delayDraft ?? value.ingest_delay ?? ""} placeholder="Source default" disabled={save.isPending} aria-invalid={delayInvalid} className="input mt-1 w-36" onChange={(event) => {
+      <div className="flex items-center gap-1 text-ink-300"><label htmlFor={delayID}>Wait for logs (seconds)</label><InfoTip label="About waiting for logs">How long the log source needs before new logs can be searched. Leave empty to use the usual time for this source.</InfoTip></div>
+      <input id={delayID} type="number" min={0} max={3600} step={1} value={delayDraft ?? value.ingest_delay ?? ""} placeholder="Usual time for this source" disabled={save.isPending} aria-invalid={delayInvalid} className="input mt-1 w-56" onChange={(event) => {
         const raw = event.target.value, number = Number(raw);
         setDelayDraft(raw);
         const invalid = event.target.validity.badInput || raw !== "" && (!Number.isInteger(number) || number < 0 || number > 3600);
@@ -79,8 +80,8 @@ function LogCapture({ settings }: { settings: KubernetesAgentSettings }) {
       }} />
       {delayInvalid && <p role="alert" className="mt-1 text-sev-warning-text">Enter a whole number from 0 to 3600, or leave empty.</p>}
     </>
-    : <div className="text-ink-300">Ingestion delay override (seconds)<span className="mt-1 block font-mono text-ink-100">{value.ingest_delay === undefined ? "Source default" : value.ingest_delay}</span></div>;
-  const status = save.isError ? <span role="alert" className="text-sev-critical-text">Save failed</span> : undefined;
+    : <div className="text-ink-300">Wait for logs (seconds)<span className="mt-1 block font-mono text-ink-100">{value.ingest_delay === undefined ? "Usual time for this source" : value.ingest_delay}</span></div>;
+  const status = save.isError ? <span role="alert" className="text-sev-critical-text">Changes not saved. {errorSentence(save.error)}</span> : undefined;
   // The saved note lives outside the card: unlinking a source removes the
   // card's Save row, and the note must still be read out.
   return <>

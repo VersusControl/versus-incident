@@ -2,19 +2,19 @@ package common
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
-	"path/filepath"
-	"text/template"
 
 	"github.com/VersusControl/versus-incident/pkg/config"
+	"github.com/VersusControl/versus-incident/pkg/core"
 	m "github.com/VersusControl/versus-incident/pkg/models"
 	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 type LarkProvider struct {
+	sendScope
 	kubernetesIssueTemplatePath string
 	webhookURL                  string
 	templatePath                string
@@ -22,7 +22,7 @@ type LarkProvider struct {
 }
 
 func NewLarkProvider(cfg config.LarkConfig, proxyConfig config.ProxyConfig) *LarkProvider {
-	client := utils.CreateHTTPClient(proxyConfig, cfg.UseProxy)
+	client := withoutLosingAlerts(utils.CreateHTTPClient(proxyConfig, cfg.UseProxy))
 	return &LarkProvider{
 		kubernetesIssueTemplatePath: cfg.KubernetesIssueTemplatePath,
 		webhookURL:                  cfg.WebhookURL,
@@ -34,9 +34,15 @@ func NewLarkProvider(cfg config.LarkConfig, proxyConfig config.ProxyConfig) *Lar
 // Name implements core.AlertProvider.
 func (l *LarkProvider) Name() string { return "lark" }
 
+// SendAlert implements core.AlertProvider.
 func (l *LarkProvider) SendAlert(i *m.Incident) error {
-	funcMaps := utils.GetTemplateFuncMaps()
+	_, err := l.SendAlertWithNote(i)
+	return err
+}
 
+// SendAlertWithNote sends an alert. The note is what the incident says of an
+// alert that arrived in another form than its template makes, or "".
+func (l *LarkProvider) SendAlertWithNote(i *m.Incident) (note string, err error) {
 	tplPath := l.templatePath
 	if i.Content != nil && utils.IsKubernetesIssueIncident(*i.Content) {
 		tplPath = utils.KubernetesIssueTemplatePath(l.kubernetesIssueTemplatePath, utils.KubernetesIssueLarkTemplatePath)
@@ -44,44 +50,57 @@ func (l *LarkProvider) SendAlert(i *m.Incident) error {
 		tplPath = utils.AgentLarkTemplatePath
 	}
 
-	tmpl, err := template.New(filepath.Base(tplPath)).Funcs(funcMaps).ParseFiles(tplPath)
-	if err != nil {
-		return fmt.Errorf("failed to parse template: %w", err)
-	}
+	last := l.lastMoment()
+	alert := l.renderAlertText(l.Name(), tplPath, utils.MarkdownStyle, i, contentOf(i))
+	return l.sendOnceMore(last, l.Name(), tplPath, alert.note, func(ctx context.Context) error {
+		message, err := larkMessage(alert, i, utils.ShortenedIncident)
+		if err != nil {
+			return err
+		}
+		return l.post(ctx, message, deliveryKey(i))
+	}, func(ctx context.Context) error {
+		text, err := l.plainVersion(utils.MarkdownStyle, alert, i, ackAddress(i))
+		if err != nil {
+			return err
+		}
+		return l.post(ctx, larkText(text), plainDeliveryKey(i))
+	})
+}
 
-	var message bytes.Buffer
-	if err := tmpl.Execute(&message, i.Content); err != nil {
-		return fmt.Errorf("failed to execute template: %w", err)
-	}
+// SendShortVersion implements ShortSender.
+func (l *LarkProvider) SendShortVersion(i *m.Incident) (note string, err error) {
+	return l.sendOnceMore(l.lastMoment(), l.Name(), "", NoteStopped, func(ctx context.Context) error {
+		return l.post(ctx, utils.CreateLarkMessage(l.stoppedVersion(l.Name(), utils.MarkdownStyle, i, false), i.Resolved), deliveryKey(i))
+	}, func(ctx context.Context) error {
+		return l.post(ctx, larkText(l.stoppedVersion(l.Name(), utils.PlainStyle, i, true)), plainDeliveryKey(i))
+	})
+}
 
-	// Create interactive card message
-	larkMsg := utils.CreateLarkMessage(message.String(), i.Resolved)
+// larkText is a message without a card. A tag in it would still be read, such
+// as a mention.
+func larkText(text string) any {
+	return map[string]any{"msg_type": "text", "content": map[string]string{"text": utils.LarkCode(text)}}
+}
 
-	jsonData, err := json.Marshal(larkMsg)
+// post sends one message to the webhook.
+func (l *LarkProvider) post(ctx context.Context, message any, idempotencyKey string) error {
+	jsonData, err := json.Marshal(message)
 	if err != nil {
 		return fmt.Errorf("failed to marshal message: %w", err)
 	}
-
-	req, err := http.NewRequest("POST", l.webhookURL, bytes.NewBuffer(jsonData))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, l.webhookURL, bytes.NewBuffer(jsonData))
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	setIdempotencyKey(req, i)
+	setIdempotencyKey(req, idempotencyKey)
 
 	resp, err := l.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("failed to send message: %w", err)
+		return fmt.Errorf("failed to send message: %w", core.SendError(ctx, err))
 	}
 	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(resp.Body)
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("lark API returned non-200 status code: %d, body: %s", resp.StatusCode, string(body))
-	}
-
-	return nil
+	return larkError(resp)
 }
 
 // SendText implements core.TextSender: the image-fallback path for Lark,
@@ -89,28 +108,12 @@ func (l *LarkProvider) SendAlert(i *m.Incident) error {
 // already-redacted report caption + note as an interactive text card. No
 // raw incident content is referenced.
 func (l *LarkProvider) SendText(i *m.Incident, text string) error {
-	larkMsg := utils.CreateLarkMessage(text, i.Resolved)
-
-	jsonData, err := json.Marshal(larkMsg)
+	larkMsg, err := larkMessage(alertText{text: text}, i, utils.ShortenedText)
 	if err != nil {
-		return fmt.Errorf("failed to marshal text message: %w", err)
+		return err
 	}
 
-	req, err := http.NewRequest("POST", l.webhookURL, bytes.NewBuffer(jsonData))
-	if err != nil {
-		return fmt.Errorf("failed to create request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := l.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("failed to send text: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("lark API returned non-200 status code: %d, body: %s", resp.StatusCode, string(body))
-	}
-	return nil
+	ctx, cancel := l.begin()
+	defer cancel()
+	return l.post(ctx, larkMsg, "")
 }

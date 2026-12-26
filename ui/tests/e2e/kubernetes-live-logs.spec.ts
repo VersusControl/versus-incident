@@ -101,7 +101,7 @@ async function newPage(browser: Browser, viewport: Viewport, theme: Theme, fixtu
               timers.push(setInterval(heartbeat, 1000));
             } else if (mode === "limit") {
               heartbeat();
-              timers.push(setTimeout(() => send("limit", { reason: "bytes", message: "byte safety limit" }), 700));
+              timers.push(setTimeout(() => send("limit", { reason: "bytes", message: "Too many logs to show at once" }), 700));
             } else if (mode === "ended") {
               heartbeat();
               timers.push(setTimeout(() => send("end", { reason: "complete" }), 700));
@@ -912,14 +912,14 @@ for (const viewport of viewports) {
       await openKubernetes(page, "overview");
       await expect(page.locator("[data-preparing-panel]")).toBeVisible({ timeout: 60_000 });
       soft("sync-states", viewport.width, theme, "never-published cluster shows Preparing", (await page.locator("body").innerText()).includes("Preparing") || (await page.locator("[data-preparing-panel]").isVisible()), "preparing");
-      soft("sync-states", viewport.width, theme, "Preparing shows progress", await page.getByRole("progressbar", { name: "Listing resource types: 12 / 20", exact: true }).isVisible(), "progressbar");
+      soft("sync-states", viewport.width, theme, "Preparing shows progress", await page.getByRole("progressbar", { name: "Read 12 of 20 resource types", exact: true }).isVisible(), "progressbar");
       soft("sync-states", viewport.width, theme, "never-published cluster has no data view", (await page.getByRole("region", { name: "Workloads", exact: true }).count()) === 0, "workloads card");
       await saveCapture(page, "kubernetes-live-sync", viewport.width, theme, "preparing");
       await closeDrawer(page);
 
       await expect(page.locator("[data-preparing-panel] [data-step]")).toHaveCount(4);
       await expect(page.locator("[data-preparing-panel] [role=progressbar]")).toHaveCount(1);
-      const listingBar = page.getByRole("progressbar", { name: "Listing resource types: 12 / 20", exact: true });
+      const listingBar = page.getByRole("progressbar", { name: "Read 12 of 20 resource types", exact: true });
       await expect(listingBar).toHaveAttribute("aria-valuenow", "12");
       await expect(listingBar).toHaveAttribute("aria-valuemax", "20");
       await expect(page.locator("[data-preparing-panel]")).not.toContainText(/\d+\s*%|ETA|usually under|estimated/i);
@@ -933,7 +933,7 @@ for (const viewport of viewports) {
       detailedProgress = false;
       await page.reload();
       await expect(page.locator("[data-preparing-panel] [data-state=unknown]")).toHaveCount(4);
-      const unknownBar = page.getByRole("progressbar", { name: "Waiting for preparation progress", exact: true });
+      const unknownBar = page.getByRole("progressbar", { name: "Waiting for the first read to start", exact: true });
       await expect(unknownBar).toBeVisible();
       await expect(unknownBar).not.toHaveAttribute("aria-valuenow");
       await expect(page.locator("[data-preparing-panel] [data-state=done], [data-preparing-panel] [data-state=active]")).toHaveCount(0);
@@ -944,12 +944,12 @@ for (const viewport of viewports) {
       await expect(page.locator("[data-preparing-panel] [role=progressbar]")).toHaveCount(1);
       await saveCapture(page, "kubernetes-live-sync", viewport.width, theme, "unknown-progress");
 
-      // Published failures retain their warning; routine syncing stays quiet.
+      // Published failures are named in the top bar, with the details behind it; routine syncing stays quiet.
       const states = [
-        { state: "syncing" as const, strip: "preparing", headline: "Cluster sync running" },
-        { state: "partial" as const, strip: "degraded", headline: "Cluster sync degraded" },
-        { state: "stale" as const, strip: "degraded", headline: "Cluster sync degraded" },
-        { state: "error" as const, strip: "failed", headline: "Cluster sync failed" },
+        { state: "syncing" as const },
+        { state: "partial" as const, indicator: "degraded", headline: "Sync incomplete" },
+        { state: "stale" as const, indicator: "degraded", headline: "Sync incomplete" },
+        { state: "error" as const, indicator: "failed", headline: "Sync failed" },
       ];
       for (const item of states) {
         forced.report = forcedReport(real, item.state);
@@ -963,16 +963,18 @@ for (const viewport of viewports) {
           await saveCapture(page, "kubernetes-live-sync", viewport.width, theme, "silent-syncing");
           continue;
         }
-        const strip = page.locator(`[data-sync-strip="${item.strip}"]`);
-        await expect(strip).toBeVisible({ timeout: 20_000 });
-        const stripText = (await strip.innerText()).replace(/\s+/g, " ");
-        soft("sync-states", viewport.width, theme, `${item.state}: Preparing never renders`, (await page.locator("[data-sync-health]").count()) === 0 && !(await page.locator("body").innerText()).includes("Preparing the cluster"), stripText.slice(0, 160));
-        soft("sync-states", viewport.width, theme, `${item.state}: strip names the state`, stripText.includes(item.headline), stripText.slice(0, 160));
-        soft("sync-states", viewport.width, theme, `${item.state}: strip carries Retry`, (await strip.locator("[data-sync-retry]").count()) === 1, "retry");
-        soft("sync-states", viewport.width, theme, `${item.state}: data age is visible`, (await strip.locator("[data-sync-age]").count()) === 1 && /Showing data from \d/.test(stripText), stripText.slice(0, 200));
+        const status = page.locator(`[data-sync-state="${item.indicator}"]`);
+        await expect(status).toBeVisible({ timeout: 20_000 });
+        const statusText = (await status.innerText()).replace(/\s+/g, " ").trim();
+        soft("sync-states", viewport.width, theme, `${item.state}: Preparing never renders`, (await page.locator("[data-sync-health]").count()) === 0 && !(await page.locator("body").innerText()).includes("Preparing the cluster"), statusText);
+        soft("sync-states", viewport.width, theme, `${item.state}: the top bar names the state and how old the data is`, statusText.startsWith(`${item.headline} — showing `), statusText);
+        await status.locator("[data-sync-details-trigger]").click();
+        const details = page.getByRole("region", { name: "Sync status details", exact: true });
+        await expect(details).toBeVisible();
+        soft("sync-states", viewport.width, theme, `${item.state}: the details carry Retry`, (await details.getByRole("button", { name: "Retry sync", exact: true }).count()) === 1, "retry");
         soft("sync-states", viewport.width, theme, `${item.state}: the view keeps its data`, (await rows.count()) > 0, await rows.count());
         if (item.state === "partial" || item.state === "error") {
-          soft("sync-states", viewport.width, theme, `${item.state}: the strip names the failing kind`, (await strip.locator("[data-sync-problem]").count()) >= 1, stripText.slice(0, 240));
+          soft("sync-states", viewport.width, theme, `${item.state}: the details name the failing kind`, (await details.locator("[data-sync-problem]").count()) >= 1, (await details.innerText()).slice(0, 240));
         }
         await saveCapture(page, "kubernetes-live-sync", viewport.width, theme, item.state);
       }
@@ -2121,7 +2123,7 @@ for (const viewport of viewports) {
       const scan = async (surface: string) => scans.push({ surface, text: await drawer(page).innerText() });
       await scan("logs");
       await openDrawerTab(page, "events", "Events");
-      await expect(drawer(page).locator('section[aria-label="Object-scoped events"]')).toBeVisible({ timeout: 20_000 });
+      await expect(drawer(page).locator('section[aria-label="Events of this resource"]')).toBeVisible({ timeout: 20_000 });
       await scan("events");
       await saveCapture(page, "kubernetes-live-no-dot", viewport.width, theme, "events");
       await openDrawerTab(page, "timeline", "Timeline");
@@ -2156,9 +2158,9 @@ for (const viewport of [viewports[0], viewports[2]] as const) {
       const waitingText = await logs.innerText();
       soft("A2", viewport.width, theme, "first paint says waiting", waitingText.includes("Waiting for the first log line…"), waitingText.slice(0, 200));
       soft("A2", viewport.width, theme, "never says selected time", !waitingText.includes("No log lines in the selected time"), waitingText.slice(0, 200));
-      soft("quiet-and-ended", viewport.width, theme, "quiet sentence absent before the heartbeat window", !waitingText.includes("No new log lines yet. The container is quiet."), waitingText.slice(0, 200));
+      soft("quiet-and-ended", viewport.width, theme, "quiet sentence absent before the heartbeat window", !waitingText.includes("Waiting for new log lines."), waitingText.slice(0, 200));
       await saveCapture(page, "kubernetes-live-logs-first-paint", viewport.width, theme, "waiting");
-      await expect(logs.getByText("No new log lines yet. The container is quiet.", { exact: true })).toBeVisible({ timeout: 15_000 });
+      await expect(logs.getByText("Waiting for new log lines.", { exact: true })).toBeVisible({ timeout: 15_000 });
       soft("quiet-and-ended", viewport.width, theme, "quiet sentence on a live heartbeat-only read", (await statusText(page)) === "Live", await statusText(page));
       await saveCapture(page, "kubernetes-live-logs-first-paint", viewport.width, theme, "quiet");
     });
@@ -2279,8 +2281,8 @@ for (const viewport of [viewports[0], viewports[2]] as const) {
       await drawer(page).locator("#kubernetes-drawer-tab-overview").click();
       await expect(drawer(page).locator(".resource-overview")).toBeVisible({ timeout: 30_000 });
       const panels = await drawer(page).innerText();
-      soft("A8", viewport.width, theme, "no crash section at zero crashes", !/captured crashes/i.test(panels), panels.slice(0, 200));
-      soft("A8", viewport.width, theme, "no crash pager on a single page", await drawer(page).getByRole("navigation", { name: "Captured crash pages", exact: true }).count() === 0, "count");
+      soft("A8", viewport.width, theme, "no crash section at zero crashes", !/crashes in the/i.test(panels), panels.slice(0, 200));
+      soft("A8", viewport.width, theme, "no crash pager on a single page", await drawer(page).getByRole("navigation", { name: "Crash pages", exact: true }).count() === 0, "count");
       await saveCapture(page, "kubernetes-live-detail-crashes", viewport.width, theme, "zero");
     });
 
@@ -2494,7 +2496,7 @@ for (const width of [1440, 390] as const) {
       await expect(card).toBeVisible({ timeout: 60_000 });
       const cardText = (await card.innerText()).replace(/\s+/g, " ");
       soft("failure-age-and-setup", width, theme, "the genuine not-configured cluster shows the setup card",
-        /Kubernetes connector/.test(cardText) && /Kubernetes connector is not configured\./.test(cardText), cardText.slice(0, 240));
+        /Kubernetes connector/.test(cardText) && /Connect a Kubernetes cluster to see it here\./.test(cardText), cardText.slice(0, 240));
       soft("failure-age-and-setup", width, theme, "setup is not dressed as a sync failure",
         (await page.locator("[data-sync-strip]").count()) === 0 && (await page.locator("[data-sync-health]").count()) === 0,
         { strip: await page.locator("[data-sync-strip]").count(), health: await page.locator("[data-sync-health]").count() });
@@ -2582,7 +2584,7 @@ for (const width of [1440, 390] as const) {
         { main: mainText.slice(0, 260) });
       soft("SEC-PERM", width, theme, "the answer is not the connector setup card",
         (await page.locator("article[aria-labelledby='kubernetes-connector-title']").count()) === 0
-          && !/Kubernetes connector is not configured\./.test(mainText),
+          && !/Connect a Kubernetes cluster to see it here\./.test(mainText),
         { main: mainText.slice(0, 260) });
       soft("SEC-PERM", width, theme, "the answer carries no connector state or data",
         (await page.getByRole("tablist", { name: "Kubernetes views", exact: true }).count()) === 0
@@ -2680,7 +2682,7 @@ for (const viewport of [viewports[0], viewports[2]] as const) {
       await expect(page.locator("[data-sync-state]")).toHaveAttribute("data-sync-state", "ready", { timeout: 60_000 });
       expect(await page.evaluate(() => sessionStorage.getItem("unexpected-preparation"))).toBeNull();
       await expect(panel).toHaveCount(0);
-      await expect(page.locator("body")).toContainText(/Snapshot \d+s ago/);
+      await expect(page.locator("body")).toContainText(/Updated \d+ s ago/);
       await expect(page.locator("body")).not.toContainText(/Synced \d+s/);
       await saveCapture(page, "prepare-delta", viewport.width, theme, "same-store-restart-live");
       forced.report = forcedReport(real, "syncing");
@@ -2708,7 +2710,7 @@ for (const viewport of [viewports[0], viewports[2]] as const) {
           const card = compactLogSlot(page).locator('.resource-log-viewer[data-compact="true"]');
           await expect(card).toBeVisible();
           if (state === "waiting") await expect(card).toContainText("Waiting for the first log line…");
-          if (state === "quiet") await expect(card).toContainText("No new log lines yet. The container is quiet.", { timeout: 20_000 });
+          if (state === "quiet") await expect(card).toContainText("Waiting for new log lines.", { timeout: 20_000 });
           if (state === "populated") await expect.poll(() => card.locator("[data-log-lines] > span").count(), { timeout: 20_000 }).toBeGreaterThan(0);
           if (state === "error") await expect(card.locator(".log-status")).toHaveText("Unavailable");
           if (state === "ended") await expect(card.locator(".log-status")).toHaveText("Ended");

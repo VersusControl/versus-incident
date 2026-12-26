@@ -14,13 +14,16 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/VersusControl/versus-incident/pkg/agent"
 	"github.com/VersusControl/versus-incident/pkg/agent/act"
 	chatagent "github.com/VersusControl/versus-incident/pkg/agent/ai/chat"
 	"github.com/VersusControl/versus-incident/pkg/agent/ai/router"
 	"github.com/VersusControl/versus-incident/pkg/agent/ledger"
 	"github.com/VersusControl/versus-incident/pkg/agentapi"
+	"github.com/VersusControl/versus-incident/pkg/config"
 	"github.com/VersusControl/versus-incident/pkg/core"
 	"github.com/VersusControl/versus-incident/pkg/middleware"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/VersusControl/versus-incident/pkg/services"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 	"github.com/VersusControl/versus-incident/pkg/tenancy"
@@ -156,10 +159,10 @@ func (controller *ChatAdminController) approvalService(c *fiber.Ctx) *act.Servic
 func (controller *ChatAdminController) requireAgentApproval(c *fiber.Ctx) error {
 	allowed, explicit := middleware.RequestPermission(c, string(core.PermissionAgentApprove))
 	if !explicit || !allowed {
-		return c.Status(fiber.StatusForbidden).JSON(agentapi.Error{Code: "forbidden", Message: "agent:approve permission is required"})
+		return c.Status(fiber.StatusForbidden).JSON(agentapi.Error{Code: "forbidden", Message: "Your role can't approve or reject actions. Ask an admin for access."})
 	}
 	if controller.approvalService(c) == nil {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(agentapi.Error{Code: "unavailable", Message: "approval service not configured"})
+		return c.Status(fiber.StatusServiceUnavailable).JSON(agentapi.Error{Code: "unavailable", Message: "The list of action requests could not be opened. Try again in a moment."})
 	}
 	return c.Next()
 }
@@ -189,7 +192,7 @@ func approvalContext(c *fiber.Ctx) context.Context {
 func (controller *ChatAdminController) listApprovals(c *fiber.Ctx) error {
 	state := c.Query("state", "pending")
 	if state != "pending" && state != "all" {
-		return c.Status(fiber.StatusBadRequest).JSON(agentapi.Error{Code: "invalid_request", Message: "state must be pending or all"})
+		return c.Status(fiber.StatusBadRequest).JSON(agentapi.Error{Code: "invalid_request", Message: "Choose the waiting requests or all requests."})
 	}
 	approvals, err := controller.approvalService(c).Approvals(approvalContext(c), state == "pending")
 	if err != nil {
@@ -203,7 +206,7 @@ func (controller *ChatAdminController) reject(c *fiber.Ctx) error {
 		Reason string `json:"reason"`
 	}
 	if err := c.BodyParser(&request); err != nil {
-		return c.Status(fiber.StatusBadRequest).JSON(agentapi.Error{Code: "invalid_request", Message: "invalid request"})
+		return c.Status(fiber.StatusBadRequest).JSON(agentapi.Error{Code: "invalid_request", Message: answerBadBody.text})
 	}
 	approval, err := controller.approvalService(c).Reject(approvalContext(c), c.Params("id"), request.Reason, requestActor(c))
 	if err != nil {
@@ -218,23 +221,42 @@ func requestActor(c *fiber.Ctx) string {
 
 func writeApprovalError(c *fiber.Ctx, err error) error {
 	if errors.Is(err, act.ErrReadOnlyApproval) {
-		return c.Status(fiber.StatusConflict).JSON(agentapi.Error{Code: "approval_read_only", Message: act.ErrReadOnlyApproval.Error()})
+		return c.Status(fiber.StatusConflict).JSON(agentapi.Error{Code: "approval_read_only", Message: "This request was created before Versus was updated. Ask the agent to propose the change again."})
 	}
 	if errors.Is(err, act.ErrActionDenied) {
-		return c.Status(fiber.StatusConflict).JSON(agentapi.Error{Code: "approval_denied", Message: "approval is no longer available"})
+		return c.Status(fiber.StatusConflict).JSON(agentapi.Error{Code: "approval_denied", Message: "This request can no longer be approved or rejected. Reload the list of requests."})
 	}
 	if errors.Is(err, ledger.ErrLedgerUnavailable) {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(agentapi.Error{Code: "ledger_unavailable", Message: "approval could not be recorded"})
+		return c.Status(fiber.StatusServiceUnavailable).JSON(agentapi.Error{Code: "ledger_unavailable", Message: "The decision could not be recorded. Reload the list of requests, then try again."})
 	}
 	return c.Status(fiber.StatusServiceUnavailable).JSON(agentapi.Error{Code: "backend_failure", Message: internalServerErrorMessage})
+}
+
+var (
+	answerChatBusy     = refusal{fiber.StatusConflict, "run_active", "The agent is still answering in this chat. Wait for it to finish, or stop it."}
+	answerChatNotFound = refusal{fiber.StatusNotFound, "not_found", "This chat was not found. It may have been deleted. Start a new one."}
+)
+
+// chatRefused reports whether no chat may start now, and what to answer. While
+// AI is off the chats stay readable, and nothing is written.
+func chatRefused(c *fiber.Ctx, service *chatagent.Service) (refusal, bool) {
+	ready := service != nil && service.Available()
+	cfg := config.GetConfigOrNil()
+	if ready || cfg != nil {
+		ctx := agent.DecorateAIContext(c.UserContext(), tenancy.NewOrgScope(strings.Clone(middleware.OrgFromContext(c))))
+		if !analyzeAIEnabled(ctx) || !ready && !agent.AIOn(ctx, cfg.Agent.AI) {
+			return withTurnOnHelp(answerAIOff), true
+		}
+	}
+	return answerChatOff, !ready
 }
 
 func (controller *ChatAdminController) create(c *fiber.Ctx) error {
 	auditor := middleware.ChatAuditor(c)
 	service := controller.service(c)
-	if service == nil || !service.Available() {
+	if refused, no := chatRefused(c, service); no {
 		auditor(middleware.ChatAuditEvent{Action: chatAuditSessionCreated, Result: middleware.ChatAuditDenied})
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "chat not enabled"})
+		return refused.send(c)
 	}
 	session, err := service.Create()
 	if err != nil {
@@ -274,8 +296,11 @@ func (controller *ChatAdminController) bootstrap(c *fiber.Ctx) error {
 
 func (controller *ChatAdminController) createV1(c *fiber.Ctx) error {
 	service := controller.service(c)
-	if service == nil || !service.Available() {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(agentapi.Error{Code: "unavailable", Message: "chat not enabled"})
+	if refused, no := chatRefused(c, service); no {
+		if refused.code != answerAIOff.code {
+			refused.code = "unavailable"
+		}
+		return c.Status(refused.status).JSON(agentapi.Error{Code: refused.code, Message: refused.text})
 	}
 	session, err := service.Create()
 	if err != nil {
@@ -287,7 +312,7 @@ func (controller *ChatAdminController) createV1(c *fiber.Ctx) error {
 func (controller *ChatAdminController) listV1(c *fiber.Ctx) error {
 	service := controller.service(c)
 	if service == nil {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(agentapi.Error{Code: "unavailable", Message: "chat not enabled"})
+		return c.Status(fiber.StatusServiceUnavailable).JSON(agentapi.Error{Code: "unavailable", Message: answerChatOff.text})
 	}
 	sessions, err := service.List()
 	if err != nil {
@@ -303,11 +328,11 @@ func (controller *ChatAdminController) listV1(c *fiber.Ctx) error {
 func (controller *ChatAdminController) getV1(c *fiber.Ctx) error {
 	service := controller.service(c)
 	if service == nil {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(agentapi.Error{Code: "unavailable", Message: "chat not enabled"})
+		return c.Status(fiber.StatusServiceUnavailable).JSON(agentapi.Error{Code: "unavailable", Message: answerChatOff.text})
 	}
 	session, err := service.Get(c.Params("id"))
 	if errors.Is(err, chatagent.ErrSessionNotFound) {
-		return c.Status(fiber.StatusNotFound).JSON(agentapi.Error{Code: "not_found", Message: "session not found"})
+		return c.Status(fiber.StatusNotFound).JSON(agentapi.Error{Code: "not_found", Message: answerChatNotFound.text})
 	}
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(agentapi.Error{Code: "backend_failure", Message: internalServerErrorMessage})
@@ -318,15 +343,15 @@ func (controller *ChatAdminController) getV1(c *fiber.Ctx) error {
 func (controller *ChatAdminController) replayEvents(c *fiber.Ctx) error {
 	after, err := strconv.ParseInt(c.Query("after", "0"), 10, 64)
 	if err != nil || after < 0 {
-		return c.Status(fiber.StatusBadRequest).JSON(agentapi.Error{Code: "invalid_cursor", Message: "after must be a non-negative sequence"})
+		return c.Status(fiber.StatusBadRequest).JSON(agentapi.Error{Code: "invalid_cursor", Message: "The chat could not continue from this place. Reload the page."})
 	}
 	service := controller.service(c)
 	if service == nil {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(agentapi.Error{Code: "unavailable", Message: "chat not enabled"})
+		return c.Status(fiber.StatusServiceUnavailable).JSON(agentapi.Error{Code: "unavailable", Message: answerChatOff.text})
 	}
 	session, err := service.Get(c.Params("id"))
 	if errors.Is(err, chatagent.ErrSessionNotFound) {
-		return c.Status(fiber.StatusNotFound).JSON(agentapi.Error{Code: "not_found", Message: "session not found"})
+		return c.Status(fiber.StatusNotFound).JSON(agentapi.Error{Code: "not_found", Message: answerChatNotFound.text})
 	}
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).JSON(agentapi.Error{Code: "backend_failure", Message: internalServerErrorMessage})
@@ -349,7 +374,7 @@ func (controller *ChatAdminController) replayEvents(c *fiber.Ctx) error {
 func (controller *ChatAdminController) list(c *fiber.Ctx) error {
 	service := controller.service(c)
 	if service == nil {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "chat not enabled"})
+		return answerChatOff.send(c)
 	}
 	sessions, err := service.List()
 	if err != nil {
@@ -361,11 +386,11 @@ func (controller *ChatAdminController) list(c *fiber.Ctx) error {
 func (controller *ChatAdminController) get(c *fiber.Ctx) error {
 	service := controller.service(c)
 	if service == nil {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "chat not enabled"})
+		return answerChatOff.send(c)
 	}
 	session, err := service.Get(c.Params("id"))
 	if errors.Is(err, chatagent.ErrSessionNotFound) {
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not found"})
+		return answerChatNotFound.send(c)
 	}
 	if err != nil {
 		return chatInternalError(c, "get session", err)
@@ -379,16 +404,16 @@ func (controller *ChatAdminController) delete(c *fiber.Ctx) error {
 	service := controller.service(c)
 	if service == nil || !service.Available() {
 		auditor(middleware.ChatAuditEvent{Action: chatAuditSessionDeleted, Target: target, Result: middleware.ChatAuditDenied})
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "chat not enabled"})
+		return answerChatOff.send(c)
 	}
 	err := service.Delete(c.Params("id"))
 	if errors.Is(err, chatagent.ErrSessionNotFound) {
 		auditor(middleware.ChatAuditEvent{Action: chatAuditSessionDeleted, Target: target, Result: middleware.ChatAuditDenied})
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not found"})
+		return answerChatNotFound.send(c)
 	}
 	if errors.Is(err, chatagent.ErrRunActive) {
 		auditor(middleware.ChatAuditEvent{Action: chatAuditSessionDeleted, Target: target, Result: middleware.ChatAuditDenied})
-		return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": "session has an active run"})
+		return answerChatBusy.send(c)
 	}
 	if err != nil {
 		auditor(middleware.ChatAuditEvent{Action: chatAuditSessionDeleted, Target: target, Result: middleware.ChatAuditFailure})
@@ -409,25 +434,28 @@ func (controller *ChatAdminController) message(c *fiber.Ctx) error {
 	auditor := middleware.ChatAuditor(c)
 	target := chatAuditTarget(c.Params("id"))
 	service := controller.service(c)
-	if service == nil || !service.Available() {
+	if refused, no := chatRefused(c, service); no {
 		auditor(middleware.ChatAuditEvent{Action: chatAuditMessageSent, Target: target, Result: middleware.ChatAuditDenied})
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "chat not enabled"})
+		if refused.code == answerAIOff.code && isAgentAPIv1(c) {
+			return c.Status(refused.status).JSON(agentapi.Error{Code: refused.code, Message: refused.text})
+		}
+		return refused.send(c)
 	}
 	var request chatMessageRequest
 	if isAgentAPIv1(c) {
 		var wireRequest agentapi.TurnRequest
 		if err := c.BodyParser(&wireRequest); err != nil {
 			auditor(middleware.ChatAuditEvent{Action: chatAuditMessageSent, Target: target, Result: middleware.ChatAuditDenied})
-			return c.Status(fiber.StatusBadRequest).JSON(agentapi.Error{Code: "invalid_request", Message: "invalid request"})
+			return c.Status(fiber.StatusBadRequest).JSON(agentapi.Error{Code: "invalid_request", Message: answerBadBody.text})
 		}
 		if (wireRequest.Mode != "" && wireRequest.Mode != agentapi.ModeInteractive && wireRequest.Mode != agentapi.ModeHeadless) || (wireRequest.Profile != "" && wireRequest.Profile != "chat") {
 			auditor(middleware.ChatAuditEvent{Action: chatAuditMessageSent, Target: target, Result: middleware.ChatAuditDenied})
-			return c.Status(fiber.StatusBadRequest).JSON(agentapi.Error{Code: "invalid_request", Message: "unsupported mode or profile"})
+			return c.Status(fiber.StatusBadRequest).JSON(agentapi.Error{Code: "invalid_request", Message: "The agent can't work in this mode. Reload the page, then send the message again."})
 		}
 		request = chatMessageRequest{Message: wireRequest.Message, Attachment: coreAttachment(wireRequest.Attachment), Mode: wireRequest.Mode, Profile: wireRequest.Profile}
 	} else if err := c.BodyParser(&request); err != nil {
 		auditor(middleware.ChatAuditEvent{Action: chatAuditMessageSent, Target: target, Result: middleware.ChatAuditDenied})
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid request"})
+		return answerBadBody.send(c)
 	}
 	if err := hydrateIncidentAttachment(c, request.Attachment); err != nil || c.Response().StatusCode() >= fiber.StatusBadRequest {
 		auditor(middleware.ChatAuditEvent{Action: chatAuditMessageSent, Target: target, Result: middleware.ChatAuditDenied})
@@ -447,15 +475,15 @@ func (controller *ChatAdminController) message(c *fiber.Ctx) error {
 	outcomes, err := service.Start(runCtx, id, message, attachment)
 	if errors.Is(err, chatagent.ErrRunActive) {
 		auditor(middleware.ChatAuditEvent{Action: chatAuditMessageSent, Target: target, Result: middleware.ChatAuditDenied})
-		return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": "session has an active run"})
+		return answerChatBusy.send(c)
 	}
 	if errors.Is(err, chatagent.ErrSessionNotFound) {
 		auditor(middleware.ChatAuditEvent{Action: chatAuditMessageSent, Target: target, Result: middleware.ChatAuditDenied})
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not found"})
+		return answerChatNotFound.send(c)
 	}
 	if errors.Is(err, chatagent.ErrInvalidAttachment) || errors.Is(err, chatagent.ErrInvalidMessage) || errors.Is(err, chatagent.ErrInvalidTime) {
 		auditor(middleware.ChatAuditEvent{Action: chatAuditMessageSent, Target: target, Result: middleware.ChatAuditDenied})
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid request"})
+		return refusal{fiber.StatusBadRequest, "invalid_message", "This message can't be sent. It may be empty or too long, or its attachment is not valid. Change it, then try again."}.send(c)
 	}
 	if err != nil {
 		auditor(middleware.ChatAuditEvent{Action: chatAuditMessageSent, Target: target, Result: middleware.ChatAuditFailure})
@@ -470,11 +498,11 @@ func (controller *ChatAdminController) message(c *fiber.Ctx) error {
 		close(events)
 		if outcome.Err != nil {
 			auditor(middleware.ChatAuditEvent{Action: chatAuditMessageResult, Target: target, Result: middleware.ChatAuditFailure})
-			return c.Status(fiber.StatusBadGateway).JSON(agentapi.Error{Code: "run_failed", Message: "chat run failed"})
+			return c.Status(fiber.StatusBadGateway).JSON(agentapi.Error{Code: "run_failed", Message: chatagent.RunFailedText})
 		}
 		if outcome.Result == nil {
 			auditor(middleware.ChatAuditEvent{Action: chatAuditMessageResult, Target: target, Result: middleware.ChatAuditFailure})
-			return c.Status(fiber.StatusBadGateway).JSON(agentapi.Error{Code: "run_failed", Message: "chat run failed"})
+			return c.Status(fiber.StatusBadGateway).JSON(agentapi.Error{Code: "run_failed", Message: chatagent.RunFailedText})
 		}
 		auditor(middleware.ChatAuditEvent{Action: chatAuditMessageResult, Target: target, Result: middleware.ChatAuditSuccess})
 		assistant := apiTurnResult(outcome.Result)
@@ -482,7 +510,7 @@ func (controller *ChatAdminController) message(c *fiber.Ctx) error {
 		return c.JSON(agentapi.TurnResponse{SessionID: id, Assistant: assistant})
 	}
 
-	go func() {
+	safego.Go("chat result", func() {
 		defer close(events)
 		outcome := <-outcomes
 		err := outcome.Err
@@ -491,30 +519,30 @@ func (controller *ChatAdminController) message(c *fiber.Ctx) error {
 			return
 		}
 		result := middleware.ChatAuditFailure
-		terminal := core.ChatEvent{At: time.Now().UTC(), Kind: core.ChatEventRunFailed, Error: "chat run failed"}
+		terminal := core.ChatEvent{At: time.Now().UTC(), Kind: core.ChatEventRunFailed, Error: chatagent.RunFailedText}
 		if errors.Is(err, context.Canceled) {
 			result = middleware.ChatAuditCancelled
 			terminal.Kind = core.ChatEventRunCancelled
-			terminal.Error = "run cancelled"
+			terminal.Error = chatagent.RunCancelledText
 		} else if errors.Is(err, context.DeadlineExceeded) {
-			terminal.Error = "run timed out"
+			terminal.Error = chatagent.RunTimedOutText
 		} else if errors.Is(err, router.ErrRateLimited) {
 			result = middleware.ChatAuditThrottled
 			terminal.Kind = "run_throttled"
-			terminal.Error = "rate limit reached; retry next hour"
+			terminal.Error = chatagent.RunLimitedText
 		}
 		if errors.Is(err, chatagent.ErrRunActive) {
-			terminal.Error = "session has an active run"
+			terminal.Error = answerChatBusy.text
 		}
 		auditor(middleware.ChatAuditEvent{Action: chatAuditMessageResult, Target: target, Result: result})
 		observer.sendTerminal(terminal)
-	}()
+	})
 
 	c.Set(fiber.HeaderContentType, "text/event-stream")
 	c.Set(fiber.HeaderCacheControl, "no-cache")
 	c.Set(fiber.HeaderConnection, "keep-alive")
 	c.Set("X-Accel-Buffering", "no")
-	c.Context().SetBodyStreamWriter(func(writer *bufio.Writer) {
+	c.Context().SetBodyStreamWriter(safego.Stream("chat stream", func(writer *bufio.Writer) {
 		for event := range events {
 			value := any(event)
 			if apiV1 {
@@ -527,7 +555,7 @@ func (controller *ChatAdminController) message(c *fiber.Ctx) error {
 		}
 		for range events {
 		}
-	})
+	}))
 	return nil
 }
 
@@ -537,12 +565,12 @@ func (controller *ChatAdminController) cancel(c *fiber.Ctx) error {
 	service := controller.service(c)
 	if service == nil || !service.Available() {
 		auditor(middleware.ChatAuditEvent{Action: chatAuditRunCancelled, Target: target, Result: middleware.ChatAuditDenied})
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "chat not enabled"})
+		return answerChatOff.send(c)
 	}
 	err := service.Cancel(c.Params("id"))
 	if errors.Is(err, chatagent.ErrNoActiveRun) {
 		auditor(middleware.ChatAuditEvent{Action: chatAuditRunCancelled, Target: target, Result: middleware.ChatAuditDenied})
-		return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": "no active run"})
+		return refusal{fiber.StatusConflict, "no_active_run", "The agent has already finished its answer."}.send(c)
 	}
 	if err != nil {
 		auditor(middleware.ChatAuditEvent{Action: chatAuditRunCancelled, Target: target, Result: middleware.ChatAuditFailure})
@@ -681,11 +709,11 @@ func hydrateIncidentAttachment(c *fiber.Ctx, attachment *core.ChatAttachment) er
 	}
 	store := services.Storage()
 	if store == nil {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "storage not configured"})
+		return answerNoStorage.send(c)
 	}
 	record, err := store.GetIncident(attachment.Incident.ID)
 	if errors.Is(err, storage.ErrNotFound) || (err == nil && record == nil) || (record != nil && storage.NormalizeOrgID(record.OrgID) != middleware.OrgFromContext(c)) {
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "incident not found"})
+		return answerIncidentNotFound.send(c)
 	}
 	if err != nil {
 		return chatInternalError(c, "get incident attachment", err)
@@ -704,7 +732,7 @@ func hydrateIncidentAttachment(c *fiber.Ctx, attachment *core.ChatAttachment) er
 
 func chatInternalError(c *fiber.Ctx, operation string, err error) error {
 	log.Printf("chat admin failure: operation=%q request_id=%q code=%s", operation, chatAuditTarget(c.Get("X-Request-ID")), chatErrorCode(err))
-	return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": internalServerErrorMessage})
+	return answerInternal.send(c)
 }
 
 func chatErrorCode(err error) string {
@@ -821,12 +849,12 @@ func apiEvent(event core.ChatEvent) agentapi.Event {
 		mapped.ApprovalNonce = event.ApprovalNonce
 	}
 	if event.Error != "" {
-		failure := agentapi.Error{Code: "run_failed", Message: "chat run failed"}
+		failure := agentapi.Error{Code: "run_failed", Message: chatagent.RunFailedText}
 		switch event.Kind {
 		case core.ChatEventRunCancelled:
-			failure.Code, failure.Message = "run_cancelled", "run cancelled"
+			failure.Code, failure.Message = "run_cancelled", chatagent.RunCancelledText
 		case "run_throttled":
-			failure.Code, failure.Message = "rate_limited", "rate limit reached; retry later"
+			failure.Code, failure.Message = "rate_limited", chatagent.RunLimitedText
 		}
 		mapped.Error = &failure
 	}

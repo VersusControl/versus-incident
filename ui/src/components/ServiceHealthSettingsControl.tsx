@@ -18,6 +18,7 @@ import { useEffectiveRole } from "@/lib/useEffectiveRole";
 import { useSettingsForm } from "@/lib/useSettingsForm";
 import { useToast } from "@/components/toastContext";
 import { useServiceHealthSettingsQuery, useUpdateServiceHealthSettings } from "@/lib/useServiceHealth";
+import { errorSentence } from "@/lib/plainText";
 
 function validate(settings: ServiceHealthSettings): Record<string, string> {
   const errors: Record<string, string> = {};
@@ -94,7 +95,7 @@ export function ServiceHealthSettingsControl() {
   const diagnostic = settings.data.diagnostic && (
     <CardPad className="flex gap-2 text-xs text-sev-warning-text">
       <span role="status" className="flex gap-2">
-        <AlertTriangle size={14} className="shrink-0" aria-hidden /> Stored timing was invalid, so effective defaults are shown.
+        <AlertTriangle size={14} className="shrink-0" aria-hidden /> The saved times were not valid, so the usual ones are used. Save to replace them.
       </span>
     </CardPad>
   );
@@ -137,7 +138,7 @@ export function ServiceHealthSettingsControl() {
             <ConflictNotice onReload={reload} reloading={reloading} />
           ) : (
             saveError != null && (
-              <SaveErrorNotice message={saveError instanceof Error ? saveError.message : String(saveError)} />
+              <SaveErrorNotice message={errorSentence(saveError)} />
             )
           )}
           <SettingsFooter dirty={dirty}>
@@ -169,7 +170,7 @@ export function ServiceHealthSettingsControl() {
       <FormRow
         label="Window"
         htmlFor="service-health-window"
-        help="How much recent evidence is assessed, from 60 to 3,600 seconds"
+        help="How much recent data is checked, from 60 to 3,600 seconds"
         error={errors.window_seconds}
         errorId="service-health-window-error"
       >

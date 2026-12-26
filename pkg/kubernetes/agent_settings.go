@@ -12,6 +12,7 @@ import (
 	kubebreaks "github.com/VersusControl/versus-incident/pkg/kubernetes/breaks"
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
 	"github.com/VersusControl/versus-incident/pkg/logging"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 )
 
@@ -425,7 +426,7 @@ func linkedTraceAnswers(ctx context.Context, view LearningView, cluster string) 
 		ok      bool
 	}
 	done := make(chan reply, 1)
-	go func() {
+	safego.Go("learning view trace answers", func() {
 		// A panic in the view counts as no answer, like a timeout, so the
 		// toggle keeps its detection result and the process keeps running.
 		defer func() {
@@ -436,7 +437,7 @@ func linkedTraceAnswers(ctx context.Context, view LearningView, cluster string) 
 		}()
 		answers, ok := answerer.LinkedTraceAnswers(ctx, cluster)
 		done <- reply{answers, ok}
-	}()
+	})
 	select {
 	case got := <-done:
 		if !got.ok {

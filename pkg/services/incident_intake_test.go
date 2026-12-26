@@ -37,7 +37,7 @@ func useMemoryStore(t *testing.T) storage.Provider {
 
 func onlyStoredIncident(t *testing.T, mem storage.Provider) *storage.IncidentRecord {
 	t.Helper()
-	recs, err := mem.ListIncidents(0)
+	recs, err := storedIncidents(mem)
 	if err != nil {
 		t.Fatalf("ListIncidents: %v", err)
 	}
@@ -71,7 +71,7 @@ func TestIngestIncident_StoredIncidentWithFailedChannelIsNotAnError(t *testing.T
 		t.Fatalf("CreateIncident = %v, want nil once the incident is stored", err)
 	}
 
-	recs, err := mem.ListIncidents(0)
+	recs, err := storedIncidents(mem)
 	if err != nil {
 		t.Fatalf("ListIncidents: %v", err)
 	}
@@ -158,7 +158,7 @@ func TestCreateIncidentFromFinding_CriticalRespectsOnCallDisabled(t *testing.T) 
 			t.Fatalf("%s: emit error = %v, want none with on-call disabled", severity, err)
 		}
 	}
-	recs, err := mem.ListIncidents(0)
+	recs, err := storedIncidents(mem)
 	if err != nil {
 		t.Fatalf("ListIncidents: %v", err)
 	}
@@ -183,7 +183,7 @@ func TestCreateIncidentFromFinding_CriticalEscalatesWhenOnCallEnabled(t *testing
 	finding := &core.AIFinding{Title: "db-pool down", Summary: "burst", Severity: "critical"}
 	result := core.AgentResult{Verdict: core.VerdictSpike, PatternID: "p-critical-on"}
 	err := CreateIncidentFromFinding(finding, result, "agent:file:app", "db-pool")
-	if err == nil || !strings.Contains(err.Error(), "on-call workflow") {
+	if err == nil || !strings.Contains(err.Error(), "on-call provider") {
 		t.Fatalf("emit error = %v, want the on-call start attempt to be reported", err)
 	}
 }

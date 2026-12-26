@@ -45,6 +45,7 @@ import (
 	splunkapp "github.com/VersusControl/versus-incident/pkg/splunk"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 	"github.com/VersusControl/versus-incident/pkg/tenancy"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 	"github.com/google/uuid"
 )
 
@@ -130,7 +131,7 @@ func buildAIs(cfg config.AgentConfig, connectors config.ConnectorsConfig, catalo
 	configuredToolSnapshot := configuredToolAvailabilitySnapshot(cfg, store, connectors)
 	elasticsearchSources, elasticsearchErrs := buildElasticsearchToolSources(cfg.Sources)
 	for _, err := range elasticsearchErrs {
-		log.Printf("agent: Elasticsearch tool source warning: %v", err)
+		log.Printf("agent: Elasticsearch tool source warning: %v", utils.SafeErrorText(err))
 	}
 	configuredToolSnapshot.DataSources["elasticsearch"] = elasticsearchConstructionStatus(configuredToolSnapshot.DataSources["elasticsearch"], elasticsearchSources, elasticsearchErrs)
 	if kubernetesService == nil {
@@ -179,7 +180,7 @@ func buildAIs(cfg config.AgentConfig, connectors config.ConnectorsConfig, catalo
 			actionErr = errors.New("durable action storage is unavailable")
 		}
 		if actionErr != nil {
-			log.Printf("agent: Kubernetes action actor unavailable: %v", actionErr)
+			log.Printf("agent: Kubernetes action actor unavailable: %v", utils.SafeErrorText(actionErr))
 		} else {
 			actionStatus.Constructed = true
 			actionStatus.Healthy = true
@@ -250,47 +251,47 @@ func buildAIs(cfg config.AgentConfig, connectors config.ConnectorsConfig, catalo
 		// worker's polling cursors. A nil reader simply omits the tool.
 		readerSources, srcErrs := BuildSources(cfg)
 		for _, e := range srcErrs {
-			log.Printf("agent: analyze reader source warning: %v", e)
+			log.Printf("agent: analyze reader source warning: %v", utils.SafeErrorText(e))
 		}
 		reader := newSignalReaderAdapter(readerSources)
 		detectionHealth = newDetectionHealthAdapter(scope, cfg.Sources, readerSources, srcErrs)
 		redactor, redactErrs := NewRedactor(cfg.Redaction.Enable && cfg.Redaction.RedactIPs, cfg.Redaction.ExtraPatterns)
 		for _, e := range redactErrs {
-			log.Printf("agent: analyze reader redactor warning: %v", e)
+			log.Printf("agent: analyze reader redactor warning: %v", utils.SafeErrorText(e))
 		}
 		for _, source := range elasticsearchSources {
 			source.Service.SetScrubber(redactor)
 		}
 		signozSources, signozErrs := buildSigNozToolSources(cfg.Sources, redactor)
 		for _, e := range signozErrs {
-			log.Printf("agent: SigNoz tool source warning: %v", e)
+			log.Printf("agent: SigNoz tool source warning: %v", utils.SafeErrorText(e))
 		}
 		lokiSources, lokiErrs := buildLokiToolSources(cfg.Sources, redactor)
 		for _, e := range lokiErrs {
-			log.Printf("agent: Loki tool source warning: %v", e)
+			log.Printf("agent: Loki tool source warning: %v", utils.SafeErrorText(e))
 		}
 		graylogSources, graylogErrs := buildGraylogToolSources(cfg.Sources, redactor)
 		for _, e := range graylogErrs {
-			log.Printf("agent: Graylog tool source warning: %v", e)
+			log.Printf("agent: Graylog tool source warning: %v", utils.SafeErrorText(e))
 		}
 		splunkSources, splunkErrs := buildSplunkToolSources(cfg.Sources, redactor)
 		for _, e := range splunkErrs {
-			log.Printf("agent: Splunk tool source warning: %v", e)
+			log.Printf("agent: Splunk tool source warning: %v", utils.SafeErrorText(e))
 		}
 		extensionTools, extensionErrs := contributedTools(scope, cfg.Sources, redactor)
 		for _, e := range extensionErrs {
-			log.Printf("agent: runtime tool contributor warning: %v", e)
+			log.Printf("agent: runtime tool contributor warning: %v", utils.SafeErrorText(e))
 		}
 		baselineExtensions, baselineErrs := contributedBaselineProviders(scope, cfg.Sources)
 		for _, e := range baselineErrs {
-			log.Printf("agent: baseline provider contributor warning: %v", e)
+			log.Printf("agent: baseline provider contributor warning: %v", utils.SafeErrorText(e))
 		}
 		if kubernetesService != nil {
 			kubernetesService.Each(func(service *kubernetes.Service) { service.SetScrubber(redactor) })
 		}
 		serviceMatcher, svcErrs := NewServiceMatcher(cfg.ServicePatterns)
 		for _, e := range svcErrs {
-			log.Printf("agent: analyze reader service_patterns warning: %v", e)
+			log.Printf("agent: analyze reader service_patterns warning: %v", utils.SafeErrorText(e))
 		}
 
 		// Optional service-dependency graph for the describe_dependencies
@@ -369,19 +370,19 @@ func buildAIs(cfg config.AgentConfig, connectors config.ConnectorsConfig, catalo
 		}
 		initialView, loadErr := toolSettings.LoadToolsets(scope)
 		if loadErr != nil {
-			log.Printf("agent: tool settings unavailable: %v", loadErr)
+			log.Printf("agent: tool settings unavailable: %v", utils.SafeErrorText(loadErr))
 			return AIBundle{ToolSettings: toolSettings, ToolSnapshot: toolSnapshot, ObserveSourceHealth: detectionHealth.Observe, ActionService: actionServiceFactory}
 		}
 		initialSnapshot := toolSnapshot(scope)
 		chatRuntimeTools = chatRuntimeToolCatalog(runtimeTools, actionService)
 		analyzeTools, err = initialView.Filter(aitools.AgentAnalyze, runtimeTools, initialSnapshot)
 		if err != nil {
-			log.Printf("agent: analyze tool settings unavailable: %v", err)
+			log.Printf("agent: analyze tool settings unavailable: %v", utils.SafeErrorText(err))
 			return AIBundle{ToolSettings: toolSettings, ToolSnapshot: toolSnapshot, ObserveSourceHealth: detectionHealth.Observe, ActionService: actionServiceFactory}
 		}
 		chatTools, err = initialView.Filter(aitools.AgentChat, chatRuntimeTools, initialSnapshot)
 		if err != nil {
-			log.Printf("agent: chat tool settings unavailable: %v", err)
+			log.Printf("agent: chat tool settings unavailable: %v", utils.SafeErrorText(err))
 			return AIBundle{ToolSettings: toolSettings, ToolSnapshot: toolSnapshot, ObserveSourceHealth: detectionHealth.Observe, ActionService: actionServiceFactory}
 		}
 		analyzeGeneration := newToolGeneration(toolSettings, scope, toolSnapshot)
@@ -501,7 +502,7 @@ func buildBaselineTool(baseProvider core.BaselineProvider, extensions []baseline
 func logAIConstructionFailure(task string, cfg config.AgentAIConfig, cause error) {
 	var configErr *einowrap.ConfigError
 	if errors.As(cause, &configErr) {
-		log.Printf("agent: %s agent disabled: configuration error: %v", task, configErr)
+		log.Printf("agent: %s agent disabled: configuration error: %v", task, utils.SafeErrorText(configErr))
 		return
 	}
 	safe := einowrap.SafeProviderError(cfg.Provider, cfg.Model, cause)
@@ -1191,27 +1192,27 @@ func buildAnalyzeTools(store storage.Provider, scope tenancy.OrgScope, catalog v
 func knowledgeCapabilities(scope tenancy.OrgScope, store storage.Provider, catalog versustools.PatternCatalog, reader commontools.SignalReader, graph *commontools.DependencyGraph, changes commontools.ChangeFeed, embedder core.Embedder, runbooks commontools.RunbookSearcher, health versustools.DetectionHealthReader, providers ChatKnowledgeProviders) []versustools.CapabilityStatus {
 	status := func(name string, configured bool, setup string) versustools.CapabilityStatus {
 		available := versustools.CapabilityStatusFalse
-		reason := "not configured"
+		reason := "not set up"
 		if configured {
 			available = versustools.CapabilityStatusTrue
-			reason = "configured"
+			reason = "set up"
 			setup = ""
 		}
 		return versustools.CapabilityStatus{Name: name, Configured: configured, Licensed: versustools.CapabilityStatusTrue, Available: available, Reason: reason, SetupAction: setup}
 	}
 	capabilities := []versustools.CapabilityStatus{
-		status("incidents", store != nil, "Configure an incident storage provider."),
-		status("catalog", catalog != nil, "Configure a pattern catalog."),
-		status("source_health", health != nil, "Configure detection source health reporting."),
-		status("logs", reader != nil, "Configure at least one log signal source."),
-		status("metrics", false, "Configure a metrics data source."),
-		status("traces", false, "Configure a trace data source."),
-		{Name: "service_reliability", Group: "reliability", Licensed: versustools.CapabilityStatusUnknown, Available: versustools.CapabilityStatusUnknown, Reason: "status not reported", SetupAction: "Enable and configure a service reliability provider."},
-		{Name: "alert_decisions", Group: "decisions", Licensed: versustools.CapabilityStatusUnknown, Available: versustools.CapabilityStatusUnknown, Reason: "status not reported", SetupAction: "Enable and configure an alert decision provider."},
-		status("kubernetes", false, "Configure Kubernetes discovery for this deployment."),
-		status("git_changes", changes != nil, "Configure a Git change feed and repositories."),
-		status("runbooks", embedder != nil && runbooks != nil, "Configure runbook storage and an embedding model."),
-		status("dependencies", graph != nil && graph.Len() > 0, "Configure the service dependency graph."),
+		status("incidents", store != nil, "Set up storage in the Versus configuration."),
+		status("catalog", catalog != nil, "Turn on the agent in the Versus configuration, so it learns log patterns."),
+		status("source_health", health != nil, "Turn on the agent and add a data source for it."),
+		status("logs", reader != nil, "Add a log data source for the agent."),
+		status("metrics", false, "Add a metrics data source."),
+		status("traces", false, "Add a trace data source."),
+		{Name: "service_reliability", Group: "reliability", Licensed: versustools.CapabilityStatusUnknown, Available: versustools.CapabilityStatusUnknown, Reason: "status not reported", SetupAction: "Turn on service reliability, which needs Versus Enterprise."},
+		{Name: "alert_decisions", Group: "decisions", Licensed: versustools.CapabilityStatusUnknown, Available: versustools.CapabilityStatusUnknown, Reason: "status not reported", SetupAction: "Turn on alert decisions, which need Versus Enterprise."},
+		status("kubernetes", false, "Add a Kubernetes cluster in connectors.yaml."),
+		status("git_changes", changes != nil, "Add the Git repositories to read changes from."),
+		status("runbooks", embedder != nil && runbooks != nil, "Set an embedding model for the agent and add runbooks."),
+		status("dependencies", graph != nil && graph.Len() > 0, "List which services depend on each other in the agent tool settings."),
 	}
 	if providers.CapabilityStatus != nil {
 		capabilities = mergeCapabilityStatuses(capabilities, providers.CapabilityStatus.CapabilityStatuses(scope.Normalized()))
@@ -1245,7 +1246,7 @@ func sourceReadCapabilities(statuses []versustools.CapabilityStatus, snapshot ai
 		if !present || !snapshot.Capabilities[readTool].Constructed {
 			statuses[index].Configured = false
 			statuses[index].Available = versustools.CapabilityStatusFalse
-			statuses[index].Reason = "native read capability not constructed"
+			statuses[index].Reason = "no connected data source of this kind can be read"
 			continue
 		}
 		statuses[index].Configured = true
@@ -1334,7 +1335,7 @@ func buildRunbookManagerFromDir(cfg config.AgentConfig, store storage.Provider, 
 
 	rbStore, err := runbook.LoadStore(store)
 	if err != nil {
-		log.Printf("agent: runbooks disabled: load runbook corpus failed: %v", err)
+		log.Printf("agent: runbooks disabled: load runbook corpus failed: %v", utils.SafeErrorText(err))
 		return nil
 	}
 
@@ -1372,10 +1373,10 @@ func buildRunbookManagerFromDir(cfg config.AgentConfig, store storage.Provider, 
 		if _, embErr := holder.Get(bootCtx); embErr != nil {
 			var configErr *einowrap.ConfigError
 			if errors.As(embErr, &configErr) {
-				log.Printf("agent: find_runbook disabled: embedder configuration error: %v", configErr)
+				log.Printf("agent: find_runbook disabled: embedder configuration error: %v", utils.SafeErrorText(configErr))
 			} else {
 				safeErr := einowrap.SafeProviderError(effectiveEmbeddingProvider(bootCtx, base.Provider, runtime), base.Model, embErr)
-				log.Printf("agent: find_runbook disabled: embedder init failed: %v", safeErr)
+				log.Printf("agent: find_runbook disabled: embedder init failed: %v", utils.SafeErrorText(safeErr))
 			}
 		} else {
 			embedder = &runtimeEmbedder{holder: holder, scope: scope.Normalized(), provider: base.Provider, model: embCfg.EmbeddingModel, runtime: runtime}
@@ -1393,7 +1394,7 @@ func buildRunbookManagerFromDir(cfg config.AgentConfig, store storage.Provider, 
 	// when no embedder is configured. Non-fatal: we still serve the
 	// previously-persisted corpus on failure.
 	if n, ingErr := mgr.IngestDir(context.Background(), sourceDir); ingErr != nil {
-		log.Printf("agent: find_runbook: runbook ingest failed: %v (serving previously-persisted corpus)", ingErr)
+		log.Printf("agent: find_runbook: runbook ingest failed: %v (serving previously-persisted corpus)", utils.SafeErrorText(ingErr))
 	} else if n > 0 {
 		log.Printf("agent: find_runbook: ingested %d runbook(s) from %s", n, sourceDir)
 	}
@@ -1425,6 +1426,9 @@ func (embedder *runtimeEmbedder) Embed(ctx context.Context, texts []string) ([][
 		return nil, einowrap.SafeProviderError(embedder.effectiveProvider(ctx), embedder.model, err)
 	}
 	vectors, err := current.Embed(ctx, texts)
+	if errors.Is(err, core.ErrAIOff) {
+		return nil, core.ErrAIOff
+	}
 	if err != nil {
 		return nil, einowrap.SafeProviderError(embedder.effectiveProvider(ctx), embedder.model, err)
 	}

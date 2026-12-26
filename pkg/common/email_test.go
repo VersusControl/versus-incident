@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/config"
 	m "github.com/VersusControl/versus-incident/pkg/models"
@@ -27,7 +28,7 @@ func TestKubernetesIssueEmailHTMLRendererPreservesSignedQueries(t *testing.T) {
 	}
 	utils.MarkInternalAlert(content)
 	provider := NewEmailProvider(config.EmailConfig{KubernetesIssueTemplatePath: "../../config/kubernetes_issue_email.tmpl"})
-	rendered, err := provider.renderAlertTemplate(&m.Incident{Content: &content})
+	rendered, err := provider.renderAlertTemplate(&m.Incident{Content: &content}, time.Now().Add(utils.MaxRenderTime))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +89,7 @@ func TestEmailKubernetesIssueTemplateOnlyForContentVersusBuilt(t *testing.T) {
 	built := map[string]interface{}{"AlertKind": "kubernetes_issue", "AlertName": "disk full"}
 	utils.MarkInternalAlert(built)
 	for content, want := range map[*map[string]interface{}]string{&webhook: "channel template disk full", &built: "issue template disk full"} {
-		rendered, err := provider.renderAlertTemplate(&m.Incident{Content: content})
+		rendered, err := provider.renderAlertTemplate(&m.Incident{Content: content}, time.Now().Add(utils.MaxRenderTime))
 		if err != nil {
 			t.Fatal(err)
 		}

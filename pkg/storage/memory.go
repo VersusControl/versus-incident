@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/VersusControl/versus-incident/pkg/utils"
 	"github.com/google/uuid"
 )
 
@@ -24,6 +23,7 @@ type memoryProvider struct {
 	blobNames         []string
 	blobAt            map[string]time.Time // per-blob updated_at, for Lifecycle purge
 	incidents         []*IncidentRecord
+	deliveries        localDeliveries
 	analyses          []*AnalysisRecord
 	episodes          map[string]*memoryDetectionEpisode
 	activeEpisodes    map[string]string
@@ -67,6 +67,7 @@ type memoryDetectionEpisode struct {
 func NewMemory() Provider {
 	return &memoryProvider{
 		blobs:             make(map[string][]byte),
+		deliveries:        newLocalDeliveries(),
 		blobAt:            make(map[string]time.Time),
 		episodes:          make(map[string]*memoryDetectionEpisode),
 		activeEpisodes:    make(map[string]string),
@@ -705,8 +706,7 @@ func (m *memoryProvider) UpdateIncidentAck(id string, ackedAt time.Time) error {
 	defer m.mu.Unlock()
 	for _, rec := range m.incidents {
 		if rec.ID == id {
-			t := ackedAt.UTC()
-			rec.AckedAt = &t
+			ackIncident(rec, ackedAt)
 			return nil
 		}
 	}
@@ -733,7 +733,7 @@ func (m *memoryProvider) ListIncidents(limit int) ([]*IncidentRecord, error) {
 	}
 	out := make([]*IncidentRecord, 0, n)
 	for i := n - 1; i >= 0; i-- {
-		out = append(out, CloneIncidentRecord(m.incidents[i]))
+		out = append(out, ListedIncident(m.incidents[i]))
 		if limit > 0 && len(out) >= limit {
 			break
 		}
@@ -793,7 +793,7 @@ func (m *memoryProvider) CountIncidentsByServiceSince(orgID, service string, sin
 			continue
 		}
 		count++
-		severities[utils.ExtractSeverity(rec.Content)]++
+		severities[listedSeverity(rec)]++
 	}
 	return count, severities, nil
 }
@@ -806,7 +806,7 @@ func (m *memoryProvider) ListIncidentsByServiceSince(orgID, service string, sinc
 		if NormalizeOrgID(rec.OrgID) != NormalizeOrgID(orgID) || rec.ServiceLabel() != service || rec.CreatedAt.Before(since) {
 			continue
 		}
-		out = append(out, CloneIncidentRecord(rec))
+		out = append(out, ListedIncident(rec))
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
 	if limit > 0 && len(out) > limit {
@@ -840,7 +840,7 @@ func (m *memoryProvider) ListIncidentsPage(origin string, offset, limit int) ([]
 			skipped++
 			continue
 		}
-		out = append(out, CloneIncidentRecord(rec))
+		out = append(out, ListedIncident(rec))
 		if len(out) >= limit {
 			break
 		}
@@ -1075,4 +1075,31 @@ func (m *memoryProvider) DeleteByID(domain, id string) error {
 	default:
 		return ErrUnknownDomain
 	}
+}
+
+// SnapshotMemory returns how to take the incidents of a memory store and their
+// deliveries back to what they are now, as a database does that lost its last
+// writes. Tests use it.
+func SnapshotMemory(provider Provider) (restore func()) {
+	m := provider.(*memoryProvider)
+	incidents, deliveries := m.copyIncidents()
+	return func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		m.incidents, m.deliveries = incidents, deliveries
+	}
+}
+
+func (m *memoryProvider) copyIncidents() ([]*IncidentRecord, localDeliveries) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	incidents, deliveries := make([]*IncidentRecord, len(m.incidents)), newLocalDeliveries()
+	for i, rec := range m.incidents {
+		incidents[i] = CloneIncidentRecord(rec)
+	}
+	for _, d := range m.deliveries.byID {
+		deliveries.put(d)
+	}
+	*deliveries.watch = *m.deliveries.watch
+	return incidents, deliveries
 }

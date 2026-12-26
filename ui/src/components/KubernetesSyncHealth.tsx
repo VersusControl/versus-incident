@@ -1,9 +1,10 @@
 import { useId } from "react";
-import { AlertTriangle, RefreshCw, ShieldAlert } from "lucide-react";
+import { AlertTriangle, ExternalLink, RefreshCw, ShieldAlert } from "lucide-react";
 import { historyStoreFailure, syncDuration, syncHealthStateLabel, syncSince, type KubernetesSyncHealth as Health } from "@/lib/kubernetesSyncHealth";
 import { KubernetesPreparingPanel } from "@/components/KubernetesPreparingPanel";
-import type { KubernetesConnectorDetail } from "@/lib/kubernetesNamespaceAccess";
+import { connectorSettingsDocsUrl, type KubernetesConnectorDetail } from "@/lib/kubernetesNamespaceAccess";
 import { busyButtonProps } from "@/lib/busyButton";
+import { dateTimeLabel } from "@/lib/kubernetesClock";
 
 const stateTone: Record<Health["state"], string> = {
   ready: "pill pill-good",
@@ -63,7 +64,7 @@ export function KubernetesSyncHealthSurface({ health, onRetry, retrying, cluster
       <div className="min-w-0 flex-1 space-y-1">
         <div className="flex flex-wrap items-center gap-2">
           <h2 id={titleID} className="text-sm font-semibold text-ink-50">{storage
-            ? "Versus cannot save this cluster's history right now — check the database"
+            ? "Versus cannot save this cluster's history right now"
             : published
             ? failed ? "Cannot read this cluster right now" : "Cannot show this cluster right now"
             : failed ? "Cannot connect to this cluster" : "Cannot finish syncing this cluster"}</h2>
@@ -71,7 +72,7 @@ export function KubernetesSyncHealthSurface({ health, onRetry, retrying, cluster
         </div>
         <p className="text-xs text-ink-300">
           {storage
-            ? "Versus reaches the cluster, but the database it keeps history in is unavailable or refusing writes. Check that it is reachable and has free connections and space; cluster data appears again after the next successful save."
+            ? "Versus reaches the cluster, but the database it keeps history in is not accepting new data. Check that it is running and has free space and connections. Cluster data appears again after the next successful save."
             : published
             ? failed
               ? "This cluster synced before, but Versus cannot read it now. Cluster data appears again after the next successful sync."
@@ -79,7 +80,7 @@ export function KubernetesSyncHealthSurface({ health, onRetry, retrying, cluster
             : failed
             ? "Versus could not read this cluster yet. Cluster data appears here after the first successful sync."
             : stale
-              ? `The last cluster snapshot is ${syncDuration(health.staleSeconds!)} old. Cluster data appears here after a fresh sync lands.`
+              ? `The data shown is ${syncDuration(health.staleSeconds!)} old. New data appears after the next successful sync.`
               : "Some resource types did not finish their first sync. Cluster data appears here once they do."}
         </p>
       </div>
@@ -91,6 +92,7 @@ export function KubernetesSyncHealthSurface({ health, onRetry, retrying, cluster
       ? <div data-connector-detail={connectorDetail.code} className="space-y-1 px-4 py-3 text-xs sm:px-6">
         <p className="text-ink-100">{connectorDetail.message}</p>
         {connectorDetail.action && <p className="text-ink-300">{connectorDetail.action}</p>}
+        <a className="inline-flex items-center gap-1 text-link" href={connectorSettingsDocsUrl} target="_blank" rel="noopener noreferrer">Connector settings guide <ExternalLink size={12} aria-hidden="true" /></a>
       </div>
       : health.problems.length > 0
       ? <ul aria-label="Resource types that could not sync" className="divide-y divide-ink-700">
@@ -98,12 +100,12 @@ export function KubernetesSyncHealthSurface({ health, onRetry, retrying, cluster
           const seen = syncSince(problem.since);
           return <li key={problem.kind} data-sync-problem={problem.kind} className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1 px-4 py-2.5 text-xs sm:px-6">
             <span className="font-medium text-ink-100">{problem.kind}</span>
-            <span className="min-w-0 text-ink-300">{problem.reason}{problem.namespaces?.length ? ` in ${problem.namespaces.join(", ")}` : ""}</span>
-            {problem.skipped > 0 && <span className="tabular-nums text-ink-400">{problem.skipped} {problem.skipped === 1 ? "object" : "objects"} skipped</span>}
-            {seen && <time dateTime={seen.iso} title={new Date(seen.iso).toLocaleString()} className="text-ink-400">{problem.sinceBasis === "attempt" ? "last tried" : "since"} {seen.age} ago</time>}
+            <span className="min-w-0 text-ink-300">{problem.reason}{problem.namespaces?.length ? ` Affects ${problem.namespaces.join(", ")}.` : ""}</span>
+            {problem.skipped > 0 && <span className="tabular-nums text-ink-400">{problem.skipped} {problem.skipped === 1 ? "object" : "objects"} not shown</span>}
+            {seen && <time dateTime={seen.iso} title={dateTimeLabel(seen.iso)} className="text-ink-400">{problem.sinceBasis === "attempt" ? "last tried" : "since"} {seen.age} ago</time>}
           </li>;
         })}
       </ul>
-      : failed ? <p className="px-4 py-3 text-xs text-ink-300 sm:px-6">The index did not name a failing resource type, so the cause is not yet known.</p> : null}
+      : failed ? <p className="px-4 py-3 text-xs text-ink-300 sm:px-6">Retry the sync. If this continues, check the Versus server log for the cause.</p> : null}
   </section>;
 }

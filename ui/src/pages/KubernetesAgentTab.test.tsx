@@ -199,15 +199,15 @@ describe("Kubernetes Agent tab", () => {
       const hundred = Array.from({ length: 100 }, (_, index) => `ns-${index}`);
       get.mockResolvedValue(withScope([], hundred));
       fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
-      expect((await screen.findByRole("alert")).textContent).toBe("Save failed");
+      expect((await screen.findByRole("alert")).textContent).toMatch(/^Changes not saved\. /);
       expect(save.mock.calls[0][0].learning?.scope.exclude).toEqual([...hundred, "dev"]);
       await waitFor(() => expect((screen.getByLabelText("Exclude namespaces") as HTMLInputElement).value).toBe([...hundred, "dev"].join(", ")));
       expect(screen.getByRole("region", { name: "Unsaved changes" }).textContent).toContain("1 unsaved change");
     });
 
     it("lets an unsaved Metrics on be turned off after the cluster stops serving metrics", async () => {
-      const metricsGone: KubernetesAgentSettings = { ...theirs, detected: { ...settings.detected, metrics_toggle: { state: "disabled", reason: "not_served", message: "metrics-server not found in this cluster" } } };
-      vi.spyOn(api, "kubernetesSaveAgentSettings").mockRejectedValue(new ApiError(400, "metrics-server not found in this cluster", { code: "metrics_not_served", error: "metrics-server not found in this cluster" }));
+      const metricsGone: KubernetesAgentSettings = { ...theirs, detected: { ...settings.detected, metrics_toggle: { state: "disabled", reason: "not_served", message: "Metrics Server was not found in this cluster. Install it, then turn Metrics on." } } };
+      vi.spyOn(api, "kubernetesSaveAgentSettings").mockRejectedValue(new ApiError(400, "Metrics Server was not found in this cluster. Install it, then turn Metrics on.", { code: "metrics_not_served", error: "Metrics Server was not found in this cluster. Install it, then turn Metrics on." }));
       const { get } = mount();
       const metrics = await change("Metrics learning");
       await change("Logs learning");
@@ -223,7 +223,7 @@ describe("Kubernetes Agent tab", () => {
       expect(metrics.checked).toBe(false);
       // Off again, it is locked with its reason, and the other edit is still there.
       expect(metrics.disabled).toBe(true);
-      expect(describedBy(metrics)).toBe("metrics-server not found in this cluster");
+      expect(describedBy(metrics)).toBe("Metrics Server was not found in this cluster. Install it, then turn Metrics on.");
       expect(screen.getByRole("region", { name: "Unsaved changes" }).textContent).toContain("1 unsaved change");
       expect((screen.getByRole("switch", { name: "Logs learning" }) as HTMLInputElement).checked).toBe(false);
     });
@@ -234,8 +234,8 @@ describe("Kubernetes Agent tab", () => {
       get.mockRejectedValue(new Error("offline"));
       await act(async () => { await client.refetchQueries({ queryKey: kubernetesKey("east", "kubernetes-agent-settings") }); });
       fireEvent.focus(await screen.findByRole("button", { name: "Warnings 1" }));
-      expect((await screen.findByRole("list", { name: "Learning warnings" })).textContent).toContain("Settings could not be refreshed");
-      expect(screen.queryByText(/Agent settings unavailable/)).toBeNull();
+      expect((await screen.findByRole("list", { name: "Learning warnings" })).textContent).toContain("The settings shown may be out of date.");
+      expect(screen.queryByText(/Could not load the Agent settings/)).toBeNull();
       expect(document.body.contains(metrics)).toBe(true);
       expect(metrics.checked).toBe(true);
       expect(screen.getByRole("region", { name: "Unsaved changes" }).textContent).toContain("1 unsaved change");
@@ -273,7 +273,7 @@ describe("Kubernetes Agent tab", () => {
       const metrics = await change("Metrics learning");
       get.mockRejectedValue(new Error("offline"));
       fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
-      expect((await screen.findByRole("alert")).textContent).toBe("Save failed");
+      expect((await screen.findByRole("alert")).textContent).toMatch(/^Changes not saved\. /);
       expect(save).not.toHaveBeenCalled();
       expect(metrics.checked).toBe(true);
       expect(screen.getByRole("region", { name: "Unsaved changes" }).textContent).toContain("1 unsaved change");
@@ -320,9 +320,9 @@ function describedBy(input: HTMLInputElement) {
 
 describe("Kubernetes Agent traces toggle", () => {
   it.each([
-    ["none", { state: "none", trace_store_found: false, matches: [] }, { reason: "no_backend", message: "No tracing backend found in this cluster" }],
-    ["collector_only", { state: "collector_only", trace_store_found: false, matches: [collector] }, { reason: "collector_only", message: "collector found, no trace store" }],
-    ["cannot_check", { state: "cannot_check", reason: "permission", trace_store_found: false, matches: [], unreadable: ["Service: permission"] as string[] }, { reason: "cannot_check", message: "cannot check for a tracing backend: permission" }],
+    ["none", { state: "none", trace_store_found: false, matches: [] }, { reason: "no_backend", message: "No tracing backend was found in this cluster. Link one as a trace data source." }],
+    ["collector_only", { state: "collector_only", trace_store_found: false, matches: [collector] }, { reason: "collector_only", message: "Traces are collected here, but not stored in this cluster. Link the place they go to as a trace data source." }],
+    ["cannot_check", { state: "cannot_check", reason: "permission", trace_store_found: false, matches: [], unreadable: ["Service: permission"] as string[] }, { reason: "cannot_check", message: "Versus is not allowed to look for a tracing backend. Check its Kubernetes role, or link a trace data source." }],
   ] as const)("disables the switch with the reason when detection is %s", async (_, detection, gate) => {
     mount(traceSettings({ traces: detection.matches[0] ? { kind: detection.matches[0].kind, namespace: detection.matches[0].namespace } : null, trace_detection: { ...searched, ...detection, matches: [...detection.matches] }, trace_toggle: { state: "disabled", ...gate } }));
     const input = await tracesSwitch();
@@ -331,24 +331,24 @@ describe("Kubernetes Agent traces toggle", () => {
     expect(input.checked).toBe(false);
     expect(within(tracesRow()).getByText(gate.message)).toBeTruthy();
     expect(describedBy(input)).toBe(gate.message);
-    expect(within(tracesRow()).queryByText(/Saved setting kept/)).toBeNull();
+    expect(within(tracesRow()).queryByText(/Traces is on/)).toBeNull();
   });
 
   it("lists every detected backend once per kind and namespace when enabled", async () => {
-    mount(traceSettings({ trace_detection: { ...searched, state: "store_found", trace_store_found: true, matches: [tempo, tempoDeployment, collector] }, trace_toggle: { state: "enabled", reason: "trace_store_found", message: "tracing backend tempo found in telemetry" } }));
+    mount(traceSettings({ trace_detection: { ...searched, state: "store_found", trace_store_found: true, matches: [tempo, tempoDeployment, collector] }, trace_toggle: { state: "enabled", reason: "trace_store_found", message: "Found tempo in namespace telemetry." } }));
     const input = await tracesSwitch();
     await unlocked(input);
     expect(input.hasAttribute("aria-describedby")).toBe(false);
-    const lines = within(tracesRow()).getAllByText(/found in/).map((line) => line.textContent);
-    expect(lines).toEqual(["tempo found in telemetry", "otel-collector found in observability"]);
+    const lines = within(tracesRow()).getAllByText(/^Found /).map((line) => line.textContent);
+    expect(lines).toEqual(["Found Tempo in the telemetry namespace.", "Found OpenTelemetry Collector in the observability namespace."]);
   });
 
   it("names the linked source that answered when nothing is detected", async () => {
     const save = vi.spyOn(api, "kubernetesSaveAgentSettings").mockImplementation(async input => ({ ...settings, ...input }));
-    mount(traceSettings({ traces: { kind: "otel-collector", namespace: "observability" }, trace_detection: { ...searched, state: "collector_only", trace_store_found: false, matches: [collector] }, trace_toggle: { state: "enabled", reason: "linked_source_answers", message: "trace source tempo-prod answers" } }));
+    mount(traceSettings({ traces: { kind: "otel-collector", namespace: "observability" }, trace_detection: { ...searched, state: "collector_only", trace_store_found: false, matches: [collector] }, trace_toggle: { state: "enabled", reason: "linked_source_answers", message: "The linked trace source tempo-prod is answering." } }));
     const input = await tracesSwitch();
     await unlocked(input);
-    expect(within(tracesRow()).getByText("trace source tempo-prod answers")).toBeTruthy();
+    expect(within(tracesRow()).getByText("The linked trace source tempo-prod is answering.")).toBeTruthy();
     fireEvent.click(input);
     fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
@@ -357,14 +357,14 @@ describe("Kubernetes Agent traces toggle", () => {
 
   it("keeps a stored on value when the gate is now disabled, and saves it unchanged", async () => {
     const save = vi.spyOn(api, "kubernetesSaveAgentSettings").mockImplementation(async input => ({ ...settings, ...input }));
-    mount(traceSettings({ traces: null, trace_detection: { ...searched, state: "none", trace_store_found: false, matches: [] }, trace_toggle: { state: "disabled", reason: "no_backend", message: "No tracing backend found in this cluster" } }, true));
+    mount(traceSettings({ traces: null, trace_detection: { ...searched, state: "none", trace_store_found: false, matches: [] }, trace_toggle: { state: "disabled", reason: "no_backend", message: "No tracing backend was found in this cluster. Link one as a trace data source." } }, true));
     const input = await tracesSwitch();
     const metrics = screen.getByRole("switch", { name: "Metrics learning" }) as HTMLInputElement;
     await waitFor(() => expect(metrics.disabled).toBe(false));
     expect(input.disabled).toBe(true);
     expect(input.checked).toBe(true);
-    expect(within(tracesRow()).getByText("Saved setting kept: on")).toBeTruthy();
-    expect(describedBy(input)).toBe("No tracing backend found in this cluster Saved setting kept: on");
+    expect(within(tracesRow()).getByText("Traces is on. Learning starts when a trace data source answers.")).toBeTruthy();
+    expect(describedBy(input)).toBe("No tracing backend was found in this cluster. Link one as a trace data source. Traces is on. Learning starts when a trace data source answers.");
     fireEvent.click(input);
     expect(input.checked).toBe(true);
     fireEvent.click(metrics);
@@ -374,8 +374,8 @@ describe("Kubernetes Agent traces toggle", () => {
   });
 
   it.each([
-    ["a backend", { kind: "tempo", namespace: "telemetry" }, "tempo found in telemetry"],
-    ["no backend", null, "No tracing backend found"],
+    ["a backend", { kind: "tempo", namespace: "telemetry" }, "Found Tempo in the telemetry namespace."],
+    ["no backend", null, "No tracing backend was found in this cluster. Link one as a trace data source."],
   ] as const)("falls back to the single detected line and an open switch for an older server with %s", async (_, traces, line) => {
     const older = traceSettings({ traces });
     delete older.detected.trace_detection;
@@ -389,10 +389,10 @@ describe("Kubernetes Agent traces toggle", () => {
   });
 
   it("separates trace lines without dot separators", async () => {
-    mount(traceSettings({ trace_detection: { ...searched, state: "store_found", trace_store_found: true, matches: [tempo, collector] }, trace_toggle: { state: "disabled", reason: "cannot_check", message: "cannot check for a tracing backend: permission" } }, true));
+    mount(traceSettings({ trace_detection: { ...searched, state: "store_found", trace_store_found: true, matches: [tempo, collector] }, trace_toggle: { state: "disabled", reason: "cannot_check", message: "Versus is not allowed to look for a tracing backend. Check its Kubernetes role, or link a trace data source." } }, true));
     await tracesSwitch();
     const text = screen.getByRole("region", { name: "Agent learning" }).textContent ?? "";
-    expect(text).toContain("Saved setting kept: on");
+    expect(text).toContain("Traces is on. Learning starts when a trace data source answers.");
     expect(text).not.toMatch(/[·•∙]| \. /);
   });
 });

@@ -2,8 +2,9 @@ package config
 
 import (
 	"context"
-	"log"
 	"sync"
+
+	"github.com/VersusControl/versus-incident/pkg/safego"
 )
 
 // alertresolver.go — the single-slot runtime notification-channel config
@@ -107,6 +108,22 @@ type AlertConfigResolver interface {
 	ResolveAlert(ctx context.Context, base *AlertConfig) (applied bool)
 }
 
+// AlertSettingsReader is an optional capability of an AlertConfigResolver whose
+// overrides can be out of reach. AlertSettingsKnown reports false while a
+// channel that is missing, or that has its value from the config file, may be
+// set up differently: until the overrides were read once, and for as long as the
+// secret of a channel that is on can't be decrypted. That can last until
+// somebody corrects the key or the secret.
+type AlertSettingsReader interface {
+	AlertSettingsKnown() bool
+}
+
+// AlertSettingsKnown reports whether the channels of an alert are all there are.
+func AlertSettingsKnown() bool {
+	reader, ok := alertConfigResolver().(AlertSettingsReader)
+	return !ok || reader.AlertSettingsKnown()
+}
+
 // Process-wide single slot. A consumer registers a resolver at boot; the
 // emission path reads it once per incident. Mutex-guarded so a boot-time
 // registration is safely visible to the HTTP handler and worker goroutines.
@@ -185,14 +202,12 @@ func applyAlertResolver(ctx context.Context, cloned *Config) {
 
 // safeResolveAlert calls the resolver under a recover so a panicking resolver
 // falls back to the YAML floor (applied=false) instead of crashing the
-// emission path. Secrets are never logged — only the recovered value's presence
-// is noted.
+// emission path. The value of the panic is not logged, because it can hold a
+// secret.
 func safeResolveAlert(ctx context.Context, r AlertConfigResolver, base *AlertConfig) (applied bool) {
-	defer func() {
-		if rec := recover(); rec != nil {
-			log.Printf("config: alert config resolver panicked; falling back to YAML channel config: %v", rec)
-			applied = false
-		}
-	}()
-	return r.ResolveAlert(ctx, base)
+	err := safego.Call("config: reading the channel settings", func() error {
+		applied = r.ResolveAlert(ctx, base)
+		return nil
+	})
+	return err == nil && applied
 }

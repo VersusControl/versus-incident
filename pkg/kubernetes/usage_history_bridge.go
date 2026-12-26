@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/logging"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 )
 
@@ -318,7 +319,7 @@ func (service *Service) runUsageSampler(ctx context.Context, done chan<- struct{
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
-		service.sampleUsageHistory(ctx, time.Now().UTC())
+		safego.Do("kubernetes usage history", func() { service.sampleUsageHistory(ctx, time.Now().UTC()) })
 		select {
 		case <-ctx.Done():
 			return

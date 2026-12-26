@@ -4,6 +4,8 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { env, openApp, primaryNav } from "./helpers";
 import { captureDir, capturePath } from "./support/capture";
+import { analysisFixture, chatFixture, decisionsFixture } from "./support/checkoutStory";
+import { alertFatigueFixture, dataSourcesFixture, learnedLogsFixture, learnedMetricsFixture, learnedPatternFixture, learnedServicesFixture, learnedTracesFixture, licensedServiceHealthFixture, serviceHealthFixture, sloProposalsFixture } from "./support/learnedLogs";
 
 // ui-refresh.spec.ts drives the Settings / Admin one-section layouts, the
 // Logs / Metrics / Traces filter panel and Flat / By service views, and the
@@ -33,13 +35,13 @@ test.describe("Settings — one section at a time", () => {
   test("section nav, deep links, and legacy tab links", async ({ page }) => {
     await openApp(page, "/settings");
     await expect(sectionHeading(page)).toHaveText("Server");
-    await expect(page.getByText("Configured in YAML").first()).toBeVisible();
+    await expect(page.getByText("Set in the config file").first()).toBeVisible();
 
     const nav = page.getByRole("navigation", { name: "Settings sections" });
-    await nav.getByRole("link", { name: "Spike baseline" }).click();
+    await nav.getByRole("link", { name: "Spikes" }).click();
     await expect(page).toHaveURL(/[?&]section=spike\b/);
-    await expect(sectionHeading(page)).toHaveText("Spike baseline");
-    await expect(nav.getByRole("link", { name: "Spike baseline" })).toHaveAttribute("aria-current", "page");
+    await expect(sectionHeading(page)).toHaveText("Spikes");
+    await expect(nav.getByRole("link", { name: "Spikes" })).toHaveAttribute("aria-current", "page");
     await shot(page, "settings-spike-desktop");
 
     await page.goto("/settings?tab=agent");
@@ -65,7 +67,7 @@ test.describe("Admin — Enterprise sections", () => {
   test("section nav and the legacy AI settings anchor", async ({ page }) => {
     test.skip(!env.licensed, "Admin controls need a licensed Enterprise scenario");
     await openApp(page, "/admin");
-    await expect(sectionHeading(page)).toHaveText("Runtime mode");
+    await expect(sectionHeading(page)).toHaveText("Agent mode");
     await shot(page, "admin-mode-desktop");
 
     await page.goto("/admin#agent-ai-settings");
@@ -255,13 +257,13 @@ test.describe("Now — Agent pulse", () => {
     const status = await response.json();
     const pulse = page.getByRole("region", { name: "Agent pulse" });
     await expect(pulse.getByRole("heading", { name: "Signal activity" })).toBeVisible();
-    await expect(pulse.getByText("Current catalog · recorded events")).toBeVisible();
+    await expect(pulse.getByText("What the agent has learned and recorded")).toBeVisible();
     await expect(pulse.getByRole("link", { name: new RegExp(`^Logs ${status.patterns} patterns$`) })).toHaveAttribute("href", "/agent/logs");
     await expect(pulse.getByRole("link", { name: /Metrics 48 signals 36 ready/ })).toHaveAttribute("href", "/agent/metrics");
     await expect(pulse.getByRole("link", { name: /Traces 24 signals 24 ready/ })).toHaveAttribute("href", "/agent/traces");
     await expect(pulse.getByRole("link", { name: new RegExp(`^Shadow ${status.shadow_events ?? 0} events$`) })).toHaveAttribute("href", "/agent/decisions?tab=shadow");
     await expect(pulse.getByRole("link", { name: new RegExp(`^Detect ${status.detect_events ?? 0} events$`) })).toHaveAttribute("href", "/agent/decisions?tab=detect");
-    await expect(pulse.getByText("Runtime mode", { exact: true })).toHaveCount(0);
+    await expect(pulse.getByText("Agent mode", { exact: true })).toHaveCount(0);
     await expect(pulse.getByText("Configured AI model", { exact: true })).toHaveCount(0);
     await pulse.scrollIntoViewIfNeeded();
     await shot(page, "now-agent-pulse-desktop");
@@ -418,10 +420,122 @@ async function findIncident(page: Page, match: (i: DocsIncident) => boolean): Pr
   return found!;
 }
 
+/** An open-source deployment whose agent is in Detect mode, with one open incident the agent found. */
+async function detectingAgentFixture(page: Page): Promise<void> {
+  const none = { ai_detect: 0, webhook: 0, total: 0 };
+  const one = { ai_detect: 1, webhook: 0, total: 1 };
+  // Only the top bar is captured, so the page under it has no data.
+  await page.route("**/api/**", (route) => route.fulfill({ status: 404, json: { error: "not found" } }));
+  await page.route("**/api/agent/status", (route) => route.fulfill({ json: { status: "ok", mode: "detect", patterns: 0, dirty: false, shadow_events: 0, detect_events: 1 } }));
+  await page.route("**/api/admin/config/agent", (route) => route.fulfill({ json: { enable: true, mode: "detect", ai: { enable: true }, sources: [], catalog: {}, miner: {}, regex: { rules: [] }, redaction: {}, service_patterns: [] } }));
+  await page.route("**/api/admin/incidents/counts", (route) => route.fulfill({ json: { ...one, count_window: "7d", by_status: { open: one, acked: none, resolved: none } } }));
+}
+
+/** The same deployment without an AI key: its incident is the alert the agent writes for the quickstart's checkout errors. */
+async function alertWithoutAIFixture(page: Page): Promise<string> {
+  await detectingAgentFixture(page);
+  const id = "51405122-0909-4ca3-af21-f1680d5fdc88";
+  const now = Date.now();
+  await page.clock.setFixedTime(now);
+  const seen = new Date(now - 12_000).toISOString();
+  const sample = (order: string) => `service=checkout-api message="checkout error: payment processor acme-pay did not answer within 30s, charge aborted" order_id=ORD-${order}`;
+  const title = "New log message in checkout-api: service = checkout-api message = \" checkout error: payment processor acme-pay did not answer within <*> , charge aborted…";
+  const summary = [
+    "A log message not seen before appeared 60 times in checkout-api.",
+    "This text was written without AI.",
+    "Sample signals:",
+    ...["62514", "84005", "17710"].map((order) => `- ${sample(order)}`),
+  ].join("\n");
+  await page.route("**/api/admin/config/agent", (route) => route.fulfill({ json: { enable: true, mode: "detect", ai: { enable: false }, sources: [], catalog: {}, miner: {}, regex: { rules: [] }, redaction: {}, service_patterns: [] } }));
+  await page.route("**/api/admin/teams", (route) => route.fulfill({ json: { teams: [] } }));
+  await page.route("**/api/admin/members", (route) => route.fulfill({ json: { members: [] } }));
+  await page.route(`**/api/admin/incidents/${id}/analyses*`, (route) => route.fulfill({ json: { analyses: [] } }));
+  await page.route(`**/api/admin/incidents/${id}`, (route) => route.fulfill({ json: {
+    id, title, source: "loki:quickstart-loki", origin: "ai_detect", service: "checkout-api", severity: "medium", resolved: false,
+    channels_enabled: [], channels_notified: [], oncall_triggered: false, notify_status: "none",
+    created_at: seen, detection_first_seen: seen, detection_last_seen: seen, occurrence_count: 60,
+    content: {
+      AlertName: title, Summary: summary, description: summary, Severity: "medium", Category: "anomaly", Confidence: 0,
+      Suggestions: [
+        "Read the sample signals in this alert, then check what was deployed or changed just before it.",
+        "To have AI explain alerts like this one, set agent.ai.enable to true and agent.ai.api_key to your AI provider's key in config.yaml.",
+      ],
+      PatternID: "checkout-acme-pay", PatternTemplate: "service = checkout-api message = \" checkout error: payment processor acme-pay did not answer within <*> , charge aborted\" order_id = <*>", Frequency: 60, Baseline: 0, Verdict: "unknown",
+      ServiceName: "checkout-api", Service: "checkout-api", Source: "loki:quickstart-loki", Logs: sample("62514"), Status: "firing",
+    },
+  } }));
+  return id;
+}
+
+/** The webhook quickstart, with the agent and all channels off, after its sample alert in payloads/alertmanager.json. */
+async function webhookAlertFixture(page: Page): Promise<string> {
+  const id = "85f7461f-ffc2-428b-9386-25d782735e15";
+  const none = { ai_detect: 0, webhook: 0, total: 0 };
+  const one = { ai_detect: 0, webhook: 1, total: 1 };
+  const now = Date.now();
+  await page.clock.setFixedTime(now);
+  const at = new Date(now - 54_000).toISOString();
+  const counts = { ...none, by_status: { open: none, acked: none, resolved: one, all: one } };
+  const incident = {
+    id, title: "HighErrorRate", source: "webhook", origin: "webhook", service: "", severity: "critical", resolved: true,
+    channels_enabled: null, channels_notified: null, oncall_triggered: false, notify_status: "none", created_at: at, resolved_at: at,
+  };
+  const labels = { alertname: "HighErrorRate", severity: "critical", instance: "checkout-api:8080", job: "checkout-api" };
+  const summary = "5xx error rate above 5% for 5 minutes";
+  const content = {
+    receiver: "versus", status: "firing",
+    alerts: [{ status: "firing", labels, annotations: { summary, description: "checkout-api is returning 503 on POST /api/orders." }, startsAt: "2026-11-15T09:00:00Z" }],
+    groupLabels: { alertname: "HighErrorRate" }, commonLabels: labels, commonAnnotations: { summary }, externalURL: "http://localhost:9093", version: "4",
+  };
+  const answers: Record<string, unknown> = {
+    "/api/admin/config/agent": { enable: false, mode: "training", ai: { enable: false }, sources: [], catalog: {}, miner: {}, regex: { rules: [] }, redaction: {}, service_patterns: [] },
+    "/api/admin/incidents": { incidents: [incident], counts, count_window: "7d", total: 1, offset: 0, next_offset: null },
+    "/api/admin/incidents/counts": { ...counts, count_window: "7d" },
+    [`/api/admin/incidents/${id}`]: { ...incident, content },
+    [`/api/admin/incidents/${id}/analyses`]: { analyses: [] },
+    "/api/admin/teams": { teams: [] },
+    "/api/admin/members": { members: [] },
+    "/api/admin/incidents/intake-settings": { auto_resolve_webhook: true },
+  };
+  await page.route("**/api/**", (route) => {
+    const answer = answers[new URL(route.request().url()).pathname];
+    return route.fulfill(answer ? { json: answer } : { status: 404, json: { error: "not found" } });
+  });
+  return id;
+}
+
+/**
+ * A licensed deployment with a signed-in owner, answered by the test, so the
+ * Admin docs captures need no server. Any write other than the mode fails.
+ */
+async function licensedAdminFixture(page: Page): Promise<void> {
+  let mode = "shadow";
+  const json = (value: unknown) => ({ json: value });
+  await page.route("**/api/**", (route) => route.fulfill(json({ items: [], total: 0 })));
+  await page.route("**/api/admin/config/agent", (route) => route.fulfill(json({ enable: true, mode, ai: { enable: true }, sources: [], catalog: {}, miner: {}, regex: { rules: [] }, redaction: {}, service_patterns: [] })));
+  await page.route("**/enterprise/api/sso/deployment", (route) => route.fulfill(json({ org: "acme" })));
+  await page.route("**/enterprise/api/sso/acme/session", (route) => route.fulfill(json({ org: "acme", email: "admin@local", subject: "local:admin", mfa: false, local: true, role: "owner", permissions: ["runtime:manage", "roles:manage"], issued_at: "2026-12-24T08:00:00Z", expires_at: "2026-12-25T08:00:00Z" })));
+  await page.route("**/enterprise/api/agent/mode", (route) => {
+    if (route.request().method() === "PUT") mode = (route.request().postDataJSON() as { mode: string }).mode;
+    return route.fulfill(json({ effective: mode, yaml: "shadow", override: mode === "shadow" ? "" : mode, source: mode === "shadow" ? "yaml" : "override" }));
+  });
+  await page.route("**/enterprise/api/agent/ai-settings", (route) => route.request().method() === "GET"
+    ? route.fulfill(json({ enabled: false, provider: "", base_url: "", base_url_inherited: true, yaml_base_url: "", yaml_provider: "openai", yaml_usable: false, key_set: false, last4: "", yaml_enabled: false, source: "yaml" }))
+    : route.fulfill({ status: 500, json: { error: "read-only fixture" } }));
+  await page.route("**/enterprise/api/sso/acme/connections", (route) => route.fulfill(json({ org: "acme", connections: [{ id: "google", type: "google", display_name: "Google", enabled: true, client_id: "docs-client", client_secret_set: true, redirect_url: "https://versus.example.com/enterprise/api/sso/acme/callback", allowed_domains: ["example.com"], issuer: "https://accounts.google.com" }] })));
+  await page.route("**/enterprise/api/sso/acme/policy", (route) => route.fulfill(json({ org: "acme", policy: { require_sso: false, require_mfa: false } })));
+}
+
 test.describe("Docs quickstart captures", () => {
+  // Images for the docs are taken at three times their size (E2E_DOCS_SCALE=3).
+  test.use({ deviceScaleFactor: Number(process.env.E2E_DOCS_SCALE || "1") });
+  test.beforeEach(async ({ page }) => {
+    if (process.env.E2E_UI_FIXTURES === "1") await licensedAdminFixture(page);
+  });
   for (const theme of DOCS_THEMES) {
     test(`sre patterns learned in training ${theme}`, async ({ page }) => {
       test.skip(DOCS_QUICKSTART !== "sre-patterns", "needs the sre-agent quickstart stack in training");
+      if (process.env.E2E_UI_FIXTURES === "1") await learnedLogsFixture(page);
       await docsTheme(page, theme);
       const state = await openList(page, "/agent/logs");
       expect(state).toBe("rows");
@@ -431,28 +545,33 @@ test.describe("Docs quickstart captures", () => {
 
     test(`sre detected incident ${theme}`, async ({ page }) => {
       test.skip(DOCS_QUICKSTART !== "sre-incident", "needs the sre-agent quickstart stack after the error burst");
+      const fixtureID = process.env.E2E_UI_FIXTURES === "1" ? await alertWithoutAIFixture(page) : "";
       await docsTheme(page, theme);
       await openApp(page, "/incidents");
-      const incident = await findIncident(page, (i) => i.origin === "ai_detect" && /acme-pay/.test(i.title ?? ""));
-      await page.goto(`/incidents/${incident.id}`);
+      const id = fixtureID || (await findIncident(page, (i) => i.origin === "ai_detect" && /acme-pay/.test(i.title ?? ""))).id;
+      await page.goto(`/incidents/${id}`);
       await expect(page.getByText(/acme-pay/).first()).toBeVisible();
+      await expect(page.locator(".sk").filter({ visible: true })).toHaveCount(0);
       await docsShot(page, "quickstart-sre-incident", theme, "ai-detect");
     });
 
     test(`webhook HighErrorRate incident ${theme}`, async ({ page }) => {
       test.skip(DOCS_QUICKSTART !== "webhook", "needs the webhook quickstart stack after the sample alert");
+      const fixtureID = process.env.E2E_UI_FIXTURES === "1" ? await webhookAlertFixture(page) : "";
       await docsTheme(page, theme);
       await openApp(page, "/incidents?origin=webhook&status=all");
       await expect(page.getByText("HighErrorRate").first()).toBeVisible();
       await docsShot(page, "quickstart-webhook-incident", theme, "list");
-      const incident = await findIncident(page, (i) => /HighErrorRate/.test(i.title ?? ""));
-      await page.goto(`/incidents/${incident.id}`);
+      const id = fixtureID || (await findIncident(page, (i) => /HighErrorRate/.test(i.title ?? ""))).id;
+      await page.goto(`/incidents/${id}`);
       await expect(page.getByText("HighErrorRate").first()).toBeVisible();
+      await expect(page.locator(".sk").filter({ visible: true })).toHaveCount(0);
       await docsShot(page, "quickstart-webhook-incident", theme, "detail");
     });
 
     test(`webhook alert fatigue fingerprint ${theme}`, async ({ page }) => {
       test.skip(DOCS_QUICKSTART !== "alert-fatigue", "needs the webhook Enterprise overlay after the warning alerts");
+      if (process.env.E2E_UI_FIXTURES === "1") await alertFatigueFixture(page);
       await docsTheme(page, theme);
       await openApp(page, "/agent/alert-fatigue");
       const locked = page.getByText(/is an Enterprise capability/).first();
@@ -464,7 +583,7 @@ test.describe("Docs quickstart captures", () => {
         if ((await enable.getAttribute("aria-checked")) !== "true") await enable.click();
         await expect(enable).toHaveAttribute("aria-checked", "true");
         const rows = page.locator("table.ddt tbody tr");
-        const empty = page.getByText("No fingerprints yet");
+        const empty = page.getByText("No repeating alerts");
         await expect(rows.first().or(empty).first()).toBeVisible();
         if (await empty.isVisible()) {
           const payload = fs.readFileSync(path.resolve(__dirname, "../../../examples/quickstart/webhook/payloads/alertmanager-warning.json"), "utf8");
@@ -474,12 +593,12 @@ test.describe("Docs quickstart captures", () => {
           }
           await page.reload();
         }
-        const fatigued = rows.filter({ hasText: "Fatigued" }).first();
+        const fatigued = rows.filter({ hasText: "Spam" }).first();
         await expect(fatigued).toBeVisible();
         await expect(fatigued.locator("td").filter({ hasText: /^5$/ })).toHaveCount(1);
         await docsShot(page, "quickstart-webhook-alert-fatigue", theme, "fatigued");
-        await fatigued.locator("td").first().locator("button").click();
-        await expect(page.getByText("Fingerprint detail").first()).toBeVisible();
+        await fatigued.getByRole("button", { name: /^Details for / }).click();
+        await expect(page.getByText("Alert details").first()).toBeVisible();
         await docsShot(page, "quickstart-webhook-alert-fatigue", theme, "fingerprint-detail");
       } else {
         await docsShot(page, "quickstart-webhook-alert-fatigue", theme, "locked");
@@ -488,22 +607,24 @@ test.describe("Docs quickstart captures", () => {
 
     test(`sre shadow decisions ${theme}`, async ({ page }) => {
       test.skip(DOCS_QUICKSTART !== "sre-shadow", "needs the sre-agent stack in shadow after the checkout burst and a known-pattern spike");
+      if (process.env.E2E_UI_FIXTURES === "1") await decisionsFixture(page, "shadow");
       await docsTheme(page, theme);
       await openApp(page, "/agent/decisions?tab=shadow");
       const table = page.locator("table.ddt tbody");
       await expect(table.locator("tr").filter({ hasText: "checkout-api" }).first()).toBeVisible({ timeout: 30_000 });
-      await expect(table.getByText("unknown", { exact: true }).first()).toBeVisible();
-      await expect(table.getByText("spike", { exact: true }).first()).toBeVisible();
+      await expect(table.getByText("New", { exact: true }).first()).toBeVisible();
+      await expect(table.getByText("Spike", { exact: true }).first()).toBeVisible();
       await docsShot(page, "sre-shadow", theme, "decisions");
     });
 
     test(`sre detect decisions with side panel ${theme}`, async ({ page }) => {
       test.skip(DOCS_QUICKSTART !== "sre-detect", "needs the sre-agent stack in detect after the checkout burst");
+      if (process.env.E2E_UI_FIXTURES === "1") await decisionsFixture(page, "detect");
       await docsTheme(page, theme);
       await openApp(page, "/agent/decisions?tab=detect");
-      const row = page.locator("table.ddt tbody tr").filter({ hasText: "checkout-api" }).filter({ hasText: "unknown" }).first();
+      const row = page.locator("table.ddt tbody tr").filter({ hasText: "checkout-api" }).filter({ hasText: "New" }).filter({ hasText: "Alert sent" }).first();
       await expect(row).toBeVisible({ timeout: 30_000 });
-      await row.getByRole("button", { name: /^View detect event / }).click();
+      await row.getByRole("button", { name: /^View Detect event / }).click();
       await expect(page.getByText("Why it tripped").or(page.getByText("Sample", { exact: true })).first()).toBeVisible();
       await expect(page.getByRole("link", { name: /Open full page/ })).toBeVisible();
       await docsShot(page, "sre-detect", theme, "decisions-peek");
@@ -511,20 +632,21 @@ test.describe("Docs quickstart captures", () => {
 
     test(`sre spike decisions ${theme}`, async ({ page }) => {
       test.skip(DOCS_QUICKSTART !== "sre-detect", "needs shadow and detect spikes on the sre-agent stack");
+      if (process.env.E2E_UI_FIXTURES === "1") await decisionsFixture(page, "detect");
       await docsTheme(page, theme);
       await openApp(page, "/agent/decisions?tab=spike");
       const table = page.locator("table.ddt tbody");
-      await expect(table.getByText("AI-detect", { exact: true }).first()).toBeVisible({ timeout: 30_000 });
+      await expect(table.getByText("Detect", { exact: true }).first()).toBeVisible({ timeout: 30_000 });
       await expect(table.getByText("Shadow", { exact: true }).first()).toBeVisible();
       await docsShot(page, "sre-spike", theme, "decisions");
     });
 
     test(`sre spike pattern what's normal ${theme}`, async ({ page }) => {
       test.skip(DOCS_QUICKSTART !== "sre-detect", "needs a well-trained pattern on the sre-agent stack");
+      let id = process.env.E2E_UI_FIXTURES === "1" ? await learnedPatternFixture(page) : "";
       await docsTheme(page, theme);
-      await openApp(page, "/agent/logs");
-      let id = "";
-      await expect.poll(async () => {
+      await openApp(page, id ? "/agent/logs/" + id : "/agent/logs");
+      if (!id) await expect.poll(async () => {
         const res = await page.request.get("/api/agent/patterns?limit=500");
         if (!res.ok()) return "";
         const body = await res.json();
@@ -532,16 +654,17 @@ test.describe("Docs quickstart captures", () => {
         id = items.find((p) => /failed to enqueue job/.test(p.template ?? "") && (p.count ?? 0) >= 20)?.id ?? "";
         return id;
       }, { timeout: 30_000 }).not.toBe("");
-      await page.goto(`/agent/logs/${encodeURIComponent(id)}`);
+      if (!page.url().includes(id)) await page.goto(`/agent/logs/${encodeURIComponent(id)}`);
       const normal = page.getByText("What's normal", { exact: true });
       await expect(normal).toBeVisible({ timeout: 30_000 });
-      await expect(page.getByLabel("Learned rate by hour of day")).toBeVisible();
+      await expect(page.getByLabel("Learned rate per second by hour of day")).toBeVisible();
       await normal.evaluate((el) => el.scrollIntoView({ block: "start" }));
       await docsShot(page, "sre-spike-normal", theme, "pattern");
     });
 
     test(`sre services learning ${theme}`, async ({ page }) => {
       test.skip(DOCS_QUICKSTART !== "sre-learning", "needs the sre-agent stack with checkout-api, orders and payments-api");
+      if (process.env.E2E_UI_FIXTURES === "1") await learnedServicesFixture(page);
       await docsTheme(page, theme);
       await openApp(page, "/agent/services");
       // payments-api is added by hand; orders is auto-discovered and its grace
@@ -559,16 +682,17 @@ test.describe("Docs quickstart captures", () => {
         await expect(table.locator("tr").filter({ has: page.getByText(name, { exact: true }) }).first()).toBeVisible({ timeout: 30_000 });
       }
       const orders = table.locator("tr").filter({ has: page.getByText("orders", { exact: true }) }).first();
-      await expect(orders.getByText("in grace")).toBeVisible();
+      await expect(orders.getByText("In grace")).toBeVisible();
       const payments = table.locator("tr").filter({ has: page.getByText("payments-api", { exact: true }) }).first();
       await expect(payments.getByText("Manual")).toBeVisible();
-      await expect(table.getByText("in grace", { exact: true })).toHaveCount(1);
+      await expect(table.getByText("In grace", { exact: true })).toHaveCount(1);
       await docsShot(page, "sre-services", theme, "list");
     });
 
     test(`sre service heatmap ${theme}`, async ({ page }) => {
       test.skip(DOCS_QUICKSTART !== "sre-learning", "needs the sre-agent stack with one active checkout-api incident");
       test.setTimeout(180_000);
+      if (process.env.E2E_UI_FIXTURES === "1") await serviceHealthFixture(page);
       await docsTheme(page, theme);
       await openApp(page, "/agent?view=services");
       const canvas = page.locator(".heatmap-canvas").first();
@@ -584,7 +708,23 @@ test.describe("Docs quickstart captures", () => {
         return canvas.locator('[data-impact="degraded"]').count();
       }, { timeout: 120_000, intervals: [5_000] }).toBe(1);
       await page.locator("#service-health-title").evaluate((el) => el.scrollIntoView({ block: "start" }));
+      // Tall enough for the whole page.
+      await page.setViewportSize({ width: 1440, height: 960 });
       await docsShot(page, "sre-heatmap", theme, "overview");
+    });
+
+    test(`enterprise service details ${theme}`, async ({ page }) => {
+      test.skip(DOCS_QUICKSTART !== "ent-health", "needs a licensed stack with a trace source and a slower checkout service");
+      if (process.env.E2E_UI_FIXTURES === "1") await licensedServiceHealthFixture(page);
+      await docsTheme(page, theme);
+      // The heatmap's footer stays below the image.
+      await page.setViewportSize({ width: 1440, height: 850 });
+      await openApp(page, "/agent?view=services");
+      await page.locator(".heatmap-canvas").first().getByRole("button", { name: /^Critical checkout( |$)/ }).click();
+      const details = page.getByRole("dialog");
+      await expect(details.getByRole("meter", { name: "Regression score" })).toBeVisible();
+      await expect(details.getByText("Latency P99 (POST /checkout)")).toBeVisible();
+      await docsShot(page, "service-health-enterprise-detail", theme, "checkout");
     });
 
     // Data-source pages (src/agent/data-sources/*.md). Select with a comma
@@ -594,6 +734,7 @@ test.describe("Docs quickstart captures", () => {
 
     test(`data source learned log patterns ${theme}`, async ({ page }) => {
       test.skip(!dsLogs, "needs one examples/docker-compose log stack after training");
+      if (process.env.E2E_UI_FIXTURES === "1") await learnedLogsFixture(page, "example");
       await docsTheme(page, theme);
       expect(await openList(page, "/agent/logs")).toBe("rows");
       await expect(page.getByRole("button", { name: /^View / }).nth(2)).toBeVisible();
@@ -608,7 +749,7 @@ test.describe("Docs quickstart captures", () => {
       await docsTheme(page, theme);
       await openApp(page, "/admin?section=ai");
       await expect(sectionHeading(page)).toHaveText("AI provider");
-      const enable = page.getByLabel("Enable AI for this org");
+      const enable = page.getByLabel("Enable AI", { exact: true });
       if (!(await enable.isChecked())) await enable.check();
       await page.locator("#ai-provider").selectOption("openai");
       await expect(page.locator("#ai-base-url")).toHaveCount(0);
@@ -618,11 +759,11 @@ test.describe("Docs quickstart captures", () => {
       await docsShot(page, "enterprise-activate-ai-key", theme, "form");
     });
 
-    test(`enterprise arm detect confirm ${theme}`, async ({ page }) => {
+    test(`enterprise turn on Detect confirm ${theme}`, async ({ page }) => {
       test.skip(!dsModes.has("ent-admin"), "needs a licensed Enterprise stack with AI on");
       await docsTheme(page, theme);
       await openApp(page, "/admin?section=mode");
-      const modes = page.getByRole("group", { name: "Runtime mode" });
+      const modes = page.getByRole("group", { name: "Agent mode" });
       const detect = modes.getByRole("button", { name: "Detect" });
       if ((await detect.getAttribute("aria-pressed")) === "true") {
         await modes.getByRole("button", { name: "Shadow" }).click();
@@ -630,11 +771,11 @@ test.describe("Docs quickstart captures", () => {
       }
       await detect.click();
       const dialog = page.getByRole("dialog");
-      await expect(dialog.getByText("Arm detect mode?")).toBeVisible();
-      await expect(dialog.getByRole("button", { name: "Arm detect" })).toBeEnabled();
+      await expect(dialog.getByText("Turn on Detect mode?")).toBeVisible();
+      await expect(dialog.getByRole("button", { name: "Turn on Detect" })).toBeEnabled();
       await dismissToasts(page);
       await docsShot(page, "enterprise-arm-detect", theme, "confirm");
-      await dialog.getByRole("button", { name: "Arm detect" }).click();
+      await dialog.getByRole("button", { name: "Turn on Detect" }).click();
       await expect(detect).toHaveAttribute("aria-pressed", "true");
     });
 
@@ -657,11 +798,12 @@ test.describe("Docs quickstart captures", () => {
 
     test(`sre top bar detect chip 2x ${theme}`, async ({ browser }) => {
       test.skip(!dsModes.has("sre-mode-detect-2x"), "needs the sre-agent quickstart in detect mode");
-      const context = await browser.newContext({ deviceScaleFactor: 2, viewport: { width: 1440, height: 900 }, colorScheme: theme });
+      const context = await browser.newContext({ deviceScaleFactor: Number(process.env.E2E_DOCS_SCALE || "2"), viewport: { width: 1440, height: 900 }, colorScheme: theme });
       const page = await context.newPage();
+      if (process.env.E2E_UI_FIXTURES === "1") await detectingAgentFixture(page);
       await page.addInitScript((t) => localStorage.setItem("versus.theme", t), theme);
       await openApp(page, "/now");
-      await expect(page.locator("header").getByText("detect", { exact: true }).first()).toBeVisible({ timeout: 30_000 });
+      await expect(page.locator("header").getByText("Detect", { exact: true }).first()).toBeVisible({ timeout: 30_000 });
       await expect.poll(() => page.locator("html").getAttribute("data-theme")).toBe(theme === "light" ? "light" : null);
       await page.mouse.move(0, 0);
       await page.waitForTimeout(400);
@@ -712,6 +854,7 @@ test.describe("Docs quickstart captures", () => {
     // once the advisor's first run (about 15 minutes after start) has landed.
     test(`enterprise slo proposals ${theme}`, async ({ page }) => {
       test.skip(!dsModes.has("ent-slo") && !dsModes.has("ent-slo-shot"), "needs a licensed stack with AI on");
+      if (process.env.E2E_UI_FIXTURES === "1") await sloProposalsFixture(page);
       await docsTheme(page, theme);
       await openApp(page, "/agent/slo");
       const toggle = page.getByTestId("slo-enable-toggle");
@@ -747,6 +890,8 @@ test.describe("Docs quickstart captures", () => {
       await expect(page.getByRole("button", { name: "Edit Google" })).toBeVisible();
       await dismissToasts(page);
       await docsShot(page, "admin-identity-providers", theme, "google");
+      // The sign-in page needs a real server.
+      if (process.env.E2E_UI_FIXTURES === "1") return;
       await page.context().clearCookies();
       await page.goto("/");
       const google = page.getByRole("button", { name: "Sign in with Google" }).or(page.getByRole("link", { name: "Sign in with Google" }));
@@ -757,14 +902,19 @@ test.describe("Docs quickstart captures", () => {
     for (const [mode, listPath] of [["ds-prometheus", "/agent/metrics"], ["ds-traces", "/agent/traces"], ["ent-metrics", "/agent/metrics"], ["ent-traces", "/agent/traces"]] as const) {
       test(`data source ${mode} signals ${theme}`, async ({ page }) => {
         test.skip(!dsModes.has(mode), "needs the licensed metrics-source example after training");
+        if (process.env.E2E_UI_FIXTURES === "1") await (listPath === "/agent/metrics" ? learnedMetricsFixture : learnedTracesFixture)(page);
         await docsTheme(page, theme);
         expect(await openList(page, listPath)).toBe("rows");
+        // A small group shows all its signals.
+        const expand = page.getByRole("button", { name: /^Expand / });
+        if (await expand.count() === 1) await expand.click();
         await docsShot(page, mode, theme, "signals");
       });
     }
 
     test(`data source settings cards ${theme}`, async ({ page }) => {
       test.skip(!dsModes.has("ds-settings"), "needs a stack with two or more data sources");
+      if (process.env.E2E_UI_FIXTURES === "1") await dataSourcesFixture(page);
       await docsTheme(page, theme);
       await openApp(page, "/settings?section=agent-sources");
       await expect(sectionHeading(page)).toHaveText("Data sources");
@@ -775,16 +925,17 @@ test.describe("Docs quickstart captures", () => {
     test(`sre run analysis on the detected incident ${theme}`, async ({ page }) => {
       test.skip(DOCS_QUICKSTART !== "sre-ai", "needs the sre-agent stack with an AI model and an AI-detect incident");
       test.setTimeout(120_000);
+      const fixtureID = process.env.E2E_UI_FIXTURES === "1" ? await analysisFixture(page) : "";
       await docsTheme(page, theme);
       await openApp(page, "/incidents");
-      const incident = await findIncident(page, (i) => i.origin === "ai_detect" && /acme-pay/.test(i.title ?? ""));
-      await page.goto(`/incidents/${incident.id}`);
+      const id = fixtureID || (await findIncident(page, (i) => i.origin === "ai_detect" && /acme-pay/.test(i.title ?? ""))).id;
+      await page.goto(`/incidents/${id}`);
       await page.getByRole("button", { name: "Run AI analysis" }).first().click();
       const dialog = page.getByRole("dialog");
       await expect(dialog.getByText("Analysis complete")).toBeVisible({ timeout: 90_000 });
       await expect(dialog.getByText("Root cause hypotheses")).toBeVisible({ timeout: 30_000 });
       await expect(dialog.getByText("Next steps")).toBeVisible();
-      await expect(dialog.getByText(/^\d+% conf$/)).toBeVisible();
+      await expect(dialog.getByText(/^\d+% confident$/)).toBeVisible();
       const toolCalls = dialog.locator("summary").filter({ hasText: /^Tool calls \(\d+\)$/ });
       await toolCalls.click();
       await expect(toolCalls.locator("xpath=..")).toHaveAttribute("open", "");
@@ -798,8 +949,8 @@ test.describe("Docs quickstart captures", () => {
       await expect(calls).toHaveCount(2);
       await toolCalls.evaluate((el) => el.scrollIntoView({ block: "start" }));
       for (const call of await calls.all()) {
-        await expect(call.getByText(/^args:/)).toBeInViewport();
-        await expect(call.getByText(/^output:/)).toBeInViewport();
+        await expect(call.getByText(/^Request:/)).toBeInViewport();
+        await expect(call.getByText(/^Answer:/)).toBeInViewport();
       }
       await docsShot(page, "sre-analyze-tools", theme, "analysis");
     });
@@ -807,6 +958,7 @@ test.describe("Docs quickstart captures", () => {
     test(`sre chat summary with evidence ${theme}`, async ({ page }) => {
       test.skip(DOCS_QUICKSTART !== "sre-ai", "needs the sre-agent stack with an AI model");
       test.setTimeout(120_000);
+      if (process.env.E2E_UI_FIXTURES === "1") await chatFixture(page);
       await docsTheme(page, theme);
       await openApp(page, "/agent/chat");
       await page.getByRole("button", { name: "Summarize unresolved incidents from the last 24 hours." }).click();
@@ -817,7 +969,7 @@ test.describe("Docs quickstart captures", () => {
       await expect(sources.getByRole("button").first()).toBeVisible();
       const tool = log.locator('button[aria-expanded="false"]').filter({ has: page.getByLabel("Success") }).first();
       await tool.click();
-      await expect(log.getByText("Arguments", { exact: true }).first()).toBeVisible();
+      await expect(log.getByText("Request", { exact: true }).first()).toBeVisible();
       await docsShot(page, "sre-chat", theme, "answer");
     });
   }

@@ -106,11 +106,11 @@ a later search.
 ## What you see in the UI
 
 **Agent Learning → Traces** lists every target Versus watches, by service,
-with the operation, the signal and its source. The **Ready** tab shows targets
+with the operation and the signal. Open one to see its source. The **Ready** tab shows targets
 whose normal is learned; **Still learning** shows the rest. Incidents appear
 on the **Incidents** page and name the source they came from.
 
-![Agent Learning → Traces for the Tempo example: the _custom_ service request target from the example's query with its p99 latency, about 132 ms, and its error rate, both Ready](../../docs/images/ds-traces-ui-dark.png)
+![Agent Learning → Traces for the example: p99 latency and error rate for the checkout service's GET /orders, about 128 ms, and POST /checkout, about 130 ms, and for Your trace query, about 144 ms; every error rate is about 0% and all are Ready](../../docs/images/ds-traces-ui-dark.png)
 
 ## Permissions
 
@@ -162,8 +162,8 @@ half of them errors during a spike. The example starts in detect.
       discovery_interval: 1m
 ```
 
-The example sets an explicit `query`, so its trace targets are listed under the
-service `_custom_`.
+Versus finds the operations of `checkout` on its own. The targets of your own
+`query` are listed under "Your trace query".
 
 Start the stack and the demo traffic, with your license key from the
 environment. Use both Compose files on every command:
@@ -185,8 +185,8 @@ docker compose -f examples/metrics-source/docker-compose.yml \
 ```
 
 Open `http://localhost:3000` and sign in as `admin` with that password. Within
-a minute **Agent Learning → Traces** lists the `_custom_` targets with their
-error rate and p99 latency. It can also list an `_all_` group: Versus watches
+a minute **Agent Learning → Traces** lists `checkout` and "Your trace query"
+with their error rate and p99 latency. It can also list an `_all_` group: Versus watches
 all traces together until Tempo reports service names, which takes about a
 minute after start. That group then stops updating; ignore it. Wait about 2 minutes, until they are learned, then
 fire a 90-second spike:

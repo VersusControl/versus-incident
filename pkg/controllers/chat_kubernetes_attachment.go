@@ -34,6 +34,11 @@ func SetChatKubernetesServiceResolver(resolver ChatKubernetesServiceResolver) {
 	chatKubernetesResolverMu.Unlock()
 }
 
+var (
+	answerResourceInvalid = refusal{fiber.StatusBadRequest, "invalid_attachment", "This resource could not be attached. Choose it again."}
+	answerClusterHidden   = refusal{fiber.StatusNotFound, "cluster_not_found", "This cluster was not found. Choose a cluster you can open."}
+)
+
 func validateChatKubernetesAttachment(ctx *fiber.Ctx, attachment *core.ChatAttachment) error {
 	if attachment == nil || attachment.Resource == nil {
 		return nil
@@ -41,7 +46,7 @@ func validateChatKubernetesAttachment(ctx *fiber.Ctx, attachment *core.ChatAttac
 	resource := attachment.Resource
 	resource.Break = nil
 	if resource.Provider != "kubernetes" || resource.ResourceID == "" || resource.Name == "" {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid resource attachment"})
+		return answerResourceInvalid.send(ctx)
 	}
 	allowed, explicit := middleware.RequestPermission(ctx, string(core.PermissionInfrastructureView))
 	if !explicit || !allowed {
@@ -52,41 +57,41 @@ func validateChatKubernetesAttachment(ctx *fiber.Ctx, attachment *core.ChatAttac
 	registry := chatKubernetesRegistry
 	chatKubernetesResolverMu.RUnlock()
 	if resolver == nil {
-		return ctx.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "Kubernetes connector is not configured"})
+		return refusal{fiber.StatusServiceUnavailable, "connector_not_configured", "No Kubernetes cluster is connected. Add one in connectors.yaml, then restart Versus."}.send(ctx)
 	}
 	orgID := tenancy.NormalizeOrgID(middleware.OrgFromContext(ctx))
 	if registry != nil && registry.Multiple() && resource.Cluster == "" {
 		return writeKubernetes(ctx, nil, kubernetes.ErrClusterRequired)
 	}
 	if resource.Cluster != "" && core.CallerAuthorizationPresent(ctx.UserContext()) && !core.CallerClusterAllowed(ctx.UserContext(), resource.Cluster) {
-		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Kubernetes cluster is unavailable"})
+		return answerClusterHidden.send(ctx)
 	}
 	service := resolver(orgID, resource.Cluster)
 	if service == nil {
 		if registry != nil && registry.Multiple() {
 			return writeKubernetes(ctx, nil, kubernetes.ErrClusterNotFound)
 		}
-		return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "Kubernetes cluster is not available to this organization"})
+		return refusal{fiber.StatusForbidden, "cluster_not_available", "You can't open this cluster. Choose another one."}.send(ctx)
 	}
 	scope := service.Scope()
 	if core.CallerAuthorizationPresent(ctx.UserContext()) && !core.CallerClusterAllowed(ctx.UserContext(), scope.ClusterID) {
-		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Kubernetes cluster is unavailable"})
+		return answerClusterHidden.send(ctx)
 	}
 	if tenancy.NormalizeOrgID(scope.OrgID) != orgID {
-		return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "Kubernetes cluster is not available to this organization"})
+		return refusal{fiber.StatusForbidden, "cluster_not_available", "You can't open this cluster. Choose another one."}.send(ctx)
 	}
 	if resource.Cluster == "" {
 		resource.Cluster = scope.ClusterID
 	}
 	if resource.Cluster != scope.ClusterID {
-		return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "Kubernetes cluster is not available to this organization"})
+		return refusal{fiber.StatusForbidden, "cluster_not_available", "You can't open this cluster. Choose another one."}.send(ctx)
 	}
 	if resource.Namespace != "" && (strings.TrimSpace(resource.Namespace) != resource.Namespace || strings.ContainsAny(resource.Namespace, "/\\\x00\r\n")) || strings.TrimSpace(resource.Name) != resource.Name || strings.ContainsAny(resource.Name, "/\\\x00\r\n") {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid resource attachment"})
+		return answerResourceInvalid.send(ctx)
 	}
 	discovery, err := service.Discover(ctx.UserContext())
 	if err != nil {
-		return ctx.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": "Kubernetes resource discovery unavailable"})
+		return refusal{fiber.StatusBadGateway, "cluster_unreachable", "The cluster did not say which resources it has. Try again in a moment."}.sendFailure(ctx, "list the resource types of a cluster", err)
 	}
 	var definition *kubernetes.ResourceDefinition
 	for index := range discovery.Resources {
@@ -96,11 +101,11 @@ func validateChatKubernetesAttachment(ctx *fiber.Ctx, attachment *core.ChatAttac
 		}
 	}
 	if definition == nil || definition.Namespaced && resource.Namespace == "" || !definition.Namespaced && resource.Namespace != "" {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "resource attachment does not match a readable Kubernetes resource"})
+		return refusal{fiber.StatusBadRequest, "resource_not_readable", "Versus can't read this kind of resource in the cluster. Attach another resource."}.send(ctx)
 	}
 	if resource.IncludeChanges {
 		if resource.UID == "" {
-			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "resource UID is required for related changes"})
+			return answerResourceInvalid.send(ctx)
 		}
 		issues, err := service.Issues(ctx.UserContext(), kubernetes.IssueOptions{RootUID: resource.UID, Namespace: resource.Namespace, IncludeChanges: true})
 		if err != nil {

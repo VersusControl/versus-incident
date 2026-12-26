@@ -41,6 +41,19 @@ type AITask interface {
 // DetectTask wraps an AgentResult for detect-mode classification.
 type DetectTask struct {
 	Result AgentResult
+
+	// Explanation and Evidence are what the detector itself measured, already
+	// redacted: its own sentence and the values behind it. The model is shown
+	// them as data. Both empty leaves the prompt as it is without them.
+	Explanation string
+	Evidence    []EvidenceItem
+	// Measured says the detection states what was measured, so its template is
+	// a sentence with names from the monitored system: the model is shown it
+	// quoted, as data.
+	Measured bool
+	// Service names the service of a detection that has no sample signals to
+	// take it from.
+	Service string
 }
 
 // Kind implements AITask.

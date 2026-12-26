@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -12,7 +13,6 @@ import {
 
 import {
   api,
-  ApiError,
   type SLOAdoptedSLO,
   type SLOAdoptResponse,
   type SLOAutodefineConfig,
@@ -22,6 +22,7 @@ import {
 import { displayService, fmtAbs, fmtRel } from "@/lib/format";
 import {
   adoptedDetailFor,
+  adoptedObjectiveFor,
   adoptionTypeOf,
   budgetTone,
   burnAlertFraming,
@@ -30,7 +31,6 @@ import {
   enableToggleState,
   formatAdoptAdjustment,
   formatBurnAlert,
-  formatBurnAlertDetail,
   formatConfidence,
   formatConsumed,
   formatErrorBudget,
@@ -42,7 +42,6 @@ import {
   formatObserved,
   formatObservedP99,
   formatThresholdResync,
-  formatWindowDays,
   isLockedStatus,
   normalizeCadence,
   pickConfidence,
@@ -58,6 +57,10 @@ import { SkRows } from "@/components/Skeleton";
 import { RetryableError } from "@/components/RetryableError";
 import { useToast } from "@/components/toastContext";
 import { usePagination } from "@/lib/pagination";
+import { usePermission } from "@/lib/usePermission";
+import { useEffectiveRole } from "@/lib/useEffectiveRole";
+import { ReadOnlyPill } from "@/components/settings/ReadOnlyValues";
+import { errorSentence, readableLabel } from "@/lib/plainText";
 
 // SLORecommendationsPage — the "SLI/SLO auto-define" view.
 // Per service it shows the SLIs/SLOs the SLO Advisor recommends as a block per
@@ -78,7 +81,7 @@ const PAGE_TITLE = "SLI/SLO auto-define";
 
 const LOCKED_TITLE = "SLI/SLO auto-define is an Enterprise capability";
 const LOCKED_BODY =
-  "The SLO Advisor reviews each service's metrics, traces, logs and recent incidents and recommends the SLIs and SLOs to adopt — automatically, on a schedule you control.";
+  "The SLO Advisor reviews each service's metrics, traces, logs and recent incidents and recommends the SLIs and SLOs to adopt, on a schedule you control.";
 
 export function SLORecommendationsPage() {
   const recs = useQuery({
@@ -139,7 +142,7 @@ export function SLORecommendationsPage() {
     <>
       <TopBar
         title={PAGE_TITLE}
-        subtitle={recs.data ? `${recs.data.count} services` : undefined}
+        subtitle={recs.data ? `${recs.data.count.toLocaleString("en-US")} ${recs.data.count === 1 ? "service" : "services"}` : undefined}
       />
       <main className="flex-1 overflow-auto p-4 lg:p-6">
         {status && !status.enabled && (
@@ -150,10 +153,12 @@ export function SLORecommendationsPage() {
             <Info size={14} className="mt-0.5 shrink-0 text-sev-warn" />
             <span>
               {status.off_reason ||
-                "SLI/SLO auto-define is OFF: enable AI and configure an API key to use it."}
+                "SLI/SLO auto-define is off. To use it, turn on AI and add an API key."}
             </span>
           </div>
         )}
+
+        <ModeNotice />
 
         <CadenceControl />
 
@@ -175,10 +180,10 @@ export function SLORecommendationsPage() {
         ) : list.length === 0 ? (
           <EmptyState
             title="No recommendations yet"
-            hint="The advisor proposes SLIs/SLOs once a service has enough learned signal. Give it a cycle (default every 24h), then refresh."
+            hint="Targets appear here after the next review of a service that has metrics or traces."
           />
         ) : (
-          <div className="grid gap-3">
+          <div className="grid grid-cols-1 gap-3">
             {pg.pageItems.map((r) => (
               <ServiceCard
                 key={r.service}
@@ -197,6 +202,49 @@ export function SLORecommendationsPage() {
   );
 }
 
+// useAgentMode is the mode in force, from the same answer as the top bar.
+// It is undefined while that loads or when it can't be read.
+function useAgentMode(): string | undefined {
+  const config = useQuery({
+    queryKey: ["agent-config"],
+    queryFn: api.getAgentConfig,
+    staleTime: 60_000,
+    retry: 1,
+  });
+  return config.isSuccess ? config.data.mode : undefined;
+}
+
+// ModeNotice says once that SLO alerts go out in Detect mode only.
+function ModeNotice() {
+  const mode = useAgentMode();
+  const access = useEffectiveRole();
+  if ((mode !== "training" && mode !== "shadow") || access.loading) return null;
+  return (
+    <div
+      className="mb-4 flex items-start gap-2 rounded-md border border-sev-warn/30 bg-sev-warn/15 p-3 text-xs text-ink-100"
+      data-testid="slo-mode-notice"
+    >
+      <Info size={14} className="mt-0.5 shrink-0 text-sev-warn" aria-hidden="true" />
+      <span>
+        {mode === "training" ? (
+          "The agent is in Training mode, so Versus works out targets but sends no SLO alerts. "
+        ) : (
+          <>
+            The agent is in Shadow mode, so Versus sends no SLO alerts. It lists the ones it would have sent in{" "}
+            <Link to="/agent/decisions?tab=shadow" className="link underline">AI &gt; Decisions &gt; Shadow</Link>.{" "}
+          </>
+        )}
+        {access.isAdmin ? (
+          <>To get them, choose Detect in <Link to="/admin?section=mode" className="link underline">Admin &gt; Agent mode</Link>. </>
+        ) : (
+          "To get them, ask an admin to choose Detect in Admin > Agent mode. "
+        )}
+        Detect also turns on the agent&apos;s other alerts.
+      </span>
+    </div>
+  );
+}
+
 // CadenceControl loads + edits the per-org auto-define config: the feature
 // enable toggle and the review cadence. The config endpoint is RBAC
 // runtime:manage-gated, so a non-admin session gets 403 — in that case the
@@ -205,6 +253,7 @@ export function SLORecommendationsPage() {
 // open (status.enabled) so the feature can't be turned on before AI + an API
 // key are configured; the server re-validates the same rule (422 ai_required).
 function CadenceControl() {
+  const canManage = usePermission("runtime:manage");
   const qc = useQueryClient();
   const cfg = useQuery({
     queryKey: ["slo-autodefine-config"],
@@ -218,13 +267,13 @@ function CadenceControl() {
   const save = useMutation({
     mutationFn: (cadence: string) => api.setSLOAutodefineConfig(cadence),
     onSuccess: (data: SLOAutodefineConfig) => {
-      setMsg({ ok: true, text: `Cadence set to ${formatGoDuration(data.cadence)}` });
+      setMsg({ ok: true, text: `Versus now reviews each service every ${formatGoDuration(data.cadence)}` });
       setDraft("");
       qc.setQueryData(["slo-autodefine-config"], data);
     },
     onError: (err: unknown) => {
       const text =
-        err instanceof ApiError ? err.message : "Could not update cadence";
+        errorSentence(err, "Couldn't save the review cadence.");
       setMsg({ ok: false, text });
     },
   });
@@ -244,7 +293,7 @@ function CadenceControl() {
       // Surface the server's ai_required rejection (it races a just-disabled AI)
       // gracefully instead of a bare HTTP error.
       const text =
-        err instanceof ApiError ? err.message : "Could not change setting";
+        errorSentence(err, "Couldn't change this setting.");
       setMsg({ ok: false, text });
     },
   });
@@ -279,7 +328,7 @@ function CadenceControl() {
           role="switch"
           aria-checked={tgl.checked}
           aria-label="Enable SLI/SLO auto-define"
-          disabled={tgl.disabled || toggle.isPending}
+          disabled={!canManage || tgl.disabled || toggle.isPending}
           data-testid="slo-enable-toggle"
           onClick={() => {
             setMsg(null);
@@ -287,7 +336,7 @@ function CadenceControl() {
           }}
           className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition ${
             tgl.checked ? "bg-link" : "bg-ink-600"
-          } ${tgl.disabled ? "cursor-not-allowed opacity-50" : ""}`}
+          } ${tgl.disabled || !canManage ? "cursor-not-allowed opacity-50" : ""}`}
         >
           <span
             className={`inline-block h-4 w-4 transform rounded-full bg-white transition ${
@@ -296,8 +345,9 @@ function CadenceControl() {
           />
         </button>
         <div className="min-w-0">
-          <div className="text-xs font-semibold text-ink-100">
+          <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-ink-100">
             Enable SLI/SLO auto-define
+            {!canManage && <ReadOnlyPill />}
           </div>
           <div className="text-2xs text-ink-400">
             {tgl.disabled ? (
@@ -316,29 +366,35 @@ function CadenceControl() {
               Review cadence
             </div>
             <div className="text-2xs text-ink-400">
-              How often the advisor re-reviews each service.
+              How often Versus reviews each service again.
               {minCadence && ` Minimum ${minCadence}.`}
             </div>
           </div>
         </div>
         <div className="flex items-center gap-2">
-          <input
-            className="input w-28"
-            value={value}
-            aria-label="Cadence"
-            placeholder="24h"
-            onChange={(e) => {
-              setDraft(e.target.value);
-              setMsg(null);
-            }}
-          />
-          <button
-            className="btn btn-primary"
-            disabled={save.isPending || !cadenceDirty(draft, current)}
-            onClick={() => save.mutate(normalizeCadence(draft))}
-          >
-            {save.isPending ? "Saving…" : "Save"}
-          </button>
+          {canManage ? (
+            <>
+              <input
+                className="input w-28"
+                value={value}
+                aria-label="Cadence"
+                placeholder="24h"
+                onChange={(e) => {
+                  setDraft(e.target.value);
+                  setMsg(null);
+                }}
+              />
+              <button
+                className="btn btn-primary"
+                disabled={save.isPending || !cadenceDirty(draft, current)}
+                onClick={() => save.mutate(normalizeCadence(draft))}
+              >
+                {save.isPending ? "Saving…" : "Save"}
+              </button>
+            </>
+          ) : (
+            <span className="text-xs text-ink-100">{formatGoDuration(current)}</span>
+          )}
         </div>
         {msg && (
           <span
@@ -361,15 +417,18 @@ function ServiceCard({
   topRanked?: boolean;
 }) {
   const priority = priorityLabel(rec.priority, Boolean(topRanked));
+  // The summary quotes the service by the name the server uses.
+  const name = displayService(rec.service);
+  const summary = name === rec.service ? rec.summary : rec.summary?.split(rec.service).join(name);
   return (
     <div className="card p-4" data-testid="slo-service-card">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Sparkles size={14} className="text-link" />
           <h3 className="text-sm font-semibold text-ink-50">
-            {displayService(rec.service)}
+            {name}
           </h3>
-          <Pill>v{rec.version}</Pill>
+          <Pill title="Goes up each time Versus writes new targets for this service.">Version {rec.version}</Pill>
           {priority && (
             <Pill
               tone={priority.tone}
@@ -387,16 +446,17 @@ function ServiceCard({
           Generated {fmtRel(rec.generated_at)}
         </span>
       </div>
-      {rec.summary && (
-        <p className="mb-3 text-xs text-ink-300">{rec.summary}</p>
+      {summary && (
+        <p className="mb-3 text-xs text-ink-300">{summary}</p>
       )}
-      <div className="grid gap-2">
+      <div className="grid grid-cols-1 gap-2">
         {rec.slis.map((s, i) => (
           <SLIBlock
             key={`${s.name}-${i}`}
             service={rec.service}
             sli={s}
             adopted={adoptedDetailFor(s, rec)}
+            current={adoptedObjectiveFor(s, rec)}
           />
         ))}
       </div>
@@ -421,10 +481,10 @@ function Row({
       className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5"
       data-testid={testid}
     >
-      <span className="w-32 shrink-0 text-2xs uppercase tracking-wider text-ink-400">
+      <span className="w-full shrink-0 text-2xs sm:w-32 uppercase tracking-wider text-ink-400">
         {label}
       </span>
-      <div className="min-w-0 flex-1 text-xs text-ink-200">{children}</div>
+      <div className="min-w-0 basis-full text-xs text-ink-200 sm:flex-1 sm:basis-0">{children}</div>
     </div>
   );
 }
@@ -435,17 +495,19 @@ function SLIBlock({
   service,
   sli,
   adopted,
+  current,
 }: {
   service: string;
   sli: SLORecommendationSLI;
   adopted?: SLOAdoptedSLO;
+  current?: SLOAdoptedSLO;
 }) {
   const observed = formatObserved(sli);
   const observedP99 = formatObservedP99(sli);
-  const headroom = formatHeadroom(sli.headroom_pp);
-  const budget = formatErrorBudget(sli.error_budget, sli.window_days);
+  const headroom = formatHeadroom(sli);
+  const budget = formatErrorBudget(sli);
   const consumedRatio = sli.error_budget?.consumed_ratio;
-  const consumed = formatConsumed(consumedRatio);
+  const consumed = formatConsumed(sli);
   const burns = sli.burn_alerts ?? [];
   const evidence = formatEvidence(sli.evidence);
   const confidence = formatConfidence(pickConfidence(sli));
@@ -454,6 +516,8 @@ function SLIBlock({
   const burnFraming = burnAlertFraming(
     sli,
     Boolean(sli.adopted) || Boolean(adopted),
+    useAgentMode() === "detect",
+    current,
   );
 
   return (
@@ -464,7 +528,7 @@ function SLIBlock({
     >
       <div className="mb-2 flex flex-wrap items-center gap-2">
         <span className="text-xs font-semibold text-ink-50">{sli.name}</span>
-        <Pill>{sli.type}</Pill>
+        <Pill>{readableLabel(sli.type)}</Pill>
         <span
           className="text-xs font-semibold tabular-nums text-ink-100"
           data-testid="slo-sli-objective"
@@ -472,9 +536,9 @@ function SLIBlock({
           {formatObjectiveHuman(sli)}
         </span>
         {sli.breaching && (
-          <Pill tone="bad" title="Current attainment is below the objective.">
+          <Pill tone="bad" title="The service does worse than this target asks for.">
             <AlertTriangle size={11} aria-hidden="true" />
-            <span data-testid="slo-sli-breaching">Breaching</span>
+            <span data-testid="slo-sli-breaching">Target missed</span>
           </Pill>
         )}
         <span className="ml-auto flex items-center gap-1">
@@ -488,28 +552,27 @@ function SLIBlock({
         </span>
       </div>
 
-      <div className="grid gap-1.5">
+      <div className="grid grid-cols-1 gap-1.5">
         {(observed || observedP99) && (
-          <Row label="Now vs target" testid="slo-sli-current">
+          <Row label="Now" testid="slo-sli-current">
             {observed && (
-              <span className="tabular-nums text-ink-100">now {observed}</span>
+              <span className="tabular-nums text-ink-100">{observed}</span>
             )}
             {observed && headroom && (
               <span
-                className={`ml-1 tabular-nums ${
+                className={`ml-2 tabular-nums ${
                   sli.breaching ? "text-sev-critical" : "text-sev-ok"
                 }`}
               >
-                · {headroom}
+                {headroom}
               </span>
             )}
             {observedP99 && (
               <span
-                className="ml-1 tabular-nums text-ink-300"
+                className={`tabular-nums text-ink-300 ${observed ? "ml-2" : ""}`}
                 data-testid="slo-sli-p99"
-                title="Supporting evidence — the objective is the compliance ratio above, not the p99."
+                title="99% of requests take this long or less. The target doesn't use this number."
               >
-                {observed ? "· " : ""}
                 {observedP99}
               </span>
             )}
@@ -518,11 +581,11 @@ function SLIBlock({
 
         {budget && (
           <Row label="Error budget" testid="slo-sli-budget">
-            <span className="tabular-nums text-ink-100">budget {budget}</span>
+            <span className="tabular-nums text-ink-100">{budget}</span>
             {consumed && (
               <>
-                <span className="ml-1 tabular-nums text-ink-300">
-                  · {consumed}
+                <span className="ml-2 tabular-nums text-ink-300">
+                  {consumed}
                 </span>
                 <span
                   aria-hidden="true"
@@ -545,36 +608,24 @@ function SLIBlock({
         )}
 
         {burns.length > 0 && (
-          <Row label={burnFraming.label} testid="slo-sli-burn">
-            <span className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-              {burns.map((a, i) => (
-                <span
-                  key={`${a.name}-${i}`}
-                  className="tabular-nums text-ink-200"
-                  title={formatBurnAlertDetail(a)}
-                >
-                  {i > 0 && <span className="mr-2 text-ink-500">·</span>}
-                  {formatBurnAlert(a)}
-                </span>
-              ))}
-            </span>
-            <span
-              className="mt-0.5 block text-2xs text-ink-400"
-              data-testid="slo-sli-burn-note"
-              data-enforcement={burnFraming.mode}
-            >
+          <Row label="Alerts" testid="slo-sli-burn">
+            <span data-testid="slo-sli-burn-note" data-enforcement={burnFraming.mode}>
               {burnFraming.note}
             </span>
+            <ul className="mt-0.5 space-y-0.5">
+              {burns.map((a, i) => (
+                <li key={`${a.name}-${i}`} className="tabular-nums text-ink-300">{formatBurnAlert(sli, a)}</li>
+              ))}
+            </ul>
           </Row>
         )}
 
         {hasMeasure && (
           <Row label="How to measure" testid="slo-sli-measure">
             {(sli.good_events || sli.valid_events) && (
-              <span className="block text-2xs text-ink-300">
-                {sli.good_events && <>good: {sli.good_events}</>}
-                {sli.good_events && sli.valid_events && " · "}
-                {sli.valid_events && <>valid: {sli.valid_events}</>}
+              <span className="flex flex-wrap gap-x-4 text-2xs text-ink-300">
+                {sli.good_events && <span>Good: {sli.good_events}</span>}
+                {sli.valid_events && <span>Out of: {sli.valid_events}</span>}
               </span>
             )}
             {sli.query && (
@@ -594,15 +645,14 @@ function SLIBlock({
         <Row label="Why" testid="slo-sli-rationale">
           <span className="text-2xs text-ink-300">
             {sli.rationale}
-            <span className="ml-1 font-mono text-ink-400">({sli.signal})</span>
             {evidence && (
-              <span className="ml-1 text-ink-400">· {evidence}</span>
+              <span className="ml-2 text-ink-400">{evidence}</span>
             )}
           </span>
         </Row>
       </div>
 
-      <AdoptControl service={service} sli={sli} adopted={adopted} />
+      <AdoptControl service={service} sli={sli} adopted={adopted} replaces={Boolean(current)} />
     </div>
   );
 }
@@ -652,7 +702,7 @@ function CopyButton({ text, label }: { text: string; label: string }) {
         if (ok) window.setTimeout(() => setCopied(false), 2000);
         toast.push({
           tone: ok ? "ok" : "error",
-          title: ok ? "Query copied" : "Could not copy the query",
+          title: ok ? "Query copied" : "Couldn't copy the query",
           description: ok ? undefined : "Select the query and copy it manually.",
         });
       }}
@@ -681,11 +731,16 @@ function AdoptControl({
   service,
   sli,
   adopted,
+  replaces,
 }: {
   service: string;
   sli: SLORecommendationSLI;
   adopted?: SLOAdoptedSLO;
+  /** Another target is adopted for the same indicator. */
+  replaces: boolean;
 }) {
+  const canManage = usePermission("runtime:manage");
+  const alertsOn = useAgentMode() === "detect";
   const qc = useQueryClient();
   const toast = useToast();
   const [confirming, setConfirming] = useState<"adopt" | "revert" | null>(null);
@@ -720,7 +775,7 @@ function AdoptControl({
     onSuccess: () => {
       setConfirming(null);
       setOptimistic(false);
-      toast.push({ tone: "ok", title: `Reverted “${sli.name}” to auto-derived` });
+      toast.push({ tone: "ok", title: `“${sli.name}” uses the automatic target again` });
       qc.invalidateQueries({ queryKey: ["slo-recommendations"] });
     },
   });
@@ -735,7 +790,7 @@ function AdoptControl({
       <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-ink-700 pt-2">
         <Pill tone="good">
           <Check size={11} aria-hidden="true" />
-          <span data-testid="slo-adopted">Adopted — the platform is tracking this objective</span>
+          <span data-testid="slo-adopted">Adopted</span>
         </Pill>
         {adopted?.adopted_at && (
           <span
@@ -743,7 +798,7 @@ function AdoptControl({
             title={fmtAbs(adopted.adopted_at)}
             data-testid="slo-adopted-detail"
           >
-            Adopted {fmtRel(adopted.adopted_at)}
+            {fmtRel(adopted.adopted_at)}
             {adopted.by ? ` by ${adopted.by}` : ""}
           </span>
         )}
@@ -756,18 +811,20 @@ function AdoptControl({
             {resync}
           </span>
         )}
-        <button
-          type="button"
-          className="btn ml-auto"
-          data-testid="slo-unadopt-btn"
-          onClick={() => setConfirming("revert")}
-        >
-          Revert to auto-derived
-        </button>
+        {canManage && (
+          <button
+            type="button"
+            className="btn ml-auto"
+            data-testid="slo-unadopt-btn"
+            onClick={() => setConfirming("revert")}
+          >
+            Use the automatic target
+          </button>
+        )}
         {confirming === "revert" && (
           <ConfirmDialog
-            title={`Revert “${sli.name}” to auto-derived?`}
-            confirmLabel="Revert objective"
+            title={`Go back to the automatic target for “${sli.name}”?`}
+            confirmLabel="Use automatic target"
             busy={revert.isPending}
             error={revert.error}
             onClose={() => !revert.isPending && setConfirming(null)}
@@ -775,9 +832,8 @@ function AdoptControl({
             message={
               <div className="space-y-2">
                 <p>
-                  {displayService(service)} goes back to the objective the
-                  platform derives from observed attainment. Burn-rate alerting
-                  continues against that derived target.
+                  Versus works out a target for {displayService(service)} from
+                  its last 24 hours, and {alertsOn ? "raises incidents based on" : "uses"} that one.
                 </p>
                 <p className="text-ink-300">
                   You can adopt this recommendation again at any time.
@@ -796,10 +852,12 @@ function AdoptControl({
         className="mt-2 border-t border-ink-700 pt-2 text-2xs text-ink-400"
         data-testid="slo-adopt-manual"
       >
-        Manual adoption — {formatNotAdoptable(sli)}
+        {formatNotAdoptable(sli)}
       </div>
     );
   }
+
+  if (!canManage) return null;
 
   return (
     <div className="mt-2 flex items-center gap-2 border-t border-ink-700 pt-2">
@@ -812,12 +870,12 @@ function AdoptControl({
         Adopt
       </button>
       <span className="text-2xs text-ink-400">
-        Start tracking this objective and page on burn.
+        Replaces the {replaces ? "adopted" : "automatic"} target Versus {alertsOn ? "alerts on" : "uses"} now.
       </span>
       {confirming === "adopt" && (
         <ConfirmDialog
           title={`Adopt “${sli.name}”?`}
-          confirmLabel="Adopt objective"
+          confirmLabel="Adopt target"
           busy={adopt.isPending}
           error={adopt.error}
           onClose={() => !adopt.isPending && setConfirming(null)}
@@ -825,17 +883,18 @@ function AdoptControl({
           message={
             <div className="space-y-2">
               <p>
-                The platform will track{" "}
+                Versus will track{" "}
                 <strong className="text-ink-50">{sli.name}</strong> at{" "}
                 <strong className="text-ink-50">
                   {formatObjectiveHuman(sli)}
                 </strong>{" "}
-                for {displayService(service)} and raise a burn-rate alert when
-                the error budget is at risk.
+                for {displayService(service)} instead of the{" "}
+                {replaces ? "adopted" : "automatic"} {alertsOn
+                  ? "target it alerts on now, and raise an incident when the error budget goes too fast."
+                  : "target it uses now."}
               </p>
               <p className="text-ink-300">
-                Accounting window: {formatWindowDays(sli.window_days)}. You can
-                stop tracking it later.
+                You can go back to the automatic target later.
               </p>
             </div>
           }

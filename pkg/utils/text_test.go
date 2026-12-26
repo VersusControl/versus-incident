@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -59,5 +60,20 @@ func TestOneLine(t *testing.T) {
 	}
 	if got := OneLine("abc", 10); got != "abc" {
 		t.Fatalf("no-op: %q", got)
+	}
+}
+
+func TestValidTextAndFirstBytes(t *testing.T) {
+	if got := ValidText("caf\xe9 \x00 ok é"); got != "caf\uFFFD \uFFFD ok é" {
+		t.Errorf("valid text = %q", got)
+	}
+	for limit, want := range map[int]string{0: "", 1: "a", 2: "a", 3: "aé", 9: "aéb"} {
+		if got := FirstBytes("aéb", limit); got != want {
+			t.Errorf("the first %d bytes are %q, want %q", limit, got, want)
+		}
+	}
+	err := SafeError(errors.New("answer \xff\x00"))
+	if err.Error() != "answer \uFFFD\uFFFD" {
+		t.Errorf("a safe error = %q", err)
 	}
 }

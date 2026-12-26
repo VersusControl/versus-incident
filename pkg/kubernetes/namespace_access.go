@@ -196,6 +196,8 @@ func partialFailureSentence(name, class string) string {
 		return name + " is not served by this cluster."
 	case "syncing":
 		return name + " is still loading."
+	case classInternalError:
+		return "Reading " + name + " stopped on an internal error. Versus tries again on its own. If this repeats, report it with the server log."
 	case "budget_exhausted", "record_limit", "incomplete_pages", "item_limit", "encoded_result_size", "cursor_limit":
 		return name + " was read only in part because it is larger than one read allows."
 	}

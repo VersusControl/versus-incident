@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/core"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 )
 
 const (
@@ -508,7 +509,11 @@ func (service *Service) readPodLogs(parent context.Context, options PodLogStream
 	if (options.Previous || options.finite) && duration > MaxPreviousLogDuration {
 		duration = MaxPreviousLogDuration
 	}
-	ctx, cancel := context.WithTimeout(parent, duration)
+	window := service.logWindow
+	if window == nil {
+		window = context.WithTimeout
+	}
+	ctx, cancel := window(parent, duration)
 	defer cancel()
 	cursor, _ := service.logCursor(options)
 	// A cursor can ask to resume from a line older than the window, because a
@@ -589,7 +594,7 @@ func (service *Service) readPodLogs(parent context.Context, options PodLogStream
 	activity := make(chan struct{}, 1)
 	reads := make(chan logStreamRead)
 	readerDone := make(chan struct{})
-	go func() {
+	safego.Go("kubernetes log reader", func() {
 		defer close(readerDone)
 		defer close(reads)
 		reader := bufio.NewReaderSize(logActivityReader{source: io.LimitReader(body, maxBytes+1), activity: activity}, MaxLogStreamLineBytes+1)
@@ -623,7 +628,7 @@ func (service *Service) readPodLogs(parent context.Context, options PodLogStream
 				return
 			}
 		}
-	}()
+	})
 	defer func() { cancel(); body.Close(); <-readerDone }()
 	heartbeat := time.NewTicker(heartbeatDuration)
 	defer heartbeat.Stop()

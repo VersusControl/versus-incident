@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/VersusControl/versus-incident/pkg/core"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 // -----------------------------------------------------------------------------
@@ -114,7 +115,7 @@ func (w *Worker) resolveRegisteredBrains() {
 		learner, detector, err := mk(s.Name, s.Options)
 		if err != nil {
 			log.Printf("agent: typed brain for source %s (type=%s) failed to build: %v; falling back to log brain",
-				s.Name, s.Type, err)
+				s.Name, s.Type, utils.SafeErrorText(err))
 			continue
 		}
 		if learner == nil || detector == nil {

@@ -68,7 +68,7 @@ export class ErrorBoundary extends Component<Props, State> {
             className="mt-3 break-words rounded-md border border-sev-critical/40 bg-sev-critical/10 p-3 text-xs text-sev-critical"
             data-testid="error-boundary-message"
           >
-            {error.message || "Unknown error"}
+            Something on this page failed to load. Reload the page, and check the browser console if it continues.
           </div>
           <div className="mt-3 flex flex-wrap gap-2">
             <button

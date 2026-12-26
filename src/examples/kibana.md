@@ -68,11 +68,13 @@ alert:
 3. Create a Slack template at `config/slack_message.tmpl`:
 
 ```plaintext
-🚨 *Kibana Alert: {{.name}}*
+🚨 *Kibana Alert: {{ escapeSlack .name }}*
 
-**Message**: {{.message}}
-**Status**: {{.status}}
-**Kibana URL**: <{{.kibanaUrl}}|View in Kibana>
+*Message*: {{ escapeSlack .message }}
+*Status*: {{ escapeSlack .status }}
+{{- with slackURL .kibanaUrl }}
+*Kibana URL*: <{{ . }}|View in Kibana>
+{{- end }}
 
 Please investigate this issue.
 ```
@@ -80,14 +82,19 @@ Please investigate this issue.
 4. Create a Telegram template at `config/telegram_message.tmpl` (using HTML formatting):
 
 ```plaintext
-🚨 <b>Kibana Alert: {{.name}}</b>
+🚨 <b>Kibana Alert: {{ escapeHTML (or .name "unknown") }}</b>
 
-<b>Message</b>: {{.message}}
-<b>Status</b>: {{.status}}
-<b>Kibana URL</b>: <a href="{{.kibanaUrl}}">View in Kibana</a>
+<b>Message</b>: {{ escapeHTML (or .message "No message.") }}
+<b>Status</b>: {{ escapeHTML (or .status "unknown") }}
+{{- with linkURL .kibanaUrl }}
+<b>Kibana URL</b>: <a href="{{ escapeHTML . }}">View in Kibana</a>
+{{- end }}
 
 Please investigate this issue.
 ```
+
+Escape alert text with `escapeSlack` in Slack and `escapeHTML` in Telegram. Put
+links through `slackURL` in Slack and `linkURL` in Telegram.
 
 ### Run Versus Incident with Docker
 
@@ -127,7 +134,7 @@ Kibana’s Alerting feature allows you to send notifications via webhooks. We’
    - **Action Type**: Select **Webhook**.
    - **URL**: `http://localhost:3000/api/incidents` (or your deployed Versus URL, e.g., `https://your-versus-domain.com/api/incidents`).
    - **Method**: POST.
-   - **Headers**: Add `Content-Type: application/json`.
+   - **Headers**: Add `Content-Type: application/json`. If Versus asks senders for a [token](../configuration/configuration.md#ask-senders-for-a-token), also add `X-Alert-Token: <your alert token>`.
    - **Body**: Use this JSON template to match Versus Incident’s expected fields:
      ```json
      {

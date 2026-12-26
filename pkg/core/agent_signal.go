@@ -303,6 +303,18 @@ type EvidenceItem struct {
 	Detail  string `json:"detail,omitempty"`
 }
 
+// Line is the item as one line of text: "source: summary (detail)".
+func (e EvidenceItem) Line() string {
+	line := e.Summary
+	if e.Source != "" {
+		line = e.Source + ": " + line
+	}
+	if e.Detail != "" {
+		line += " (" + e.Detail + ")"
+	}
+	return line
+}
+
 // AICallResult bundles the parsed finding with the inputs and outputs
 // of the underlying model call. The trace fields (UserPrompt,
 // RawResponse, DurationMs, Model) are persisted into the detect log so

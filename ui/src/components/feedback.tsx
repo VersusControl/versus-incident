@@ -1,5 +1,6 @@
 import clsx from "clsx";
 import { Loader2 } from "lucide-react";
+import { errorSentence } from "@/lib/plainText";
 
 export function Spinner({ className }: { className?: string }) {
   return (
@@ -32,7 +33,7 @@ export function EmptyState({
 }
 
 export function ErrorBox({ error }: { error: unknown }) {
-  const msg = error instanceof Error ? error.message : String(error);
+  const msg = errorSentence(error);
   return (
     <div className="rounded-md border border-bad/40 bg-bad/5 p-3 text-xs text-bad">
       {msg}

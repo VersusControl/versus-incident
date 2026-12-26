@@ -13,6 +13,7 @@ import (
 	"time"
 
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 )
 
 const (
@@ -1222,7 +1223,7 @@ func (service *Service) WorkloadLogs(ctx context.Context, options WorkloadLogOpt
 	var workers sync.WaitGroup
 	for _, pod := range pods {
 		workers.Add(1)
-		go func(pod WorkloadPod) {
+		safego.Go("workload log read", func() {
 			defer workers.Done()
 			select {
 			case semaphore <- struct{}{}:
@@ -1231,9 +1232,13 @@ func (service *Service) WorkloadLogs(ctx context.Context, options WorkloadLogOpt
 				return
 			}
 			defer func() { <-semaphore }()
-			logs, readErr := service.podLogs(ctx, options.Namespace, pod.Name, options.Container, options.Previous, options.SinceSeconds, options.TailLines, true)
+			var logs PodLogs
+			readErr := safego.Call("workload log read", func() (err error) {
+				logs, err = service.podLogs(ctx, options.Namespace, pod.Name, options.Container, options.Previous, options.SinceSeconds, options.TailLines, true)
+				return err
+			})
 			results <- podResult{pod: pod, logs: logs, err: readErr}
-		}(pod)
+		})
 	}
 	workers.Wait()
 	close(results)

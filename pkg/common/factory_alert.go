@@ -2,10 +2,16 @@ package common
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
+	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/config"
 	"github.com/VersusControl/versus-incident/pkg/core"
+	"github.com/VersusControl/versus-incident/pkg/logging"
+	m "github.com/VersusControl/versus-incident/pkg/models"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 // Alert Provider
@@ -15,70 +21,77 @@ type AlertProviderFactory struct {
 }
 
 // SetContext binds all network delivery to the caller's budget and cancellation.
+// Without it each send still has its own limit.
 func (f *AlertProviderFactory) SetContext(ctx context.Context) { f.ctx = ctx }
 
 func NewAlertProviderFactory(cfg *config.Config) *AlertProviderFactory {
 	return &AlertProviderFactory{cfg: cfg}
 }
 
+// CreateProviders returns the channels that are turned on, or an error when
+// the settings of one are incomplete.
 func (f *AlertProviderFactory) CreateProviders() ([]core.AlertProvider, error) {
-	var providers []core.AlertProvider
-
-	if f.cfg.Alert.Slack.Enable {
-		slackProvider, err := f.createSlackProvider()
-		if err != nil {
-			return nil, fmt.Errorf("failed to create Slack provider: %w", err)
-		}
-		providers = append(providers, slackProvider)
-	}
-
-	if f.cfg.Alert.Telegram.Enable {
-		telegramProvider, err := f.createTelegramProvider()
-		if err != nil {
-			return nil, fmt.Errorf("failed to create Telegram provider: %w", err)
-		}
-		providers = append(providers, telegramProvider)
-	}
-
-	if f.cfg.Alert.Viber.Enable {
-		viberProvider, err := f.createViberProvider()
-		if err != nil {
-			return nil, fmt.Errorf("failed to create Viber provider: %w", err)
-		}
-		providers = append(providers, viberProvider)
-	}
-
-	if f.cfg.Alert.Email.Enable {
-		emailProvider, err := f.createEmailProvider()
-		if err != nil {
-			return nil, fmt.Errorf("failed to create Email provider: %w", err)
-		}
-		providers = append(providers, emailProvider)
-	}
-
-	if f.cfg.Alert.MSTeams.Enable {
-		msteamsProvider, err := f.createMSTeamsProvider()
-		if err != nil {
-			return nil, fmt.Errorf("failed to create MS Teams provider: %w", err)
-		}
-		providers = append(providers, msteamsProvider)
-	}
-
-	if f.cfg.Alert.Lark.Enable {
-		larkProvider, err := f.createLarkProvider()
-		if err != nil {
-			return nil, fmt.Errorf("failed to create Lark provider: %w", err)
-		}
-		providers = append(providers, larkProvider)
-	}
-
-	if f.ctx != nil {
-		for _, provider := range providers {
-			bindProviderContext(provider, f.ctx)
+	providers := f.AllProviders()
+	for _, provider := range providers {
+		if incomplete, ok := provider.(incompleteChannel); ok {
+			return nil, incomplete.err
 		}
 	}
 	return providers, nil
 }
+
+// AllProviders returns every channel that is turned on. One with incomplete
+// settings fails each send with the reason, so it does not keep an alert from
+// the others.
+func (f *AlertProviderFactory) AllProviders() []core.AlertProvider {
+	var providers []core.AlertProvider
+	alert := &f.cfg.Alert
+	for _, channel := range []struct {
+		enable      bool
+		name, label string
+		create      func() (core.AlertProvider, error)
+	}{
+		{alert.Slack.Enable, "slack", "Slack", f.createSlackProvider},
+		{alert.Telegram.Enable, "telegram", "Telegram", f.createTelegramProvider},
+		{alert.Viber.Enable, "viber", "Viber", f.createViberProvider},
+		{alert.Email.Enable, "email", "Email", f.createEmailProvider},
+		{alert.MSTeams.Enable, "msteams", "MS Teams", f.createMSTeamsProvider},
+		{alert.Lark.Enable, "lark", "Lark", f.createLarkProvider},
+	} {
+		if !channel.enable {
+			continue
+		}
+		provider, err := channel.create()
+		if err != nil {
+			channelWarnings.Fail(slog.LevelWarn, channel.name, err.Error(), "alert: nothing is sent to %s: %v; add it to the settings of the channel or turn the channel off", channel.label, utils.SafeErrorText(err))
+			provider = incompleteChannel{channel.name, fmt.Errorf("failed to create %s provider: %w", channel.label, err)}
+		}
+		if p, ok := provider.(interface {
+			bindSends(context.Context, time.Duration)
+		}); ok {
+			p.bindSends(f.ctx, alert.SendLimit())
+		}
+		if p, ok := provider.(interface{ setPublicHost(string) }); ok {
+			p.setPublicHost(f.cfg.PublicHost)
+		}
+		providers = append(providers, provider)
+	}
+	return providers
+}
+
+var channelWarnings logging.Throttle
+
+// incompleteChannel stands for a channel whose settings are incomplete.
+type incompleteChannel struct {
+	name string
+	err  error
+}
+
+var errIncompleteChannel = errors.New("Not sent, because the settings of this channel are incomplete. Add what is missing, or turn the channel off")
+
+func (c incompleteChannel) Name() string                       { return c.name }
+func (c incompleteChannel) SendAlert(*m.Incident) error        { return errIncompleteChannel }
+func (c incompleteChannel) SendText(*m.Incident, string) error { return errIncompleteChannel }
 
 func (f *AlertProviderFactory) createSlackProvider() (core.AlertProvider, error) {
 	sc := f.cfg.Alert.Slack
@@ -86,15 +99,13 @@ func (f *AlertProviderFactory) createSlackProvider() (core.AlertProvider, error)
 		return nil, fmt.Errorf("missing required Slack configuration")
 	}
 
-	provider := NewSlackProvider(config.SlackConfig{
+	return NewSlackProvider(config.SlackConfig{
 		KubernetesIssueTemplatePath: sc.KubernetesIssueTemplatePath,
 		Token:                       sc.Token,
 		ChannelID:                   sc.ChannelID,
 		TemplatePath:                sc.TemplatePath,
 		MessageProperties:           sc.MessageProperties,
-	})
-	provider.publicHost = f.cfg.PublicHost
-	return provider, nil
+	}), nil
 }
 
 func (f *AlertProviderFactory) createTelegramProvider() (core.AlertProvider, error) {
@@ -126,11 +137,11 @@ func (f *AlertProviderFactory) createViberProvider() (core.AlertProvider, error)
 		return nil, fmt.Errorf("missing required Viber configuration: bot_token and template_path are required")
 	}
 
-	if apiType == "bot" && vc.UserID == "" {
+	if vc.SendsToUser() && vc.UserID == "" {
 		return nil, fmt.Errorf("missing required Viber Bot configuration: user_id is required for bot API")
 	}
 
-	if apiType == "channel" && vc.ChannelID == "" {
+	if !vc.SendsToUser() && vc.ChannelID == "" {
 		return nil, fmt.Errorf("missing required Viber Channel configuration: channel_id is required for channel API")
 	}
 

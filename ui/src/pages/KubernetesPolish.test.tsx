@@ -111,7 +111,7 @@ describe("Kubernetes presentation", () => {
   it("keeps the empty resource Timeline to one short line with coverage by the range", async () => {
     vi.mocked(api.kubernetesTimeline).mockResolvedValue(emptyTimeline);
     mount(<ResourceTimeline resource={deployment} onCrash={vi.fn()} />);
-    await screen.findByText("No changes recorded in this window.");
+    await screen.findByText("No changes in this time range.");
     expect(document.body.textContent).not.toMatch(/Partial history|Some resource history|Crash history starts|No recorded/);
     expect(screen.queryByRole("button", { name: "Incomplete data" })).toBeNull();
   });
@@ -119,8 +119,8 @@ describe("Kubernetes presentation", () => {
     vi.mocked(api.kubernetesTimeline).mockResolvedValue({ ...emptyTimeline, gaps: [{ from: "2026-10-23T07:00:00Z", to: now }] });
     mount(<ResourceTimeline resource={deployment} onCrash={vi.fn()} />);
     const marker = await screen.findByRole("button", { name: "Incomplete data" });
-    expect(await screen.findByText("No changes recorded in the covered part of this window.")).toBeTruthy();
-    expect(screen.queryByText("No changes recorded in this window.")).toBeNull();
+    expect(await screen.findByText("No changes in the part of this time range Versus recorded.")).toBeTruthy();
+    expect(screen.queryByText("No changes in this time range.")).toBeNull();
     expect(marker.parentElement?.querySelector('[aria-label="History range"]')).toBeTruthy();
     expect(screen.getAllByRole("button", { name: "Incomplete data" })).toHaveLength(1);
   });

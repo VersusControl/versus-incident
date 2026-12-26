@@ -178,7 +178,7 @@ describe("levels", () => {
   it("draws one card per namespace as a button that opens its apps", async () => {
     answer = byLevel;
     draw();
-    const shop = await screen.findByRole("button", { name: "shop Pod 4 · Deployment 2 2 broken, open namespace, critical" });
+    const shop = await screen.findByRole("button", { name: "shop Pod 4, Deployment 2 2 broken, open namespace, critical" });
     expect(screen.getByRole("button", { name: /^payments\b.*, open namespace$/ })).toBeTruthy();
     expect(lastCall().searchParams.toString()).toBe("level=namespaces");
     expect(crumbs()).toEqual(["Cluster"]);
@@ -210,7 +210,7 @@ describe("levels", () => {
     await screen.findByRole("button", { name: /^web Deployment.*, focus$/ });
     expect(lastCall().searchParams.toString()).toBe("level=groups&namespace=shop&group=web");
     expect(crumbs()).toEqual(["Cluster", "Namespace shop", "App web"]);
-    expect(card("res:Deployment/shop/web").textContent).toContain("Deployment · 3/3 ready");
+    expect(card("res:Deployment/shop/web").textContent).toContain("Deployment, 3/3 ready");
     expect(document.querySelector('[data-link="res:Service/shop/web>res:Deployment/shop/web"]')?.getAttribute("data-kind")).toBe("traffic");
     fireEvent.click(screen.getByRole("button", { name: /^web Deployment.*, focus$/ }));
     await waitFor(() => expect(params().get("level")).toBe("focus"));
@@ -279,7 +279,7 @@ describe("levels", () => {
     const outside = card("res:Service/payments/billing");
     expect(outside.className).toContain("border-dashed");
     expect(outside.textContent).toContain("Outside");
-    expect(outside.textContent).toContain("Service · payments");
+    expect(outside.textContent).toContain("Service, payments");
     fireEvent.click(outside);
     const dialog = await screen.findByRole("dialog", { name: "billing, Service" });
     fireEvent.click(within(dialog).getByRole("button", { name: "Focus here" }));
@@ -439,7 +439,7 @@ describe("links in from other namespaces", () => {
     expect(unread.getAttribute("data-tone")).toBe("muted");
     expect(unread.getAttribute("data-dash")).toBeTruthy();
     expect(unread.getAttribute("data-count")).toBe("4");
-    const outside = screen.getByRole("button", { name: "public Outside Ingress · edge, focus" });
+    const outside = screen.getByRole("button", { name: "public Outside Ingress, edge, focus" });
     expect(outside.textContent).toContain("Outside");
     expect(document.querySelector('[data-link="res:Ingress/edge/public>app:shop/web"]')?.getAttribute("data-kind")).toBe("traffic");
     expect([...document.querySelectorAll("[data-legend] [data-key]")].map((k) => k.getAttribute("data-key")).sort()).toEqual(["traffic", "unread"]);
@@ -466,7 +466,7 @@ describe("search", () => {
     const box = screen.getByRole("combobox", { name: "Find a resource" });
     fireEvent.change(box, { target: { value: "bill" } });
     const list = await screen.findByRole("listbox", { name: "Resources found" });
-    await waitFor(() => expect(within(list).getAllByRole("option").map((o) => o.textContent)).toEqual(["billingDeployment · payments"]));
+    await waitFor(() => expect(within(list).getAllByRole("option").map((o) => o.textContent)).toEqual(["billingDeployment payments"]));
     expect(calls.some((u) => u.pathname === "/api/admin/kubernetes/topology/search" && u.searchParams.get("q") === "bill")).toBe(true);
     fireEvent.keyDown(box, { key: "Enter" });
     await waitFor(() => expect(params().get("level")).toBe("focus"));
@@ -509,7 +509,7 @@ describe("search", () => {
       vi.useRealTimers();
     }
     const list = screen.getByRole("listbox", { name: "Resources found" });
-    expect(within(list).getAllByRole("option").map((o) => o.textContent)).toEqual(["billingDeployment · payments"]);
+    expect(within(list).getAllByRole("option").map((o) => o.textContent)).toEqual(["billingDeployment payments"]);
     expect(searches()).toHaveLength(1);
   });
 
@@ -698,7 +698,7 @@ describe("phones", () => {
     expect(document.querySelector("[data-canvas]")).toBeNull();
     expect(within(screen.getByRole("group", { name: "View" })).getByRole("button", { name: "List" }).getAttribute("aria-pressed")).toBe("true");
     const row = within(table).getAllByRole("button", { name: "web" })[0];
-    expect(row.closest("tr")?.lastElementChild?.textContent).toBe("warning");
+    expect(row.closest("tr")?.lastElementChild?.textContent).toBe("Warning");
     // The name column takes only the width left over, so a long name truncates instead of pushing the last column off the card.
     expect(row.closest("td")?.className).toMatch(/(^| )w-full( |$)/);
     expect(row.closest("td")?.className).toMatch(/(^| )max-w-0( |$)/);
@@ -782,7 +782,7 @@ describe("the Focus chain", () => {
   it("draws the Deployment straight to its Pods with ReplicaSet off, and through the ReplicaSets once it is on, with no new read", async () => {
     answer = () => ({ body: chainView() });
     draw(at(REF));
-    await screen.findByRole("button", { name: /^web Deployment · 2\/3 ready.*, details/ });
+    await screen.findByRole("button", { name: /^web Deployment, 2\/3 ready.*, details/ });
     expect(podIds()).toEqual(["res:Pod/shop/web-6f8c9d4b7-h5z9c", "res:Pod/shop/web-7d9f6c8b5-m7r5t", "res:Pod/shop/web-7d9f6c8b5-x2k4p"]);
     expect(card(RS_OLD)).toBeNull();
     expect(card(OLDER)).toBeNull();
@@ -811,24 +811,24 @@ describe("the Focus chain", () => {
   it("reads each card in few words: replicas red when short, a Pod's state and restarts under the part of its name after the workload's", async () => {
     answer = () => ({ body: chainView() });
     draw(`${at(REF)}&kinds=${["Deployment", "ReplicaSet", "Pod", "Service", "ConfigMap"].join(",")}`);
-    await screen.findByRole("button", { name: /^web Deployment · 2\/3 ready.*, details/ });
+    await screen.findByRole("button", { name: /^web Deployment, 2\/3 ready.*, details/ });
     expect(card(DEP).querySelector("[data-replicas-short]")?.textContent).toBe("2/3 ready");
     expect(card(DEP).querySelector("[data-replicas-short]")?.className).toContain("text-sev-critical-text");
     expect(card(RS_OLD).textContent).toContain("7d9f6c8b5");
-    expect(card(RS_OLD).textContent).toContain("ReplicaSet · 2/2 ready");
+    expect(card(RS_OLD).textContent).toContain("ReplicaSet, 2/2 ready");
     expect(card(RS_OLD).querySelector("[data-replicas-short]")).toBeNull();
     const x2k4p = card("res:Pod/shop/web-7d9f6c8b5-x2k4p");
     expect(x2k4p.textContent).toContain("7d9f6c8b5-x2k4p");
     expect(x2k4p.textContent).not.toContain("web-7d9f6c8b5-x2k4p");
     expect(x2k4p.getAttribute("title")).toBe("web-7d9f6c8b5-x2k4p");
-    expect(x2k4p.textContent).toContain("Pod · Running · 0 restarts");
-    expect(card("res:Pod/shop/web-7d9f6c8b5-m7r5t").textContent).toContain("Pod · Running · 1 restart");
+    expect(x2k4p.textContent).toContain("Pod, Running, 0 restarts");
+    expect(card("res:Pod/shop/web-7d9f6c8b5-m7r5t").textContent).toContain("Pod, Running, 1 restart");
     const broken = card("res:Pod/shop/web-6f8c9d4b7-h5z9c");
-    expect(broken.textContent).toContain("Pod · CrashLoopBackOff · 14 restarts");
+    expect(broken.textContent).toContain("Pod, CrashLoopBackOff, 14 restarts");
     expect(broken.querySelector("[data-problem]")).toBeTruthy();
     // The folded chain cards and the shared config are muted; older revisions open nothing.
     expect(card(OLDER).textContent).toContain("8 older revisions");
-    expect(card(OLDER).textContent).toContain("ReplicaSet · 0 replicas");
+    expect(card(OLDER).textContent).toContain("ReplicaSet, 0 replicas");
     expect(card(OLDER).tagName).toBe("DIV");
     expect(card(MORE).textContent).toBe("+3 more Pods");
     expect(card(SHARED).textContent).toContain("Shared config (2)");
@@ -1419,7 +1419,7 @@ describe("accessible cards", () => {
       unmount();
     }
     draw();
-    expect(await screen.findByRole("button", { name: "shop Pod 4 · Deployment 2 2 broken, open namespace, critical" })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "shop Pod 4, Deployment 2 2 broken, open namespace, critical" })).toBeTruthy();
   });
 
   it("writes the drawer's health word in body text with a coloured dot, for ok, warning and critical, in both themes", async () => {

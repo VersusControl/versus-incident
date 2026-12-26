@@ -5,6 +5,7 @@ import (
 
 	"github.com/VersusControl/versus-incident/pkg/agent/detectemit"
 	"github.com/VersusControl/versus-incident/pkg/core"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
@@ -44,6 +45,11 @@ func (w *Worker) emitDetect(
 	if emitter == nil {
 		emitter = w.newDetectEmitter()
 	}
+	if help := ownTurnOnHelp(); help != "" {
+		now := *emitter
+		now.TurnOnAI = help
+		emitter = &now
+	}
 	return emitter.Emit(ctx, request)
 }
 
@@ -53,16 +59,36 @@ func (w *Worker) emitDetect(
 // next emission. Evidence is scrubbed with the worker's redactor, the same
 // rules its samples went through; without one the built-in rules apply.
 func (w *Worker) newDetectEmitter() *DetectEmitter {
+	ai := w.ai.DetectAI()
+	if ai.Detect != nil {
+		ai.Detect = guardedAgent{ai.Detect}
+	}
 	e := &DetectEmitter{
-		AI:        w.ai,
+		AI:        ai,
 		AIEnabled: w.effectiveAIEnabled,
 		Emitter:   w.emitter,
 		Audit:     workerDetectAudit{w: w},
+	}
+	r := aiSettingsResolver()
+	if _, helps := r.(AITurnOnHelper); r != nil && !helps {
+		e.TurnOnAI = detectemit.TurnOnAIInAdmin
 	}
 	if w.redactor != nil {
 		e.Scrub = w.redactor.Scrub
 	}
 	return e
+}
+
+// guardedAgent turns a panic of an AI request into an error, so the alert goes
+// out with its own text as it does when the provider fails.
+type guardedAgent struct{ core.AIAgent }
+
+func (g guardedAgent) Run(ctx context.Context, task core.AITask) (result *core.AICallResult, err error) {
+	err = safego.Call("AI request for an alert", func() (err error) {
+		result, err = g.AIAgent.Run(ctx, task)
+		return err
+	})
+	return result, err
 }
 
 // workerDetectAudit records into whichever detect log the worker holds at the

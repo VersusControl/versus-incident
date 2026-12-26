@@ -54,7 +54,7 @@ credentials written inside an address (`https://user:pass@host`).
 Patterns learned from the index appear in **Agent Learning → Logs**, grouped by
 service. Incidents show `via elasticsearch:<source name>`.
 
-![Agent Learning → Logs for the Elasticsearch example: 18 templates learned from the logs-* indices, grouped by service, each with its count and all still learning](../../docs/images/ds-elasticsearch-ui-dark.png)
+![Agent Learning → Logs for the Elasticsearch example: 6 log patterns, one each for jobrunner, cache, archiver, scheduler, checkout-api and db-pool, all Still learning and seen 6 of 10 times](../../docs/images/ds-elasticsearch-ui-dark.png)
 
 ## Permissions
 

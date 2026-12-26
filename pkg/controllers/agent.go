@@ -14,6 +14,7 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/agent/ai/detect"
 	"github.com/VersusControl/versus-incident/pkg/config"
 	"github.com/VersusControl/versus-incident/pkg/core"
+	"github.com/VersusControl/versus-incident/pkg/httpserver"
 	"github.com/VersusControl/versus-incident/pkg/middleware"
 	"github.com/VersusControl/versus-incident/pkg/services"
 	"github.com/VersusControl/versus-incident/pkg/storage"
@@ -166,16 +167,16 @@ func (a *AgentController) SetCatalogConfig(cat config.AgentCatalogConfig, poll t
 func (a *AgentController) Register(router fiber.Router) {
 	g := router.Group("/agent", adminGatewayGuard)
 	g.Get("/status", a.getStatus)
-	g.Get("/patterns", a.listPatterns)
+	g.Get("/patterns", httpserver.LargeRead(httpserver.RecordMemory), a.listPatterns)
 	g.Get("/patterns/:id", a.getPattern)
 	g.Post("/patterns/:id", a.updatePattern)
 	g.Delete("/patterns/:id", a.deletePattern)
 	g.Delete("/patterns", a.clearPatterns)
-	g.Get("/shadow", a.listShadow)
+	g.Get("/shadow", httpserver.LargeRead(httpserver.RecordMemory), a.listShadow)
 	g.Get("/shadow/stats", a.shadowStats)
 	g.Delete("/shadow", a.clearShadow)
 	g.Post("/shadow/flush", a.flushShadow)
-	g.Get("/services", a.listServices)
+	g.Get("/services", httpserver.LargeRead(httpserver.RecordMemory), a.listServices)
 	g.Post("/services", a.createService)
 	g.Delete("/services", a.clearServices)
 	g.Get("/services/:name", a.getServiceDetail)
@@ -185,7 +186,7 @@ func (a *AgentController) Register(router fiber.Router) {
 	g.Get("/service-overrides", a.listServiceOverrides)
 	g.Post("/service-overrides", a.createServiceOverride)
 	g.Delete("/service-overrides/:id", a.deleteServiceOverride)
-	g.Get("/detect", a.listDetect)
+	g.Get("/detect", httpserver.LargeRead(httpserver.RecordMemory), a.listDetect)
 	g.Get("/detect/stats", a.detectStats)
 	g.Get("/detect/:id", a.getDetect)
 	g.Delete("/detect", a.clearDetect)
@@ -215,8 +216,7 @@ func (a *AgentController) listPatterns(c *fiber.Ctx) error {
 	offset, page := pageOffset(c.Query("page"), c.Query("offset"), size)
 	order, err := agent.ParsePatternSort(c.Query("sort"), c.Query("dir"))
 	if err != nil {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-			"error":        err.Error(),
+		return refusal{fiber.StatusBadRequest, "invalid_sort", "This list can't be sorted that way. Sort it by count or by last seen."}.sendWith(c, fiber.Map{
 			"allowed_sort": agent.PatternSortKeys,
 			"allowed_dir":  agent.PatternSortDirections,
 		})
@@ -228,7 +228,7 @@ func (a *AgentController) listPatterns(c *fiber.Ctx) error {
 		Sort:   order,
 	})
 	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		return answerInternal.sendFailure(c, "list the log patterns", err)
 	}
 	rows := make([]patternRow, 0, len(patterns))
 	for _, p := range patterns {
@@ -253,10 +253,12 @@ func (a *AgentController) listPatterns(c *fiber.Ctx) error {
 const (
 	DefaultPatternPageSize = agent.DefaultCatalogPageSize
 	DefaultServicePageSize = agent.DefaultCatalogPageSize
+
+	maxCatalogPageSize = 5000
 )
 
 // parsePatternPageSize resolves the requested pattern page size: the catalog
-// default when unset, clamped to [1, maxIncidentPageSize] otherwise so a single
+// default when unset, clamped to [1, maxCatalogPageSize] otherwise so a single
 // request stays bounded — the pattern twin of parseAnalysisPageSize.
 func parsePatternPageSize(v string) int {
 	if v == "" {
@@ -266,8 +268,8 @@ func parsePatternPageSize(v string) int {
 	if err != nil || n <= 0 {
 		return DefaultPatternPageSize
 	}
-	if n > maxIncidentPageSize {
-		return maxIncidentPageSize
+	if n > maxCatalogPageSize {
+		return maxCatalogPageSize
 	}
 	return n
 }
@@ -281,8 +283,8 @@ func parseServicePageSize(v string) int {
 	if err != nil || n <= 0 {
 		return DefaultServicePageSize
 	}
-	if n > maxIncidentPageSize {
-		return maxIncidentPageSize
+	if n > maxCatalogPageSize {
+		return maxCatalogPageSize
 	}
 	return n
 }
@@ -338,6 +340,13 @@ func pagedServiceResponse(services map[string]fiber.Map, total, offset, size, pa
 	return resp
 }
 
+var (
+	answerPatternNotFound = refusal{fiber.StatusNotFound, "not_found", "This pattern was not found. It may have been deleted. Reload the list of patterns."}
+	answerNoName          = refusal{fiber.StatusBadRequest, "name_required", "Enter a name."}
+	answerLongName        = refusal{fiber.StatusBadRequest, "name_too_long", "This name is too long. Choose a shorter one."}
+	answerServiceExists   = refusal{fiber.StatusConflict, "service_exists", "A service with this name already exists. Choose another name."}
+)
+
 // patternRow is the GET /api/agent/patterns response DTO. It embeds the on-disk
 // *agent.Pattern (so every existing field marshals byte-identically) and
 // attaches a computed core.Readiness. Readiness is computed at the read
@@ -353,7 +362,7 @@ func (a *AgentController) getPattern(c *fiber.Ctx) error {
 	id := c.Params("id")
 	p := a.catalog.Get(id)
 	if p == nil {
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not found"})
+		return answerPatternNotFound.send(c)
 	}
 	return c.JSON(p)
 }
@@ -376,11 +385,11 @@ func (a *AgentController) updatePattern(c *fiber.Ctx) error {
 	var req updatePatternRequest
 	if err := c.BodyParser(&req); err != nil {
 		middleware.RecordAdminAudit(c, auditActionPatternRelabeled, id, middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid body"})
+		return answerBadBody.send(c)
 	}
 	if !a.catalog.Label(id, req.Verdict, req.Tags) {
 		middleware.RecordAdminAudit(c, auditActionPatternRelabeled, id, middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not found"})
+		return answerPatternNotFound.send(c)
 	}
 	middleware.RecordAdminAudit(c, auditActionPatternRelabeled, id, middleware.AdminAuditSuccess)
 	return c.JSON(a.catalog.Get(id))
@@ -390,7 +399,7 @@ func (a *AgentController) deletePattern(c *fiber.Ctx) error {
 	id := c.Params("id")
 	if !a.catalog.Delete(id) {
 		middleware.RecordAdminAudit(c, auditActionPatternDeleted, id, middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not found"})
+		return answerPatternNotFound.send(c)
 	}
 	middleware.RecordAdminAudit(c, auditActionPatternDeleted, id, middleware.AdminAuditSuccess)
 	return c.SendStatus(fiber.StatusNoContent)
@@ -420,7 +429,7 @@ func (a *AgentController) clearPatterns(c *fiber.Ctx) error {
 	if a.cursors != nil {
 		if err := a.cursors.Reset(c.Context()); err != nil {
 			middleware.RecordAdminAudit(c, auditActionPatternsCleared, "all patterns", middleware.AdminAuditDenied)
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+			return clearPatternsFailure(err).sendFailure(c, "reset the reading positions of the log sources", err)
 		}
 	}
 	// Reconcile the second cursor of truth: rewind the internal read position of
@@ -429,12 +438,12 @@ func (a *AgentController) clearPatterns(c *fiber.Ctx) error {
 	// wipe for the same consistency reason as the cursor reset above.
 	if err := a.rewindOwnPositionSources(c.Context()); err != nil {
 		middleware.RecordAdminAudit(c, auditActionPatternsCleared, "all patterns", middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		return clearPatternsFailure(err).sendFailure(c, "reset the reading positions of the log sources", err)
 	}
 	patterns, err := a.catalog.ResetPatterns()
 	if err != nil {
 		middleware.RecordAdminAudit(c, auditActionPatternsCleared, "all patterns", middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		return answerInternal.sendFailure(c, "clear the log patterns", err)
 	}
 	if a.miner != nil {
 		a.miner.Reset()
@@ -476,7 +485,7 @@ func (a *AgentController) clearServices(c *fiber.Ctx) error {
 	services, err := a.catalog.ResetServices()
 	if err != nil {
 		middleware.RecordAdminAudit(c, auditActionServicesCleared, "all services", middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		return answerInternal.sendFailure(c, "clear the services", err)
 	}
 	// Reflect the service-reset scope AND the cleared count so the trail records
 	// exactly how much discovered service state this action wiped.
@@ -488,7 +497,7 @@ func (a *AgentController) clearServices(c *fiber.Ctx) error {
 // listShadow returns every shadow-mode event sorted most-recent first.
 func (a *AgentController) listShadow(c *fiber.Ctx) error {
 	if a.shadow == nil {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "shadow log not enabled"})
+		return answerAgentOff.send(c)
 	}
 	return c.JSON(fiber.Map{"events": a.shadow.All()})
 }
@@ -497,7 +506,7 @@ func (a *AgentController) listShadow(c *fiber.Ctx) error {
 // total_signals, verdicts, occurrences).
 func (a *AgentController) shadowStats(c *fiber.Ctx) error {
 	if a.shadow == nil {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "shadow log not enabled"})
+		return answerAgentOff.send(c)
 	}
 	return c.JSON(a.shadow.Stats())
 }
@@ -506,12 +515,12 @@ func (a *AgentController) shadowStats(c *fiber.Ctx) error {
 func (a *AgentController) clearShadow(c *fiber.Ctx) error {
 	if a.shadow == nil {
 		middleware.RecordAdminAudit(c, auditActionShadowCleared, "shadow log", middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "shadow log not enabled"})
+		return answerAgentOff.send(c)
 	}
 	n := a.shadow.Clear()
 	if err := a.shadow.Persist(); err != nil {
 		middleware.RecordAdminAudit(c, auditActionShadowCleared, "shadow log", middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		return answerInternal.sendFailure(c, "clear the shadow events", err)
 	}
 	middleware.RecordAdminAudit(c, auditActionShadowCleared, fmt.Sprintf("shadow log (cleared=%d)", n), middleware.AdminAuditSuccess)
 	return c.JSON(fiber.Map{"ok": true, "cleared": n})
@@ -521,11 +530,11 @@ func (a *AgentController) clearShadow(c *fiber.Ctx) error {
 func (a *AgentController) flushShadow(c *fiber.Ctx) error {
 	if a.shadow == nil {
 		middleware.RecordAdminAudit(c, auditActionShadowFlushed, "shadow log", middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "shadow log not enabled"})
+		return answerAgentOff.send(c)
 	}
 	if err := a.shadow.Persist(); err != nil {
 		middleware.RecordAdminAudit(c, auditActionShadowFlushed, "shadow log", middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		return answerInternal.sendFailure(c, "save the shadow events", err)
 	}
 	middleware.RecordAdminAudit(c, auditActionShadowFlushed, fmt.Sprintf("shadow log (events=%d)", a.shadow.Len()), middleware.AdminAuditSuccess)
 	return c.JSON(fiber.Map{"ok": true, "events": a.shadow.Len()})
@@ -549,7 +558,7 @@ func (a *AgentController) listServices(c *fiber.Ctx) error {
 		Search: c.Query("q"),
 	})
 	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		return answerInternal.sendFailure(c, "list the services", err)
 	}
 	out := make(map[string]fiber.Map, len(svcs))
 	for _, row := range svcs {
@@ -607,7 +616,7 @@ func (a *AgentController) getServiceDetail(c *fiber.Ctx) error {
 	// reject services the list still returns.
 	info, ok := a.catalog.AllServices()[name]
 	if !ok {
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "service not found"})
+		return answerServiceNotFound.send(c)
 	}
 	// Scope the patterns and incidents to the service's OWN stored org so the
 	// read path aligns with the list path.
@@ -795,7 +804,7 @@ func incidentSeverity(rec *storage.IncidentRecord) string {
 	if rec == nil {
 		return "unknown"
 	}
-	return services.SeverityBand(services.ExtractSeverity(rec.Content))
+	return services.SeverityBand(rec.SeverityLabel())
 }
 
 type serviceGraceRequest struct {
@@ -808,7 +817,7 @@ func (a *AgentController) controlServiceGrace(c *fiber.Ctx) error {
 	var req serviceGraceRequest
 	if err := c.BodyParser(&req); err != nil {
 		middleware.RecordAdminAudit(c, auditActionServiceGraceControlled, name, middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid body"})
+		return answerBadBody.send(c)
 	}
 	// Non-secret target: the service name + the requested action. Only the
 	// two allowed actions are ever reflected verbatim; a rejected client value
@@ -820,13 +829,13 @@ func (a *AgentController) controlServiceGrace(c *fiber.Ctx) error {
 		target = fmt.Sprintf("%s (action=end)", name)
 		if !a.catalog.EndServiceGrace(name) {
 			middleware.RecordAdminAudit(c, auditActionServiceGraceControlled, target, middleware.AdminAuditDenied)
-			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "service not found"})
+			return answerServiceNotFound.send(c)
 		}
 	case "restart":
 		target = fmt.Sprintf("%s (action=restart)", name)
 		if !a.catalog.RestartServiceGrace(name) {
 			middleware.RecordAdminAudit(c, auditActionServiceGraceControlled, target, middleware.AdminAuditDenied)
-			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "service not found"})
+			return answerServiceNotFound.send(c)
 		}
 	default:
 		// Reflect only a bounded, control-char-stripped view of the rejected
@@ -834,7 +843,7 @@ func (a *AgentController) controlServiceGrace(c *fiber.Ctx) error {
 		middleware.RecordAdminAudit(c, auditActionServiceGraceControlled,
 			fmt.Sprintf("%s (action=invalid:%s)", name, sanitizeAuditToken(req.Action)),
 			middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "action must be \"end\" or \"restart\""})
+		return refusal{fiber.StatusBadRequest, "invalid_action", "Choose to end or to restart the learning period of this service."}.send(c)
 	}
 	middleware.RecordAdminAudit(c, auditActionServiceGraceControlled, target, middleware.AdminAuditSuccess)
 	return c.JSON(fiber.Map{"ok": true})
@@ -880,32 +889,32 @@ type createServiceRequest struct {
 func (a *AgentController) createService(c *fiber.Ctx) error {
 	if a.catalog == nil {
 		middleware.RecordAdminAudit(c, auditActionServiceCreated, "create service", middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "agent disabled"})
+		return answerAgentOff.send(c)
 	}
 	var req createServiceRequest
 	if err := c.BodyParser(&req); err != nil {
 		middleware.RecordAdminAudit(c, auditActionServiceCreated, "create service", middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid body"})
+		return answerBadBody.send(c)
 	}
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
 		middleware.RecordAdminAudit(c, auditActionServiceCreated, "create service", middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "name is required"})
+		return answerNoName.send(c)
 	}
 	if len(name) > maxServiceNameLen {
 		middleware.RecordAdminAudit(c, auditActionServiceCreated, "create service", middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "name too long"})
+		return answerLongName.send(c)
 	}
 	if _, exists := a.catalog.Service(name); exists {
 		middleware.RecordAdminAudit(c, auditActionServiceCreated, name, middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": "service already exists"})
+		return answerServiceExists.send(c)
 	}
 	if err := a.catalog.CreateService(name); err != nil {
 		middleware.RecordAdminAudit(c, auditActionServiceCreated, name, middleware.AdminAuditDenied)
 		if err == agent.ErrServiceExists {
-			return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": "service already exists"})
+			return answerServiceExists.send(c)
 		}
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		return answerInternal.sendFailure(c, "add a service", err)
 	}
 	middleware.RecordAdminAudit(c, auditActionServiceCreated, name, middleware.AdminAuditSuccess)
 	return c.Status(fiber.StatusCreated).JSON(fiber.Map{"service": name, "manual": true})
@@ -923,32 +932,32 @@ type renameServiceRequest struct {
 func (a *AgentController) renameService(c *fiber.Ctx) error {
 	if a.catalog == nil {
 		middleware.RecordAdminAudit(c, auditActionServiceRenamed, "rename service", middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "agent disabled"})
+		return answerAgentOff.send(c)
 	}
 	oldName := c.Params("name")
 	var req renameServiceRequest
 	if err := c.BodyParser(&req); err != nil {
 		middleware.RecordAdminAudit(c, auditActionServiceRenamed, oldName, middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid body"})
+		return answerBadBody.send(c)
 	}
 	newName := strings.TrimSpace(req.Name)
 	if newName == "" {
 		middleware.RecordAdminAudit(c, auditActionServiceRenamed, oldName, middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "name is required"})
+		return answerNoName.send(c)
 	}
 	if len(newName) > maxServiceNameLen {
 		middleware.RecordAdminAudit(c, auditActionServiceRenamed, oldName, middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "name too long"})
+		return answerLongName.send(c)
 	}
 	target := oldName + " -> " + newName
 	info, exists := a.catalog.Service(oldName)
 	if !exists {
 		middleware.RecordAdminAudit(c, auditActionServiceRenamed, target, middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "service not found"})
+		return answerServiceNotFound.send(c)
 	}
 	if !info.Manual {
 		middleware.RecordAdminAudit(c, auditActionServiceRenamed, target, middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "only manually-created services can be renamed"})
+		return refusal{fiber.StatusBadRequest, "service_not_manual", "Versus found this service itself. You can rename only services you added."}.send(c)
 	}
 	if newName == oldName {
 		middleware.RecordAdminAudit(c, auditActionServiceRenamed, target, middleware.AdminAuditSuccess)
@@ -956,17 +965,17 @@ func (a *AgentController) renameService(c *fiber.Ctx) error {
 	}
 	if _, taken := a.catalog.Service(newName); taken {
 		middleware.RecordAdminAudit(c, auditActionServiceRenamed, target, middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": "target service already exists"})
+		return answerServiceExists.send(c)
 	}
 	if err := a.catalog.RenameService(oldName, newName); err != nil {
 		middleware.RecordAdminAudit(c, auditActionServiceRenamed, target, middleware.AdminAuditDenied)
 		switch err {
 		case agent.ErrServiceNotFound:
-			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "service not found"})
+			return answerServiceNotFound.send(c)
 		case agent.ErrServiceExists:
-			return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": "target service already exists"})
+			return answerServiceExists.send(c)
 		default:
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+			return answerInternal.sendFailure(c, "rename a service", err)
 		}
 	}
 	repointed := 0
@@ -974,7 +983,7 @@ func (a *AgentController) renameService(c *fiber.Ctx) error {
 		n, err := a.overrides.RepointService(storage.DefaultOrgID, oldName, newName)
 		if err != nil {
 			middleware.RecordAdminAudit(c, auditActionServiceRenamed, target, middleware.AdminAuditDenied)
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+			return answerInternal.sendFailure(c, "rename a service", err)
 		}
 		repointed = n
 	}
@@ -989,30 +998,28 @@ func (a *AgentController) renameService(c *fiber.Ctx) error {
 func (a *AgentController) deleteService(c *fiber.Ctx) error {
 	if a.catalog == nil {
 		middleware.RecordAdminAudit(c, auditActionServiceDeleted, "delete service", middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "agent disabled"})
+		return answerAgentOff.send(c)
 	}
 	name := c.Params("name")
 	info, exists := a.catalog.Service(name)
 	if !exists {
 		middleware.RecordAdminAudit(c, auditActionServiceDeleted, name, middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "service not found"})
+		return answerServiceNotFound.send(c)
 	}
 	if !info.Manual {
 		middleware.RecordAdminAudit(c, auditActionServiceDeleted, name, middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "only manually-created services can be deleted"})
+		return refusal{fiber.StatusBadRequest, "service_not_manual", "Versus found this service itself. You can delete only services you added."}.send(c)
 	}
 	if a.overrides != nil {
 		if n := a.overrides.CountForService(storage.DefaultOrgID, name); n > 0 {
 			middleware.RecordAdminAudit(c, auditActionServiceDeleted, name, middleware.AdminAuditDenied)
-			return c.Status(fiber.StatusConflict).JSON(fiber.Map{
-				"error":     "service has override rules that target it; remove them first",
-				"overrides": n,
-			})
+			return refusal{fiber.StatusConflict, "service_has_rules", "Rules still send data to this service. Remove those rules, then delete the service."}.
+				sendWith(c, fiber.Map{"overrides": n})
 		}
 	}
 	if !a.catalog.DeleteService(name) {
 		middleware.RecordAdminAudit(c, auditActionServiceDeleted, name, middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "service not found"})
+		return answerServiceNotFound.send(c)
 	}
 	middleware.RecordAdminAudit(c, auditActionServiceDeleted, name, middleware.AdminAuditSuccess)
 	return c.SendStatus(fiber.StatusNoContent)
@@ -1022,7 +1029,7 @@ func (a *AgentController) deleteService(c *fiber.Ctx) error {
 // OSS catalog's single-tenant org.
 func (a *AgentController) listServiceOverrides(c *fiber.Ctx) error {
 	if a.overrides == nil {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "service overrides not enabled"})
+		return answerAgentOff.send(c)
 	}
 	return c.JSON(fiber.Map{"overrides": a.overrides.List(storage.DefaultOrgID)})
 }
@@ -1043,12 +1050,12 @@ type createOverrideRequest struct {
 func (a *AgentController) createServiceOverride(c *fiber.Ctx) error {
 	if a.overrides == nil {
 		middleware.RecordAdminAudit(c, auditActionOverrideSet, "set override", middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "service overrides not enabled"})
+		return answerAgentOff.send(c)
 	}
 	var req createOverrideRequest
 	if err := c.BodyParser(&req); err != nil {
 		middleware.RecordAdminAudit(c, auditActionOverrideSet, "set override", middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid body"})
+		return answerBadBody.send(c)
 	}
 	service := strings.TrimSpace(req.Service)
 	// On the denial branches below the client `service` is only trimmed, never
@@ -1061,7 +1068,7 @@ func (a *AgentController) createServiceOverride(c *fiber.Ctx) error {
 	if a.catalog != nil {
 		if _, exists := a.catalog.Service(service); !exists {
 			middleware.RecordAdminAudit(c, auditActionOverrideSet, "service "+sanitizeAuditToken(service), middleware.AdminAuditDenied)
-			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "unknown target service; create it first"})
+			return refusal{fiber.StatusBadRequest, "service_not_found", "This service was not found. Add it to the services first, then try again."}.send(c)
 		}
 	}
 	rule, err := a.overrides.Put(storage.DefaultOrgID, agent.OverrideRule{
@@ -1071,7 +1078,7 @@ func (a *AgentController) createServiceOverride(c *fiber.Ctx) error {
 	})
 	if err != nil {
 		middleware.RecordAdminAudit(c, auditActionOverrideSet, "service "+sanitizeAuditToken(service), middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+		return overrideRefusal(err).send(c)
 	}
 	middleware.RecordAdminAudit(c, auditActionOverrideSet, rule.ID+" -> "+service, middleware.AdminAuditSuccess)
 	// Retroactive re-point: make the reassignment take effect IMMEDIATELY, not
@@ -1095,17 +1102,17 @@ func (a *AgentController) createServiceOverride(c *fiber.Ctx) error {
 func (a *AgentController) deleteServiceOverride(c *fiber.Ctx) error {
 	if a.overrides == nil {
 		middleware.RecordAdminAudit(c, auditActionOverrideDeleted, "delete override", middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "service overrides not enabled"})
+		return answerAgentOff.send(c)
 	}
 	id := c.Params("id")
 	ok, err := a.overrides.Delete(storage.DefaultOrgID, id)
 	if err != nil {
 		middleware.RecordAdminAudit(c, auditActionOverrideDeleted, id, middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		return answerInternal.sendFailure(c, "delete a service rule", err)
 	}
 	if !ok {
 		middleware.RecordAdminAudit(c, auditActionOverrideDeleted, id, middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not found"})
+		return refusal{fiber.StatusNotFound, "not_found", "This rule was not found. It may have been deleted. Reload the list of rules."}.send(c)
 	}
 	middleware.RecordAdminAudit(c, auditActionOverrideDeleted, id, middleware.AdminAuditSuccess)
 	return c.SendStatus(fiber.StatusNoContent)
@@ -1116,7 +1123,7 @@ func (a *AgentController) deleteServiceOverride(c *fiber.Ctx) error {
 // parsed finding so the UI can render an audit trail.
 func (a *AgentController) listDetect(c *fiber.Ctx) error {
 	if a.detect == nil {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "detect log not enabled"})
+		return answerAgentOff.send(c)
 	}
 	return c.JSON(fiber.Map{"events": a.detect.All()})
 }
@@ -1125,7 +1132,7 @@ func (a *AgentController) listDetect(c *fiber.Ctx) error {
 // outcome, per verdict, per severity).
 func (a *AgentController) detectStats(c *fiber.Ctx) error {
 	if a.detect == nil {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "detect log not enabled"})
+		return answerAgentOff.send(c)
 	}
 	return c.JSON(a.detect.Stats())
 }
@@ -1133,11 +1140,11 @@ func (a *AgentController) detectStats(c *fiber.Ctx) error {
 // getDetect returns one detect event by ID.
 func (a *AgentController) getDetect(c *fiber.Ctx) error {
 	if a.detect == nil {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "detect log not enabled"})
+		return answerAgentOff.send(c)
 	}
 	e := a.detect.Get(c.Params("id"))
 	if e == nil {
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not found"})
+		return refusal{fiber.StatusNotFound, "not_found", "This detection event was not found. It may have been cleared."}.send(c)
 	}
 	return c.JSON(e)
 }
@@ -1146,12 +1153,12 @@ func (a *AgentController) getDetect(c *fiber.Ctx) error {
 func (a *AgentController) clearDetect(c *fiber.Ctx) error {
 	if a.detect == nil {
 		middleware.RecordAdminAudit(c, auditActionDetectCleared, "detect log", middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "detect log not enabled"})
+		return answerAgentOff.send(c)
 	}
 	n := a.detect.Clear()
 	if err := a.detect.Persist(); err != nil {
 		middleware.RecordAdminAudit(c, auditActionDetectCleared, "detect log", middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		return answerInternal.sendFailure(c, "clear the detection events", err)
 	}
 	middleware.RecordAdminAudit(c, auditActionDetectCleared, fmt.Sprintf("detect log (cleared=%d)", n), middleware.AdminAuditSuccess)
 	return c.JSON(fiber.Map{"ok": true, "cleared": n})
@@ -1161,11 +1168,11 @@ func (a *AgentController) clearDetect(c *fiber.Ctx) error {
 func (a *AgentController) flushDetect(c *fiber.Ctx) error {
 	if a.detect == nil {
 		middleware.RecordAdminAudit(c, auditActionDetectFlushed, "detect log", middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "detect log not enabled"})
+		return answerAgentOff.send(c)
 	}
 	if err := a.detect.Persist(); err != nil {
 		middleware.RecordAdminAudit(c, auditActionDetectFlushed, "detect log", middleware.AdminAuditDenied)
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		return answerInternal.sendFailure(c, "save the detection events", err)
 	}
 	middleware.RecordAdminAudit(c, auditActionDetectFlushed, fmt.Sprintf("detect log (events=%d)", a.detect.Len()), middleware.AdminAuditSuccess)
 	return c.JSON(fiber.Map{"ok": true, "events": a.detect.Len()})
@@ -1192,8 +1199,6 @@ func (a *AgentController) getSystemPrompt(c *fiber.Ctx) error {
 			"sources":       analyze.PromptOrder(),
 		})
 	default:
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-			"error": "unknown kind; expected 'detect' or 'analyze'",
-		})
+		return refusal{fiber.StatusBadRequest, "invalid_kind", "Choose the detection prompt or the analysis prompt."}.send(c)
 	}
 }

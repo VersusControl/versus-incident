@@ -163,6 +163,7 @@ alert:
 | `kubernetesReaderRBAC.secrets` | List Secrets so the Helm tab can show Helm releases. This also exposes Secret values to the connector identity. | `false` |
 | `storage.type` | Storage backend (`file` or `postgres`). HA derives `postgres`. | `"file"` |
 | `storage.postgres.dsn` | Postgres DSN (stored in chart Secret) when `storage.type=postgres` | `""` |
+| `storage.file.maxHistoryBytes` | Size of the incident history with file storage. The oldest incidents are dropped above it; raise it together with the memory limit | `50331648` |
 | `storage.persistence.enabled` | Mount a PVC at the fixed `/app/data` path so agent state survives restarts | `false` |
 | `storage.persistence.size` | PVC request size | `"1Gi"` |
 | `agent.enable` | Enable the AI SRE Agent (must run with `replicaCount: 1`) | `false` |
@@ -204,17 +205,29 @@ alert:
 | `proxy.url` | Outbound HTTP/HTTPS/SOCKS5 proxy used by channels with `useProxy: true` | `""` |
 | `proxy.username` | Proxy username (stored in chart Secret) | `""` |
 | `proxy.password` | Proxy password (stored in chart Secret) | `""` |
+| `alert.sendTimeout` | Longest time one send to a channel or on-call provider may take, `1s` to `14s` | `10s` |
+| `alert.maxRequestBytes` | Largest alert request in bytes after unpacking gzip | `1048576` |
+| `alert.maxAlertsPerRequest` | Most alerts in one request when it is an array | `500` |
+| `alert.maxWaitingAlerts` | Stored alerts that may wait to be sent. Over it, senders get `503` and should try again | `100000` |
+| `alert.maxWaitingAlertsPerSource` | The same for one sender. Senders behind one ingress count as one | `10000` |
+| `alert.tokens` | Token that senders must include. Pass it with `--set-string` | `""` |
+| `alert.tokensExistingSecret` | Read the token from a Secret you create (key `alert_tokens`) | `""` |
 | `alert.slack.enable` | Enable Slack notifications | `false` |
 | `alert.slack.token` | Slack bot token | `""` |
 | `alert.slack.channelId` | Slack channel ID | `""` |
+| `alert.slack.otherChannelIds` | Optional. When set, an alert URL can pick only these and the default. | `[]` |
 | `alert.telegram.enable` | Enable Telegram notifications | `false` |
+| `alert.telegram.otherChatIds` | Optional. When set, an alert URL can pick only these and the default. | `[]` |
 | `alert.telegram.useProxy` | Route Telegram API calls through `proxy.*` | `false` |
 | `alert.email.enable` | Enable email notifications | `false` |
+| `alert.email.otherRecipients` | Optional. When set, an alert URL can pick only these and the default. | `[]` |
 | `alert.msteams.enable` | Enable Microsoft Teams notifications | `false` |
 | `alert.lark.enable` | Enable Lark notifications | `false` |
 | `alert.lark.useProxy` | Route Lark webhook calls through `proxy.*` | `false` |
 | `alert.viber.enable` | Enable Viber notifications | `false` |
 | `alert.viber.apiType` | Viber API type ("channel" or "bot") | `"channel"` |
+| `alert.viber.otherChannelIds` | Optional. When set, an alert URL can pick only these and the default. | `[]` |
+| `alert.viber.otherUserIds` | Optional. When set, an alert URL can pick only these and the default. | `[]` |
 | `alert.viber.useProxy` | Route Viber API calls through `proxy.*` | `false` |
 | `queue.debugBody` | Log the raw body of every message pulled off the inbound queue | `true` |
 | `oncall.enable` | Enable on-call functionality | `false` |
@@ -353,6 +366,54 @@ alert:
 - **Channel API** ✅ Better for incident management, team notifications, easier setup
 - **Bot API** ⚠️ Limited to individual users, requires user interaction first
 
+### Other recipients
+
+An alert URL can pick another recipient, for example
+`/api/incidents?slack_channel_id=C0123ONCALL`. For more safety, list the ones it
+may pick; each list limits only its own setting:
+
+```yaml
+alert:
+  slack:
+    otherChannelIds: ["C0123ONCALL"]
+  telegram:
+    otherChatIds: ["-1001234567890"]
+  viber:
+    otherChannelIds: ["01234567890A="]
+    otherUserIds: ["01234567890B="]
+  email:
+    otherRecipients: ["oncall@example.com"]
+```
+
+For a value that is not in a list, the alert goes to your default recipient and the incident
+says which setting to change.
+
+## Ask senders for a token
+
+Without a token, anyone who can reach Versus can send alerts. To allow only your
+own senders, create a Secret with a token:
+
+```bash
+kubectl -n <namespace> create secret generic versus-alert-token \
+  --from-literal=alert_tokens=$(openssl rand -hex 32)
+```
+
+Print the token and add it to every sender as the header
+`Authorization: Bearer <token>`:
+
+```bash
+kubectl -n <namespace> get secret versus-alert-token -o jsonpath='{.data.alert_tokens}' | base64 -d; echo
+```
+
+Then set the Secret in your values file and upgrade the release:
+
+```yaml
+alert:
+  tokensExistingSecret: versus-alert-token
+```
+
+After you change the Secret, restart the pods with `kubectl rollout restart`.
+
 ## On-Call Configurations
 
 ### AWS Incident Manager
@@ -477,21 +538,31 @@ You can provide custom templates for each notification channel:
 ```yaml
 templates:
   slack: |
-    *Critical Error in {{.ServiceName}}*
-    ----------
-    Error Details:
+    {{- range $alert := describeAlerts . }}
+    *{{ upper $alert.Status }}: {{ escapeSlack (or $alert.Title "Alert") }}*
+    Service: {{ escapeSlack (or $alert.Service "Not given") }}
     ```
-    {{.Logs}}
+    {{ escapeSlack (codeBlock (or $alert.Text $alert.Logs "No description.")) }}
     ```
-    ----------
-    Owner <@{{.UserID}}> please investigate
+    {{- end }}
+    Owner <@U0123456789> please investigate
+    {{ if slackURL .AckURL }}<{{ slackURL .AckURL }}|Acknowledge>{{ else if .AckURL }}Acknowledge: {{ escapeSlack .AckURL }}{{ end }}
 
   telegram: |
-    🚨 <b>Critical Error Detected!</b> 🚨
-    📌 <b>Service:</b> {{.ServiceName}}
-    ⚠️ <b>Error Details:</b>
-    {{.Logs}}
+    {{- range $alert := describeAlerts . }}
+    🚨 <b>{{ upper $alert.Status }}: {{ escapeHTML (or $alert.Title "Alert") }}</b>
+    📌 <b>Service:</b> {{ escapeHTML (or $alert.Service "Not given") }}
+    ⚠️ <b>Details:</b>
+    {{ escapeHTML (or $alert.Text $alert.Logs "No description.") }}
+    {{- end }}
+    {{ if linkURL .AckURL }}<a href="{{ escapeHTML (linkURL .AckURL) }}">Acknowledge</a>{{ else if .AckURL }}Acknowledge: {{ escapeHTML .AckURL }}{{ end }}
 ```
+
+Replace `U0123456789` with the Slack member ID of your on-call engineer.
+
+Keep `escapeSlack` or `escapeHTML` before each field you add. Put `slackURL` or
+`escapeHTML (linkURL ...)` before each address. They stop the text of an alert
+from turning into a link or a mention.
 
 ## AWS Integrations
 

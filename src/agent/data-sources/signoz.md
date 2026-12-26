@@ -57,7 +57,7 @@ Versus does not follow redirects, so set `address` to the final URL.
 Patterns learned from SigNoz appear in **Agent Learning → Logs**, grouped by
 service. Incidents show `via signoz:<source name>`.
 
-![Agent Learning → Logs for the SigNoz example: 16 templates learned from OTLP log rows, grouped by service, each with its count and all still learning](../../docs/images/ds-signoz-ui-dark.png)
+![Agent Learning → Logs for the SigNoz example: 6 log patterns, one each for jobrunner, cache, archiver, scheduler, checkout-api and db-pool, all Still learning and seen 6 of 10 times](../../docs/images/ds-signoz-ui-dark.png)
 
 ## Permissions
 

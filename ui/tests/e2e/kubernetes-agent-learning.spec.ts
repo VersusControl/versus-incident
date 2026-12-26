@@ -43,61 +43,61 @@ function baseSettings(overrides: Partial<KubernetesAgentSettings["detected"]> = 
     detected: {
       metrics_server: true, workloads: 331, namespaces: 24, traces: { kind: "tempo", namespace: "monitoring" },
       trace_detection: { state: "store_found", trace_store_found: true, matches: [{ kind: "tempo", namespace: "monitoring", object_kind: "Service", object: "tempo", matched_on: "app.kubernetes.io/name", store: true }, { kind: "otel-collector", namespace: "observability", object_kind: "DaemonSet", object: "otel-collector", matched_on: "app.kubernetes.io/component", store: false }], checked: ["Service", "Deployment"], searched_for: ["tempo", "jaeger", "otel-collector"] },
-      trace_toggle: { state: "enabled", reason: "trace_store_found", message: "tracing backend tempo found in monitoring" },
-      metrics_toggle: { state: "enabled", reason: "served", message: "metrics-server found" },
+      trace_toggle: { state: "enabled", reason: "trace_store_found", message: "Found tempo in namespace monitoring." },
+      metrics_toggle: { state: "enabled", reason: "served", message: "Metrics Server is answering." },
       ...overrides,
     },
     can_write: true, linked_source_missing: false,
   };
 }
 
-const notServed = { state: "disabled", reason: "not_served", message: "metrics-server not found in this cluster" } as const;
+const notServed = { state: "disabled", reason: "not_served", message: "Metrics Server was not found in this cluster. Install it, then turn Metrics on." } as const;
 
 const running = (): KubernetesLearningStatus => ({
   state: "running", reason: "", workers: 1, observed_at: minutesAgo(0),
   clusters: [{ cluster: "east", owner: "versus-learning-worker-7c9f6-2xkq8", stale: false, updated_at: minutesAgo(0.5), first_grace_ends_at: hoursAhead(15), findings_today: { total: 7, shadow: 6, notified: 1 }, lanes: [
-    { lane: "logs", state: "learning", reason: "24 at a time: stream budget 32, 8 kept for comparisons", paused: false, learned: 24, target: 310 },
+    { lane: "logs", state: "learning", reason: "Follows the logs of 24 of 310 workloads, the most it can at once. To choose which, narrow the namespaces in Edit scope, which applies to logs, events, metrics and traces.", paused: false, learned: 24, target: 310 },
     { lane: "events", state: "learning", reason: "", paused: false, learned: null, target: null },
-    { lane: "metrics", state: "learning", reason: "metrics-server not answering since 17:52 UTC", paused: true, learned: 301, target: 310 },
+    { lane: "metrics", state: "learning", reason: "Metrics Server is not answering, so CPU and memory are not checked. Check that it runs in the cluster.", paused: true, learned: 301, target: 310 },
   ] }],
-  warnings: [{ lane: "metrics", text: "metrics-server not answering since 17:52 UTC" }, { lane: "logs", text: "log source not answering" }, { lane: "", text: "workers have different settings" }],
+  warnings: [{ lane: "metrics", text: "Metrics Server is not answering, so CPU and memory are not checked. Check that it runs in the cluster." }, { lane: "logs", text: "The cluster is not sending logs. Check the cluster connection." }, { lane: "", text: "The learning workers run with different settings." }],
   effective_settings: { first_grace: { value: "24h", source: "default" } },
 });
 
 const fluentBit = (): KubernetesLearningFinding => ({
   cluster: "east", key: "sibling/pod/logging/fluent-bit-hs4cf/cpu", state: "open", layer: "sibling", subject_kind: "pod", subject: "logging/fluent-bit-hs4cf", workload: "logging/fluent-bit",
-  verdict: "CPU busy Pod compared with the other fluent-bit Pods", delivery: "shadow", end_reason: "", incident_id: "", first_seen: minutesAgo(11), last_seen: minutesAgo(2), repeats: 5,
-  values: [{ name: "cpu", unit: "m", value: 217, against: 10.9, against_what: "median of the other Pods", ratio: 19.9 }],
+  verdict: "CPU of this Pod is far above the other Pods of fluent-bit", delivery: "shadow", end_reason: "", incident_id: "", first_seen: minutesAgo(11), last_seen: minutesAgo(2), repeats: 5,
+  values: [{ name: "CPU", code: "cpu", unit: "m", value: 217, against: 10.9, against_what: "typical level of the other Pods", ratio: 19.9 }],
   churn: "", shadow_reason: "layer_in_shadow",
 });
 const paymentRollout = (): KubernetesLearningFinding => ({
   cluster: "east", key: "version/rollout/payments/payment-service-7f9c8d6b5", state: "open", layer: "version", subject_kind: "rollout", subject: "payments/payment-service-7f9c8d6b5", workload: "payments/payment-service",
-  verdict: "Rollout stalled: progress deadline exceeded; 1 new Pod not scheduled (Unschedulable); new Pods not Ready since 17:29 UTC", delivery: "shadow", end_reason: "", incident_id: "",
+  verdict: "The rollout is stuck: 1 new Pod waiting for a node since 17:29 UTC, it ran past its progress deadline", delivery: "shadow", end_reason: "", incident_id: "",
   first_seen: minutesAgo(34), last_seen: minutesAgo(2), repeats: 20, churn: "", shadow_reason: "first_grace",
-  values: [{ name: "new_pods_ready", unit: "pods", value: 0, against: null, against_what: "", ratio: null }, { name: "new_pods_wanted", unit: "pods", value: 1, against: null, against_what: "", ratio: null }, { name: "new_pods_not_scheduled", unit: "pods", value: 1, against: null, against_what: "", ratio: null }],
+  values: [{ name: "New Pods ready", code: "new_pods_ready", unit: "pods", value: 0, against: null, against_what: "", ratio: null }, { name: "New Pods wanted", code: "new_pods_wanted", unit: "pods", value: 1, against: null, against_what: "", ratio: null }, { name: "New Pods not placed on a node", code: "new_pods_not_scheduled", unit: "pods", value: 1, against: null, against_what: "", ratio: null }],
 });
 const checkoutCpu = (): KubernetesLearningFinding => ({
   cluster: "east", key: "baseline/workload/checkout/checkout-api/cpu", state: "open", layer: "baseline", subject_kind: "workload", subject: "checkout/checkout-api", workload: "checkout/checkout-api",
-  verdict: "CPU above its usual level", delivery: "notified", end_reason: "", incident_id: "inc-4821", first_seen: minutesAgo(41), last_seen: minutesAgo(2), repeats: 8, churn: "", shadow_reason: "",
-  values: [{ name: "cpu", unit: "cores", value: 0.42, against: 0.11, against_what: "usual", ratio: 3.8 }],
+  verdict: "CPU is 3.8 times its usual level", delivery: "notified", end_reason: "", incident_id: "inc-4821", first_seen: minutesAgo(41), last_seen: minutesAgo(2), repeats: 8, churn: "", shadow_reason: "",
+  values: [{ name: "CPU", code: "cpu", unit: "cores", value: 0.42, against: 0.11, against_what: "usual level", ratio: 3.8 }],
 });
 
 // A StatefulSet has no wanted count for its new Pods: the panel shows Wanted Unknown.
 const postgresRollout = (): KubernetesLearningFinding => ({
   cluster: "east", key: "version/rollout/data/postgres-6c8d9f7b4", state: "open", layer: "version", subject_kind: "rollout", subject: "data/postgres-6c8d9f7b4", workload: "data/postgres",
-  verdict: "Rollout stalled: 1 new Pod not scheduled (Unschedulable); new Pods not Ready since 17:41 UTC", delivery: "shadow", end_reason: "", incident_id: "",
+  verdict: "The rollout is stuck: 1 new Pod waiting for a node since 17:41 UTC", delivery: "shadow", end_reason: "", incident_id: "",
   first_seen: minutesAgo(22), last_seen: minutesAgo(1), repeats: 12, churn: "", shadow_reason: "first_grace",
-  values: [{ name: "new_pods_ready", unit: "pods", value: 0, against: null, against_what: "", ratio: null }, { name: "new_pods_not_scheduled", unit: "pods", value: 1, against: null, against_what: "", ratio: null }],
+  values: [{ name: "New Pods ready", code: "new_pods_ready", unit: "pods", value: 0, against: null, against_what: "", ratio: null }, { name: "New Pods not placed on a node", code: "new_pods_not_scheduled", unit: "pods", value: 1, against: null, against_what: "", ratio: null }],
 });
 const endedMemory = (): KubernetesLearningFinding => ({
   cluster: "east", key: "baseline/workload/search/search-indexer/memory", state: "ended", layer: "baseline", subject_kind: "workload", subject: "search/search-indexer", workload: "search/search-indexer",
-  verdict: "Memory above its usual level", delivery: "shadow", end_reason: "back to its usual level", incident_id: "", first_seen: minutesAgo(190), last_seen: minutesAgo(130), repeats: 14, churn: "", shadow_reason: "first_grace",
-  values: [{ name: "memory", unit: "MiB", value: 1840, against: 760, against_what: "usual", ratio: 2.4 }],
+  verdict: "Memory is 2.4 times its usual level", delivery: "shadow", end_reason: "Back to normal", incident_id: "", first_seen: minutesAgo(190), last_seen: minutesAgo(130), repeats: 14, churn: "", shadow_reason: "first_grace",
+  values: [{ name: "Memory", code: "memory", unit: "MiB", value: 1840, against: 760, against_what: "usual level", ratio: 2.4 }],
 });
 const endedRestarts = (): KubernetesLearningFinding => ({
   cluster: "east", key: "sibling/pod/orders/orders-worker-5d7c9-x2b8k/restarts", state: "ended", layer: "sibling", subject_kind: "pod", subject: "orders/orders-worker-5d7c9-x2b8k", workload: "orders/orders-worker",
-  verdict: "Restarting more than the other orders-worker Pods", delivery: "notified", end_reason: "Pod deleted", incident_id: "inc-4790", first_seen: minutesAgo(300), last_seen: minutesAgo(250), repeats: 3, churn: "", shadow_reason: "",
-  values: [{ name: "restarts", unit: "", value: 6, against: 0, against_what: "median of the other Pods", ratio: null }],
+  verdict: "Restarting more than the other orders-worker Pods", delivery: "notified", end_reason: "It no longer exists in the cluster", incident_id: "inc-4790", first_seen: minutesAgo(300), last_seen: minutesAgo(250), repeats: 3, churn: "", shadow_reason: "",
+  values: [{ name: "restarts", unit: "", value: 6, against: 0, against_what: "typical level of the other Pods", ratio: null }],
 });
 
 const paymentsWorkload = (namespace: string, workload: string): KubernetesLearningWorkload => ({
@@ -150,7 +150,7 @@ function fixtureWith(partial: Partial<Fixture> = {}): Fixture {
   return fixture;
 }
 
-async function open(page: Page, viewport: (typeof viewports)[number], theme: (typeof themes)[number], fixture: Fixture) {
+async function open(page: Page, viewport: { width: number; height: number }, theme: (typeof themes)[number], fixture: Fixture) {
   await page.setViewportSize({ width: viewport.width, height: viewport.height });
   await page.emulateMedia({ colorScheme: theme });
   await page.addInitScript((value) => localStorage.setItem("versus.theme", value), theme);
@@ -178,10 +178,9 @@ async function layoutChecks(page: Page, region: Locator, theme: string) {
   expect.soft(text, "no update time on the tab").not.toMatch(updateTime);
   expect.soft(text, "no ellipsis").not.toContain("…");
   expect(await page.locator("html").getAttribute("data-theme")).toBe(theme === "light" ? "light" : null);
-  // Text that is cut by its own box (clipped, not wrapped). The verdict cell
-  // fades on purpose and shows its full text on hover and focus.
+  // Text that is cut by its own box (clipped, not wrapped).
   const clipped = await region.evaluate((root) => [...root.querySelectorAll<HTMLElement>("p, li, dd, td, th, span, code, button, label, summary")]
-    .filter((el) => !el.closest("[data-verdict]") && !el.classList.contains("sr-only") && el.offsetParent !== null && el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).overflowX !== "visible")
+    .filter((el) => !el.classList.contains("sr-only") && el.offsetParent !== null && el.scrollWidth > el.clientWidth + 1 && getComputedStyle(el).overflowX !== "visible")
     .map((el) => (el.textContent ?? "").slice(0, 60)));
   expect.soft(clipped, "no clipped text").toEqual([]);
 }
@@ -190,14 +189,6 @@ async function shot(page: Page, target: Locator | null, viewport: string, theme:
   const file = capturePath(surface, viewport, theme, state);
   if (target) await target.screenshot({ path: file, animations: "disabled" });
   else await page.screenshot({ path: file, fullPage: true, animations: "disabled" });
-}
-
-/** True when the floating full-verdict box lies wholly inside the window. */
-async function verdictFullInWindow(page: Page) {
-  return page.locator("[data-verdict-full]").evaluate((el) => {
-    const r = el.getBoundingClientRect();
-    return r.top >= 0 && r.left >= 0 && r.bottom <= window.innerHeight && r.right <= window.innerWidth;
-  });
 }
 
 async function axe(page: Page, scope: string) {
@@ -251,61 +242,30 @@ test.describe("Kubernetes agent learning UI", () => {
       await shot(page, null, viewport.name, theme, "full-page");
       await page.setViewportSize({ width: viewport.width, height: viewport.height });
 
-      // Hover shows the full verdict; the cell itself fades, never "…".
+      // The row grows with its verdict: the longest one shows whole.
       const verdict = table.locator("tbody tr").nth(1).locator("[data-verdict]");
-      await verdict.scrollIntoViewIfNeeded();
-      expect(await verdict.evaluate((el) => getComputedStyle(el).textOverflow)).not.toBe("ellipsis");
-      await verdict.hover();
-      await expect(page.locator("[data-verdict-full]")).toHaveText(paymentRollout().verdict);
-      await shot(page, findings, viewport.name, theme, "verdict-hover");
-      // The full verdict floats outside the card, so a window capture shows it whole.
-      expect.soft(await verdictFullInWindow(page), "the hovered full verdict is wholly inside the window").toBe(true);
-      await page.screenshot({ path: capturePath(surface, viewport.name, theme, "verdict-hover-window"), animations: "disabled" });
-      await page.mouse.move(0, 0);
-      await expect(page.locator("[data-verdict-full]")).toHaveCount(0);
+      await expect(verdict).toHaveText(paymentRollout().verdict);
+      expect(await verdict.evaluate((el) => el.scrollHeight <= el.clientHeight + 1)).toBe(true);
 
-      // Keyboard order through the rows: workload, then its verdict, row by row; each stop shows a focus ring.
-      await findings.getByRole("tab", { name: "Look up" }).focus();
+      // Keyboard order through the rows, after the header's info icon: each row's workload, then its Not alerted help; each stop shows a focus ring.
+      await table.getByRole("button", { name: "About the status" }).focus();
       const stops: string[] = [];
-      for (let index = 0; index < 6; index++) {
+      for (let index = 0; index < 5; index++) {
         await page.keyboard.press("Tab");
         stops.push(await page.evaluate(() => {
           const el = document.activeElement as HTMLElement;
           const style = getComputedStyle(el);
           const ring = style.outlineStyle !== "none" && parseFloat(style.outlineWidth) > 0;
-          return `${el.hasAttribute("data-verdict") ? "verdict" : el.tagName.toLowerCase()}:${(el.textContent ?? "").slice(0, 24)}:${ring ? "ring" : "no-ring"}`;
+          return `${el.tagName.toLowerCase()}:${(el.textContent ?? "").slice(0, 24)}:${ring ? "ring" : "no-ring"}`;
         }));
       }
       expect(stops).toEqual([
-        `button:${fluentBit().subject.slice(0, 24)}:ring`, `verdict:${fluentBit().verdict.slice(0, 24)}:ring`,
-        `button:${paymentRollout().subject.slice(0, 24)}:ring`, `verdict:${paymentRollout().verdict.slice(0, 24)}:ring`,
-        `button:${checkoutCpu().subject.slice(0, 24)}:ring`, `verdict:${checkoutCpu().verdict.slice(0, 24)}:ring`,
+        `button:${fluentBit().subject.slice(0, 24)}:ring`,
+        "button::ring",
+        `button:${paymentRollout().subject.slice(0, 24)}:ring`,
+        "button::ring",
+        `button:${checkoutCpu().subject.slice(0, 24)}:ring`,
       ]);
-      await expect(page.locator("[data-verdict-full]")).toHaveText(checkoutCpu().verdict);
-      // The last row's full verdict is not cut by the table's scroll box.
-      const lastFull = await page.locator("[data-verdict-full]").evaluate((el) => {
-        const box = el.getBoundingClientRect();
-        let clip = el.parentElement;
-        while (clip && getComputedStyle(clip).overflowY === "visible" && getComputedStyle(clip).overflowX === "visible") clip = clip.parentElement;
-        const edge = clip ? clip.getBoundingClientRect().bottom : window.innerHeight;
-        return { bottom: box.bottom, clipBottom: edge, clipped: box.bottom > edge + 1 };
-      });
-      await test.info().attach("last-verdict-box", { body: JSON.stringify(lastFull), contentType: "application/json" });
-      await shot(page, findings, viewport.name, theme, "verdict-focus-last-row");
-      expect.soft(lastFull.clipped, "the last row's full verdict is not clipped").toBe(false);
-      expect.soft(await verdictFullInWindow(page), "the last row's full verdict is wholly inside the window").toBe(true);
-      await page.screenshot({ path: capturePath(surface, viewport.name, theme, "verdict-focus-last-row-window"), animations: "disabled" });
-      // In a shorter window whose bottom edge is just under the focused last row, the box flips above the cell and stays whole.
-      const cellBottom = await page.evaluate(() => (document.activeElement as HTMLElement).getBoundingClientRect().bottom);
-      await page.setViewportSize({ width: viewport.width, height: Math.ceil(cellBottom + 12) });
-      await expect.poll(() => page.locator("[data-verdict-full]").evaluate((el) => {
-        const box = el.getBoundingClientRect(), cell = (document.activeElement as HTMLElement).getBoundingClientRect();
-        return box.bottom <= cell.top + 1 && box.top >= 0;
-      }), { message: "the full verdict flips above a cell at the window bottom" }).toBe(true);
-      expect.soft(await verdictFullInWindow(page), "the flipped full verdict is wholly inside the window").toBe(true);
-      await page.screenshot({ path: capturePath(surface, viewport.name, theme, "verdict-last-row-at-window-bottom"), animations: "disabled" });
-      await page.setViewportSize({ width: viewport.width, height: viewport.height });
-      await page.keyboard.press("Shift+Tab");
       await shot(page, findings, viewport.name, theme, "row-focus");
 
       // Open the panel from the keyboard: focus lands on close, Tab stays inside, the close button and Escape both close it and focus returns.
@@ -326,9 +286,9 @@ test.describe("Kubernetes agent learning UI", () => {
       expect(nowGap, "gap between the Now label and its line").toBeGreaterThanOrEqual(2);
       await expect(panel.locator(":focus")).toHaveCount(1);
       for (let index = 0; index < 8; index++) { await page.keyboard.press("Tab"); await expect(panel.locator(":focus")).toHaveCount(1); }
-      const why = panel.getByRole("button", { name: "Why shadow" });
+      const why = panel.getByRole("button", { name: "Why no alert was sent" });
       await why.focus();
-      await expect(page.getByRole("tooltip")).toContainText("first grace", { ignoreCase: true });
+      await expect(page.getByRole("tooltip")).toContainText("still learning this cluster");
       await shot(page, null, viewport.name, theme, "panel-rollout-tooltip");
       await panel.getByRole("button", { name: /^Close/ }).click();
       await expect(panel).toHaveCount(0);
@@ -339,15 +299,15 @@ test.describe("Kubernetes agent learning UI", () => {
       await expect(panel).toHaveCount(0);
       await expect(trigger).toBeFocused();
 
-      // A stalled StatefulSet: Ready and Not scheduled counts, Wanted Unknown.
+      // A stalled StatefulSet: ready and Waiting for a node counts, Wanted Unknown.
       openItems = [postgresRollout(), ...openItems];
       await page.reload();
       await expect(table.locator("tbody tr")).toHaveCount(4);
-      await expect(table.locator("tbody tr").nth(0).getByRole("group", { name: "Values" })).toHaveText(/0\s*Ready\s*Not scheduled 1\s*Wanted Unknown/);
+      await expect(table.locator("tbody tr").nth(0).getByRole("group", { name: "Values" })).toHaveText(/0\s*ready\s*Waiting for a node 1\s*Wanted Unknown/);
       await table.getByRole("button", { name: postgresRollout().workload }).click();
       await expect(panel).toContainText("Wanted Unknown");
-      await expect(panel.getByRole("list", { name: "New Pod not Ready" }).getByRole("listitem")).toHaveText([/New Pod\s*Unschedulable/]);
-      await expect(panel.getByRole("list", { name: "Layers" })).toContainText("Not comparable");
+      await expect(panel.getByRole("list", { name: "New Pod not ready" }).getByRole("listitem")).toHaveText([/New Pod\s*Waiting for a node/]);
+      await expect(panel.getByRole("list", { name: "Compared with" })).toContainText("Can't compare");
       await layoutChecks(page, panel, theme);
       await shot(page, null, viewport.name, theme, "panel-statefulset");
       await page.keyboard.press("Escape");
@@ -368,8 +328,7 @@ test.describe("Kubernetes agent learning UI", () => {
       await lookup.getByLabel("Workload").fill("ledger");
       await lookup.getByRole("button", { name: "Look up" }).click();
       const result = lookup.getByRole("status", { name: "Workload state" });
-      await expect(result).toContainText("Open findings unknown");
-      await expect(result.getByText("Unknown", { exact: true })).toHaveCount(4);
+      await expect(result).toHaveText("Versus has no learning data for this workload. Check the namespace and the name.");
       await layoutChecks(page, findings, theme);
       await shot(page, findings, viewport.name, theme, "lookup-unknown");
 
@@ -388,7 +347,7 @@ test.describe("Kubernetes agent learning UI", () => {
       const fixture = fixtureWith({ status: () => ({ json: { ...running(), clusters: [{ ...running().clusters![0], first_grace_ends_at: grace }] } }) });
       const agent = await open(page, viewport, theme, fixture);
       const learning = agent.getByRole("region", { name: "Agent learning", exact: true });
-      const lanes = learning.getByRole("table", { name: "Learning lanes" });
+      const lanes = learning.getByRole("table", { name: "What Versus learns from" });
       await expect(learning.getByText("Running", { exact: true })).toBeVisible();
       // Tab from the first switch to the last control of the lanes table; each switch stop shows a focus ring on its track.
       const switchStops = async () => {
@@ -397,7 +356,7 @@ test.describe("Kubernetes agent learning UI", () => {
         for (let index = 0; index < 16; index++) {
           const stop = await page.evaluate(() => {
             const el = document.activeElement as HTMLElement;
-            if (!el.closest('table[aria-label="Learning lanes"]')) return "outside";
+            if (!el.closest('table[aria-label="What Versus learns from"]')) return "outside";
             if (el.getAttribute("role") !== "switch") return "";
             const track = el.nextElementSibling as HTMLElement;
             const style = getComputedStyle(track);
@@ -464,22 +423,20 @@ test.describe("Kubernetes agent learning UI", () => {
         await expect(learning.getByText("Running", { exact: true })).toBeVisible();
         await table.getByRole("button", { name: paymentRollout().workload }).click();
         await expect(panel).toBeVisible();
-        await panel.getByRole("button", { name: "Why shadow" }).focus();
+        await panel.getByRole("button", { name: "Why no alert was sent" }).focus();
         const tip = page.getByRole("tooltip");
-        await expect(tip).toContainText("First grace");
+        await expect(tip).toContainText("still learning this cluster");
         const tipText = await tip.innerText();
         await test.info().attach(`shadow-tooltip-${state}`, { body: tipText, contentType: "text/plain" });
-        if (state === "grace-running") expect.soft(tipText, "a running grace says when it ends").toMatch(/Ends .+ UTC/);
-        else expect.soft(tipText, `the Shadow tooltip shows no grace time (${state})`).not.toMatch(/Ended|Ends|UTC/);
+        if (state === "grace-running") expect.soft(tipText, "a running grace says when it ends").toMatch(/Ready to alert .+ UTC/);
+        else expect.soft(tipText, `the Shadow tooltip shows no grace time (${state})`).not.toMatch(/Ready to alert|UTC/);
         await shot(page, null, viewport.name, theme, `panel-shadow-tooltip-${state}`);
         await page.keyboard.press("Escape");
         if (await panel.count()) await page.keyboard.press("Escape");
         await expect(panel).toHaveCount(0);
       }
 
-      // A keyboard-focused verdict cell paints a ring: the strip just above its top edge changes colour when focus lands on it.
-      // The floating full verdict opens below the cell and only adds a faint shadow there, so a pixel counts when it changes clearly.
-      // The workload button before it is the control: its ring must register, or the measure proves nothing.
+      // A keyboard-focused workload button paints a ring: the strip just above its top edge changes colour when focus lands on it.
       const edgeStrip = async (target: Locator) => {
         const box = (await target.boundingBox())!;
         return page.screenshot({ clip: { x: Math.floor(box.x) - 3, y: Math.floor(box.y) - 3, width: 60, height: 4 }, animations: "disabled" });
@@ -498,23 +455,12 @@ test.describe("Kubernetes agent learning UI", () => {
         return count;
       }, [before.toString("base64"), after.toString("base64")]);
       const trigger = table.getByRole("button", { name: fluentBit().workload });
-      const verdict = table.locator("tbody tr").nth(0).locator("[data-verdict]");
       await trigger.scrollIntoViewIfNeeded();
-      await findings.getByRole("tab", { name: "Look up" }).focus();
-      const buttonBefore = await edgeStrip(trigger), verdictUnfocused = await edgeStrip(verdict);
+      await table.getByRole("button", { name: "About the status" }).focus();
+      const before = await edgeStrip(trigger);
       await page.keyboard.press("Tab");
       await expect(trigger).toBeFocused();
-      const buttonAfter = await edgeStrip(trigger);
-      await page.keyboard.press("Tab");
-      await expect(verdict).toBeFocused();
-      await expect(page.locator("[data-verdict-full]")).toHaveCount(1);
-      const verdictFocused = await edgeStrip(verdict);
-      const control = await changedPixels(buttonBefore, buttonAfter), changed = await changedPixels(verdictUnfocused, verdictFocused);
-      await test.info().attach("verdict-focus-edge-before", { body: verdictUnfocused, contentType: "image/png" });
-      await test.info().attach("verdict-focus-edge-after", { body: verdictFocused, contentType: "image/png" });
-      await test.info().attach("focus-edge-changed-pixels", { body: JSON.stringify({ workloadButton: control, verdictCell: changed }), contentType: "application/json" });
-      expect(control, "control: the workload button's focus ring registers on the measure").toBeGreaterThan(40);
-      expect.soft(changed, "a focused verdict cell paints a focus ring on itself").toBeGreaterThan(40);
+      expect(await changedPixels(before, await edgeStrip(trigger)), "the workload button paints a focus ring").toBeGreaterThan(40);
     });
   }
 
@@ -530,20 +476,20 @@ test.describe("Kubernetes agent learning UI", () => {
       await expect(learning.getByText("Running", { exact: true })).toBeVisible();
       const summary = learning.getByLabel("Learning summary");
       await expect(summary).toContainText("Findings today7");
-      await expect(summary.getByText("6 shadow")).toBeVisible();
+      await expect(summary.getByText("6 not alerted")).toBeVisible();
       // The grace is still running, so its cell is drawn with the other two.
-      await expect(summary.getByText("First grace ends", { exact: true })).toBeVisible();
+      await expect(summary.getByText("Ready to alert", { exact: true })).toBeVisible();
       await expect(summary.locator("dt")).toHaveCount(3);
-      const lanes = learning.getByRole("table", { name: "Learning lanes" });
+      const lanes = learning.getByRole("table", { name: "What Versus learns from" });
       await expect(lanes.locator("tr[data-lane]")).toHaveCount(4);
       expect(await lanes.locator("tr[data-lane]").evaluateAll((rows) => rows.map((row) => row.getAttribute("data-lane")))).toEqual(["logs", "events", "metrics", "traces"]);
       for (const name of switchNames) await expect(lanes.getByRole("switch", { name })).toHaveCount(1);
       await expect(lanes.getByRole("switch")).toHaveCount(4);
       await expect(lanes.locator('tr[data-lane="events"]').getByText("Learning", { exact: true })).toBeVisible();
-      await expect(lanes.locator('tr[data-lane="metrics"]')).toContainText("301 of 310");
+      await expect(lanes.locator('tr[data-lane="metrics"]')).toContainText("301 of 310 workloads");
       await expect(lanes.locator('tr[data-lane="events"]')).toContainText("Unknown");
       // Warnings sit behind the one marker next to Agent, never as lines.
-      await expect(agent).not.toContainText("workers have different settings");
+      await expect(agent).not.toContainText("The learning workers run with different settings.");
       await learning.scrollIntoViewIfNeeded();
       await layoutChecks(page, learning, theme);
       await shot(page, learning, viewport.name, theme, "learning-card");
@@ -569,37 +515,32 @@ test.describe("Kubernetes agent learning UI", () => {
       const table = findings.getByRole("table", { name: "Open findings" });
       await expect(table.locator("tbody tr")).toHaveCount(3);
       await expect(findings.getByRole("tab", { name: "Open 3" })).toHaveAttribute("aria-selected", "true");
-      await expect(table.getByRole("columnheader")).toHaveText(["Kind", "Workload", "What happened", "Values", "Status", "First seen", "Times"]);
-      await expect(table.locator("tbody tr").nth(0).getByRole("group", { name: "Values" })).toHaveText(/217m\s*usual 10.9m\s*19.9×/);
-      await expect(table.locator("tbody tr").nth(1).getByRole("group", { name: "Values" })).toHaveText(/0 of 1\s*new Pod Ready/);
-      await expect(table.locator("tbody tr").nth(2).getByText("Notified", { exact: true })).toBeVisible();
-      // The long verdict fades and shows whole on keyboard focus.
-      const verdict = table.locator("tbody tr").nth(1).locator("[data-verdict]");
-      await verdict.focus();
-      await expect(page.locator("[data-verdict-full]")).toContainText("new Pods not Ready since 17:29 UTC");
+      await expect(table.getByRole("columnheader")).toHaveText(["Resource", "Workload", "What happened", "Values", "Status", "First seen", "Seen"]);
+      await expect(table.locator("tbody tr").nth(0).getByRole("group", { name: "Values" })).toHaveText(/0\.22 CPU cores\s*20 times\s*compared with 0\.011 CPU cores \(typical level of the other Pods\)/);
+      await expect(table.locator("tbody tr").nth(1).getByRole("group", { name: "Values" })).toHaveText(/0 of 1\s*new Pod ready/);
+      await expect(table.locator("tbody tr").nth(2).getByText("Alerted", { exact: true })).toBeVisible();
       await findings.scrollIntoViewIfNeeded();
       await layoutChecks(page, findings, theme);
       await shot(page, findings, viewport.name, theme, "findings-open");
-      await page.keyboard.press("Tab");
 
-      // Rollout panel: Pods Ready, a tile per new Pod not Ready, layers.
+      // Rollout panel: Pods ready, a tile per new Pod not ready, layers.
       await table.getByRole("button", { name: "payments/payment-service" }).click();
       const panel = page.getByRole("dialog", { name: "Finding details" });
-      await expect(panel).toContainText("of 1 Ready");
-      await expect(panel.getByRole("list", { name: "New Pod not Ready" }).getByRole("listitem")).toHaveText([/New Pod\s*Unschedulable/]);
+      await expect(panel).toContainText("of 1 ready");
+      await expect(panel.getByRole("list", { name: "New Pod not ready" }).getByRole("listitem")).toHaveText([/New Pod\s*Waiting for a node/]);
       await expect(panel).toContainText("20 times");
-      await expect(panel.getByRole("list", { name: "Layers" }).locator("[data-raised]")).toHaveAttribute("data-layer", "version");
-      await expect(panel.getByRole("list", { name: "Layers" })).toContainText("Too few replicas");
+      await expect(panel.getByRole("list", { name: "Compared with" }).locator("[data-raised]")).toHaveAttribute("data-layer", "version");
+      await expect(panel.getByRole("list", { name: "Compared with" })).toContainText("Too few Pods");
       await layoutChecks(page, panel, theme);
       await shot(page, null, viewport.name, theme, "panel-rollout");
       await page.keyboard.press("Escape");
       await expect(panel).toHaveCount(0);
 
-      // Value panel: two bars on one scale and the ratio from 1× usual.
+      // Value panel: two bars on one scale and the ratio from 1.
       await table.getByRole("button", { name: "checkout/checkout-api" }).click();
-      await expect(panel.getByRole("img", { name: "Value 0.42 cores" })).toBeVisible();
-      await expect(panel.getByRole("img", { name: "Usual 0.11 cores" })).toBeVisible();
-      await expect(panel.getByRole("img", { name: "3.8× usual" })).toBeVisible();
+      await expect(panel.getByRole("img", { name: "Value 0.42 CPU cores" })).toBeVisible();
+      await expect(panel.getByRole("img", { name: "Usual level 0.11 CPU cores" })).toBeVisible();
+      await expect(panel.getByRole("img", { name: "3.8 times, compared with usual level" })).toBeVisible();
       await expect(panel.getByRole("link", { name: "Incident" })).toHaveAttribute("href", "/incidents/inc-4821");
       await layoutChecks(page, panel, theme);
       await shot(page, null, viewport.name, theme, "panel-value");
@@ -622,11 +563,76 @@ test.describe("Kubernetes agent learning UI", () => {
       // The count is plain text, not a link; the only buttons are the layer reasons' info icons.
       await expect(result.getByRole("link")).toHaveCount(0);
       await expect(result.getByRole("button")).toHaveCount(1);
-      await expect(result.getByRole("button", { name: /^Why Sibling/ })).toHaveCount(1);
+      await expect(result.getByRole("button", { name: /^About Other Pods/ })).toHaveCount(1);
       await layoutChecks(page, findings, theme);
       await shot(page, findings, viewport.name, theme, "lookup-known");
       await axe(page, 'section[aria-label="Kubernetes Agent"]');
       expect(errors).toEqual([]);
+    });
+
+    test(`Not alerted says how to turn on alerts, whole on screen, in the row and in the panel ${tag}`, async ({ page }) => {
+      const version = { ...paymentRollout(), shadow_reason: "layer_in_shadow" as const };
+      const waiting = { ...postgresRollout(), shadow_reason: "agent_mode" as const };
+      const status = { ...running(), effective_settings: { alert_layers: { value: "[baseline, sibling, trend]", source: "cluster" } } };
+      let known = false;
+      const fixture = fixtureWith({ status: () => ({ json: known ? status : running() }), findings: () => ({ json: { items: [version, waiting], next_cursor: null } }) });
+      const agent = await open(page, viewport, theme, fixture);
+      const rows = agent.getByRole("region", { name: "Findings", exact: true }).getByRole("table", { name: "Open findings" }).locator("tbody tr");
+      const panel = page.getByRole("dialog", { name: "Finding details" });
+      const tip = page.getByRole("tooltip");
+      const whole = async (name: string) => {
+        await expect(tip).toBeVisible();
+        const box = await tip.evaluate((el) => {
+          const r = el.getBoundingClientRect(), pre = el.querySelector("pre");
+          return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: innerWidth, height: innerHeight, scrolls: el.scrollHeight > el.clientHeight + 1, example: pre ? pre.scrollWidth <= pre.clientWidth + 1 : true };
+        });
+        await test.info().attach(`help-box-${name}`, { body: JSON.stringify(box), contentType: "application/json" });
+        expect(box.left >= 0 && box.top >= 0 && box.right <= box.width && box.bottom <= box.height, `${name}: the help is inside the window`).toBe(true);
+        expect(box.scrolls, `${name}: the help needs no scrolling`).toBe(false);
+        expect(box.example, `${name}: the example is not cut`).toBe(true);
+        await page.screenshot({ path: capturePath(surface, viewport.name, theme, `not-alerted-${name}`), animations: "disabled" });
+      };
+      // By pointer: hovering shows it, clicking keeps the row closed.
+      const label = rows.nth(0).getByText("Not alerted", { exact: true });
+      await label.scrollIntoViewIfNeeded();
+      await label.hover();
+      await expect(tip).toContainText("To turn them on, add version to alert_layers in connectors.yaml.");
+      await whole("row");
+      await label.click();
+      await expect(tip).toBeVisible();
+      await expect(panel).toHaveCount(0);
+      await page.keyboard.press("Escape");
+      await expect(tip).toHaveCount(0);
+      // By keyboard.
+      await rows.nth(1).getByRole("button", { name: "Why no alert was sent" }).focus();
+      await expect(tip).toContainText("choose Detect in Admin > Agent mode.");
+      await whole("row-agent-mode");
+      await page.keyboard.press("Escape");
+      // In the panel, with the cluster's own list known.
+      known = true;
+      await page.reload();
+      await rows.nth(0).getByRole("button", { name: version.workload }).click();
+      await expect(panel).toBeVisible();
+      await panel.getByRole("button", { name: "Why no alert was sent" }).focus();
+      await expect(tip).toContainText("alert_layers: [baseline, sibling, trend, version]");
+      await whole("panel-own-list");
+      await axe(page, '[role="tooltip"]');
+      await page.keyboard.press("Escape");
+      await expect(tip).toHaveCount(0);
+      await expect(panel).toBeVisible();
+    });
+
+    test(`a Trend finding shows its tile and how to turn on its alerts ${tag}`, async ({ page }) => {
+      const trend = { ...checkoutCpu(), key: "trend/workload/checkout/checkout-api/cpu", layer: "trend", delivery: "shadow", incident_id: "", shadow_reason: "layer_in_shadow" };
+      const fixture = fixtureWith({ findings: () => ({ json: { items: [trend], next_cursor: null } }) });
+      const agent = await open(page, viewport, theme, fixture);
+      await agent.getByRole("region", { name: "Findings", exact: true }).getByRole("button", { name: "checkout/checkout-api" }).click();
+      const panel = page.getByRole("dialog", { name: "Finding details" });
+      await expect(panel.getByRole("list", { name: "Compared with" }).locator("[data-raised]")).toHaveText("Trend");
+      await expect(panel.getByRole("link", { name: "How to turn on alerts" })).toBeVisible();
+      await layoutChecks(page, panel, theme);
+      await shot(page, null, viewport.name, theme, "panel-trend");
+      await axe(page, '[role="dialog"]');
     });
 
     test(`save bar: unsaved, failed and saved ${tag}`, async ({ page }) => {
@@ -672,13 +678,13 @@ test.describe("Kubernetes agent learning UI", () => {
         await page.screenshot({ path: capturePath(surface, viewport.name, theme, state), animations: "disabled" });
       }
       await bar.getByRole("button", { name: "Save changes" }).click();
-      await expect(bar.getByRole("alert")).toHaveText("Save failed");
+      await expect(bar.getByRole("alert")).toHaveText(/^Changes not saved\. /);
       await shot(page, bar, viewport.name, theme, "save-failed");
-      // A save refused because the cluster does not serve metrics shows the server's own two lines.
-      reply = { status: 400, json: { code: "metrics_not_served", error: "metrics-server not found in this cluster", action: "Install metrics-server, then turn Metrics on" } };
+      // A save refused because the cluster does not serve metrics says what to do.
+      reply = { status: 400, json: { code: "metrics_not_served", error: "Metrics Server was not found in this cluster. Install it, then turn Metrics on.", action: "Install metrics-server, then turn Metrics on" } };
       await bar.getByRole("button", { name: "Save changes" }).click();
-      await expect(bar.getByRole("alert").locator("span")).toHaveText(["metrics-server not found in this cluster", "Install metrics-server, then turn Metrics on"]);
-      await expect(bar).not.toContainText("Save failed");
+      await expect(bar.getByRole("alert")).toHaveText("Metrics Server was not found in this cluster. Install it, then turn Metrics on.");
+      await expect(bar).not.toContainText("Changes not saved");
       await expect.soft(bar, "the Save bar with a refused save is wholly inside the window").toBeInViewport({ ratio: 1 });
       await layoutChecks(page, bar, theme);
       await shot(page, bar, viewport.name, theme, "save-refused");
@@ -789,11 +795,11 @@ test.describe("Kubernetes agent learning UI", () => {
     test(`metrics switch states ${tag}`, async ({ page }) => {
       const message = notServed.message;
       const states: Array<{ state: string; gate: KubernetesAgentSettings["detected"]["metrics_toggle"]; metrics: boolean; enabled: boolean; reason: boolean; quiet?: boolean }> = [
-        { state: "metrics-served", gate: { state: "enabled", reason: "served", message: "metrics-server found" }, metrics: false, enabled: true, reason: false },
-        { state: "metrics-unknown", gate: { state: "unknown", reason: "cannot_check", message: "cannot check for metrics-server: permission" }, metrics: false, enabled: true, reason: false },
+        { state: "metrics-served", gate: { state: "enabled", reason: "served", message: "Metrics Server is answering." }, metrics: false, enabled: true, reason: false },
+        { state: "metrics-unknown", gate: { state: "unknown", reason: "cannot_check", message: "Versus is not allowed to look for Metrics Server. Check its Kubernetes role." }, metrics: false, enabled: true, reason: false },
         { state: "metrics-not-served", gate: notServed, metrics: false, enabled: false, reason: true },
-        // On without metrics-server: the worker's own reason, and the missing server only when it gives none.
-        { state: "metrics-not-served-on-no-reason", gate: notServed, metrics: true, enabled: true, reason: true, quiet: true },
+        // On without metrics-server: the worker's own reason, or nothing when it gives none.
+        { state: "metrics-not-served-on-no-reason", gate: notServed, metrics: true, enabled: true, reason: false, quiet: true },
         { state: "metrics-not-served-on", gate: notServed, metrics: true, enabled: true, reason: false },
       ];
       let quiet = false;
@@ -813,7 +819,7 @@ test.describe("Kubernetes agent learning UI", () => {
         if (item.enabled) await expect(toggle).toBeEnabled(); else await expect(toggle).toBeDisabled();
         if (item.metrics) await expect(toggle).toBeChecked(); else await expect(toggle).not.toBeChecked();
         await expect(row.getByText(message, { exact: true })).toHaveCount(item.reason ? 1 : 0);
-        await expect(row.getByText("metrics-server not answering since 17:52 UTC", { exact: true })).toHaveCount(item.metrics && !item.quiet ? 1 : 0);
+        await expect(row.getByText("Metrics Server is not answering, so CPU and memory are not checked. Check that it runs in the cluster.", { exact: true })).toHaveCount(item.metrics && !item.quiet ? 1 : 0);
         if (!item.enabled) await expect(toggle).toHaveAccessibleDescription(message);
         await row.scrollIntoViewIfNeeded();
         await layoutChecks(page, row, theme);
@@ -836,8 +842,8 @@ test.describe("Kubernetes agent learning UI", () => {
       for (const state of ["grace-ended", "grace-unknown"]) {
         await expect(learning.getByText("Running", { exact: true })).toBeVisible();
         await expect(summary).toContainText("Findings today7");
-        await expect(summary).not.toContainText("First grace");
-        await expect(summary.locator("dt")).toHaveText(["Workers", "Findings today"]);
+        await expect(summary).not.toContainText("Ready to alert");
+        await expect(summary.locator("dt")).toHaveText(["Learning workers", "Findings today"]);
         if (viewport.width >= 640) {
           // The two cells left share one row and fill the card's width.
           const boxes = await summary.locator(":scope > div").evaluateAll((cells) => cells.map((cell) => { const box = cell.getBoundingClientRect(); return { top: Math.round(box.top), left: box.left, right: box.right }; }));
@@ -903,7 +909,7 @@ test.describe("Kubernetes agent learning UI", () => {
       const card = settings.getByRole("region", { name: "Log capture at break" });
       const mapping = card.getByRole("region", { name: "Loki mapping" });
       // The ingestion delay sits under the mapping fields.
-      const delay = mapping.getByRole("spinbutton", { name: "Ingestion delay override (seconds)" });
+      const delay = mapping.getByRole("spinbutton", { name: "Wait for logs (seconds)" });
       expect((await delay.boundingBox())!.y).toBeGreaterThan((await mapping.getByLabel("Namespace label").boundingBox())!.y);
       await mapping.getByRole("button", { name: "Test link" }).click();
       await expect(mapping.getByText("Found 1,284 lines", { exact: true })).toBeVisible();
@@ -934,7 +940,7 @@ test.describe("Kubernetes agent learning UI", () => {
       await open(page, viewport, theme, fixtureWith({ settings: { ...base, break_logs: { ...base.break_logs, linked_source: "" }, sources: [] } }));
       const settings = await openSettings(page);
       const card = settings.getByRole("region", { name: "Log capture at break" });
-      await expect(card.getByText("No log data source is configured", { exact: true })).toBeVisible();
+      await expect(card.getByText("Add a log data source", { exact: true })).toBeVisible();
       await expect(card.getByRole("button", { name: "None available" })).toBeDisabled();
       await expect(card.getByRole("button", { name: "Save", exact: true })).toHaveCount(0);
       await layoutChecks(page, settings, theme);
@@ -975,10 +981,10 @@ test.describe("Kubernetes agent learning UI", () => {
       await shot(page, learning, viewport.name, theme, "status-loading");
       status = { status: 503, json: { error: "unavailable" } };
       fixture.release();
-      await expect(learning.getByRole("alert").getByText("Learning status unavailable")).toBeVisible();
+      await expect(learning.getByRole("alert").getByText("Could not load the learning status.")).toBeVisible();
       // A status error still reads findings; that read fails here too.
       const findings = agent.getByRole("region", { name: "Findings" });
-      await expect(findings.getByRole("alert")).toContainText("Findings unavailable");
+      await expect(findings.getByRole("alert")).toContainText("Could not load the findings.");
       await layoutChecks(page, agent, theme);
       await shot(page, null, viewport.name, theme, "status-error");
       await findings.getByRole("tab", { name: "Look up" }).click();
@@ -987,21 +993,21 @@ test.describe("Kubernetes agent learning UI", () => {
       await lookup.getByLabel("Workload").fill("ghost");
       await lookup.getByRole("button", { name: "Look up" }).click();
       const result = lookup.getByRole("status", { name: "Workload state" });
-      await expect(result).toContainText("Open findings unknown");
-      await expect(result.getByText("Unknown", { exact: true })).toHaveCount(4);
+      await expect(result).toHaveText("Versus has no learning data for this workload. Check the namespace and the name.");
       await shot(page, lookup, viewport.name, theme, "workload-unknown");
 
       const headlines: Array<[string, KubernetesLearningStatus, string]> = [
-        ["not-running", { state: "not_running", reason: "", workers: 0, clusters: [], warnings: [], effective_settings: null, observed_at: minutesAgo(0) }, "Learning worker is not running"],
-        ["stale", { ...running(), clusters: [{ ...running().clusters![0], stale: true, updated_at: minutesAgo(42) }], warnings: [{ lane: "", text: "Cluster east: learning status is stale; check the learning worker's log" }] }, "Status is stale"],
-        ["no-owner", { ...running(), reason: "no capacity: every replica holds 8 clusters", clusters: [{ cluster: "east", owner: "", stale: false, updated_at: minutesAgo(1), lanes: null }], warnings: [] }, "No worker owns this cluster"],
+        ["not-running", { state: "not_running", reason: "", workers: 0, clusters: [], warnings: [], effective_settings: null, observed_at: minutesAgo(0) }, "Learning is not running"],
+        ["stale", { ...running(), clusters: [{ ...running().clusters![0], stale: true, updated_at: minutesAgo(42) }], warnings: [{ lane: "", text: "The learning status of cluster east is out of date. Check the learning worker's log." }] }, "Status is out of date"],
+        ["starting", { ...running(), state: "not_learning", reason: "Nothing is learned right now. The reason for each kind of learning says what to do.", warnings: [], clusters: [{ ...running().clusters![0], lanes: (["logs", "events", "metrics"] as const).map((lane) => ({ lane, state: "starting", reason: "", paused: false, learned: null, target: null })) }] }, "Starting"],
+        ["no-owner", { ...running(), reason: "Every learning worker is busy with 8 clusters. Add a learning worker.", clusters: [{ cluster: "east", owner: "", stale: false, updated_at: minutesAgo(1), lanes: null }], warnings: [] }, "Waiting for a learning worker"],
       ];
       for (const [state, body, title] of headlines) {
         status = { json: body };
         await page.reload();
-        await expect(learning.getByText(title, { exact: true })).toBeVisible();
+        await expect(learning.locator("[role=status].pill")).toHaveText(title);
         if (state === "not-running") {
-          await expect(learning).toContainText("learningWorker.enabled: true");
+          await expect(learning).toContainText("Helm values");
           await expect(findings.getByRole("tab")).toHaveCount(0);
         }
         await learning.scrollIntoViewIfNeeded();
@@ -1021,7 +1027,7 @@ test.describe("Kubernetes agent learning UI", () => {
       await expect(findings).toContainText("Needs Enterprise");
       await expect(findings.getByRole("tab")).toHaveCount(0);
       // With every switch locked, the lanes' scroll box itself is still reached and scrolled by keyboard.
-      const box = learning.getByRole("region", { name: "Lanes", exact: true });
+      const box = learning.getByRole("region", { name: "What Versus learns from", exact: true });
       await learning.getByRole("button", { name: "Anomaly detection guide" }).focus();
       await page.keyboard.press("Tab");
       await expect(box).toBeFocused();
@@ -1038,14 +1044,34 @@ test.describe("Kubernetes agent learning UI", () => {
       await axe(page, 'section[aria-label="Kubernetes Agent"]');
     });
 
+    test(`a cluster whose learning stopped says so whole, in Why and under the title ${tag}`, async ({ page }) => {
+      const stopped = "Learning for this cluster stopped on an internal error. Versus tries again on its own, from what it last saved. If this repeats, report it with the learning worker's log.";
+      let owner = "worker-1";
+      const fixture = fixtureWith({ status: () => ({ json: { ...running(), state: "not_learning", reason: stopped, clusters: [{ ...running().clusters![0], owner, lanes: (["logs", "events", "metrics", "traces"] as const).map((lane) => ({ lane, state: "unavailable", reason: stopped, paused: false, learned: lane === "logs" ? null : 94, target: lane === "logs" ? null : 94 })) }] } }) });
+      const agent = await open(page, viewport, theme, fixture);
+      const learning = agent.getByRole("region", { name: "Agent learning", exact: true });
+      const lanes = learning.getByRole("table", { name: "What Versus learns from" });
+      await expect(learning.getByRole("status").filter({ hasText: /^Not learning$/ })).toBeVisible();
+      await expect(lanes.locator('tr[data-lane="logs"]')).toContainText(stopped);
+      await expect(lanes.locator('tr[data-lane="metrics"]')).toContainText("94 of 94 workloads");
+      await expect(lanes.locator('tr[data-lane="events"]')).toContainText("94 of 94 warning events");
+      await layoutChecks(page, agent, theme);
+      await shot(page, learning, viewport.name, theme, "learning-stopped-why");
+      owner = "";
+      await page.reload();
+      await expect(learning.getByText(stopped, { exact: true })).toBeVisible();
+      await layoutChecks(page, agent, theme);
+      await shot(page, learning, viewport.name, theme, "learning-stopped-banner");
+    });
+
     test(`traces toggle states ${tag}`, async ({ page }) => {
       const none = { state: "none" as const, trace_store_found: false, matches: [], checked: ["Service", "Deployment", "DaemonSet"], searched_for: ["tempo", "jaeger"] };
       const states: Array<{ state: string; detected: Partial<KubernetesAgentSettings["detected"]>; traces: boolean; lines: string[]; enabled: boolean; kept: boolean }> = [
-        { state: "traces-detected", detected: {}, traces: false, lines: ["tempo found in monitoring", "otel-collector found in observability"], enabled: true, kept: false },
-        { state: "traces-linked-only", traces: true, detected: { traces: null, trace_detection: none, trace_toggle: { state: "enabled", reason: "linked_source_answers", message: "trace source tempo-stg answers", linked_source: { name: "tempo-stg", answered: true, class: "" } } }, lines: ["trace source tempo-stg answers"], enabled: true, kept: false },
-        { state: "traces-off-kept", traces: true, detected: { traces: null, trace_detection: none, trace_toggle: { state: "disabled", reason: "no_backend", message: "No tracing backend found in this cluster" } }, lines: ["No tracing backend found in this cluster"], enabled: false, kept: true },
-        { state: "traces-not-answered", traces: false, detected: { traces: null, trace_detection: none, trace_toggle: { state: "disabled", reason: "no_backend", message: "No tracing backend found in this cluster", linked_source: { name: "tempo-stg", answered: false, class: "timeout" } } }, lines: ["No tracing backend found in this cluster", "Linked source tempo-stg did not answer: timeout"], enabled: false, kept: false },
-        { state: "traces-cannot-check", traces: false, detected: { traces: null, trace_detection: { ...none, state: "cannot_check", reason: "permission", checked: [] }, trace_toggle: { state: "disabled", reason: "cannot_check", message: "cannot check for a tracing backend: permission" } }, lines: ["cannot check for a tracing backend: permission"], enabled: false, kept: false },
+        { state: "traces-detected", detected: {}, traces: false, lines: ["Found Tempo in the monitoring namespace.", "Found OpenTelemetry Collector in the observability namespace."], enabled: true, kept: false },
+        { state: "traces-linked-only", traces: true, detected: { traces: null, trace_detection: none, trace_toggle: { state: "enabled", reason: "linked_source_answers", message: "The linked trace source tempo-stg is answering.", linked_source: { name: "tempo-stg", answered: true, class: "" } } }, lines: ["The linked trace source tempo-stg is answering."], enabled: true, kept: false },
+        { state: "traces-off-kept", traces: true, detected: { traces: null, trace_detection: none, trace_toggle: { state: "disabled", reason: "no_backend", message: "No tracing backend was found in this cluster. Link one as a trace data source." } }, lines: ["No tracing backend was found in this cluster. Link one as a trace data source."], enabled: false, kept: true },
+        { state: "traces-not-answered", traces: false, detected: { traces: null, trace_detection: none, trace_toggle: { state: "disabled", reason: "no_backend", message: "No tracing backend was found in this cluster. Link one as a trace data source.", linked_source: { name: "tempo-stg", answered: false, class: "timeout" } } }, lines: ["No tracing backend was found in this cluster. Link one as a trace data source.", "tempo-stg did not answer. It took too long to answer. Check its load."], enabled: false, kept: false },
+        { state: "traces-cannot-check", traces: false, detected: { traces: null, trace_detection: { ...none, state: "cannot_check", reason: "permission", checked: [] }, trace_toggle: { state: "disabled", reason: "cannot_check", message: "Versus is not allowed to look for a tracing backend. Check its Kubernetes role, or link a trace data source." } }, lines: ["Versus is not allowed to look for a tracing backend. Check its Kubernetes role, or link a trace data source."], enabled: false, kept: false },
       ];
       const fixture = fixtureWith();
       const agent = await open(page, viewport, theme, fixture);
@@ -1058,8 +1084,8 @@ test.describe("Kubernetes agent learning UI", () => {
         for (const line of item.lines) await expect(learning.getByText(line, { exact: true })).toBeVisible();
         if (item.enabled) await expect(toggle).toBeEnabled(); else await expect(toggle).toBeDisabled();
         if (item.traces) await expect(toggle).toBeChecked(); else await expect(toggle).not.toBeChecked();
-        await expect(learning.getByText("Saved setting kept: on", { exact: true })).toHaveCount(item.kept ? 1 : 0);
-        if (!item.enabled) await expect(toggle).toHaveAccessibleDescription(new RegExp(item.lines[0] + (item.kept ? ".*Saved setting kept: on" : "")));
+        await expect(learning.getByText("Traces is on. Learning starts when a trace data source answers.", { exact: true })).toHaveCount(item.kept ? 1 : 0);
+        if (!item.enabled) await expect(toggle).toHaveAccessibleDescription(new RegExp(item.lines[0] + (item.kept ? ".*Traces is on. Learning starts when a trace data source answers." : "")));
         const row = learning.locator('tr[data-lane="traces"]');
         await row.scrollIntoViewIfNeeded();
         await layoutChecks(page, row, theme);
@@ -1084,24 +1110,24 @@ test.describe("Kubernetes agent learning UI", () => {
       page.on("pageerror", (error) => errors.push(error.message));
       // The fixture answers the edition probes with 403 on purpose; the browser logs those as network errors.
       page.on("console", (message) => { if (message.type() === "error" && !/status of 403/.test(message.text())) errors.push(message.text()); });
-      const tempoFound = "tempo found in monitoring";
-      const longError = `cannot read tempo: ${"x".repeat(381)}`;
+      const tempoFound = "Found Tempo in the monitoring namespace.";
+      const longError = `The source ${"x".repeat(389)}`;
       expect(longError).toHaveLength(400);
-      const noBackend = "No tracing backend found in this cluster";
+      const noBackend = "No tracing backend was found in this cluster. Link one as a trace data source.";
       const noneFound = { traces: null, trace_detection: { state: "none", trace_store_found: false, matches: [], checked: ["Service", "Deployment"], searched_for: ["tempo", "jaeger"] }, trace_toggle: { state: "disabled", reason: "no_backend", message: noBackend } } satisfies Partial<KubernetesAgentSettings["detected"]>;
-      const linkedOnly = { ...noneFound, trace_toggle: { state: "enabled", reason: "linked_source_answers", message: "trace source tempo answers", linked_source: { name: "tempo", answered: true, class: "" } } } satisfies Partial<KubernetesAgentSettings["detected"]>;
+      const linkedOnly = { ...noneFound, trace_toggle: { state: "enabled", reason: "linked_source_answers", message: "The linked trace source tempo is answering.", linked_source: { name: "tempo", answered: true, class: "" } } } satisfies Partial<KubernetesAgentSettings["detected"]>;
       // The server sends learned and target only for a lane that is learning.
       const lane = (state: string, reason: string, learned: number | null, target: number | null): KubernetesLearningLane => ({ lane: "traces", state, reason, paused: state === "paused", learned, target });
       // The Logs row looks the same whatever the Traces reason is.
       const logsRows: Record<string, unknown> = {};
       const states: Array<{ state: string; detected: Partial<KubernetesAgentSettings["detected"]>; on: boolean; lane?: KubernetesLearningLane; pill: string; tone: string; why: string; hidden: string[]; enabled: boolean }> = [
-        { state: "traces-paused-not-linked", detected: {}, on: true, lane: lane("paused", "tracing backend tempo found in monitoring: link it as a trace data source", null, null), pill: "Paused", tone: "pill-warn", why: "Link tempo in monitoring as a trace data source", hidden: [tempoFound, "link it as"], enabled: true },
-        { state: "traces-paused-no-source", detected: linkedOnly, on: true, lane: lane("paused", "no trace data source is linked to this cluster: link one with kubernetes_cluster", null, null), pill: "Paused", tone: "pill-warn", why: "Link a trace data source to this cluster with kubernetes_cluster", hidden: [tempoFound, "no trace data source is linked"], enabled: true },
-        { state: "traces-unavailable-short", detected: {}, on: true, lane: lane("unavailable", "cannot read tempo: timeout", null, null), pill: "Unavailable", tone: "pill-bad", why: "cannot read tempo: timeout", hidden: [tempoFound], enabled: true },
+        { state: "traces-paused-not-linked", detected: {}, on: true, lane: lane("paused", "Found tempo in namespace monitoring. Link it as a trace data source to learn from it.", null, null), pill: "Paused", tone: "pill-warn", why: "Found tempo in namespace monitoring. Link it as a trace data source to learn from it.", hidden: [tempoFound], enabled: true },
+        { state: "traces-paused-no-source", detected: linkedOnly, on: true, lane: lane("paused", "Link a trace data source to this cluster to learn from its traces.", null, null), pill: "Paused", tone: "pill-warn", why: "Link a trace data source to this cluster to learn from its traces.", hidden: [tempoFound], enabled: true },
+        { state: "traces-unavailable-short", detected: {}, on: true, lane: lane("unavailable", "The data source tempo did not send traces: it took too long to answer. Check its load.", null, null), pill: "Unavailable", tone: "pill-bad", why: "The data source tempo did not send traces: it took too long to answer. Check its load.", hidden: [tempoFound], enabled: true },
         { state: "traces-unavailable-long", detected: {}, on: true, lane: lane("unavailable", longError, null, null), pill: "Unavailable", tone: "pill-bad", why: longError, hidden: [tempoFound], enabled: true },
-        { state: "traces-learning", detected: {}, on: true, lane: lane("learning", "", 94, 94), pill: "Learning", tone: "pill-accent", why: tempoFound, hidden: ["cannot read"], enabled: true },
-        { state: "traces-learning-short", detected: {}, on: true, lane: lane("learning", "8 services with no traces yet", 86, 94), pill: "Learning", tone: "pill-accent", why: "8 services with no traces yet", hidden: [tempoFound], enabled: true },
-        { state: "traces-off", detected: {}, on: false, pill: "Off", tone: "", why: tempoFound, hidden: ["cannot read"], enabled: true },
+        { state: "traces-learning", detected: {}, on: true, lane: lane("learning", "", 94, 94), pill: "Learning", tone: "pill-accent", why: "", hidden: [tempoFound], enabled: true },
+        { state: "traces-learning-short", detected: {}, on: true, lane: lane("learning", "8 services sent no traces. Check that they send traces.", 86, 94), pill: "Learning", tone: "pill-accent", why: "8 services sent no traces. Check that they send traces.", hidden: [tempoFound], enabled: true },
+        { state: "traces-off", detected: {}, on: false, pill: "Off", tone: "", why: tempoFound, hidden: ["did not send traces"], enabled: true },
         { state: "traces-locked", detected: noneFound, on: false, pill: "Off", tone: "", why: noBackend, hidden: [tempoFound], enabled: false },
         { state: "traces-locked-saved-on", detected: noneFound, on: true, lane: lane("paused", noBackend, null, null), pill: "Paused", tone: "pill-warn", why: noBackend, hidden: [tempoFound], enabled: false },
       ];
@@ -1123,7 +1149,8 @@ test.describe("Kubernetes agent learning UI", () => {
         const pill = row.locator("td").nth(2).locator(".pill");
         await expect(pill).toHaveText(item.pill);
         await expect(pill).toHaveClass(item.tone ? new RegExp(`(^|\\s)${item.tone}(\\s|$)`) : /^pill\s*$/);
-        await expect(row.locator("td").nth(4).getByText(item.why, { exact: true })).toBeVisible();
+        if (item.why) await expect(row.locator("td").nth(4).getByText(item.why, { exact: true })).toBeVisible();
+        else await expect(row.locator("td").nth(4)).toHaveText("");
         for (const text of item.hidden) await expect(row).not.toContainText(text);
         if (item.enabled) await expect(toggle).toBeEnabled(); else await expect(toggle).toBeDisabled();
         if (item.on) await expect(toggle).toBeChecked(); else await expect(toggle).not.toBeChecked();
@@ -1167,16 +1194,16 @@ test.describe("Kubernetes agent learning UI", () => {
       const lane = (name: string, state: string, reason: string): KubernetesLearningLane => ({ lane: name, state, reason, paused: false, learned: null, target: null });
       const rounds: Array<{ state: string; lanes: Array<{ lane: KubernetesLearningLane; pill: string; tone: string }> }> = [
         { state: "labels-waiting", lanes: [
-          { lane: lane("logs", "waiting for inventory", "not read yet"), pill: "Waiting for inventory", tone: "pill-accent" },
+          { lane: lane("logs", "waiting for inventory", "Waiting for the list of workloads. If this lasts, check that the main Versus server is running."), pill: "Waiting for workloads", tone: "pill-accent" },
           { lane: lane("events", "waiting for the first read", ""), pill: "Waiting for first read", tone: "pill-accent" },
-          { lane: lane("metrics", "map stale", ""), pill: "Inventory stale", tone: "pill-warn" },
-          { lane: lane("traces", "unavailable", "cannot read tempo: unauthorized"), pill: "Unavailable", tone: "pill-bad" },
+          { lane: lane("metrics", "map stale", ""), pill: "Out of date", tone: "pill-warn" },
+          { lane: lane("traces", "unavailable", "The data source tempo did not send traces: it rejected the credentials. Check them in the data source."), pill: "Unavailable", tone: "pill-bad" },
         ] },
-        { state: "labels-not-in-version", lanes: [
-          { lane: lane("logs", "inputs not available in this version", ""), pill: "Not in this version", tone: "" },
+        { state: "labels-versions-differ", lanes: [
+          { lane: lane("logs", "inputs not available in this version", ""), pill: "Versions differ", tone: "" },
           { lane: lane("events", "starting", ""), pill: "Starting", tone: "pill-accent" },
-          { lane: lane("metrics", "unavailable", "timeout"), pill: "Unavailable", tone: "pill-bad" },
-          { lane: lane("traces", "learning", "from tempo by service"), pill: "Learning", tone: "pill-accent" },
+          { lane: lane("metrics", "unavailable", "The cluster took too long to send metrics, so CPU and memory are not checked. Check the load on its API server."), pill: "Unavailable", tone: "pill-bad" },
+          { lane: lane("traces", "learning", "Reads traces from tempo."), pill: "Learning", tone: "pill-accent" },
         ] },
       ];
       let lanes: KubernetesLearningLane[] = [];
@@ -1255,7 +1282,7 @@ test.describe("Kubernetes agent learning UI", () => {
       // Without a fresh read nothing is saved, and the edit stays.
       fixture.read = () => ({ status: 500, json: { error: "unavailable" } });
       await bar.getByRole("button", { name: "Save changes" }).click();
-      await expect(bar.getByRole("alert")).toHaveText("Save failed");
+      await expect(bar.getByRole("alert")).toHaveText(/^Changes not saved\. /);
       expect(fixture.writes).toHaveLength(0);
       await expect(bar).toContainText("1 unsaved change");
       await shot(page, null, viewport.name, theme, "stale-page-read-failed");
@@ -1270,7 +1297,7 @@ test.describe("Kubernetes agent learning UI", () => {
       // The same for log capture: they set the delay, this page changes one mapping field.
       const settings = await openSettings(page);
       const card = settings.getByRole("region", { name: "Log capture at break" });
-      const delay = card.getByRole("spinbutton", { name: "Ingestion delay override (seconds)" });
+      const delay = card.getByRole("spinbutton", { name: "Wait for logs (seconds)" });
       await expect(delay).toHaveValue("");
       const capture = { ...fixture.settings.break_logs, ingest_delay: 45 };
       fixture.settings = { ...fixture.settings, break_logs: capture };
@@ -1327,7 +1354,7 @@ test.describe("Kubernetes agent learning UI", () => {
       await card.getByRole("button", { name: "Test link" }).click();
       await expect(settings.getByRole("button", { name: "Warnings 1" })).toBeVisible();
       await expect(card.getByLabel("Pod label")).toHaveValue("pod_name");
-      await expect(settings.getByText("Settings unavailable")).toHaveCount(0);
+      await expect(settings.getByText("Could not load the settings")).toHaveCount(0);
       await layoutChecks(page, settings, theme);
       await shot(page, null, viewport.name, theme, "settings-refresh-failed");
 
@@ -1336,7 +1363,7 @@ test.describe("Kubernetes agent learning UI", () => {
       fixture.settings = { ...fixture.settings, sources: [], linked_source_missing: true };
       fixture.save = () => ({ status: 400, json: { error: "invalid arguments" } });
       await card.getByRole("button", { name: "Save", exact: true }).click();
-      await expect(card.getByRole("alert")).toHaveText("Save failed");
+      await expect(card.getByRole("alert")).toHaveText(/^Changes not saved\. /);
       const marker = settings.getByRole("button", { name: "Warnings 1" });
       await marker.focus();
       await expect(page.getByRole("list", { name: "Settings warnings" })).toContainText("The saved source loki-prod is no longer available");
@@ -1359,7 +1386,7 @@ test.describe("Kubernetes agent learning UI", () => {
       await expect(learning.getByRole("switch", { name: "Events learning" })).toBeChecked();
       const settings = await openSettings(page);
       const card = settings.getByRole("region", { name: "Log capture at break" });
-      const delay = card.getByRole("spinbutton", { name: "Ingestion delay override (seconds)" });
+      const delay = card.getByRole("spinbutton", { name: "Wait for logs (seconds)" });
       await delay.fill("30");
       // Another admin turns Events off and narrows the scope while this page still holds the older learning.
       const theirs = { ...fixture.settings.learning, events: false, scope: { include: ["payments"], exclude: ["kube-system"] } };
@@ -1517,19 +1544,17 @@ const docsAgo = (minutes: number) => new Date(docsNow - minutes * 60_000).toISOS
 const docsClock = (minutes: number) => docsAgo(minutes).slice(11, 16);
 const docsCluster = "production";
 const docsScale = 3;
-type DocsPhase = "grace" | "after";
-// The worker's own line for the default stream budget: 32 streams, a quarter
-// kept for comparisons, so at most 24 workloads are followed.
-const docsLogsReason = "logs followed for 24 of 318 workloads: stream budget 32 (logs.streams), 8 kept for comparisons (logs.comparison_share)";
-
-// A learning Traces lane names the source it reads and how.
-const docsTracesReason = "from tempo by span search";
+// "quiet" is past the grace with no alert_layers set yet, so nothing has alerted.
+type DocsPhase = "grace" | "after" | "quiet";
+// Every text below reads as the server words it. By default at most 24
+// workloads have their logs followed at once.
+const docsLogsReason = "Follows the logs of 24 of 318 workloads, the most it can at once. To choose which, narrow the namespaces in Edit scope, which applies to logs, events, metrics and traces.";
 
 /** A baseline finding's values as the worker sends them: the signal against its usual level, then the Pod count. */
-function docsBaselineValues(signal: { name: string; unit: string; value: number; against: number; ratio: number }, replicas: number): KubernetesLearningFinding["values"] {
+function docsBaselineValues(signal: { name: string; code: string; unit: string; value: number; against: number; ratio: number }, replicas: number): KubernetesLearningFinding["values"] {
   return [
-    { ...signal, against_what: "usual level; this hour not learned yet" },
-    { name: "replicas", unit: "Pods", value: replicas, against: null, against_what: "", ratio: null },
+    { ...signal, against_what: "usual level" },
+    { name: "Pods running", code: "replicas", unit: "Pods", value: replicas, against: null, against_what: "", ratio: null },
   ];
 }
 
@@ -1544,21 +1569,21 @@ function docsStatus(phase: DocsPhase, without: string[] = []): KubernetesLearnin
     { lane: "logs", state: "learning", reason: docsLogsReason, paused: false, learned: 24, target: 318 },
     { lane: "events", state: "learning", reason: "", paused: false, learned: 318, target: 318 },
     { lane: "metrics", state: "learning", reason: "", paused: false, learned: 318, target: 318 },
-    { lane: "traces", state: "learning", reason: docsTracesReason, paused: false, learned: 94, target: 94 },
+    { lane: "traces", state: "learning", reason: "", paused: false, learned: 94, target: 94 },
   ].filter((lane) => !without.includes(lane.lane));
   return {
     state: "running", reason: "", workers: 1, observed_at: docsAgo(0), warnings: [],
     clusters: [{
       cluster: docsCluster, owner: "versus-learning-worker-7c9f6-2xkq8", stale: false, updated_at: docsAgo(0.5), lanes,
       first_grace_ends_at: phase === "grace" ? docsAgo(-15 * 60) : docsAgo(9 * 24 * 60),
-      findings_today: phase === "grace" ? { total: 7, shadow: 7, notified: 0 } : { total: 7, shadow: 4, notified: 3 },
+      findings_today: phase !== "after" ? { total: 7, shadow: 7, notified: 0 } : { total: 7, shadow: 4, notified: 3 },
     }],
-    effective_settings: { first_grace: { value: "24h", source: "default" } },
+    effective_settings: { first_grace: { value: "24h", source: "default" }, alert_layers: phase === "after" ? { value: "[baseline]", source: "cluster" } : { value: "[]", source: "default" } },
   };
 }
 
 function docsFinding(phase: DocsPhase, finding: Partial<KubernetesLearningFinding> & Pick<KubernetesLearningFinding, "key" | "layer" | "subject_kind" | "subject" | "workload" | "verdict" | "values">, notified = ""): KubernetesLearningFinding {
-  const shadow = phase === "grace" || !notified;
+  const shadow = phase !== "after" || !notified;
   return {
     cluster: docsCluster, state: "open", end_reason: "", churn: "", first_seen: docsAgo(30), last_seen: docsAgo(2), repeats: 1,
     delivery: shadow ? "shadow" : "notified", incident_id: shadow ? "" : notified, shadow_reason: !shadow ? "" : phase === "grace" ? "first_grace" : "layer_in_shadow",
@@ -1570,23 +1595,23 @@ function docsOpen(phase: DocsPhase): KubernetesLearningFinding[] {
   return [
     docsFinding(phase, {
       key: "sibling/pod/logging/fluent-bit-hs4cf/cpu", layer: "sibling", subject_kind: "pod", subject: "logging/fluent-bit-hs4cf", workload: "logging/fluent-bit",
-      verdict: "CPU busy Pod compared with the other fluent-bit Pods", first_seen: docsAgo(11), repeats: 5,
-      values: [{ name: "cpu", unit: "m", value: 217, against: 10.9, against_what: "median of the other Pods", ratio: 19.9 }],
+      verdict: "CPU is 20 times the typical level of the other Pods", first_seen: docsAgo(11), repeats: 5,
+      values: [{ name: "CPU", code: "cpu", unit: "m", value: 218, against: 10.9, against_what: "typical level of the other Pods", ratio: 20 }],
     }),
     docsFinding(phase, {
       key: "version/rollout/payments/payment-service-7f9c8d6b5", layer: "version", subject_kind: "rollout", subject: "payments/payment-service-7f9c8d6b5", workload: "payments/payment-service",
-      verdict: `Rollout stalled: progress deadline exceeded; 1 new Pod not scheduled (Unschedulable); new Pods not Ready since ${docsClock(34)} UTC`, first_seen: docsAgo(34), repeats: 17,
-      values: [{ name: "new_pods_ready", unit: "pods", value: 1, against: null, against_what: "", ratio: null }, { name: "new_pods_wanted", unit: "pods", value: 3, against: null, against_what: "", ratio: null }, { name: "new_pods_not_scheduled", unit: "pods", value: 1, against: null, against_what: "", ratio: null }],
+      verdict: `The rollout is stuck: 2 new Pods waiting for a node since ${docsClock(66)} UTC`, first_seen: docsAgo(34), repeats: 17,
+      values: [{ name: "New Pods ready", code: "new_pods_ready", unit: "pods", value: 3, against: null, against_what: "", ratio: null }, { name: "New Pods wanted", code: "new_pods_wanted", unit: "pods", value: 5, against: null, against_what: "", ratio: null }, { name: "New Pods not placed on a node", code: "new_pods_not_scheduled", unit: "pods", value: 2, against: null, against_what: "", ratio: null }],
     }),
     docsFinding(phase, {
       key: "baseline/workload/checkout/checkout-api/cpu", layer: "baseline", subject_kind: "workload", subject: "checkout/checkout-api", workload: "checkout/checkout-api",
-      verdict: "workload off its usual level", first_seen: docsAgo(41), repeats: 8,
-      values: docsBaselineValues({ name: "cpu median", unit: "m", value: 420, against: 110, ratio: 3.82 }, 4),
+      verdict: "CPU is 3.8 times its usual level", first_seen: docsAgo(41), repeats: 8,
+      values: docsBaselineValues({ name: "CPU, typical Pod", code: "cpu median", unit: "m", value: 420, against: 110, ratio: 3.82 }, 4),
     }, "inc-4821"),
     docsFinding(phase, {
       key: "baseline/workload/catalog/catalog-api/memory", layer: "baseline", subject_kind: "workload", subject: "catalog/catalog-api", workload: "catalog/catalog-api",
-      verdict: "workload off its usual level", first_seen: docsAgo(58), repeats: 12,
-      values: docsBaselineValues({ name: "memory median", unit: "MiB", value: 1840, against: 760, ratio: 2.42 }, 6),
+      verdict: "Memory is 2.4 times its usual level", first_seen: docsAgo(58), repeats: 12,
+      values: docsBaselineValues({ name: "Memory, typical Pod", code: "memory median", unit: "MiB", value: 1840, against: 760, ratio: 2.42 }, 6),
     }, "inc-4819"),
   ];
 }
@@ -1594,39 +1619,42 @@ function docsOpen(phase: DocsPhase): KubernetesLearningFinding[] {
 function docsEnded(phase: DocsPhase): KubernetesLearningFinding[] {
   return [
     docsFinding(phase, {
-      key: "baseline/workload/search/search-indexer/cpu", layer: "baseline", subject_kind: "workload", subject: "search/search-indexer", workload: "search/search-indexer", state: "ended", end_reason: "back to its usual level",
-      verdict: "workload off its usual level", first_seen: docsAgo(132), last_seen: docsAgo(96), repeats: 14,
-      values: docsBaselineValues({ name: "cpu median", unit: "m", value: 1900, against: 620, ratio: 3.06 }, 4),
+      key: "baseline/workload/search/search-indexer/cpu", layer: "baseline", subject_kind: "workload", subject: "search/search-indexer", workload: "search/search-indexer", state: "ended", end_reason: "Back to normal",
+      verdict: "CPU is 3.1 times its usual level", first_seen: docsAgo(132), last_seen: docsAgo(96), repeats: 14,
+      values: docsBaselineValues({ name: "CPU, typical Pod", code: "cpu median", unit: "m", value: 1900, against: 620, ratio: 3.06 }, 4),
     }, "inc-4807"),
     docsFinding(phase, {
-      key: "version/rollout/web/storefront-5b8d7c9f4", layer: "version", subject_kind: "rollout", subject: "web/storefront-5b8d7c9f4", workload: "web/storefront", state: "ended", end_reason: "rollout finished",
-      verdict: `Rollout stalled: new Pods not Ready since ${docsClock(205)} UTC`, first_seen: docsAgo(205), last_seen: docsAgo(171), repeats: 9,
-      values: [{ name: "new_pods_ready", unit: "pods", value: 0, against: null, against_what: "", ratio: null }, { name: "new_pods_wanted", unit: "pods", value: 2, against: null, against_what: "", ratio: null }, { name: "new_pods_not_scheduled", unit: "pods", value: 0, against: null, against_what: "", ratio: null }],
+      key: "version/rollout/web/storefront-5b8d7c9f4", layer: "version", subject_kind: "rollout", subject: "web/storefront-5b8d7c9f4", workload: "web/storefront", state: "ended", end_reason: "Not seen again",
+      verdict: `The rollout is stuck: 2 new Pods not ready since ${docsClock(237)} UTC`, first_seen: docsAgo(205), last_seen: docsAgo(171), repeats: 9,
+      values: [{ name: "New Pods ready", code: "new_pods_ready", unit: "pods", value: 0, against: null, against_what: "", ratio: null }, { name: "New Pods wanted", code: "new_pods_wanted", unit: "pods", value: 2, against: null, against_what: "", ratio: null }, { name: "New Pods not placed on a node", code: "new_pods_not_scheduled", unit: "pods", value: 0, against: null, against_what: "", ratio: null }],
     }),
     docsFinding(phase, {
-      key: "sibling/pod/orders/orders-worker-5d7c9-x2b8k/memory", layer: "sibling", subject_kind: "pod", subject: "orders/orders-worker-5d7c9-x2b8k", workload: "orders/orders-worker", state: "ended", end_reason: "Pod deleted",
-      verdict: "Memory high Pod compared with the other orders-worker Pods", first_seen: docsAgo(296), last_seen: docsAgo(248), repeats: 6,
-      values: [{ name: "memory", unit: "MiB", value: 912, against: 304, against_what: "median of the other Pods", ratio: 3 }],
+      key: "sibling/pod/orders/orders-worker-5d7c9-x2b8k/memory", layer: "sibling", subject_kind: "pod", subject: "orders/orders-worker-5d7c9-x2b8k", workload: "orders/orders-worker", state: "ended", end_reason: "It no longer exists in the cluster",
+      verdict: "Memory is 3 times the typical level of the other Pods", first_seen: docsAgo(296), last_seen: docsAgo(248), repeats: 6,
+      values: [{ name: "Memory", code: "memory", unit: "MiB", value: 912, against: 304, against_what: "typical level of the other Pods", ratio: 3 }],
     }),
   ];
 }
 
 function docsWorkload(namespace: string, workload: string): KubernetesLearningWorkload {
-  const rollout = namespace === "payments";
+  const rollout = namespace === "payments", daemonSet = workload === "fluent-bit";
   const open = ["payments/payment-service", "checkout/checkout-api", "catalog/catalog-api", "logging/fluent-bit"].includes(`${namespace}/${workload}`) ? 1 : 0;
   return {
     cluster: docsCluster, namespace, workload, state: "known", open_findings: open, updated_at: docsAgo(1),
-    layer_states: [{ layer: "baseline", state: "learned", reason: "" }, { layer: "sibling", state: "learned", reason: "" }, { layer: "version", state: rollout ? "watching_rollout" : "no_rollout", reason: "" }],
+    layer_states: [{ layer: "baseline", state: "learned", reason: "" }, daemonSet
+      ? { layer: "sibling", state: "not_comparable", reason: "Pods of a DaemonSet do different work on each node, so their memory is not compared, and CPU only when one Pod is far busier than the rest." }
+      : { layer: "sibling", state: "learned", reason: "" }, { layer: "version", state: rollout ? "watching_rollout" : "no_rollout", reason: rollout ? "New Pods are being compared with the old ones." : "" }],
   };
 }
 
 test.describe("Kubernetes agent learning documentation captures", () => {
   test.skip(process.env.E2E_KUBERNETES_LEARNING_DOCS !== "1", "documentation captures run on request");
-  test.use({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: docsScale, colorScheme: "dark" });
+  test.use({ viewport: { width: 1440, height: 1000 }, deviceScaleFactor: docsScale, colorScheme: "dark" });
 
   test("healthy agent tab, lanes, findings, panels, lookup and save bar", async ({ page }) => {
     test.setTimeout(240_000);
-    const viewport = viewports[0];
+    // Tall enough to show the whole side menu.
+    const viewport = { ...viewports[0], height: 1000 };
     const theme = "dark";
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
@@ -1634,10 +1662,11 @@ test.describe("Kubernetes agent learning documentation captures", () => {
     let phase: DocsPhase = "grace";
     let withoutLanes: string[] = [];
     let noFindings = false;
+    let onlyLayer = "";
     const fixture = fixtureWith({
       settings: docsSettings(),
       status: () => ({ json: docsStatus(phase, withoutLanes) }),
-      findings: (state) => ({ json: { items: state === "open" ? (noFindings ? [] : docsOpen(phase)) : state === "ended" ? docsEnded(phase) : [], next_cursor: null } }),
+      findings: (state) => ({ json: { items: state === "open" ? (noFindings ? [] : docsOpen(phase).filter((item) => !onlyLayer || item.layer === onlyLayer)) : state === "ended" ? docsEnded(phase) : [], next_cursor: null } }),
       workload: (namespace, workload) => ({ json: docsWorkload(namespace, workload) }),
     });
     await page.clock.setFixedTime(new Date(docsNow));
@@ -1650,7 +1679,7 @@ test.describe("Kubernetes agent learning documentation captures", () => {
     // The two feeds stay open, as they do against a real server.
     await page.route(/\/api\/admin\/kubernetes\/(commits\/)?stream(\?|$)/, () => new Promise<void>(() => undefined));
     const learning = agent.getByRole("region", { name: "Agent learning", exact: true });
-    const lanes = learning.getByRole("table", { name: "Learning lanes" });
+    const lanes = learning.getByRole("table", { name: "What Versus learns from" });
     const findings = agent.getByRole("region", { name: "Findings", exact: true });
     const table = findings.getByRole("table", { name: "Open findings" });
     const panel = page.getByRole("dialog", { name: "Finding details" });
@@ -1672,6 +1701,8 @@ test.describe("Kubernetes agent learning documentation captures", () => {
       expect(text, "clean data: no unknown, paused, stale or unavailable state").not.toMatch(/Unknown|Paused|stale|unavailable|not answering/i);
       await expect(agent.locator("header").getByText("Read only", { exact: true })).toHaveCount(0);
       expect(text, "no customer or test cluster names").not.toMatch(/\beast\b|mobile-stg/);
+      const cut = await agent.locator("[data-verdict-lines]").evaluateAll((cells) => cells.filter((cell) => cell.scrollHeight > cell.clientHeight + 1).map((cell) => cell.textContent));
+      expect(cut, "every What happened text shows whole").toEqual([]);
       await page.mouse.move(0, 0);
       await layoutChecks(page, agent, theme);
     };
@@ -1696,9 +1727,9 @@ test.describe("Kubernetes agent learning documentation captures", () => {
       await page.screenshot({ path: file, fullPage, animations: "disabled" });
       await sized(file, viewport.width);
     };
-    /** The whole 1440 x 900 window with the panel open over the tab, as a user sees it after clicking a row. */
+    /** The whole 1440 x 1000 window with the panel open over the tab, as a user sees it after clicking a row. */
     const panelShot = async (what: string) => {
-      await expect(panel.getByRole("list", { name: "Layers" })).toBeVisible();
+      await expect(panel.getByRole("list", { name: "Compared with" })).toBeVisible();
       await expect(panel.getByText(/^Loading/)).toHaveCount(0);
       const text = await panel.innerText();
       expect(text).not.toMatch(/Unknown|unavailable/i);
@@ -1707,7 +1738,9 @@ test.describe("Kubernetes agent learning documentation captures", () => {
       await layoutChecks(page, panel, theme);
       await drawer.evaluate((el) => Promise.all(el.getAnimations().map((animation) => animation.finished)));
       const size = page.viewportSize()!;
-      expect(size, "the panel shows in the docs window").toEqual({ width: viewport.width, height: 900 });
+      expect(size, "the panel shows in the docs window").toEqual({ width: viewport.width, height: viewport.height });
+      // Clicking a row can scroll the page behind the panel; the capture shows it from the top.
+      await page.evaluate(() => { document.querySelector("main")!.scrollTop = 0; });
       await windowShot(what);
       await page.keyboard.press("Escape");
       await expect(panel).toHaveCount(0);
@@ -1716,7 +1749,7 @@ test.describe("Kubernetes agent learning documentation captures", () => {
     // During the first grace: the whole tab, the card, the switches, the rollout panel.
     await load(4);
     for (const name of switchNames) await expect(lanes.getByRole("switch", { name })).toBeChecked();
-    await expect(learning.getByLabel("Learning summary").getByText("First grace ends", { exact: true })).toBeVisible();
+    await expect(learning.getByLabel("Learning summary").getByText("Ready to alert", { exact: true })).toBeVisible();
     await expect(lanes.locator('tr[data-lane="logs"]')).toContainText(docsLogsReason);
     // Log capture lives in the cluster settings, behind the gear.
     await expect(agent.getByRole("region", { name: "Log capture at break" })).toHaveCount(0);
@@ -1731,11 +1764,12 @@ test.describe("Kubernetes agent learning documentation captures", () => {
     await page.screenshot({ path: switchesFile, animations: "disabled", clip: { x: tableBox.x, y: tableBox.y, width: Math.round(stateBox.x + stateBox.width - tableBox.x), height: tableBox.height } });
     await sized(switchesFile, Math.round(stateBox.x + stateBox.width - tableBox.x));
     await shotOf(lanes, "traces-on-backend-found");
-    await expect(lanes.locator('tr[data-lane="traces"]')).toContainText(docsTracesReason);
+    // A lane that learns everything has nothing to explain: its Why is empty.
+    for (const lane of ["events", "metrics", "traces"]) await expect(lanes.locator(`tr[data-lane="${lane}"] td`).last()).toHaveText("");
 
     await table.getByRole("button", { name: "payments/payment-service" }).click();
-    await expect(panel).toContainText("of 3 Ready");
-    await expect(panel.getByRole("list", { name: "New Pods not Ready" }).getByRole("listitem")).toHaveText([/New Pod\s*Unschedulable/, /New Pod\s*Not Ready/]);
+    await expect(panel).toContainText("of 5 ready");
+    await expect(panel.getByRole("list", { name: "New Pods not ready" }).getByRole("listitem")).toHaveText([/New Pod\s*Waiting for a node/, /New Pod\s*Waiting for a node/]);
     await panelShot("panel-rollout");
 
     // One unsaved change: the Save bar rests on the window bottom.
@@ -1761,12 +1795,12 @@ test.describe("Kubernetes agent learning documentation captures", () => {
     await shotOf(learning, "metrics-locked");
 
     // Traces off: no tracing backend in the cluster.
-    fixture.settings = docsSettings({ traces: null, trace_detection: { state: "none", trace_store_found: false, matches: [], checked: ["Service", "Deployment", "DaemonSet"], searched_for: ["tempo", "jaeger"] }, trace_toggle: { state: "disabled", reason: "no_backend", message: "No tracing backend found in this cluster" } }, { traces: false });
+    fixture.settings = docsSettings({ traces: null, trace_detection: { state: "none", trace_store_found: false, matches: [], checked: ["Service", "Deployment", "DaemonSet"], searched_for: ["tempo", "jaeger"] }, trace_toggle: { state: "disabled", reason: "no_backend", message: "No tracing backend was found in this cluster. Link one as a trace data source." } }, { traces: false });
     withoutLanes = ["traces"];
     await load(4);
     await expect(lanes.getByRole("switch", { name: "Traces learning" })).toBeDisabled();
     await expect(lanes.getByRole("switch", { name: "Traces learning" })).not.toBeChecked();
-    await expect(lanes.locator('tr[data-lane="traces"]')).toContainText("No tracing backend found in this cluster");
+    await expect(lanes.locator('tr[data-lane="traces"]')).toContainText("No tracing backend was found in this cluster. Link one as a trace data source.");
     await shotOf(lanes, "traces-off-no-backend");
 
     // No findings.
@@ -1780,18 +1814,43 @@ test.describe("Kubernetes agent learning documentation captures", () => {
     noFindings = false;
     phase = "after";
     await load(4);
-    await expect(learning.getByLabel("Learning summary")).not.toContainText("First grace");
-    await expect(table.getByText("Notified", { exact: true })).toHaveCount(2);
-    await expect(table.getByText("Shadow", { exact: true })).toHaveCount(2);
+    await expect(learning.getByLabel("Learning summary")).not.toContainText("Ready to alert");
+    await expect(table.getByText("Alerted", { exact: true })).toHaveCount(2);
+    await expect(table.getByText("Not alerted", { exact: true })).toHaveCount(2);
     await expect(findings.getByRole("tab", { name: "Open 4" })).toHaveAttribute("aria-selected", "true");
     await fitViewportToContent(page, viewport.width);
     await windowShot("agent-tab-after-grace", true);
     await page.setViewportSize({ width: viewport.width, height: viewport.height });
     await shotOf(findings, "findings-open");
 
+    // No layer may alert yet: the help on one Last version finding, with what to add.
+    phase = "quiet";
+    onlyLayer = "version";
+    await load(1);
+    await page.setViewportSize({ width: 1180, height: viewport.height });
+    const row = table.locator("tbody tr"), help = page.getByRole("tooltip");
+    await row.scrollIntoViewIfNeeded();
+    await row.getByText("Not alerted", { exact: true }).hover();
+    await expect(help).toContainText("Alerts are off for findings from Last version. To turn them on, add version to alert_layers in connectors.yaml.");
+    await expect(help.locator("pre")).toHaveText(["connectors:", "  kubernetes:", "    anomaly_detection:", "      alert_layers: [version]"].join("\n"));
+    await expect(help).toContainText("With Helm, set it under anomalyDetection in your values file, then run helm upgrade.");
+    await expect(help).not.toContainText("Keep the values");
+    const card = (await findings.boundingBox())!, helpBox = (await help.boundingBox())!;
+    // The crop ends before the First seen column, which this width would cut.
+    const next = (await table.getByRole("columnheader", { name: /^First seen/ }).boundingBox())!;
+    const left = Math.floor(card.x), top = Math.floor(card.y), width = Math.floor(next.x) - left;
+    expect(helpBox.x + helpBox.width, "the help box is whole in the crop").toBeLessThan(left + width);
+    const helpFile = docFile("not-alerted-help");
+    await page.screenshot({ path: helpFile, animations: "disabled", clip: { x: left, y: top, width, height: Math.ceil(helpBox.y + helpBox.height + 16) - top } });
+    await sized(helpFile, width);
+    await page.keyboard.press("Escape");
+    onlyLayer = "";
+    phase = "after";
+    await load(4);
+
     await table.getByRole("button", { name: "checkout/checkout-api" }).click();
-    await expect(panel.getByRole("img", { name: "Value 420m" })).toBeVisible();
-    await expect(panel.getByRole("img", { name: "3.82× usual" })).toBeVisible();
+    await expect(panel.getByRole("img", { name: "Value 0.42 CPU cores" })).toBeVisible();
+    await expect(panel.getByRole("img", { name: "3.8 times, compared with usual level" })).toBeVisible();
     await expect(panel.getByRole("link", { name: "Incident" })).toBeVisible();
     await panelShot("panel-cpu");
 
@@ -1834,12 +1893,12 @@ test.describe("Kubernetes agent learning documentation captures", () => {
 
     // A linked Loki source: mapping, Test link with its result, ingestion delay and Save.
     fixture.settings = { ...docsSettings(), break_logs: { ...docsSettings().break_logs, linked_source: "loki-prod" }, sources: [{ name: "loki-prod", type: "loki", scope: `{cluster="${docsCluster}"}`, health: "healthy" }] };
-    await page.route("**/api/admin/kubernetes/agent-settings/test-link", (route) => route.fulfill({ json: { lines: 1284, namespace: "payments", workload: "payment-service", duration_ms: 900, truncated: false, preview: JSON.stringify([{ type: "loki", query: `{cluster="${docsCluster}"}`, from: docsAgo(15), to: docsAgo(0), limit: 500 }]) } }));
+    await page.route("**/api/admin/kubernetes/agent-settings/test-link", (route) => route.fulfill({ json: { lines: 1284, namespace: "payments", workload: "payment-service", duration_ms: 900, truncated: false, preview: JSON.stringify([{ type: "loki", query: `{cluster="${docsCluster}",namespace="payments",pod=~"payment-service-.*"}`, from: docsAgo(15), to: docsAgo(0), limit: 500 }]) } }));
     await openSettings(page);
     await page.reload();
     const linked = page.getByRole("region", { name: "Cluster settings", exact: true }).getByRole("region", { name: "Log capture at break" });
     const mapping = linked.getByRole("region", { name: "Loki mapping" });
-    await expect(mapping.getByRole("spinbutton", { name: "Ingestion delay override (seconds)" })).toBeVisible();
+    await expect(mapping.getByRole("spinbutton", { name: "Wait for logs (seconds)" })).toBeVisible();
     await mapping.getByRole("button", { name: "Test link" }).click();
     await expect(mapping.getByText("Found 1,284 lines", { exact: true })).toBeVisible();
     await expect(mapping.getByRole("button", { name: "Save", exact: true })).toBeVisible();

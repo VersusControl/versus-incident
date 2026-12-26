@@ -35,7 +35,7 @@ func (controller *KubernetesAdminController) saveIssueAlerts(ctx *fiber.Ctx) err
 		}
 		cfg := config.GetConfigForAlert(ctx.UserContext(), nil)
 		if !(cfg.Alert.Slack.Enable || cfg.Alert.Telegram.Enable || cfg.Alert.Viber.Enable || cfg.Alert.Email.Enable || cfg.Alert.MSTeams.Enable || cfg.Alert.Lark.Enable) {
-			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Enable an alert channel before enabling issue alerts."})
+			return refusal{fiber.StatusBadRequest, "no_channel", "Turn on an alert channel first, then turn on issue alerts."}.send(ctx)
 		}
 	}
 	err := requestKubernetesService(ctx).SaveIssueAlertSettings(ctx.UserContext(), request.Enabled, request.Level, strings.Clone(middleware.RequestActor(ctx)))

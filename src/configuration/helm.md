@@ -22,6 +22,8 @@ You need:
 - Helm 3.8 or newer (the chart is published as an OCI artifact). The upgrade
   commands use `--reset-then-reuse-values`, which needs Helm 3.14; on older
   Helm, pass your values file and `--set` flags again instead.
+- At least 512 MiB of memory for Versus. The chart sets this limit; if you
+  change `resources.limits.memory`, don't go below `512Mi`.
 
 Every setup needs the namespace and a sign-in secret:
 
@@ -126,9 +128,9 @@ service, each with its count.
   as in [Loki credentials](#loki-credentials). See [Regex](/agent/regex).
 - **Which service.** The service name is read from the log line itself, such
   as `service=checkout` or `app=checkout`, not from the Loki stream label in
-  your `query`. Lines without one are grouped under `—`.
+  your `query`. Lines without one are grouped under "No service found".
 
-![Agent Learning → Logs during training: learned log templates grouped by service, each with its count and a known verdict](../docs/images/quickstart-sre-patterns-dark.png)
+![Agent Learning → Logs during training: learned log patterns grouped by service, each with its count, usual rate and the verdict Known](../docs/images/quickstart-sre-patterns-dark.png)
 
 ### Switch to detect mode
 
@@ -218,8 +220,7 @@ The agent and the Kubernetes connector stay off.
 | `oncall` | Commented out, ready to turn on. |
 
 **1. Install** with the channel credentials on the command line. The chart
-keeps them in its own Secret; it has no option to read them from a Secret you
-create, so never write them in the values file:
+keeps them in its own Secret. Never write them in the values file:
 
 ```bash
 curl -LO https://raw.githubusercontent.com/VersusControl/versus-incident/main/examples/kubernetes/values-webhook-only.yaml
@@ -328,15 +329,28 @@ kubectl -n versus get secret versus-incident -o jsonpath='{.data.gateway_secret}
 | `gatewaySecretExistingSecret` | Read the sign-in secret from a Secret you create (key `gateway_secret`). | `""` |
 | `config.publicHost` | The exact URL users open in the browser. See [Exposing the UI](#exposing-the-ui). | `""` |
 | `storage.type` | `file` or `postgres`. | `file` |
+| `storage.file.maxHistoryBytes` | Size of the incident history with file storage. The oldest incidents are dropped above it; raise it together with the memory limit. | `50331648` |
 | `storage.persistence.enabled` | Mount a PersistentVolumeClaim at `/app/data` (file storage). | `false` |
 | `connectors.kubernetes.enabled` | Turn on the Kubernetes connector and its read-only role. | `false` |
 | `agent.enable` | Turn on the SRE Agent. | `false` |
 | `agent.mode` | `training`, `shadow` or `detect`. | `training` |
 | `agent.sources` | Log sources the agent reads. | `[]` |
-| `agent.ai.enable` | Let the agent call a model. | `false` |
+| `agent.ai.enable` | Turns on AI for alert summaries, analysis, chat and runbook search. When off, nothing is sent to the AI provider. | `false` |
 | `agent.ai.provider` | `openai`, `deepseek`, `qwen`, `ollama`, `claude` or `gemini`. | `openai` |
 | `agent.ai.apiKey` | Key for that provider, kept in the chart Secret. Pass it with `--set-string`. | `""` |
 | `alert.<channel>.enable` | Turn on `slack`, `telegram`, `viber`, `email`, `msteams` or `lark`. | `false` |
+| `alert.sendTimeout` | Longest time one send to a channel or on-call provider may take, `1s` to `14s`. | `10s` |
+| `alert.maxRequestBytes` | Largest alert request in bytes after unpacking gzip. | `1048576` |
+| `alert.maxAlertsPerRequest` | Most alerts in one request when it is an array. | `500` |
+| `alert.maxWaitingAlerts` | Stored alerts that may wait to be sent. Over it, senders get `503` and should try again. | `100000` |
+| `alert.maxWaitingAlertsPerSource` | The same for one sender. Senders behind one ingress count as one. | `10000` |
+| `alert.tokens` | Token that senders must include. Pass it with `--set-string`. | `""` |
+| `alert.tokensExistingSecret` | Read the token from a Secret you create (key `alert_tokens`). | `""` |
+| `alert.slack.otherChannelIds` | Optional. When set, an alert URL can pick only these and the default. | `[]` |
+| `alert.telegram.otherChatIds` | Optional. When set, an alert URL can pick only these and the default. | `[]` |
+| `alert.viber.otherChannelIds` | Optional. When set, an alert URL can pick only these and the default. | `[]` |
+| `alert.viber.otherUserIds` | Optional. When set, an alert URL can pick only these and the default. | `[]` |
+| `alert.email.otherRecipients` | Optional. When set, an alert URL can pick only these and the default. | `[]` |
 | `templates.<channel>` | Replace the shipped template for `slack`, `telegram`, `email`, `msteams` or `lark`. | `{}` |
 | `oncall.enable` | Turn on on-call escalation. Needs Redis. | `false` |
 | `oncall.provider` | `aws_incident_manager`, `pagerduty`, `servicenow` or `incident_io`. | `aws_incident_manager` |
@@ -386,6 +400,32 @@ helm upgrade versus-incident oci://ghcr.io/versuscontrol/charts/versus-incident 
 
 See [PostgreSQL Storage](/configuration/postgres-storage) for creating the
 database and role.
+
+### Ask senders for a token
+
+Without a token, anyone who can reach Versus can send alerts. To allow only your
+own senders, create a Secret with a token:
+
+```bash
+kubectl -n versus create secret generic versus-alert-token \
+  --from-literal=alert_tokens=$(openssl rand -hex 32)
+```
+
+Print the token and add it to every sender as the header
+`Authorization: Bearer <token>`:
+
+```bash
+kubectl -n versus get secret versus-alert-token -o jsonpath='{.data.alert_tokens}' | base64 -d; echo
+```
+
+Then set the Secret in your values file and upgrade the release:
+
+```yaml
+alert:
+  tokensExistingSecret: versus-alert-token
+```
+
+After you change the Secret, restart the pods with `kubectl rollout restart`.
 
 ### Exposing the UI
 

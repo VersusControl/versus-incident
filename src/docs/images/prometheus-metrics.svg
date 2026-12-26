@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="528" viewBox="0 0 760 528" style="max-width:100%;height:auto" role="img" aria-label="Prometheus, or a compatible API such as Mimir, Cortex, Thanos, Grafana Cloud or VictoriaMetrics, feeds Versus Enterprise; Versus connects read only with no queries, picks what to watch, learns each signal's normal by time of week, and detects a signal that stays far outside normal, and it keeps learning as traffic changes; in detect mode it opens an incident such as Anomaly: checkout, error_rate above baseline, and sends it to Slack, Telegram or PagerDuty">
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="528" viewBox="0 0 760 528" style="max-width:100%;height:auto" role="img" aria-label="Prometheus, or a compatible API such as Mimir, Cortex, Thanos, Grafana Cloud or VictoriaMetrics, feeds Versus Enterprise; Versus connects read only with no queries, picks what to watch, learns each signal's normal by time of week, and detects a signal that stays far outside normal, and it keeps learning as traffic changes; in detect mode it opens an incident such as Spike in checkout: error_rate, and sends it to Slack, Telegram or PagerDuty">
   <title>Versus finds what to watch in Prometheus</title>
   <desc>Prometheus feeds Versus Enterprise, which connects, picks what to watch, learns normal by time of week and detects a signal that stays far outside normal, then opens an incident sent to Slack, Telegram or PagerDuty</desc>
   <defs>
@@ -63,9 +63,9 @@
   <!-- incident -->
   <text x="546" y="352" class="zone">IN DETECT MODE</text>
   <rect x="546" y="364" width="194" height="84" rx="12" fill="#FFFFFF" stroke="#12222F" stroke-width="2"/>
-  <text x="562" y="392" class="f14 b nm">Anomaly: checkout</text>
+  <text x="562" y="392" class="f14 b nm">Spike in checkout</text>
   <text x="562" y="412" class="c f11">error_rate</text>
-  <text x="562" y="430" class="f12 sec">above baseline</text>
+  <text x="562" y="430" class="f12 sec">far above its usual level</text>
 
   <rect class="blk" x="546" y="476" width="48" height="32" rx="10"/>
   <rect class="blk" x="598" y="476" width="66" height="32" rx="10"/>

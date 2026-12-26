@@ -1,7 +1,9 @@
 package utils
 
 import (
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/url"
 	"strings"
 	"testing"
@@ -54,5 +56,38 @@ func TestSafeErrorRedactsURLErrorAndKeepsTheChain(t *testing.T) {
 	}
 	if SafeError(safe) != safe || SafeError(nil) != nil || SafeErrorText(nil) != "" {
 		t.Fatal("SafeError must be idempotent and nil-preserving")
+	}
+}
+
+// Each error is worded as its client words it, with a made-up secret.
+func TestSafeErrorTextPerKindOfError(t *testing.T) {
+	const secret = "Zx9fakeSecretValue77"
+	for kind, text := range map[string]string{
+		"storage address":  "cannot parse `postgres://versus:" + secret + "@db:5432/versus`: failed to configure TLS",
+		"storage settings": "failed to connect: host=db user=versus password=" + secret + " database=versus",
+		"quoted password":  "invalid dsn: host=db password='" + secret + " x' sslmode=disable",
+		"redis address":    "redis: invalid URL: rediss://:" + secret + "@cache:6380/0",
+		"token in a query": `Get "https://metrics.example/api?token=` + secret + `": context deadline exceeded`,
+		"webhook":          `Post "https://hooks.example/services/T1/B2/` + secret + `": dial tcp: no such host`,
+		"authorization":    "request refused: header Authorization: Bearer " + secret,
+		"mail login":       "535 5.7.8 rejected AUTH PLAIN " + base64.StdEncoding.EncodeToString([]byte("\x00versus\x00"+secret)),
+		"AI provider":      "status 401: Incorrect API key provided: sk-" + secret,
+	} {
+		err := fmt.Errorf("read: %w", errors.New(text))
+		got := SafeErrorText(err)
+		if strings.Contains(got, secret) || !strings.Contains(got, "[redacted]") && !strings.Contains(got, "://") || !strings.HasPrefix(got, "read: ") {
+			t.Errorf("%s: %q", kind, got)
+		}
+		if kind == "mail login" && got != "read: 535 5.7.8 rejected AUTH PLAIN [redacted]" {
+			t.Errorf("%s: %q", kind, got)
+		}
+		if again := RedactSecrets(got); again != got {
+			t.Errorf("%s: redacting twice changed %q to %q", kind, got, again)
+		}
+	}
+	for _, plain := range []string{"send a Bearer token with the request", "basic settings are missing", "535 AUTH PLAIN authentication failed", "task-list sk-1"} {
+		if got := RedactSecrets(plain); got != plain {
+			t.Errorf("%q became %q", plain, got)
+		}
 	}
 }

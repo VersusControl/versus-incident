@@ -24,6 +24,7 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/config"
 	"github.com/VersusControl/versus-incident/pkg/core"
 	elasticsearchapp "github.com/VersusControl/versus-incident/pkg/elasticsearch"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 // ElasticsearchSource pulls log documents from one or more Elasticsearch
@@ -222,7 +223,7 @@ func (s *ElasticsearchSource) Pull(ctx context.Context, since time.Time) ([]core
 	// failure here costs duplicates, never documents, so it is logged and the
 	// tick continues.
 	if err := s.dedup.Load(ctx); err != nil {
-		log.Printf("agent: %s: loading the persisted dedup set failed: %v (this tick may re-emit up to one reorder window)", s.Name(), err)
+		log.Printf("agent: %s: loading the persisted dedup set failed: %v (this tick may re-emit up to one reorder window)", s.Name(), utils.SafeErrorText(err))
 	}
 
 	cursor := since // never rewind the cursor below where we already were
@@ -250,7 +251,7 @@ func (s *ElasticsearchSource) Pull(ctx context.Context, since time.Time) ([]core
 				cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
 				if err := s.client.ClearIngestScroll(cleanupCtx, scrollAddress, cleanupScrollID); err != nil {
-					log.Printf("agent: %s: clearing Elasticsearch scroll failed: %v", s.Name(), err)
+					log.Printf("agent: %s: clearing Elasticsearch scroll failed: %v", s.Name(), utils.SafeErrorText(err))
 				}
 			}
 		}()

@@ -36,10 +36,12 @@ func (p *AwsIncidentManagerProvider) TriggerOnCall(ctx context.Context, incident
 	input := &ssmincidents.StartIncidentInput{
 		ResponsePlanArn: aws.String(responsePlanArn),
 		Title:           aws.String(title),
+		// A page that is tried again starts no second incident.
+		ClientToken: aws.String(incidentID),
 	}
 
 	if _, err := p.client.StartIncident(ctx, input); err != nil {
-		return fmt.Errorf("failed to start AWS incident: %v", err)
+		return awsError(fmt.Errorf("failed to start AWS incident: %w", err))
 	}
 
 	log.Printf("AWS Incident escalated: %q", title)

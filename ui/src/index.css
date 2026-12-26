@@ -246,6 +246,10 @@ body {
 }
 
 @layer components {
+  .link {
+    @apply text-link hover:underline;
+  }
+
   /* Card surface — dark migration (audit: every contrast failure was
      measured against the old bg-white cards). */
   .card {

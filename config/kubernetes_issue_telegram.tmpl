@@ -1,4 +1,4 @@
-{{ if eq .Severity "critical" }}🔴{{ else }}🟡{{ end }} <b>Kubernetes issue</b> {{ escapeHTML (or .AlertName "Detected issue") }}
+{{ if eq (toString .Severity) "critical" }}🔴{{ else }}🟡{{ end }} <b>Kubernetes issue</b> {{ escapeHTML (or .AlertName "Detected issue") }}
 <b>Severity:</b> {{ escapeHTML (or .KubernetesSeverity .Severity "warning") }}
 <b>Cluster:</b> {{ escapeHTML (or .Cluster "") }}
 <b>Namespace:</b> {{ escapeHTML (or .Namespace "") }}
@@ -6,10 +6,10 @@
 <b>Affected:</b> {{ escapeHTML (or .Affected "") }}
 <b>Broke at:</b> {{ escapeHTML (or .BrokeAt "") }}{{ if .BrokeAgo }}, {{ escapeHTML .BrokeAgo }}{{ end }}
 <b>What we saw</b>
-{{ range .Evidence }}• {{ escapeHTML . }}
+{{ range listOf .Evidence }}• {{ escapeHTML . }}
 {{ end }}{{ if or .Changes .HistoryIncomplete }}<b>Changes before the break</b>
-{{ range .Changes }}• {{ escapeHTML . }}
+{{ range listOf .Changes }}• {{ escapeHTML . }}
 {{ end }}{{ if .HistoryIncomplete }}Change history is incomplete
-{{ end }}{{ end }}{{ if .AckURL }}<a href="{{ escapeHTML .AckURL }}">Acknowledge</a>
-{{ end }}{{ range .Links }}<a href="{{ escapeHTML .url }}">{{ escapeHTML .label }}</a>
+{{ end }}{{ end }}{{ if .AckURL }}{{ if linkURL .AckURL }}<a href="{{ escapeHTML (linkURL .AckURL) }}">Acknowledge</a>{{ else }}Acknowledge: {{ escapeHTML .AckURL }}{{ end }}
+{{ end }}{{ range alertEntries .Links }}{{ if linkURL .url }}<a href="{{ escapeHTML (linkURL .url) }}">{{ escapeHTML .label }}</a>{{ else }}{{ escapeHTML .label }}: {{ escapeHTML .url }}{{ end }}
 {{ end }}

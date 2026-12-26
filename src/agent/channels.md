@@ -46,13 +46,12 @@ template functions available everywhere are documented in
 > **Agent incidents get their own templates.** When the AI SRE agent raises
 > an incident, Versus automatically uses the `config/agent_<channel>.tmpl`
 > variant if present, so detections can carry agent-specific context
-> (pattern, service, confidence) without changing your webhook templates.
+> (pattern, service, next steps) without changing your webhook templates.
 
 ## Per-request overrides
 
-Any caller can redirect a single incident to a different destination using
-query parameters on `POST /api/incidents` — handy for routing by team or
-environment:
+Send one incident to another destination, for example by team or environment,
+with a query parameter on the alert URL:
 
 ```bash
 curl -X POST "http://localhost:3000/api/incidents?slack_channel_id=C0123ONCALL" \
@@ -60,8 +59,25 @@ curl -X POST "http://localhost:3000/api/incidents?slack_channel_id=C0123ONCALL" 
   -d '{ "Logs": "Service down" }'
 ```
 
-Supported overrides include `slack_channel_id`, `telegram_chat_id`,
-`viber_user_id`, `viber_channel_id`, `email_to`, `email_subject`,
-`msteams_other_power_url`, and `lark_other_webhook_url`. Each channel page
-lists the ones it accepts.
-</content>
+| Parameter | What it picks | Optional list of allowed values |
+|---|---|---|
+| `slack_channel_id` | A Slack channel | `alert.slack.other_channel_ids` |
+| `telegram_chat_id` | A Telegram chat | `alert.telegram.other_chat_ids` |
+| `viber_channel_id` | A Viber channel | `alert.viber.other_channel_ids` |
+| `viber_user_id` | A Viber user | `alert.viber.other_user_ids` |
+| `email_to` | One or more email addresses | `alert.email.other_recipients` |
+| `email_subject` | The email subject | |
+| `msteams_other_power_url` | A name under `alert.msteams.other_power_urls` | |
+| `lark_other_webhook_url` | A name under `alert.lark.other_webhook_urls` | |
+
+For more safety, set a list. An alert URL can then pick only the values in the list
+and your default:
+
+```yaml
+alert:
+  slack:
+    other_channel_ids: ["C0123ONCALL"]
+```
+
+For any other value, the alert goes to your default destination and the incident
+says which setting to change.

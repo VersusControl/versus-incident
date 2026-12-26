@@ -48,20 +48,24 @@ var ErrConnectorCredentialUnresolved = errors.New("kubernetes: connector credent
 // safe to show to an operator together with the action that fixes it.
 type connectorSetupError struct {
 	text, action string
+	// setting is the key to change. Only the server log names it.
+	setting string
 }
 
-func (err *connectorSetupError) Error() string { return "kubernetes: " + err.text }
+func (err *connectorSetupError) Error() string {
+	return "kubernetes: " + err.text + " (check " + err.setting + ")"
+}
 
 // setupError returns a connector configuration fault with the action that
 // fixes it.
-func setupError(text, action string) error {
-	return &connectorSetupError{text: text, action: action}
+func setupError(text, action, setting string) error {
+	return &connectorSetupError{text: text, action: action, setting: setting}
 }
 
 // NewSetupError returns a connector configuration fault for a caller that
 // builds the connector. The text and action must be fixed sentences: they are
-// shown to operators as written.
-func NewSetupError(text, action string) error { return setupError(text, action) }
+// shown to operators as written. The setting is for the server log.
+func NewSetupError(text, action, setting string) error { return setupError(text, action, setting) }
 
 // connectorBuildError reports a cluster whose connector could not be built at
 // start. It reads as an unavailable cluster to every caller that only tests for
@@ -94,7 +98,11 @@ type endpointRefusedError struct {
 }
 
 func (err *endpointRefusedError) Error() string {
-	return "kubernetes: endpoint address " + err.address.String() + " refused (" + err.reason + ")"
+	text := "kubernetes: endpoint address " + err.address.String() + " refused (" + err.reason + ")"
+	if err.setting != "" {
+		text += "; to allow it, set " + err.setting
+	}
+	return text
 }
 
 func (err *endpointRefusedError) Unwrap() error { return ErrInvalidEndpoint }
@@ -102,12 +110,12 @@ func (err *endpointRefusedError) Unwrap() error { return ErrInvalidEndpoint }
 func (err *endpointRefusedError) detail() ErrorDetail {
 	address := err.address.String()
 	message := "Versus refused the Kubernetes API address " + address + " because it is " + err.reason + "."
-	action := "This address is never allowed. Configure an endpoint that resolves to a routable API-server address."
+	action := "This address is never allowed. Set the address of the cluster's API server in connectors.yaml, then restart Versus."
 	switch err.setting {
 	case "allow_loopback":
-		action = "Set connectors.kubernetes.allow_loopback: true to allow it, then restart Versus."
+		action = "If the address is right, allow loopback addresses in connectors.yaml, then restart Versus."
 	case "allow_private_networks":
-		action = "Set connectors.kubernetes.allow_private_networks: true, or add a CIDR that contains " + address + " to connectors.kubernetes.endpoint_cidrs, then restart Versus."
+		action = "If the address is right, allow private networks, or a network range that contains " + address + ", in connectors.yaml, then restart Versus."
 	}
 	return ErrorDetail{Code: "connector_endpoint_refused", Message: message, Action: action, Retryable: false}
 }
@@ -423,7 +431,7 @@ func safeDeniedField(value string, limit int) string {
 func DiagnoseClusterError(err error, multiple bool, clusterID string) ErrorDetail {
 	detail := DiagnoseError(err)
 	if multiple {
-		detail.Action = strings.ReplaceAll(detail.Action, "connectors.kubernetes.", "connectors.kubernetes.clusters["+clusterID+"].")
+		detail.Action = strings.ReplaceAll(detail.Action, " in connectors.yaml", " for cluster "+clusterID+" in connectors.yaml")
 	}
 	return detail
 }
@@ -505,13 +513,13 @@ func DiagnoseError(err error) ErrorDetail {
 	case errors.Is(err, errHelmNeedsSecretList):
 		return ErrorDetail{Code: "helm_needs_secret_list", Message: helmSecretAccessMessage, Action: "Grant the connector identity list on secrets to show Helm releases. See " + HelmSecretAccessDocsURL, Retryable: false}
 	case errors.Is(err, errHistoryMismatch):
-		return ErrorDetail{Code: "authority_mismatch", Message: "The saved occurrence does not match the requested resource.", Action: "Select the occurrence from the current authorized history.", Retryable: false}
+		return ErrorDetail{Code: "authority_mismatch", Message: "This saved event does not belong to the selected resource.", Action: "Open the event again from the history of the resource.", Retryable: false}
 	case errors.Is(err, errHistoryAuthority):
-		return ErrorDetail{Code: "history_authority_denied", Message: "Authority for this saved evidence is denied or has not been established.", Action: "Wait for a successful authorized collection or restore the connector's read permissions.", Retryable: false}
+		return ErrorDetail{Code: "history_authority_denied", Message: "Versus can't show this saved data, because the connector's permission to read it was denied or is not confirmed.", Action: "Check that the connector may read this resource. The data is shown again after the next successful read.", Retryable: false}
 	// Checked after every denial: an error that carries a denial and an
 	// unestablished history is a denial, never a reason to retry.
 	case historyNotYetEstablished(err):
-		return ErrorDetail{Code: "history_not_established", Message: "Saved history authority has not been established yet.", Action: "Wait for the first authorized collection and retry.", Retryable: true}
+		return ErrorDetail{Code: "history_not_established", Message: "Versus is still confirming that it may show this saved history.", Action: "Try again after the first full read of the cluster.", Retryable: true}
 	case errors.Is(err, errHistoryUpgrading):
 		return ErrorDetail{Code: "history_upgrading", Message: "Saved history is being converted to the current storage format.", Action: "Retry shortly; history becomes available when the conversion finishes.", Retryable: true}
 	case errors.Is(err, errHistoryTimeout):
@@ -526,7 +534,7 @@ func DiagnoseError(err error) ErrorDetail {
 	// to be able to tell "nothing is configured" from "configured, credential
 	// gone" to decide between a setup card and an error over the data it has.
 	case errors.Is(err, ErrConnectorNotConfigured):
-		return ErrorDetail{Code: "connector_not_configured", Message: "Kubernetes connector is not configured", Action: "Configure a Kubernetes connector for this deployment.", Retryable: false}
+		return ErrorDetail{Code: "connector_not_configured", Message: "Kubernetes connector is not configured", Action: "Add a cluster in connectors.yaml, then restart Versus.", Retryable: false}
 	case errors.Is(err, ErrConnectorCredentialUnresolved):
 		return ErrorDetail{Code: "connector_credential_unresolved", Message: "The Kubernetes connector is configured, but its credential cannot be resolved.", Action: "Restore or rotate the connector credential, then retry. The connector recovers on the next request.", Retryable: true}
 	case errors.As(err, &notReady):
@@ -542,7 +550,7 @@ func DiagnoseError(err error) ErrorDetail {
 	case errors.Is(err, ErrIndexStreamBusy):
 		return ErrorDetail{Code: "stream_busy", Message: "The concurrent Kubernetes stream limit has been reached.", Action: "Close another stream and retry.", Retryable: true}
 	case errors.Is(err, ErrClusterRequired):
-		return ErrorDetail{Code: "cluster_required", Message: "Select a Kubernetes cluster.", Action: "Supply the cluster parameter."}
+		return ErrorDetail{Code: "cluster_required", Message: "Select a Kubernetes cluster.", Action: "Choose the cluster to read, then try again."}
 	case errors.Is(err, ErrClusterNotFound):
 		return ErrorDetail{Code: "cluster_not_found", Message: "The Kubernetes cluster is unavailable.", Action: "Select a visible cluster."}
 	case restoreCheckTimeoutCause(err) != nil:
@@ -563,19 +571,19 @@ func DiagnoseError(err error) ErrorDetail {
 	// Refused metrics learning is an invalid argument too; it is named first
 	// so the client shows why the toggle cannot be turned on.
 	case errors.Is(err, ErrMetricsNotServed):
-		return ErrorDetail{Code: "metrics_not_served", Message: "Metrics learning cannot be turned on: " + MetricsNotServedMessage + ".", Action: "Install metrics-server in the cluster, then turn Metrics on.", Retryable: false}
+		return ErrorDetail{Code: "metrics_not_served", Message: "Metrics learning needs Metrics Server, which was not found in this cluster.", Action: "Install Metrics Server in the cluster, then turn Metrics on.", Retryable: false}
 	case errors.Is(err, ErrInvalidArguments):
 		return ErrorDetail{Code: "invalid_arguments", Message: "The Kubernetes request is missing or has invalid parameters.", Action: "Check the namespace, resource ID, object name, container, and numeric limits.", Retryable: false}
 	case errors.Is(err, ErrRequestTooLarge):
 		return ErrorDetail{Code: "request_too_large", Message: "The log stream request is larger than this endpoint accepts.", Action: "Resume from a line timestamp instead of carrying the whole resume state in the request.", Retryable: false}
 	case errors.Is(err, ErrInvalidEndpoint):
-		return ErrorDetail{Code: "connector_configuration_invalid", Message: "The Kubernetes endpoint or network policy is invalid.", Action: "Check connectors.kubernetes.endpoint, endpoint_cidrs, and allow_private_networks, then restart Versus.", Retryable: false}
+		return ErrorDetail{Code: "connector_configuration_invalid", Message: "The address of the cluster's API server is not valid or not allowed.", Action: "Check the address and the allowed networks in connectors.yaml, then restart Versus.", Retryable: false}
 	case errors.Is(err, ErrTokenEndpointUnavailable):
 		// Same code, so every surface still treats the cluster as unreadable;
 		// only the remedy differs, because the credential may be fine.
 		return ErrorDetail{Code: "credential_unavailable", Message: "The cloud token endpoint did not answer, so Kubernetes credentials are unavailable for now.", Action: "Check that Versus can reach the cloud token endpoint (DNS, egress, proxy); Versus keeps retrying and connects when it answers.", Retryable: true}
 	case errors.Is(err, ErrCredentialUnavailable):
-		return ErrorDetail{Code: "credential_unavailable", Message: "Kubernetes credentials are unavailable.", Action: "Configure a credential source for connectors.kubernetes.auth.mode and restart Versus. For EKS, provide IRSA, Pod Identity, environment credentials, or a static selected profile.", Retryable: false}
+		return ErrorDetail{Code: "credential_unavailable", Message: "Kubernetes credentials are unavailable.", Action: "Set how Versus signs in to the cluster in connectors.yaml, then restart Versus. For EKS, use IRSA, Pod Identity, AWS credentials from the environment, or a named AWS profile.", Retryable: false}
 	case errors.Is(err, ErrUnauthorized):
 		return ErrorDetail{Code: "cluster_authentication_failed", Message: "The Kubernetes API rejected the connector credentials.", Action: "Verify the cloud identity, EKS/AKS/GKE access mapping, token audience, and credential expiry.", Retryable: false}
 	case errors.Is(err, ErrForbidden):
@@ -590,29 +598,29 @@ func DiagnoseError(err error) ErrorDetail {
 		errors.As(err, &stored)
 		return DiagnoseError(historyStoreError(stored.cause))
 	case isKubernetesTimeout(err):
-		return ErrorDetail{Code: "request_timeout", Message: "The Kubernetes read timed out.", Action: "Check API-server reachability and increase connectors.kubernetes.timeout only after resolving network or control-plane latency.", Retryable: true}
+		return ErrorDetail{Code: "request_timeout", Message: "The Kubernetes read timed out.", Action: "Check the network between Versus and the cluster's API server. If the cluster is only slow, raise the timeout in connectors.yaml.", Retryable: true}
 	case errors.Is(err, context.DeadlineExceeded):
 		return ErrorDetail{Code: "server_timeout", Message: "Versus did not finish this read in time.", Action: "Retry shortly. If it keeps happening, check the Versus server log for the component that is slow.", Retryable: true}
 	case errors.Is(err, ErrOperationBudget):
-		return ErrorDetail{Code: "operation_budget_exhausted", Message: "The Kubernetes read reached its safety budget.", Action: "Narrow the namespace, resource category, search query, or requested result limits.", Retryable: true}
+		return ErrorDetail{Code: "operation_budget_exhausted", Message: "This read needs more work than Versus does for one request.", Action: "Choose one namespace, or ask for fewer results, then try again.", Retryable: true}
 	case errors.Is(err, ErrGraphIncomplete):
 		return ErrorDetail{Code: "graph_incomplete", Message: "Kubernetes could not verify every resource in the selected namespace.", Action: "Restore read-only discovery and list access for the namespace's graph resources, then retry.", Retryable: true}
 	case errors.Is(err, ErrCompleteGraphLimit):
-		return ErrorDetail{Code: "graph_limit_exceeded", Message: "The complete namespace graph exceeds the safe response limit.", Action: "Choose a namespace with fewer resources or reduce its resource count, then retry.", Retryable: false}
+		return ErrorDetail{Code: "graph_limit_exceeded", Message: "This namespace has too many resources to show at once.", Action: "Choose a namespace with fewer resources.", Retryable: false}
 	case errors.Is(err, ErrResponseTooLarge):
-		return ErrorDetail{Code: "response_too_large", Message: "The Kubernetes API response exceeded the safe size limit.", Action: "Narrow the namespace, selectors, resource category, or result limit.", Retryable: false}
+		return ErrorDetail{Code: "response_too_large", Message: "The cluster's answer is too large to read at once.", Action: "Choose one namespace, a narrower filter, or fewer results, then try again.", Retryable: false}
 	case errors.Is(err, ErrRedirect):
 		return ErrorDetail{Code: "redirect_refused", Message: "The Kubernetes endpoint attempted an HTTP redirect.", Action: "Configure the final HTTPS API-server endpoint directly; redirects are refused for credential safety.", Retryable: false}
 	case errors.As(err, &unknownAuthority), errors.As(err, &hostnameError), errors.As(err, &certificateError):
-		return ErrorDetail{Code: "tls_verification_failed", Message: "The Kubernetes API certificate could not be verified.", Action: "Verify connectors.kubernetes.ca_data or ca_file and server_name against the API-server certificate.", Retryable: false}
+		return ErrorDetail{Code: "tls_verification_failed", Message: "The Kubernetes API certificate could not be verified.", Action: "Check the certificate authority and the server name in connectors.yaml against the certificate of the API server.", Retryable: false}
 	case errors.As(err, &dnsError):
-		return ErrorDetail{Code: "dns_resolution_failed", Message: "The Kubernetes API hostname could not be resolved.", Action: "Verify connectors.kubernetes.endpoint and DNS from the Versus container.", Retryable: true}
+		return ErrorDetail{Code: "dns_resolution_failed", Message: "The Kubernetes API hostname could not be resolved.", Action: "Check the cluster's address in connectors.yaml, and that Versus can look up its name.", Retryable: true}
 	default:
 		var networkError *net.OpError
 		if errors.As(err, &networkError) {
-			return ErrorDetail{Code: "connection_failed", Message: "Versus could not connect to the Kubernetes API.", Action: "Check the endpoint, private-network access, endpoint CIDRs, firewall rules, and security groups from the Versus container.", Retryable: true}
+			return ErrorDetail{Code: "connection_failed", Message: "Versus could not connect to the Kubernetes API.", Action: "Check the cluster's address in connectors.yaml, and the firewall rules and security groups between Versus and the cluster.", Retryable: true}
 		}
-		return ErrorDetail{Code: "read_failed", Message: "The Kubernetes read failed.", Action: "Check the connector configuration and Versus server log for the safe Kubernetes error code.", Retryable: true}
+		return ErrorDetail{Code: "read_failed", Message: "The Kubernetes read failed.", Action: "Check the cluster's settings in connectors.yaml and the Versus server log.", Retryable: true}
 	}
 }
 
@@ -630,7 +638,7 @@ func connectorBuildDetail(cause error) ErrorDetail {
 	case errors.Is(cause, ErrInvalidEndpoint), errors.Is(cause, ErrCredentialUnavailable):
 		return DiagnoseError(cause)
 	}
-	return ErrorDetail{Code: "connector_configuration_invalid", Message: "The Kubernetes connector could not be started from its configuration.", Action: "Check the connectors.kubernetes settings and restart Versus. The server log names the setting at start.", Retryable: false}
+	return ErrorDetail{Code: "connector_configuration_invalid", Message: "The Kubernetes connector could not be started from its configuration.", Action: "Check the cluster's settings in connectors.yaml, then restart Versus. The server log names the setting.", Retryable: false}
 }
 
 // sentence capitalizes a fixed fault text and ends it with a period.

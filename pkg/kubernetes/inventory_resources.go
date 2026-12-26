@@ -6,6 +6,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"github.com/VersusControl/versus-incident/pkg/safego"
 )
 
 // Unknown API kinds use the same safe allowlist projection as generic reads.
@@ -14,6 +16,7 @@ import (
 func (service *Service) loadAdditionalInventory(ctx context.Context, definition ResourceDefinition, namespaces ...string) (recordsResult []ProjectedResource, resultErr error) {
 	credential := service.credentialGeneration()
 	defer func() { recordInventoryMaterialResult(ctx, definition.ID, credential, resultErr) }()
+	defer safego.Catch("kubernetes inventory read", &resultErr)
 	ctx, cancel := context.WithTimeout(ctx, inventoryLoadTimeout)
 	defer cancel()
 	namespace := ""

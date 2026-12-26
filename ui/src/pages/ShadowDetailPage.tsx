@@ -2,11 +2,15 @@ import { Link, useParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft } from "lucide-react";
 import { api, ApiError } from "@/lib/api";
-import { fmtAbs, fmtRel } from "@/lib/format";
+import { alertServiceWords, fmtAbs, fmtRel } from "@/lib/format";
 import { TopBar } from "@/components/TopBar";
+import { PatternLink } from "@/components/PatternLink";
 import { Pill, VerdictPill } from "@/components/Pill";
+import { checksLabel, patternPlace } from "@/lib/decisionLabels";
 import { SkCard } from "@/components/Skeleton";
 import { RetryableError } from "@/components/RetryableError";
+import { readableLabel } from "@/lib/plainText";
+import { incidentSourceLabel } from "@/lib/incidentPresentation";
 
 // ShadowDetailPage shows a single shadow event picked out of the list
 // returned by /api/agent/shadow. The server doesn't expose a per-event
@@ -25,7 +29,7 @@ export function ShadowDetailPage() {
   const pattern = useQuery({
     queryKey: ["pattern", id],
     queryFn: () => api.getPattern(id),
-    enabled: !!id,
+    enabled: !!id && patternPlace(id).isLog,
     retry: 0,
   });
 
@@ -41,7 +45,7 @@ export function ShadowDetailPage() {
     <>
       <TopBar
         title="Shadow event"
-        subtitle={id}
+        subtitle={patternPlace(id).name}
         actions={
           <Link to="/agent/decisions?tab=shadow" className="btn">
             <ArrowLeft size={12} aria-hidden />
@@ -68,14 +72,14 @@ export function ShadowDetailPage() {
             error={events.error}
             onRetry={() => events.refetch()}
             retrying={events.isRefetching}
-            context="Couldn't load shadow events"
+            context="Couldn't load Shadow events"
           />
         )}
 
         {events.isSuccess && !event && (
           <div className="card">
             <div className="card-body py-12 text-center text-sm text-ink-300">
-              No shadow event found for pattern{" "}
+              No Shadow event found for pattern{" "}
               <code className="font-mono text-ink-100">{id}</code>.
               <div className="mt-2 text-xs text-ink-400">
                 The shadow log may have been cleared. Try{" "}
@@ -114,7 +118,7 @@ export function ShadowDetailPage() {
                     {event.template}
                   </pre>
                   <p className="mt-2 text-2xs text-ink-300">
-                    The clustered template the miner extracted.
+                    The text these log lines share.
                     Variable parts are replaced with{" "}
                     <code className="rounded bg-ink-700 px-1">{"<*>"}</code>.
                   </p>
@@ -127,13 +131,13 @@ export function ShadowDetailPage() {
                   error={pattern.error}
                   onRetry={() => pattern.refetch()}
                   retrying={pattern.isRefetching}
-                  context="Couldn't load the catalog entry"
+                  context="Couldn't load the learned pattern"
                 />
               )}
               {pattern.data && (
                 <div className="card">
                   <div className="card-header flex items-center justify-between">
-                    <span className="card-title">Catalog entry</span>
+                    <span className="card-title">Learned pattern</span>
                     <Link
                       to={`/agent/logs/${encodeURIComponent(event.pattern_id)}`}
                       className="text-2xs text-link hover:underline"
@@ -164,7 +168,7 @@ export function ShadowDetailPage() {
                     />
                     <Fact
                       k="Service"
-                      v={pattern.data.service || "—"}
+                      v={alertServiceWords(pattern.data.service)}
                     />
                     <Fact
                       k="First seen"
@@ -209,14 +213,12 @@ export function ShadowDetailPage() {
                     k="Verdict"
                     v={<VerdictPill verdict={event.verdict} />}
                   />
-                  <Fact k="Source" v={event.source} />
+                  <Fact k="Source" v={incidentSourceLabel(event.source)} />
                   <Fact k="Rule" v={event.rule_name || "—"} />
                   <Fact
-                    k="Pattern ID"
+                    k="Pattern"
                     v={
-                      <span className="font-mono text-2xs">
-                        {event.pattern_id}
-                      </span>
+                      <PatternLink id={event.pattern_id} />
                     }
                   />
                   <Fact
@@ -226,10 +228,10 @@ export function ShadowDetailPage() {
                     }
                   />
                   <Fact
-                    k="Ticks"
+                    k="Seen in"
                     v={
                       <span className="tabular-nums">
-                        {event.occurrences}
+                        {checksLabel(event.occurrences)}
                       </span>
                     }
                   />
@@ -259,24 +261,17 @@ export function ShadowDetailPage() {
                 <div className="card-body space-y-2 text-xs leading-relaxed text-ink-300">
                   {event.verdict === "spike" && (
                     <p>
-                      A previously-known pattern's tick frequency
-                      exceeded the EWMA baseline by{" "}
-                      <code className="rounded bg-ink-700 px-1">
-                        spike_multiplier
-                      </code>
-                      . In detect mode this would have been escalated.
+                      These log lines came much more often than usual. In Detect mode this would have opened an incident.
                     </p>
                   )}
                   {event.verdict === "unknown" && (
                     <p>
-                      The agent has not seen this template enough times
-                      (or has not been told it's known). In detect mode
-                      this would have generated an incident.
+                      The agent has not seen these log lines often enough to call them normal. In Detect mode this would have opened an incident.
                     </p>
                   )}
                   {event.verdict !== "spike" &&
                     event.verdict !== "unknown" && (
-                      <p>Operator-set verdict: {event.verdict}.</p>
+                      <p>Someone marked this pattern as {readableLabel(event.verdict).toLowerCase()}.</p>
                     )}
                 </div>
               </div>

@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"strings"
 	"time"
@@ -14,6 +13,7 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/kubernetes"
 	"github.com/VersusControl/versus-incident/pkg/logging"
 	"github.com/VersusControl/versus-incident/pkg/middleware"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 
 	"github.com/gofiber/fiber/v2"
 )
@@ -55,7 +55,7 @@ const (
 )
 
 // rebuildNeedsEnterpriseReason is what a build without a rebuilder answers.
-const rebuildNeedsEnterpriseReason = "Rebuilding a baseline needs Versus Enterprise"
+const rebuildNeedsEnterpriseReason = "Rebuilding a baseline needs Versus Enterprise."
 
 // rebuildInvalid is a request the server refuses before the rebuilder is
 // asked. Its code and message come from a fixed vocabulary and are safe to
@@ -68,15 +68,15 @@ type rebuildInvalid struct {
 func (e rebuildInvalid) Error() string { return e.message }
 
 var (
-	errRebuildInvalidBody = rebuildInvalid{"invalid_argument", "invalid rebuild request; send lane, exclude_from and exclude_to only"}
-	errRebuildLane        = rebuildInvalid{"lane_not_rebuildable", "only the metrics lane can be rebuilt; logs and traces keep no history to rebuild from"}
-	errRebuildWindowHalf  = rebuildInvalid{"invalid_window", "give both ends of the excluded window, or neither"}
-	errRebuildWindowTime  = rebuildInvalid{"invalid_window", "the excluded window must be RFC 3339 times"}
-	errRebuildWindowUTC   = rebuildInvalid{"window_not_utc", "the excluded window must be in UTC, ending in Z"}
-	errRebuildWindowOrder = rebuildInvalid{"invalid_window", "the excluded window must start before it ends"}
-	errRebuildWindowAhead = rebuildInvalid{"window_in_future", "the excluded window cannot end in the future"}
-	errRebuildID          = rebuildInvalid{"invalid_argument", "invalid rebuild ID"}
-	errRebuildCluster     = rebuildInvalid{"invalid_argument", "name one cluster to rebuild"}
+	errRebuildInvalidBody = rebuildInvalid{"invalid_argument", "Versus could not read this rebuild request. Choose what to rebuild and, if you want to leave out a period, its start and end."}
+	errRebuildLane        = rebuildInvalid{"lane_not_rebuildable", "Choose metrics. It is the one with a history to rebuild from."}
+	errRebuildWindowHalf  = rebuildInvalid{"invalid_window", "Give both the start and the end of the period to leave out, or neither."}
+	errRebuildWindowTime  = rebuildInvalid{"invalid_window", "Write the start and end of the period to leave out like 2026-01-31T08:00:00Z."}
+	errRebuildWindowUTC   = rebuildInvalid{"window_not_utc", "Give the period to leave out in UTC, with a Z at the end of each time."}
+	errRebuildWindowOrder = rebuildInvalid{"invalid_window", "The period to leave out must start before it ends."}
+	errRebuildWindowAhead = rebuildInvalid{"window_in_future", "The period to leave out must end before now."}
+	errRebuildID          = rebuildInvalid{"invalid_argument", "This rebuild ID is not valid. Use the ID the preview returned."}
+	errRebuildCluster     = rebuildInvalid{"invalid_argument", "Choose one cluster to rebuild."}
 )
 
 // requireLearningRebuild lets through a caller who may read the Kubernetes tab
@@ -198,15 +198,14 @@ func (controller *KubernetesAdminController) callLearningRebuilder(parent contex
 		err error
 	}
 	done := make(chan answer, 1)
-	go func() {
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				done <- answer{err: fmt.Errorf("learning rebuilder failed: %v", recovered)}
-			}
-		}()
-		job, err := call(callCtx)
+	safego.Go("learning rebuild", func() {
+		var job kubernetes.RebuildJob
+		err := safego.Call("learning rebuild", func() (err error) {
+			job, err = call(callCtx)
+			return err
+		})
 		done <- answer{job: job, err: err}
-	}()
+	})
 	select {
 	case result := <-done:
 		return result.job, result.err
@@ -373,21 +372,21 @@ func learningRebuildErrorClass(err error) (int, string, string) {
 	case errors.As(err, &invalid):
 		return fiber.StatusBadRequest, invalid.code, invalid.message
 	case errors.Is(err, kubernetes.ErrInvalidArguments):
-		return fiber.StatusBadRequest, "invalid_argument", "invalid rebuild request"
+		return fiber.StatusBadRequest, "invalid_argument", "This rebuild request has a value Versus cannot use."
 	case errors.Is(err, kubernetes.ErrClusterNotFound):
-		return fiber.StatusNotFound, "cluster_not_found", "cluster not found"
+		return fiber.StatusNotFound, "cluster_not_found", "This cluster was not found, or you do not have access to it."
 	case errors.Is(err, kubernetes.ErrRebuildNotFound):
-		return fiber.StatusNotFound, "rebuild_not_found", "rebuild not found; start a new preview"
+		return fiber.StatusNotFound, "rebuild_not_found", "This rebuild was not found. Run a new preview."
 	case errors.Is(err, kubernetes.ErrRebuildRunning):
-		return fiber.StatusConflict, "rebuild_running", "a rebuild is running for this cluster; wait for it to finish"
+		return fiber.StatusConflict, "rebuild_running", "A rebuild is already running for this cluster. Wait for it to finish."
 	case errors.Is(err, kubernetes.ErrRebuildPreviewExpired):
-		return fiber.StatusGone, "preview_expired", "the preview can no longer be applied; preview again"
+		return fiber.StatusGone, "preview_expired", "The preview is too old to apply. Run a new preview."
 	case errors.Is(err, kubernetes.ErrLearningStorageUnavailable):
-		return fiber.StatusServiceUnavailable, "storage_unavailable", "learning storage is unavailable; check the main storage"
+		return fiber.StatusServiceUnavailable, "storage_unavailable", "The Versus database is not answering, so the rebuild cannot run. Check the database."
 	case errors.Is(err, context.DeadlineExceeded):
-		return fiber.StatusGatewayTimeout, "timeout", "the learning worker did not answer in time; try again"
+		return fiber.StatusGatewayTimeout, "timeout", "The learning worker took too long to answer. Try again."
 	}
-	return fiber.StatusServiceUnavailable, "unavailable", "rebuilding is unavailable; try again"
+	return fiber.StatusServiceUnavailable, "unavailable", "Rebuilding is not answering right now. Try again in a moment."
 }
 
 func learningRebuildErrorCode(err error) string {
@@ -415,27 +414,24 @@ func auditLearningRebuild(ctx *fiber.Ctx, action, step, cluster, id string, from
 	if safeCluster == "" {
 		safeCluster = unresolvedSettingsAuditCluster
 	}
-	var target strings.Builder
-	target.WriteString("kubernetes:cluster:" + safeCluster + ";lane=" + kubernetes.RebuildLaneMetrics + ";step=" + step)
 	window := "none"
 	if from != nil || to != nil {
 		window = learningRebuildAuditTime(from) + "/" + learningRebuildAuditTime(to)
 	}
-	target.WriteString(";window=" + window)
+	target := "kubernetes:cluster:" + safeCluster + ";lane=" + kubernetes.RebuildLaneMetrics + ";step=" + step + ";window=" + window
 	if id != "" {
-		target.WriteString(";id=" + auditSafeClusterID(id))
+		target += ";id=" + auditSafeClusterID(id)
 	}
 	if state != "" {
-		target.WriteString(";state=" + auditSafeClusterID(state))
+		target += ";state=" + auditSafeClusterID(state)
 	}
 	if code != "" {
-		target.WriteString(";code=" + code)
+		target += ";code=" + code
 	}
-	value := target.String()
-	if len(value) > maxSettingsAuditTarget {
-		value = value[:maxSettingsAuditTarget]
+	if len(target) > maxSettingsAuditTarget {
+		target = target[:maxSettingsAuditTarget]
 	}
-	middleware.RecordAdminAudit(ctx, action, value, result)
+	middleware.RecordAdminAudit(ctx, action, target, result)
 }
 
 func learningRebuildAuditTime(value *time.Time) string {

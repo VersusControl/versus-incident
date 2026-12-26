@@ -10,6 +10,7 @@ import { useKubernetesCluster, useKubernetesFirstReady, useKubernetesQuery, useK
 import { failureWarnings } from "../kubernetesWarningItems";
 import { KubernetesHistoryOffNotice } from "@/components/KubernetesAccessNotices";
 import { historyOffFor, useKubernetesNamespaceAccess } from "@/lib/kubernetesNamespaceAccess";
+import { dateTimeLabel } from "@/lib/kubernetesClock";
 
 export function ResourceTimeline({
   resource,
@@ -64,7 +65,7 @@ export function ResourceTimeline({
   );
   const coverageReasons = historyIsOff ? [] : [
     ...failureWarnings(data?.partial_failures).map((warning) => warning.content),
-    ...(data?.gaps?.length ? ["History capture does not cover the whole range"] : []),
+    ...(data?.gaps?.length ? ["History is missing for part of this time range"] : []),
     ...(["stale", "error", "partial"].includes(data?.sync.state ?? "") ? ["Some history could not be read"] : []),
     ...(!resource.uid ? ["Resource identity could not be read"] : []),
     ...(timeline.isError ? ["History could not be read"] : []),
@@ -82,7 +83,7 @@ export function ResourceTimeline({
             aria-pressed={value === hours}
             onClick={() => setHours(value)}
           >
-            {value === 0 ? "All retained" : value > 24 ? `${value / 24}d` : `${value}h`}
+            {value === 0 ? "All saved" : value > 24 ? `${value / 24}d` : `${value}h`}
           </button>
         ))}
         </div>
@@ -117,7 +118,7 @@ export function ResourceTimeline({
             }
           >{item.crash ? "×" : item.type === "break" ? "│" : "●"}</button>
         ))}
-        <div className="absolute inset-x-4 bottom-2 flex justify-between text-2xs text-ink-400">{[0, 1, 2, 3].map((tick) => <span key={tick}>{tick === 3 ? "now" : hours === 0 || hours > 24 ? new Date(rangeStart + rangeDuration * tick / 3).toLocaleDateString([], { month: "short", day: "numeric", year: hours === 0 ? "numeric" : undefined }) : new Date(rangeStart + rangeDuration * tick / 3).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>)}</div>
+        <div className="absolute inset-x-4 bottom-2 flex justify-between text-2xs text-ink-400">{[0, 1, 2, 3].map((tick) => <span key={tick}>{tick === 3 ? "now" : hours === 0 || hours > 24 ? new Date(rangeStart + rangeDuration * tick / 3).toLocaleDateString([], { month: "short", day: "numeric", year: hours === 0 ? "numeric" : undefined }) : new Date(rangeStart + rangeDuration * tick / 3).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })}</span>)}</div>
       </div></>}
       {syncing && (
         <p role="status" className="text-xs text-ink-400">
@@ -137,7 +138,7 @@ export function ResourceTimeline({
               >
                 {item.crash ? `${item.crash.type === "termination" ? "Terminated" : "Observed"}: ${item.crash.reason || item.crash.waiting_reason || "Container stopped"}` : item.fields?.some((field) => /(?:^|[./])image$/.test(field.path)) ? "Image changed" : item.type.replaceAll("_", " ")}
               </span>
-              <time dateTime={item.at} title={new Date(item.at).toLocaleString()} className="ml-auto text-2xs text-ink-400">
+              <time dateTime={item.at} title={dateTimeLabel(item.at)} className="ml-auto text-2xs text-ink-400">
                 {clock(item.at)}
               </time>
             </div>
@@ -169,7 +170,7 @@ export function ResourceTimeline({
           read; the marker beside the range says why the rest is missing. */}
       {data && !history.length && !data.next && data.sync.state !== "syncing" && !timeline.isFetching && !syncing && !timeline.isError && (
         <p className="py-4 text-xs text-ink-300">
-          {coverageReasons.length ? "No changes recorded in the covered part of this window." : "No changes recorded in this window."}
+          {coverageReasons.length ? "No changes in the part of this time range Versus recorded." : "No changes in this time range."}
         </p>
       )}
       {data && !data.count_unknown && data.total !== undefined && data.total >= Math.max(1, data.items.length) && <p className="text-2xs text-ink-300">{counted(data.total, "event")} and {counted(data.crash_count ?? 0, "crash")}</p>}

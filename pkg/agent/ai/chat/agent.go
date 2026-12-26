@@ -376,7 +376,7 @@ func (err *modelResponseError) Unwrap() error { return errModelResponseUnavailab
 
 func newModelResponseError(provider, model string, cause error) error {
 	safe := einowrap.SafeProviderError(provider, model, cause)
-	log.Printf("chat model provider error: provider=%q model=%q class=%q", safe.Provider, safe.Model, safe.Class)
+	log.Printf("chat model provider error: provider=%q model=%q class=%q setting=%q", safe.Provider, safe.Model, safe.Class, safe.Setting)
 	return &modelResponseError{diagnostic: safe.Diagnostic}
 }
 

@@ -100,6 +100,24 @@ settings as the main process. The worker adds only its role and identity.
               value: {{ printf "create it with: kubectl -n %s create secret generic %s --from-literal=%s=$$(openssl rand -hex 32), then restart the pod" .Release.Namespace (include "versus-incident.gatewaySecretName" .) (include "versus-incident.gatewaySecretKey" .) | quote }}
             {{- end }}
 
+            {{- /* Alert token. A user-supplied Secret is read as optional, so the
+                   app starts far enough to log that the token is missing. */}}
+            {{- if or .Values.alert.tokens .Values.alert.tokensExistingSecret }}
+            - name: ALERT_TOKENS
+              valueFrom:
+                secretKeyRef:
+                  {{- if .Values.alert.tokensExistingSecret }}
+                  name: {{ .Values.alert.tokensExistingSecret }}
+                  key: {{ .Values.alert.tokensExistingSecretKey | default "alert_tokens" }}
+                  optional: true
+                  {{- else }}
+                  name: {{ include "versus-incident.fullname" . }}-secrets
+                  key: alert_tokens
+                  {{- end }}
+            - name: ALERT_TOKENS_REQUIRED
+              value: "true"
+            {{- end }}
+
             {{- /* HA / multi-instance identity. On a StatefulSet the
                    POD_NAME trailing ordinal (Downward API) is the authoritative
                    instance index; INSTANCE_COUNT is the replica count. The

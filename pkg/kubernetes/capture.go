@@ -12,6 +12,7 @@ import (
 	kubechanges "github.com/VersusControl/versus-incident/pkg/kubernetes/changes"
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
 	"github.com/VersusControl/versus-incident/pkg/logging"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 	"github.com/google/uuid"
 )
@@ -296,7 +297,7 @@ func (service *Service) StartCapture(parent context.Context) {
 	service.changes.mu.Unlock()
 	if effective.Mode == "demand" {
 		if settleStorage && effective.Reason == "" {
-			go service.runDemandBreakSettles(loop)
+			safego.Go("kubernetes break logs", func() { service.runDemandBreakSettles(loop) })
 		} else {
 			close(loop.done)
 		}
@@ -305,7 +306,7 @@ func (service *Service) StartCapture(parent context.Context) {
 		}
 		return
 	}
-	go service.capture(loop)
+	safego.Go("kubernetes history capture", func() { service.capture(loop) })
 }
 
 func (service *Service) effectiveCaptureStatus() CaptureStatus {
@@ -430,7 +431,7 @@ func (registry *ServiceRegistry) StartCapture(ctx context.Context) {
 		return
 	}
 	registry.captureContext = ctx
-	context.AfterFunc(ctx, registry.Close)
+	context.AfterFunc(ctx, func() { safego.Do("kubernetes connector stop", registry.Close) })
 	services := []*Service{}
 	for _, entry := range registry.entries {
 		if entry.Service == nil {
@@ -451,7 +452,10 @@ func (registry *ServiceRegistry) StartCapture(ctx context.Context) {
 		}
 		child, cancel := context.WithCancel(ctx)
 		r.cancel, r.done = cancel, make(chan struct{})
-		go registry.superviseCluster(child, entry.Info.ID, r)
+		safego.Go("kubernetes cluster recovery", func() {
+			defer close(r.done)
+			safego.Loop(child, "kubernetes cluster recovery", func() { registry.superviseCluster(child, entry.Info.ID, r) })
+		})
 	}
 	sweep, stopSweep := context.WithCancel(ctx)
 	registry.stopSweep = stopSweep
@@ -459,7 +463,9 @@ func (registry *ServiceRegistry) StartCapture(ctx context.Context) {
 	for _, service := range services {
 		service.StartCapture(ctx)
 	}
-	go registry.sweepRemovedClusters(sweep, removedClusterSweepEvery)
+	safego.Go("removed cluster cleanup", func() {
+		safego.Loop(sweep, "removed cluster cleanup", func() { registry.sweepRemovedClusters(sweep, removedClusterSweepEvery) })
+	})
 }
 
 func (registry *ServiceRegistry) Close() {
@@ -470,10 +476,21 @@ func (registry *ServiceRegistry) CloseContext(ctx context.Context) error {
 	if registry == nil {
 		return nil
 	}
+	select {
+	case <-registry.startClose():
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// startClose starts the shutdown on the first call and returns the channel
+// closed at its end.
+func (registry *ServiceRegistry) startClose() <-chan struct{} {
 	registry.mu.Lock()
+	defer registry.mu.Unlock()
 	if registry.closeDone == nil {
 		registry.closed = true
-		registry.closeDone = make(chan struct{})
 		// Stop the background resolves and token refreshes, and record no
 		// failure from anything still finishing.
 		if registry.stopLifetime != nil {
@@ -507,30 +524,27 @@ func (registry *ServiceRegistry) CloseContext(ctx context.Context) error {
 		for _, service := range registry.services {
 			services = append(services, service)
 		}
-		go func() {
+		// Set once nothing before the wait can fail any more: a second Close
+		// waits for this channel.
+		done := make(chan struct{})
+		registry.closeDone = done
+		safego.Go("kubernetes connector stop", func() {
+			defer close(done)
 			for _, done := range recoveryDone {
 				<-done
 			}
 			var workers sync.WaitGroup
 			for _, service := range services {
 				workers.Add(1)
-				go func(service *Service) {
+				safego.Go("kubernetes collection stop", func() {
 					defer workers.Done()
 					service.StopCapture()
-				}(service)
+				})
 			}
 			workers.Wait()
-			close(registry.closeDone)
-		}()
+		})
 	}
-	done := registry.closeDone
-	registry.mu.Unlock()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return registry.closeDone
 }
 
 func (registry *ServiceRegistry) DeregisterCluster(clusterID string) {
@@ -569,6 +583,10 @@ func (registry *ServiceRegistry) DeregisterCluster(clusterID string) {
 
 func (service *Service) capture(loop *captureLoop) {
 	defer close(loop.done)
+	safego.Loop(loop.ctx, "kubernetes history capture", func() { service.captureUntilStopped(loop) })
+}
+
+func (service *Service) captureUntilStopped(loop *captureLoop) {
 	store := service.changeStore()
 	defer func() {
 		// The loop has ended, so the release runs past its context. It is
@@ -630,6 +648,7 @@ func (service *Service) releaseCaptureLease(ctx context.Context, store *kubechan
 
 func (service *Service) captureOwned(loop *captureLoop, store *kubechanges.Store, leaseTTL, renewInterval time.Duration, leaseExpires time.Time, ticks <-chan time.Time) {
 	ownedContext, cancelOwned := context.WithCancel(loop.ctx)
+	defer cancelOwned()
 	leaseTimer := time.AfterFunc(time.Until(leaseExpires), cancelOwned)
 	defer leaseTimer.Stop()
 	ownedContext = captureReadContext(ownedContext, loop.owner)
@@ -637,6 +656,12 @@ func (service *Service) captureOwned(loop *captureLoop, store *kubechanges.Store
 	loop.owned = true
 	loop.ownedContext = ownedContext
 	loop.mu.Unlock()
+	defer func() {
+		loop.mu.Lock()
+		defer loop.mu.Unlock()
+		loop.owned = false
+		loop.ownedContext = nil
+	}()
 	now := time.Now().UTC()
 	if service.evidenceStore() == nil {
 		if previous, err := store.ReadWindow(now.Add(-24*time.Hour), now, now); err == nil {
@@ -648,8 +673,10 @@ func (service *Service) captureOwned(loop *captureLoop, store *kubechanges.Store
 		}
 	}
 	renewDone := make(chan struct{})
-	go func() {
+	safego.Go("kubernetes capture lease", func() {
 		defer close(renewDone)
+		// A lease nobody renews must not be used.
+		defer cancelOwned()
 		renew := time.NewTicker(renewInterval)
 		defer renew.Stop()
 		for {
@@ -676,20 +703,17 @@ func (service *Service) captureOwned(loop *captureLoop, store *kubechanges.Store
 				leaseTimer.Reset(time.Until(leaseExpires))
 			}
 		}
-	}()
+	})
 	usageDone := make(chan struct{})
-	go service.runUsageSampler(ownedContext, usageDone)
+	safego.Go("kubernetes usage history", func() { service.runUsageSampler(ownedContext, usageDone) })
 	settleDone := make(chan struct{})
-	go service.runBreakSettles(ownedContext, loop.owner, settleDone)
+	owner := loop.owner
+	safego.Go("kubernetes break logs", func() { service.runBreakSettles(ownedContext, owner, settleDone) })
 	defer func() {
 		cancelOwned()
 		<-renewDone
 		<-usageDone
 		<-settleDone
-		loop.mu.Lock()
-		loop.owned = false
-		loop.ownedContext = nil
-		loop.mu.Unlock()
 	}()
 	for {
 		service.captureTick(loop, func(due []string) {

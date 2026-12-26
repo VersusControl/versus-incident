@@ -89,7 +89,7 @@ The agent learns lines that contain `error` (the quickstart's
 patterns. A pattern counts as **known** once it has been seen 5 times. Give it
 about 5 minutes, until every pattern is known.
 
-![Agent Learning → Logs during training: 19 log templates learned, grouped by service, each with its count and a known verdict; the Known tab shows 19 and Still learning shows 0](../docs/images/quickstart-sre-patterns-dark.png)
+![Agent Learning → Logs during training: 19 log patterns learned, grouped by service, each with its count, usual rate and the verdict Known; the Known tab shows 19 and Still learning shows 0](../docs/images/quickstart-sre-patterns-dark.png)
 
 *The learned patterns after a few minutes of training.*
 
@@ -99,8 +99,8 @@ about 5 minutes, until every pattern is known.
 ## 5. Switch to detect
 
 The mode comes from the `AGENT_MODE` variable, so you switch it from the
-command line; the OSS UI has no mode switch. You recreate the Versus container
-with the new value, and what it has learned is kept.
+command line. You recreate the Versus container with the new value, and what it
+has learned is kept.
 
 Slack and the AI key are read when the container is created, so export them
 now, in the same terminal, before the switch command. The burst in step 6
@@ -121,8 +121,8 @@ export SLACK_CHANNEL_ID=C0123456789
 
 ### Add an AI key for richer alerts (optional)
 
-With a key, the AI writes the summary, the category and suggested next steps
-instead of the heuristic note. Detect raises incidents without a key.
+With a key, the AI writes the summary, the category and suggested next steps.
+Detect raises incidents without a key.
 
 ```bash
 export AGENT_AI_ENABLE=true
@@ -145,7 +145,7 @@ Check it: reload the UI. The agent chip at the top right of every page now
 reads **detect**, in green; in training it reads **training**, in blue. The
 **Agent** tile on **Now** shows the same mode.
 
-![The Versus top bar on the Now page: the agent chip at the top right reads detect, in green](../docs/images/quickstart-sre-mode-detect-dark.png)
+![The Versus top bar on the Now page: the agent chip at the top right reads Detect, in green](../docs/images/quickstart-sre-mode-detect-dark.png)
 
 *The agent chip after the switch to detect.*
 
@@ -174,26 +174,25 @@ which the page opens on. Open it:
 
 | Field | What the page shows |
 | --- | --- |
-| Title | `Anomaly: checkout-api — service = checkout-api message = " checkout error: payment processor acme-pay …` |
+| Title | `New log message in checkout-api: service = checkout-api message = " checkout error: payment processor acme-pay …` |
 | Severity | **WARN** |
 | Status | **open** |
 | Source | `via loki:quickstart-loki`, service `checkout-api` |
-| Summary | `Unknown anomaly on checkout-api (frequency N).`, the heuristic note, and three sample lines. N is how many of the burst's lines the agent counted, up to 60. |
+| Summary | `A log message not seen before appeared N times in checkout-api.`, the note `This text was written without AI.`, and three sample lines. N is how many of the burst's lines the agent counted, up to 60. |
 
-![The incident page for Anomaly: checkout-api: WARN and open badges, via loki:quickstart-loki, a summary with the heuristic detection note and three sample payment processor error lines, and suggested next steps](../docs/images/quickstart-sre-incident-dark.png)
+![The incident page for New log message in checkout-api: WARN and open badges, via loki:quickstart-loki, a summary with the note that it was written without AI and three sample payment processor error lines, and suggested next steps](../docs/images/quickstart-sre-incident-dark.png)
 
 *The detected incident in the Versus UI.*
 
 Open **AI → Decisions** to see the decision the agent made for the burst.
 
-Without an AI key, the summary reads:
-`Heuristic detection — AI enrichment not configured or unavailable.` That is
-expected: detect raises incidents without a key.
+Without an AI key, the summary carries the note `This text was written without AI.`
+That is expected: detect raises incidents without a key.
 
 If you exported the Slack variables in step 5, the same incident is in the
 channel:
 
-![A Slack message from Versus: Anomaly: checkout-api with the payment processor error, the heuristic detection summary, three sample lines, and the learned pattern and template](../docs/images/quickstart-sre-slack.svg)
+![A Slack message from Versus: New log message in checkout-api, with the payment processor error, a summary with the note that it was written without AI, three sample lines, and the learned pattern and template](../docs/images/quickstart-sre-slack.svg)
 
 *An illustration of the Slack message for the detected incident.*
 
@@ -201,8 +200,8 @@ channel:
 
 - **Agent Learning → Logs** lists about 20 patterns, all known.
 - The agent chip at the top right reads **detect**.
-- **Incidents**, on the **AI Detected** tab, has an `Anomaly: checkout-api — …`
-  incident.
+- **Incidents**, on the **AI Detected** tab, has a `New log message in
+  checkout-api: …` incident.
 - **AI → Decisions** has a decision for the same burst.
 
 ## Troubleshooting

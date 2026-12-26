@@ -92,7 +92,7 @@ export function SegmentedControl({
 }
 
 // badgeTitle is the badge tooltip: the full number when the badge shows a
-// compact one, followed by any hint (e.g. "1,234 · Counted at 14:02").
+// compact one, followed by any hint (e.g. "1,234, Counted at 14:02").
 function badgeTitle(
   badge: number | null,
   hint: string | undefined,
@@ -100,5 +100,5 @@ function badgeTitle(
   if (badge === null) return undefined;
   if (badge < 1000) return hint;
   const full = badge.toLocaleString();
-  return hint ? `${full} · ${hint}` : full;
+  return hint ? `${full}, ${hint}` : full;
 }

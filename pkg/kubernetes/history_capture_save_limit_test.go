@@ -10,6 +10,7 @@ import (
 	"math/rand"
 	"os"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -583,11 +584,11 @@ func worstChurnGenerations(at time.Time) (previous, current inventoryGeneration)
 	return previous, current
 }
 
-// TestCapturePreparationMemoryAtTheInventoryLimit measures the transient heap
-// of preparing the largest capture the inventory limit allows for saving,
-// trimming included. Its change records are folded into the bounded set as
-// they are produced, so the history share of preparing it stays within the
-// transient budget.
+// TestCapturePreparationMemoryAtTheInventoryLimit measures the memory the
+// change records take while the largest capture the inventory limit allows is
+// prepared for saving. 190,000 are offered, and they are folded into the
+// bounded set as they are produced, so what is held stays within the budget.
+// Holding them all until the end does not.
 func TestCapturePreparationMemoryAtTheInventoryLimit(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds a capture at the inventory limit")
@@ -597,35 +598,42 @@ func TestCapturePreparationMemoryAtTheInventoryLimit(t *testing.T) {
 	service.SetChangeStorage(storage.NewMemory())
 	service.changes.evidenceEnabled = true
 	previous, current := worstChurnGenerations(at)
-	snapshot := transientPeak(func() {
-		if _, err := service.issuesSnapshot(pinInventory(t.Context(), current), IssueOptions{unpaged: true, captureOnly: true}); err != nil {
+	prepare := func(from inventoryGeneration) inventoryGeneration {
+		prepared := current
+		if err := service.prepareEvidence(t.Context(), &prepared, from); err != nil {
 			t.Fatal(err)
 		}
-	})
-	unchanged := transientPeak(func() {
-		same := current
-		if err := service.prepareEvidence(t.Context(), &same, current); err != nil {
-			t.Fatal(err)
+		return prepared
+	}
+	// Any capture first reads its issues and encodes its inventory, with or
+	// without changes. That is over once the bytes of a capture without
+	// changes are allocated.
+	unchanged := allocatedBy(func() { prepare(current) })
+	// The change records are then produced while both listings are indexed: by
+	// UID together, and each on its own.
+	indexes := retainedBy(func() any {
+		together, before, after := map[string]kubeindex.Record{}, map[string]kubeindex.Record{}, map[string]kubeindex.Record{}
+		for _, record := range previous.View.Records {
+			together[record.UID], before[record.UID] = record, record
 		}
+		for _, record := range current.View.Records {
+			together[record.UID], after[record.UID] = record, record
+		}
+		return []map[string]kubeindex.Record{together, before, after}
 	})
 	var prepared inventoryGeneration
-	peak := transientPeak(func() {
-		prepared = current
-		if err := service.prepareEvidence(t.Context(), &prepared, previous); err != nil {
-			t.Fatal(err)
-		}
-	})
+	held := livePeakAfter(unchanged, func() { prepared = prepare(previous) })
 	if prepared.EvidenceBatch == nil {
 		t.Fatal("the capture was not prepared for saving")
 	}
-	t.Logf("capture at the inventory limit: %d records and %d issues kept; transient heap of preparing it %.1f MiB; preparing the same inventory with no changes %.1f MiB; the issue snapshot alone %.1f MiB",
-		len(prepared.EvidenceBatch.Records), len(prepared.EvidenceBatch.Issues), float64(peak)/(1<<20), float64(unchanged)/(1<<20), float64(snapshot)/(1<<20))
-	// Preparing any capture of this inventory reads its issues and indexes
-	// both listings, change records or not; that share is reported apart.
-	// What 190,000 offered change records add on top must fit the budget.
-	if peak > unchanged+captureTransientBudget {
-		t.Errorf("the change records needed %.1f MiB of transient heap above preparing the unchanged inventory, over the %d MiB budget", float64(peak-unchanged)/(1<<20), captureTransientBudget>>20)
+	records := int64(held) - int64(indexes)
+	t.Logf("capture at the inventory limit: %d records and %d issues kept; %.1f MiB held while the changes are produced, of which the indexes are %.1f MiB and the change records %.1f MiB",
+		len(prepared.EvidenceBatch.Records), len(prepared.EvidenceBatch.Issues), float64(held)/(1<<20), float64(indexes)/(1<<20), float64(records)/(1<<20))
+	if records > captureHeldBudget {
+		t.Errorf("the change records took %.1f MiB, over the %d MiB budget", float64(records)/(1<<20), captureHeldBudget>>20)
 	}
+	runtime.KeepAlive(previous)
+	runtime.KeepAlive(current)
 }
 
 // rolloutGeneration is one capture of a Deployment and its ReplicaSet with

@@ -14,6 +14,9 @@ vi.mock("@/components/TopBar", () => ({
   ),
 }));
 
+const role = vi.hoisted(() => ({ enterprise: false, isAdmin: false }));
+vi.mock("@/lib/useEffectiveRole", () => ({ useEffectiveRole: () => ({ ...role, loading: false, hasSession: role.enterprise, session: {} }) }));
+
 vi.mock("@/lib/api", async (importActual) => {
   const actual = await importActual<typeof import("@/lib/api")>();
   return {
@@ -68,6 +71,8 @@ function renderPage(url = "/agent/chat") {
 }
 
 beforeEach(() => {
+  Object.assign(role, { enterprise: false, isAdmin: false });
+  vi.spyOn(api, "getAgentConfig").mockResolvedValue({ enable: true, ai: { enable: true } } as never);
   vi.spyOn(api, "kubernetesClusters").mockResolvedValue({ multiple: false, clusters: [] });
   document.documentElement.removeAttribute("data-theme");
   Object.defineProperty(window, "matchMedia", {
@@ -197,7 +202,7 @@ describe("ChatPage", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "Message" }), { target: { value: "Restart checkout" } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await screen.findByText("Saved answer.");
-    await screen.findByText("stream disconnected");
+    await screen.findByText("Stream disconnected");
     expect(screen.getAllByRole("button", { name: hintLabel })).toHaveLength(1);
   });
 
@@ -521,7 +526,7 @@ describe("ChatPage", () => {
     fireEvent.change(await screen.findByLabelText("Message"), { target: { value: "Question" } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(await screen.findByText("Retained answer")).toBeTruthy();
-    expect((await screen.findAllByText("refetch failed")).length).toBeGreaterThan(0);
+    expect((await screen.findAllByText("Refetch failed")).length).toBeGreaterThan(0);
     fireEvent.click(screen.getAllByRole("button", { name: "Retry" }).at(-1) as HTMLButtonElement);
     await waitFor(() => expect(screen.getAllByText("Retained answer")).toHaveLength(1));
     expect(api.streamChatMessage).toHaveBeenCalledTimes(1);
@@ -558,9 +563,9 @@ describe("ChatPage", () => {
     renderPage("/agent/chat?session=session-a");
     fireEvent.change(await screen.findByLabelText("Message"), { target: { value: "Question A" } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    expect(await screen.findByText("stream failed in A")).toBeTruthy();
+    expect(await screen.findByText("Stream failed in A")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Open chat history" }));
-    fireEvent.click(screen.getAllByRole("button", { name: /Chat ·/ }).at(-1) as HTMLButtonElement);
+    fireEvent.click(screen.getAllByRole("button", { name: /^Chat \d|^Chat .*ago/ }).at(-1) as HTMLButtonElement);
     expect((await screen.findAllByText("Thread B")).length).toBeGreaterThan(0);
     expect(screen.queryByText("stream failed in A")).toBeNull();
   });
@@ -573,7 +578,7 @@ describe("ChatPage", () => {
 
     await waitFor(() => expect(api.getChatSession).toHaveBeenCalledTimes(2));
     expect(screen.getByText("Keep this question")).toBeTruthy();
-    expect(screen.getByRole("alert").textContent).toContain("stream conflict");
+    expect(screen.getByRole("alert").textContent).toContain("Stream conflict");
   });
 
   it("dedupes a persisted failed-send turn while retaining its error", async () => {
@@ -589,7 +594,7 @@ describe("ChatPage", () => {
 
     await waitFor(() => expect(api.getChatSession).toHaveBeenCalledTimes(2));
     expect(screen.getAllByText("Persisted question")).toHaveLength(1);
-    expect(screen.getByRole("alert").textContent).toContain("stream conflict");
+    expect(screen.getByRole("alert").textContent).toContain("Stream conflict");
   });
 
   it("caps composer input without displaying an implementation budget", async () => {
@@ -629,7 +634,7 @@ describe("ChatPage", () => {
     renderPage("/agent/chat?session=session-1");
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("The model could not produce a response.");
-    expect(alert.textContent).toContain("provider credentials");
+    expect(alert.textContent).toContain("Check the API key");
     expect(screen.queryByText("Chat run ended without an assistant answer.")).toBeNull();
   });
 
@@ -650,12 +655,12 @@ describe("ChatPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(emit).toBeTruthy());
     fireEvent.click(screen.getByRole("button", { name: "Open chat history" }));
-    fireEvent.click(screen.getAllByRole("button", { name: /Chat ·/ })[0]);
+    fireEvent.click(screen.getAllByRole("button", { name: /^Chat \d|^Chat .*ago/ })[0]);
     emit?.({ seq: 2, at: "", kind: "model_delta", delta: "Only for A" });
     expect((await screen.findAllByText("Thread B")).length).toBeGreaterThan(0);
     expect(screen.queryByText("Only for A")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Open chat history" }));
-    fireEvent.click(screen.getAllByRole("button", { name: /Chat ·/ })[0]);
+    fireEvent.click(screen.getAllByRole("button", { name: /^Chat \d|^Chat .*ago/ })[0]);
     expect(await screen.findByText("Only for A")).toBeTruthy();
     finish?.();
   });
@@ -691,6 +696,28 @@ describe("ChatPage", () => {
     const panel = screen.getByRole("complementary", { name: "Evidence details" });
     expect(within(panel).getByText("checkout/p99")).toBeTruthy();
     expect(within(panel).getByText(/"p99": 820/)).toBeTruthy();
+  });
+
+  it("reports a saved tool call in the server's words, and marks its data as technical", async () => {
+    vi.mocked(api.listChatSessions).mockResolvedValue([baseSession]);
+    const call = { Args: '{"limit":20}', Output: "{}", DurationMs: 5, Error: "" };
+    vi.mocked(api.getChatSession).mockResolvedValue({
+      ...baseSession,
+      turns: [{
+        id: "a1", role: "assistant", content: "Two are open.", created_at: baseSession.updated_at,
+        citations: [{ tool: "search_incidents", label: "Searching incident history", locator: "tool-call-1" }],
+        events: [{ seq: 1, at: "", kind: "tool_finished", tool: "list_k8s_events", tool_display: "Kubernetes events" }],
+        tool_calls: [{ ...call, Name: "search_incidents" }, { ...call, Name: "list_k8s_events" }, { ...call, Name: "get_related_logs" }],
+      }],
+    });
+    renderPage("/agent/chat?session=session-1");
+    const line = await screen.findByRole("button", { name: /I finished searching incident history and added the result\./ });
+    expect(screen.getByText("I finished checking Kubernetes events and added the result.")).toBeTruthy();
+    expect(screen.getByText("I finished getting related logs and added the result.")).toBeTruthy();
+    fireEvent.click(line);
+    expect(screen.getByText("Technical details")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /\[1\] Searching incident history/ }));
+    expect(document.body.textContent).not.toMatch(/search_incidents|list_k8s|tool-call|[\u00b7\u2022]/);
   });
 
   it("matches reloaded repeated-tool citations by persisted call ID", async () => {
@@ -755,7 +782,7 @@ describe("ChatPage", () => {
       }],
     });
     renderPage("/agent/chat?session=session-1");
-    await screen.findByRole("button", { name: /finished query metrics/ });
+    await screen.findByRole("button", { name: /finished querying metrics/ });
     expect(screen.queryByText("0ms")).toBeNull();
   });
 
@@ -777,16 +804,90 @@ describe("ChatPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open chat history" }));
     fireEvent.click(await screen.findByRole("button", { name: "Delete thread" }));
     const alert = await screen.findByRole("alert");
-    expect(alert.textContent).toContain("delete failed");
+    expect(alert.textContent).toContain("Delete failed");
     fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(api.deleteChatSession).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(screen.queryByText("delete failed")).toBeNull());
   });
 
+  it("shows the server's own reason when it names one", async () => {
+    const text = "Versus has no storage to keep this in. Check the storage settings in the Versus configuration, then restart Versus.";
+    vi.mocked(api.listChatSessions).mockRejectedValue(new ApiError(503, text, { error: text, code: "storage_not_configured" }));
+    renderPage();
+    expect(await screen.findByText(text)).toBeTruthy();
+    expect(document.body.textContent).not.toContain("AGENT_ENABLE");
+  });
+
   it("shows an actionable disabled state for 503", async () => {
     vi.mocked(api.listChatSessions).mockRejectedValue(new ApiError(503, "chat not enabled"));
     renderPage();
-    expect(await screen.findByRole("heading", { name: "Chat is not enabled" })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "Turn on chat" })).toBeTruthy();
+    expect(screen.getByText("Turn on the agent and its AI in the Versus configuration, then restart Versus.")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+  });
+});
+
+describe("chat with AI off", () => {
+  const aiOff = () => vi.mocked(api.getAgentConfig).mockResolvedValue({ enable: true, ai: { enable: false } } as never);
+
+  it.each([
+    [{ enterprise: false, isAdmin: false }, "AI is off, or it has no API key. Set it in config.yaml, then restart Versus.", "AI is off, or it has no API key. Set it in config.yaml, then restart Versus. How to turn on AI", undefined],
+    [{ enterprise: true, isAdmin: true }, "AI is off. Turn AI on in Admin > AI provider.", "AI is off. Turn AI on in Admin > AI provider.", "/admin?section=ai"],
+    [{ enterprise: true, isAdmin: false }, "AI is off. Turn AI on in Admin > AI provider.", "AI is off, or it has no usable API key. Ask an admin to check Admin > AI provider.", undefined],
+    [{ enterprise: true, isAdmin: true }, undefined, "AI is off, or it has no usable API key. Check the AI settings.", undefined],
+  ])("says where to turn AI on instead of taking a message (%o)", async (who, help, text, href) => {
+    Object.assign(role, who);
+    vi.mocked(api.getAgentConfig).mockResolvedValue({ enable: true, ai: { enable: false, how_to_turn_on: help } } as never);
+    vi.mocked(api.listChatSessions).mockResolvedValue([]);
+    renderPage();
+    const heading = await screen.findByRole("heading", { name: "Chat needs AI" });
+    await waitFor(() => expect(heading.nextElementSibling?.textContent).toBe(text));
+    expect(screen.queryByRole("textbox", { name: "Message" })).toBeNull();
+    expect(screen.queryByText("Summarize unresolved incidents from the last 24 hours.")).toBeNull();
+    expect(screen.queryByRole("link", { name: "Admin > AI provider" })?.getAttribute("href")).toBe(href);
+  });
+
+  it("shows why a saved reply failed, in full", async () => {
+    const reason = "AI is off, or its saved settings can't be used, so Versus sent nothing to a model. Check the AI settings on the Admin page: turn AI on, or enter the API key again.";
+    aiOff();
+    vi.mocked(api.listChatSessions).mockResolvedValue([baseSession]);
+    vi.mocked(api.getChatSession).mockResolvedValue({ ...baseSession, turns: [
+      { id: "u", role: "user", content: "What changed?", created_at: baseSession.created_at },
+      { id: "f", role: "compaction", content: reason, created_at: baseSession.created_at, events: [{ seq: 1, at: baseSession.created_at, kind: "run_failed", error: reason }] },
+      { id: "c", role: "compaction", content: "3 older turns were compacted from model context", created_at: baseSession.created_at },
+    ] });
+    renderPage("/agent/chat?session=session-1");
+    expect((await screen.findByText(reason)).getAttribute("role")).toBe("alert");
+    expect(screen.getByText("3 older turns were compacted from model context").getAttribute("role")).toBeNull();
+  });
+
+  it("keeps an earlier conversation readable", async () => {
+    aiOff();
+    vi.mocked(api.listChatSessions).mockResolvedValue([baseSession]);
+    vi.mocked(api.getChatSession).mockResolvedValue({ ...baseSession, turns: [{ id: "u", role: "user", content: "What changed?", created_at: baseSession.created_at }] });
+    renderPage("/agent/chat?session=session-1");
+    expect(await screen.findByText("What changed?")).toBeTruthy();
+    expect(await screen.findByText("Chat needs AI")).toBeTruthy();
+  });
+
+  it("shows the same notice when the server has no chat to offer", async () => {
+    aiOff();
+    vi.mocked(api.listChatSessions).mockRejectedValue(new ApiError(503, "chat not enabled"));
+    renderPage();
+    expect(await screen.findByText("Chat needs AI")).toBeTruthy();
+    await waitFor(() => expect(screen.queryByText("Turn on chat")).toBeNull());
+  });
+
+  it("changes to the notice and keeps the message when AI was turned off while the page was open", async () => {
+    vi.mocked(api.listChatSessions).mockResolvedValue([]);
+    vi.mocked(api.createChatSession).mockImplementation(async () => { aiOff(); throw new ApiError(409, "AI is off.", { code: "ai_off" }); });
+    const { client } = renderPage();
+    const box = await screen.findByRole("textbox", { name: "Message" });
+    fireEvent.change(box, { target: { value: "What changed?" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(await screen.findByText("Chat needs AI")).toBeTruthy();
+    vi.mocked(api.getAgentConfig).mockResolvedValue({ enable: true, ai: { enable: true } } as never);
+    await act(async () => { await client.invalidateQueries({ queryKey: ["agent-config"] }); });
+    expect((await screen.findByRole("textbox", { name: "Message" }) as HTMLTextAreaElement).value).toBe("What changed?");
   });
 });

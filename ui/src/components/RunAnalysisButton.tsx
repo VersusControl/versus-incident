@@ -3,12 +3,16 @@ import { Link } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Sparkles } from "lucide-react";
 import clsx from "clsx";
-import { api, type AnalyzeEvent } from "@/lib/api";
+import { api, ApiError, type AnalyzeEvent } from "@/lib/api";
+import { usePermission } from "@/lib/usePermission";
 import { Spinner } from "@/components/feedback";
 import { AnalysisStream } from "@/components/AnalysisStream";
 import { AnalysisCard } from "@/components/AnalysisCard";
 import { Modal } from "@/components/Modal";
 import { useToast } from "@/components/toastContext";
+import { errorSentence, serverError } from "@/lib/plainText";
+import { InfoHint } from "@/components/InfoHint";
+import { useAIOffHelp } from "@/lib/useAIOffHelp";
 
 // RunAnalysisButton fires the analyze agent and streams its progress live.
 // Disabled with an explanation while AI is off (agent.ai.enable); outcomes
@@ -23,6 +27,7 @@ export function RunAnalysisButton({
   onRan?: () => void;
   className?: string;
 }) {
+  const canAct = usePermission("incidents:act");
   const cfg = useQuery({
     queryKey: ["agent-config"],
     queryFn: () => api.getAgentConfig(),
@@ -83,8 +88,13 @@ export function RunAnalysisButton({
       const term = await api.streamAnalysis(incidentID, push, {
         signal: ctrl.signal,
       });
-      finish(term?.kind !== "run_failed", term?.error);
-    } catch {
+      finish(term?.kind !== "run_failed", term?.error ? serverError(term.error) : undefined);
+    } catch (e) {
+      // A refusal is an answer, so the plain call would only repeat it.
+      if (e instanceof ApiError && e.status === 403) {
+        finish(false, errorSentence(e));
+        return;
+      }
       // The stream can fail for reasons unrelated to the analysis — a proxy
       // that strips text/event-stream, for one. Fall back to the plain call so
       // the feature degrades instead of breaking.
@@ -92,7 +102,7 @@ export function RunAnalysisButton({
         await api.runAnalysis(incidentID);
         finish(true);
       } catch (e2) {
-        finish(false, e2 instanceof Error ? e2.message : String(e2));
+        finish(false, errorSentence(e2));
       }
     } finally {
       // Land any tokens still buffered when the stream ended, or the tail of
@@ -105,6 +115,7 @@ export function RunAnalysisButton({
   };
 
   const aiOff = cfg.isSuccess && !cfg.data.ai?.enable;
+  const aiOffHelp = useAIOffHelp(aiOff);
   // The terminal event carries the persisted record's id, so the modal can
   // hand the operator straight to it instead of making them hunt for it.
   const analysisID = events.find((e) => e.analysis_id)?.analysis_id;
@@ -119,6 +130,8 @@ export function RunAnalysisButton({
     staleTime: 60_000,
   });
 
+  if (!canAct) return null;
+
   return (
     <>
       <span className="inline-flex items-center gap-2">
@@ -128,12 +141,12 @@ export function RunAnalysisButton({
           onClick={() => void run()}
           aria-label={
             aiOff
-              ? "Run AI analysis — unavailable: AI is not enabled"
+              ? "Run AI analysis: AI is off or has no key"
               : "Run AI analysis"
           }
           title={
             aiOff
-              ? "AI is not enabled — configure it to run analyses."
+              ? aiOffHelp
               : "Run a fresh analysis. Past analyses stay available below."
           }
         >
@@ -148,8 +161,9 @@ export function RunAnalysisButton({
           )}
         </button>
         {aiOff && (
-          <span className="hidden text-2xs text-ink-400 sm:inline">
-            AI not enabled
+          <span className="inline-flex items-center text-2xs text-ink-400">
+            <span className="hidden sm:inline">AI is off or has no key</span>
+            {aiOffHelp && <InfoHint label="How to turn on AI" text={aiOffHelp} />}
           </span>
         )}
       </span>

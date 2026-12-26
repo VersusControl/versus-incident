@@ -12,6 +12,7 @@ import (
 	einowrap "github.com/VersusControl/versus-incident/pkg/agent/ai/eino"
 	"github.com/VersusControl/versus-incident/pkg/config"
 	"github.com/VersusControl/versus-incident/pkg/storage"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 // AIOptions are the optional hooks of the detect model. The zero value uses
@@ -71,7 +72,7 @@ func BuildDetectAI(detectCfg config.AgentAIConfig, store storage.Provider, optio
 func logDetectConstructionFailure(cfg config.AgentAIConfig, cause error) {
 	var configErr *einowrap.ConfigError
 	if errors.As(cause, &configErr) {
-		log.Printf("agent: detect agent disabled: configuration error: %v", configErr)
+		log.Printf("agent: detect agent disabled: configuration error: %v", utils.SafeErrorText(configErr))
 		return
 	}
 	safe := einowrap.SafeProviderError(cfg.Provider, cfg.Model, cause)

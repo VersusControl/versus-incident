@@ -20,11 +20,25 @@ proxy:
 
 alert:
   debug_body: false
+  send_timeout: 10s # Longest one send to a channel or on-call provider may take (1s to 14s)
+  max_request_bytes: 1048576  # Largest alert request after unpacking gzip (65536 to 4194304). Larger ones answer 413
+  max_alerts_per_request: 500 # Most alerts in one request when it is an array (1 to 5000)
+  # Stored alerts that may wait to be sent, when a flood arrives or a channel does
+  # not answer. More are refused with 503, and the sender sends them again.
+  max_waiting_alerts: 100000           # Of all senders together (100 to 1000000)
+  max_waiting_alerts_per_source: 10000 # Of one sender (100 to max_waiting_alerts). Senders behind one ingress or proxy count as one
+  # Optional token for POST /api/incidents. Empty means anyone who can reach the
+  # URL can send alerts. When set, senders must send it as "Authorization: Bearer
+  # <token>" or in the X-Alert-Token header; SNS keeps its own signature check.
+  # Two tokens, separated by a comma, let you change it without losing alerts.
+  # At least 16 characters, for example from: openssl rand -hex 32
+  tokens: ${ALERT_TOKENS}
 
   slack:
     enable: false
     token: ${SLACK_TOKEN}
     channel_id: ${SLACK_CHANNEL_ID}
+    other_channel_ids: ${SLACK_OTHER_CHANNEL_IDS} # Optional. When set, a request may pick only these besides the default, with ?slack_channel_id=, as a list or separated by commas
     template_path: "config/slack_message.tmpl"
     kubernetes_issue_template_path: "" # Optional; defaults to config/kubernetes_issue_slack.tmpl
     message_properties:
@@ -36,6 +50,7 @@ alert:
     enable: false
     bot_token: ${TELEGRAM_BOT_TOKEN}
     chat_id: ${TELEGRAM_CHAT_ID}
+    other_chat_ids: ${TELEGRAM_OTHER_CHAT_IDS} # Optional. When set, a request may pick only these besides the default, with ?telegram_chat_id=
     template_path: "config/telegram_message.tmpl"
     kubernetes_issue_template_path: "" # Optional; defaults to config/kubernetes_issue_telegram.tmpl
     use_proxy: false # Set to true to use global proxy settings for Telegram API calls
@@ -45,7 +60,9 @@ alert:
     api_type: ${VIBER_API_TYPE} # "bot" or "channel" - defaults to "channel"
     bot_token: ${VIBER_BOT_TOKEN}
     user_id: ${VIBER_USER_ID}
+    other_user_ids: ${VIBER_OTHER_USER_IDS} # Optional. When set, a request may pick only these besides the default, with ?viber_user_id=
     channel_id: ${VIBER_CHANNEL_ID}
+    other_channel_ids: ${VIBER_OTHER_CHANNEL_IDS} # Optional. When set, a request may pick only these besides the default, with ?viber_channel_id=
     template_path: "config/viber_message.tmpl"
     kubernetes_issue_template_path: "" # Optional; defaults to config/kubernetes_issue_viber.tmpl
     use_proxy: false # Set to true to use global proxy settings for Viber API calls
@@ -57,6 +74,7 @@ alert:
     username: ${SMTP_USERNAME}
     password: ${SMTP_PASSWORD}
     to: ${EMAIL_TO}
+    other_recipients: ${EMAIL_OTHER_RECIPIENTS} # Optional. When set, a request may pick only these besides the default, with ?email_to=
     subject: ${EMAIL_SUBJECT}
     template_path: "config/email_message.tmpl"
     kubernetes_issue_template_path: "" # Optional; defaults to config/kubernetes_issue_email.tmpl
@@ -162,6 +180,7 @@ storage:
   type: file                     # file | redis | database (env: STORAGE_TYPE)
   file:
     max_incidents: 1000          # rolling cap; older records dropped on save
+    max_history_bytes: 50331648  # memory the kept incidents may use (48 MiB); the oldest are dropped first. The process needs about 512Mi with this value
   postgres:
     max_open_conns: 20
     history_read_concurrency: 8

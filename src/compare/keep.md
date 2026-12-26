@@ -47,7 +47,8 @@ incident only when something new or unusual appears.
 ## Use them together
 
 Versus and Keep do different jobs, so they can sit side by side. Versus
-detects new problems in your logs and Kubernetes clusters and pages on-call.
+detects new problems in your logs and Kubernetes clusters, sends them to your
+channels, and pages on-call for the serious ones.
 Keep collects alerts from the rest of your stack.
 
 If Keep is your alert hub, a Keep workflow can forward selected alerts to your

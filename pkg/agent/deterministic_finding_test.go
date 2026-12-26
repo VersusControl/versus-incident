@@ -27,8 +27,8 @@ func TestDeterministicFinding_FieldPopulation(t *testing.T) {
 	if f == nil {
 		t.Fatal("builder returned nil")
 	}
-	if !strings.HasPrefix(f.Title, "Anomaly:") {
-		t.Fatalf("title should start with Anomaly:, got %q", f.Title)
+	if !strings.HasPrefix(f.Title, "Spike in ") {
+		t.Fatalf("title should start with Spike in, got %q", f.Title)
 	}
 	if !strings.Contains(f.Title, "checkout") {
 		t.Fatalf("title should carry the service, got %q", f.Title)
@@ -111,56 +111,47 @@ func TestDeterministicFinding_RedactedSamplesOnly(t *testing.T) {
 	}
 }
 
-// TestDeterministicFinding_ConfidenceBounded proves Confidence is deterministic
-// and always within [0, 1]: unknown dispersion pins it to 0.5, and a large
-// deviation saturates below 1 rather than exceeding it. Two identical inputs
-// yield the identical value.
-func TestDeterministicFinding_ConfidenceBounded(t *testing.T) {
-	cases := []struct {
-		name        string
-		score       float64
-		baselineStd float64
-	}{
-		{"unknown dispersion", 0, 0},
-		{"small deviation", 2, 1},
-		{"huge deviation saturates", 1000, 1},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			a := deterministicFinding(core.AgentResult{}, core.VerdictSpike, "svc", tc.score, tc.baselineStd, "")
-			b := deterministicFinding(core.AgentResult{}, core.VerdictSpike, "svc", tc.score, tc.baselineStd, "")
-			if a.Confidence != b.Confidence {
-				t.Fatalf("confidence not deterministic: %v vs %v", a.Confidence, b.Confidence)
-			}
-			if a.Confidence < 0 || a.Confidence > 1 {
-				t.Fatalf("confidence %v out of [0,1]", a.Confidence)
-			}
-		})
-	}
-	// Unknown dispersion is exactly 0.5.
-	if f := deterministicFinding(core.AgentResult{}, core.VerdictSpike, "svc", 5, 0, ""); f.Confidence != 0.5 {
-		t.Fatalf("unknown-dispersion confidence = %v, want 0.5", f.Confidence)
+// Nobody rated a text written without AI, so it has no confidence, however far
+// the value is from its baseline.
+func TestDeterministicFinding_HasNoConfidence(t *testing.T) {
+	for _, tc := range []struct{ score, baselineStd float64 }{{0, 0}, {5, 0}, {2, 1}, {1000, 1}} {
+		if f := deterministicFinding(core.AgentResult{}, core.VerdictSpike, "svc", tc.score, tc.baselineStd, ""); f.Confidence != 0 {
+			t.Errorf("score %v, spread %v: confidence %v, want none", tc.score, tc.baselineStd, f.Confidence)
+		}
 	}
 }
 
-// TestDeterministicFinding_TitleForms proves the title uses the metric/trace
-// form (deviation + baseline) when a dispersion is learned, and the log form
-// (template ×frequency) when it is not.
+// The title says what happened, where and to what, in words: a learned spread
+// does not put its numbers there, and a long message is cut after a word.
 func TestDeterministicFinding_TitleForms(t *testing.T) {
-	metric := deterministicFinding(
-		core.AgentResult{Template: "latency", Baseline: 100, Frequency: 3},
-		core.VerdictSpike, "api", 12, 3, "",
-	)
-	if !strings.Contains(metric.Title, "σ") || !strings.Contains(metric.Title, "baseline") {
-		t.Fatalf("metric title should carry deviation+baseline, got %q", metric.Title)
+	metric := func(name string) []core.Signal {
+		return []core.Signal{{Message: name, Fields: map[string]interface{}{core.FieldSignal: name}}}
 	}
-
-	logs := deterministicFinding(
-		core.AgentResult{Template: "connection refused to <*>", Frequency: 7},
-		core.VerdictUnknown, "db", 0, 0, "",
-	)
-	if !strings.Contains(logs.Title, "×7") {
-		t.Fatalf("log title should carry ×frequency, got %q", logs.Title)
+	words := strings.Repeat("payment processor did not answer ", 8)
+	for _, tc := range []struct {
+		name       string
+		result     core.AgentResult
+		verdict    core.AgentVerdict
+		score, std float64
+		want       string
+	}{
+		{"known log", core.AgentResult{SignalKind: "logs", Template: "refused by  <*>\n", Frequency: 7, Baseline: 2}, core.VerdictSpike, 15, 0.3, "Spike in checkout: refused by <*>"},
+		{"known log without a spread", core.AgentResult{Template: "refused", Frequency: 7}, core.VerdictSpike, 15, 0, "Spike in checkout: refused"},
+		{"new log", core.AgentResult{SignalKind: "logs", Template: "refused", Frequency: 7}, core.VerdictUnknown, 0, 0, "New log message in checkout: refused"},
+		{"new log with a spread", core.AgentResult{Template: "refused", Frequency: 7}, core.VerdictUnknown, 0, 0.3, "New log message in checkout: refused"},
+		{"new metric", core.AgentResult{SignalKind: "metrics", SampleSignals: metric("queue_depth")}, core.VerdictUnknown, 0, 0, "New signal in checkout: queue_depth"},
+		{"metric above", core.AgentResult{SignalKind: "metrics", Baseline: 0.004, SampleSignals: metric("error_rate")}, core.VerdictSpike, 354, 0.001, "Spike in checkout: error_rate"},
+		{"metric below", core.AgentResult{SignalKind: "metrics", Baseline: 2048, SampleSignals: metric("network_in")}, core.VerdictSpike, -4.5, 100, "Drop in checkout: network_in"},
+		{"trace", core.AgentResult{SignalKind: "traces", Baseline: 142, SampleSignals: metric("latency_p99")}, core.VerdictSpike, 82, 6, "Spike in checkout: latency_p99"},
+		{"long message", core.AgentResult{Template: words}, core.VerdictSpike, 5, 1,
+			"Spike in checkout: payment processor did not answer payment processor did not answer payment processor did not answer payment processor did…"},
+		{"cut right after a word", core.AgentResult{Template: strings.Repeat("a", 59) + " " + strings.Repeat("b", 60) + " c"}, core.VerdictSpike, 5, 1,
+			"Spike in checkout: " + strings.Repeat("a", 59) + " " + strings.Repeat("b", 60) + "…"},
+		{"long word", core.AgentResult{Template: "x " + strings.Repeat("é", 100)}, core.VerdictSpike, 5, 1, "Spike in checkout: x " + strings.Repeat("é", 59) + "…"},
+	} {
+		if f := deterministicFinding(tc.result, tc.verdict, "checkout", tc.score, tc.std, ""); f.Title != tc.want {
+			t.Errorf("%s: title %q, want %q", tc.name, f.Title, tc.want)
+		}
 	}
 }
 
@@ -181,64 +172,5 @@ func TestDeterministicFinding_ServiceFallback(t *testing.T) {
 	)
 	if !strings.Contains(fromPattern.Title, "pid-only") {
 		t.Fatalf("title should fall back to pattern id, got %q", fromPattern.Title)
-	}
-}
-
-// TestDeterministicFinding_MetricTitleUsesLearningUnits proves the title shows
-// the verdict's z-score as the σ (not divided by the spread a second time) and
-// renders the baseline in the unit Agent Learning shows.
-func TestDeterministicFinding_MetricTitleUsesLearningUnits(t *testing.T) {
-	sample := func(signal, unit string) []core.Signal {
-		fields := map[string]interface{}{core.FieldSignal: signal}
-		if unit != "" {
-			fields[core.FieldUnit] = unit
-		}
-		return []core.Signal{{Message: signal, Fields: fields}}
-	}
-	cases := []struct {
-		name   string
-		result core.AgentResult
-		score  float64
-		std    float64
-		want   string
-	}{
-		{
-			name:   "metric error rate fraction shown as percent",
-			result: core.AgentResult{SignalKind: "metrics", Baseline: 0.0042, SampleSignals: sample("error_rate", "")},
-			score:  354.2, std: 0.0014,
-			want: "Anomaly: checkout — error_rate (354.2σ above baseline 0.42±0.14%)",
-		},
-		{
-			name:   "trace latency already in milliseconds",
-			result: core.AgentResult{SignalKind: "traces", Baseline: 141.96, SampleSignals: sample("latency_p99", "")},
-			score:  82.3, std: 5.85,
-			want: "Anomaly: checkout — latency_p99 (82.3σ above baseline 141.96±5.85 ms)",
-		},
-		{
-			name:   "metric latency seconds shown as milliseconds",
-			result: core.AgentResult{SignalKind: "metrics", Baseline: 0.25, SampleSignals: sample("latency_p99", "")},
-			score:  6, std: 0.02,
-			want: "Anomaly: checkout — latency_p99 (6.0σ above baseline 250.00±20.00 ms)",
-		},
-		{
-			name:   "stated source unit kept and drop reads below",
-			result: core.AgentResult{SignalKind: "metrics", Baseline: 2048, SampleSignals: sample("network_in", "Bytes/Second")},
-			score:  -4.5, std: 100,
-			want: "Anomaly: checkout — network_in (4.5σ below baseline 2048.00±100.00 Bytes/Second)",
-		},
-		{
-			name:   "near-constant spread is shown at the floor the score used",
-			result: core.AgentResult{SignalKind: "metrics", Baseline: 0.5, SampleSignals: sample("saturation_cpu", "")},
-			score:  40, std: 0.0000001,
-			want: "Anomaly: checkout — saturation_cpu (40.0σ above baseline 0.5±0.005)",
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			f := deterministicFinding(tc.result, core.VerdictSpike, "checkout", tc.score, tc.std, "")
-			if f.Title != tc.want {
-				t.Fatalf("title = %q, want %q", f.Title, tc.want)
-			}
-		})
 	}
 }

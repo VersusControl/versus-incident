@@ -43,7 +43,7 @@ export function ServicePatternsCard({ patterns }: { patterns: readonly string[] 
     >
       {patterns.length === 0 ? (
         <CardPad className="text-xs text-ink-400">
-          None. Every signal goes to <code className="font-mono text-ink-200">_unknown</code>.
+          None, so the agent looks for no service name in log lines. They show under No service found.
         </CardPad>
       ) : (
         <>
@@ -86,8 +86,8 @@ export function ServicePatternsCard({ patterns }: { patterns: readonly string[] 
                   </>
                 ) : (
                   <>
-                    <span className="pill">Service: _unknown</span>
-                    no pattern matched
+                    <span className="pill">No service found</span>
+                    No pattern matched
                   </>
                 )}
               </p>

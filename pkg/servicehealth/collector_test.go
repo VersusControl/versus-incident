@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
@@ -218,29 +219,175 @@ func TestPeerCollectorsUseDeterministicSnapshotID(t *testing.T) {
 	}
 }
 
-func TestIncidentJoinWithholdsCountsWhenBoundIsReached(t *testing.T) {
-	store := storage.NewMemory()
-	now := time.Now().UTC()
-	for index := 0; index <= 2000; index++ {
-		if err := store.SaveIncident(&storage.IncidentRecord{ID: fmt.Sprintf("incident-%04d", index), OrgID: "org-a", Service: "api", CreatedAt: now.Add(-time.Duration(index) * time.Second)}); err != nil {
-			t.Fatal(err)
-		}
-	}
+// serviceCountStore answers the per-service count itself and refuses every
+// read that returns incidents.
+type serviceCountStore struct {
+	storage.Provider
+	storage.BlobCAS
+	t      *testing.T
+	counts map[string]int
+	more   bool
+	orgs   []string
+	first  []string
+}
+
+func (store *serviceCountStore) CountOpenIncidentsByServiceContext(_ context.Context, orgID string, first []string, _ int) (map[string]int, bool, error) {
+	store.orgs, store.first = append(store.orgs, orgID), first
+	return store.counts, store.more, nil
+}
+
+func (store *serviceCountStore) ListIncidents(int) ([]*storage.IncidentRecord, error) {
+	store.t.Error("service health listed incidents to count them")
+	return nil, nil
+}
+
+func (store *serviceCountStore) ListIncidentsPage(string, int, int) ([]*storage.IncidentRecord, error) {
+	return store.ListIncidents(0)
+}
+
+func collectServices(t *testing.T, store storage.Provider, now time.Time, names ...string) servicehealth.SnapshotEnvelope {
+	t.Helper()
 	collector := servicehealth.NewCollector(servicehealth.CollectorOptions{
 		Manager: servicehealth.NewManager(store), Store: store, Now: func() time.Time { return now },
 		Services: func() []servicehealth.ServiceMetadata {
-			return []servicehealth.ServiceMetadata{{OrgID: "org-a", Name: "api"}}
-		},
-		Patterns: func() []servicehealth.PatternMetadata {
-			return []servicehealth.PatternMetadata{{OrgID: "org-a", Service: "api", LastSeen: now}}
+			var services []servicehealth.ServiceMetadata
+			for _, name := range names {
+				services = append(services, servicehealth.ServiceMetadata{OrgID: "org-a", Name: name})
+			}
+			return services
 		},
 	})
 	snapshot, err := collector.Collect(context.Background(), "org-a")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !snapshot.Coverage.Partial || snapshot.Services[0].ActiveIncidents != nil || snapshot.Services[0].Availability["internal"].State != core.HealthPartial || snapshot.Services[0].Availability["internal"].ReasonCode != "join_truncated" || snapshot.Services[0].AssessmentBasis != "Patterns + incidents" {
-		t.Fatalf("truncated incident coverage claimed exact counts: %#v", snapshot)
+	return snapshot
+}
+
+func activeIncidents(snapshot servicehealth.SnapshotEnvelope) map[string]string {
+	shown := map[string]string{}
+	for _, service := range snapshot.Services {
+		shown[service.Service] = "unknown"
+		if service.ActiveIncidents != nil {
+			shown[service.Service] = fmt.Sprint(*service.ActiveIncidents)
+		}
+	}
+	return shown
+}
+
+func TestIncidentCountsComeFromTheStoreWithoutReadingIncidents(t *testing.T) {
+	now := time.Now().UTC()
+	for _, test := range []struct {
+		name string
+		more bool
+		want map[string]string
+	}{
+		{"every service counted", false, map[string]string{"api": "3", "idle": "0", "worker": "1"}},
+		{"some services left out", true, map[string]string{"api": "3", "idle": "0", "worker": "1"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			memory := storage.NewMemory()
+			store := &serviceCountStore{Provider: memory, BlobCAS: memory.(storage.BlobCAS), t: t, counts: map[string]int{"api": 3, "worker": 1}, more: test.more}
+			snapshot := collectServices(t, store, now, "api", "idle")
+			if got := activeIncidents(snapshot); !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("active incidents = %v, want %v", got, test.want)
+			}
+			if snapshot.Coverage.Partial != test.more {
+				t.Fatalf("partial = %v, want %v", snapshot.Coverage.Partial, test.more)
+			}
+			if !reflect.DeepEqual(store.orgs, []string{"org-a"}) {
+				t.Fatalf("counted organizations %v, want org-a once", store.orgs)
+			}
+			if !reflect.DeepEqual(store.first, []string{"api", "idle"}) {
+				t.Fatalf("asked for %v first, want the configured services", store.first)
+			}
+		})
+	}
+}
+
+// Services that only incidents name never take the place of one that is
+// configured, learned or measured, whatever their names and counts.
+func TestIncidentOnlyServicesFillTheRemainingPlaces(t *testing.T) {
+	store := storage.NewMemory()
+	manager := servicehealth.NewManager(store)
+	now := time.Now().UTC().Truncate(time.Minute)
+	save := func(id, service string) {
+		t.Helper()
+		if err := store.SaveIncident(&storage.IncidentRecord{ID: id, OrgID: "org-a", Service: service, CreatedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save("known", "z-configured")
+	for index := 0; index <= servicehealth.MaxServicesPerSnapshot; index++ {
+		name := fmt.Sprintf("incident-%03d", index)
+		save(name, name)
+		save(name+"-again", name)
+	}
+	save("busiest", "incident-499")
+	if err := manager.RecordLogHealth(t.Context(), core.LogHealthObservation{OrgID: "org-a", SourceID: "loki", Service: "z-measured", PatternID: "p", ObservedAt: now.Add(-time.Minute), Frequency: 3}); err != nil {
+		t.Fatal(err)
+	}
+	collector := servicehealth.NewCollector(servicehealth.CollectorOptions{
+		Manager: manager, Store: store, Now: func() time.Time { return now },
+		Services: func() []servicehealth.ServiceMetadata {
+			return []servicehealth.ServiceMetadata{{OrgID: "org-a", Name: "z-configured"}, {OrgID: "org-a", Name: "z-idle"}}
+		},
+		Patterns: func() []servicehealth.PatternMetadata {
+			return []servicehealth.PatternMetadata{{OrgID: "org-a", Service: "z-learned"}}
+		},
+	})
+	snapshot, err := collector.Collect(t.Context(), "org-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shown := activeIncidents(snapshot)
+	if len(shown) != servicehealth.MaxServicesPerSnapshot || !snapshot.Coverage.Partial {
+		t.Fatalf("services = %d partial = %v", len(shown), snapshot.Coverage.Partial)
+	}
+	for service, want := range map[string]string{"z-configured": "1", "z-idle": "0", "z-learned": "unknown", "z-measured": "unknown", "incident-499": "3", "incident-000": "2"} {
+		if got, ok := shown[service]; !ok || got != want {
+			t.Errorf("%s shows %q (listed %v), want %q", service, got, ok, want)
+		}
+	}
+	for index, service := range snapshot.Services {
+		if index > 0 && snapshot.Services[index-1].Service >= service.Service {
+			t.Fatalf("services are not in name order at %s", service.Service)
+		}
+		wantState, checked := map[string]core.HealthState{"z-configured": core.HealthReady, "z-idle": core.HealthNoData, "z-learned": core.HealthReady, "z-measured": core.HealthNoData}[service.Service]
+		if got := service.Availability["internal"]; checked && (got.State != wantState || got.ReasonCode == "join_truncated") {
+			t.Errorf("%s internal data = %+v, want %s", service.Service, got, wantState)
+		}
+		if service.Service == "z-configured" && service.Severity != "degraded" {
+			t.Errorf("the configured service with an open incident is %s", service.Severity)
+		}
+	}
+}
+
+// With more known services than places, a missing count proves nothing.
+func TestMissingCountIsPartialWhenKnownServicesExceedThePlaces(t *testing.T) {
+	memory := storage.NewMemory()
+	store := &serviceCountStore{Provider: memory, BlobCAS: memory.(storage.BlobCAS), t: t, counts: map[string]int{"service-000": 1}, more: true}
+	var names []string
+	for index := 0; index <= servicehealth.MaxServicesPerSnapshot; index++ {
+		names = append(names, fmt.Sprintf("service-%03d", index))
+	}
+	snapshot := collectServices(t, store, time.Now().UTC(), names...)
+	if got := snapshot.Services[1]; got.ActiveIncidents != nil || got.Availability["internal"].ReasonCode != "join_truncated" {
+		t.Fatalf("uncounted service = %+v", got)
+	}
+}
+
+func TestIncidentCountsStayExactOverALongHistory(t *testing.T) {
+	store := storage.NewMemory()
+	now := time.Now().UTC()
+	for index := 0; index <= 2000; index++ {
+		if err := store.SaveIncident(&storage.IncidentRecord{ID: fmt.Sprintf("incident-%04d", index), OrgID: "org-a", Service: "api", Resolved: index%2 == 1, CreatedAt: now.Add(-time.Duration(index) * time.Second)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot := collectServices(t, store, now, "api")
+	if got := activeIncidents(snapshot)["api"]; got != "1001" || snapshot.Coverage.Partial {
+		t.Fatalf("active incidents = %s partial=%v, want 1001 and a full count", got, snapshot.Coverage.Partial)
 	}
 }
 
@@ -271,5 +418,78 @@ func TestIncidentReadFailureMarksCoveragePartial(t *testing.T) {
 	}
 	if !snapshot.Coverage.Partial || snapshot.Services[0].Availability["internal"].State != core.HealthError || snapshot.Services[0].Availability["internal"].ReasonCode != "internal_read_failed" || snapshot.Services[0].AssessmentBasis != "Patterns + incidents" {
 		t.Fatalf("snapshot = %#v", snapshot)
+	}
+}
+
+// The state of the log source as a whole follows what was read for the period:
+// it does not keep saying "collecting" once there is data.
+func TestLogCapabilityFollowsTheSource(t *testing.T) {
+	now := time.Date(2026, 9, 9, 12, 5, 0, 0, time.UTC)
+	const window = time.Hour
+	type read struct {
+		source string
+		ago    time.Duration
+		failed bool
+	}
+	review := func(state core.HealthState, reason string) core.MeasureAvailability {
+		return core.MeasureAvailability{State: state, ReasonCode: reason, ActionID: "review_log_source"}
+	}
+	for name, tc := range map[string]struct {
+		sources []string
+		reads   []read
+		logs    bool
+		want    core.MeasureAvailability
+	}{
+		"no source":                  {want: core.MeasureAvailability{State: core.HealthNotConfigured, ReasonCode: "source_not_configured", ActionID: "connect_log_source"}},
+		"nothing read so far":        {sources: []string{"loki"}, want: core.MeasureAvailability{State: core.HealthCollecting, ReasonCode: "awaiting_first_collection"}},
+		"data":                       {sources: []string{"loki"}, reads: []read{{source: "loki"}}, logs: true, want: core.MeasureAvailability{State: core.HealthReady}},
+		"read, but no logs":          {sources: []string{"loki"}, reads: []read{{source: "loki"}}, want: core.MeasureAvailability{State: core.HealthNoData, ReasonCode: "no_observations_in_window"}},
+		"failing":                    {sources: []string{"loki"}, reads: []read{{source: "loki", failed: true}}, want: review(core.HealthError, "source_error")},
+		"not read for a long time":   {sources: []string{"loki"}, reads: []read{{source: "loki", ago: 2 * window}}, want: review(core.HealthStale, "source_stale")},
+		"data, then failing":         {sources: []string{"loki"}, reads: []read{{source: "loki", ago: time.Minute}, {source: "loki", failed: true}}, logs: true, want: review(core.HealthPartial, "source_partial")},
+		"data, other source failing": {sources: []string{"loki", "es"}, reads: []read{{source: "loki"}, {source: "es", failed: true}}, logs: true, want: review(core.HealthPartial, "source_partial")},
+		"data, other source stopped": {sources: []string{"loki", "es"}, reads: []read{{source: "loki"}, {source: "es", ago: 2 * window}}, logs: true, want: review(core.HealthPartial, "source_partial")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := storage.NewMemory()
+			manager := servicehealth.NewManager(store)
+			if _, err := manager.UpdateSettings("org-a", servicehealth.Settings{IntervalSeconds: 60, WindowSeconds: int(window.Seconds())}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.logs {
+				if err := manager.RecordLogHealth(t.Context(), core.LogHealthObservation{OrgID: "org-a", SourceID: "loki", Service: "api", PatternID: "p", ObservedAt: now.Add(-time.Minute), Frequency: 3}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, r := range tc.reads {
+				observation := core.SourceHealthObservation{OrgID: "org-a", SourceID: r.source, AttemptedAt: now.Add(-r.ago), Succeeded: !r.failed}
+				if r.failed {
+					observation.ErrorClass = "connection"
+				}
+				if err := manager.RecordSourceHealth(t.Context(), observation); err != nil {
+					t.Fatal(err)
+				}
+			}
+			collector := servicehealth.NewCollector(servicehealth.CollectorOptions{Manager: manager, Store: store, SourceIDs: tc.sources, Now: func() time.Time { return now },
+				Services: func() []servicehealth.ServiceMetadata {
+					return []servicehealth.ServiceMetadata{{OrgID: "org-a", Name: "quiet"}}
+				}})
+			snapshot, err := collector.Collect(t.Context(), "org-a")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, capability := range snapshot.Capabilities {
+				if capability.Family != "logs" {
+					continue
+				}
+				for _, measure := range []string{"activity", "patterns", "anomalies"} {
+					if got := capability.Measures[measure]; got != tc.want {
+						t.Errorf("%s = %+v, want %+v", measure, got, tc.want)
+					}
+				}
+				return
+			}
+			t.Fatal("the snapshot has no log state")
+		})
 	}
 }

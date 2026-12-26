@@ -76,8 +76,12 @@ type LearningStatusQuery struct {
 type LearningState string
 
 const (
-	// LearningRunning means at least one learning worker replica is live.
+	// LearningRunning means at least one cluster is learning from logs, events,
+	// metrics or traces.
 	LearningRunning LearningState = "running"
+	// LearningNotLearning means a worker replica is live but learns nothing from
+	// any of the clusters asked for.
+	LearningNotLearning LearningState = "not_learning"
 	// LearningNotRunning means learning is available but no worker replica is
 	// live, for example when the worker is not deployed.
 	LearningNotRunning LearningState = "not_running"
@@ -134,6 +138,9 @@ const (
 type LearningWarning struct {
 	Lane LearningWarningLane `json:"lane"`
 	Text string              `json:"text"`
+	// Detail is the worker's own line, with its setting keys, for support
+	// and scripts. A client never shows it as the warning.
+	Detail string `json:"detail,omitempty"`
 }
 
 // LearningCluster is the learning status of one cluster.
@@ -185,9 +192,16 @@ type LearningHistory struct {
 // LearningLane is the status of one learning lane (logs, events, metrics,
 // traces).
 type LearningLane struct {
-	Lane    string `json:"lane"`
-	State   string `json:"state"`
-	Reason  string `json:"reason"`
+	Lane string `json:"lane"`
+	// State is a stable name a client maps to its own label.
+	State string `json:"state"`
+	// Reason is one or two sentences for the user; empty when there is
+	// nothing to explain.
+	Reason string `json:"reason"`
+	// Detail is the reason in the worker's own words, with its setting keys
+	// and codes, for support and scripts. A client never shows it as the
+	// reason.
+	Detail  string `json:"detail,omitempty"`
 	Learned *int   `json:"learned"`
 	Target  *int   `json:"target"`
 	Paused  bool   `json:"paused"`
@@ -244,20 +258,26 @@ type LearningFinding struct {
 	// Workload is "namespace/name" of the workload that owns the subject,
 	// empty when it is not known. The UI looks a finding's workload up by
 	// this field and never parses Subject.
-	Workload   string     `json:"workload"`
-	Verdict    string     `json:"verdict"`
-	Delivery   string     `json:"delivery"`
-	EndReason  string     `json:"end_reason"`
-	IncidentID string     `json:"incident_id"`
-	FirstSeen  *time.Time `json:"first_seen"`
-	LastSeen   *time.Time `json:"last_seen"`
-	Repeats    *int64     `json:"repeats"`
+	Workload string `json:"workload"`
+	// Verdict and EndReason are written for the user. VerdictCode and
+	// EndReasonCode are the stored texts behind them, which stay the same
+	// when the wording changes: scripts match on these.
+	Verdict       string     `json:"verdict"`
+	VerdictCode   string     `json:"verdict_code,omitempty"`
+	Delivery      string     `json:"delivery"`
+	EndReason     string     `json:"end_reason"`
+	EndReasonCode string     `json:"end_reason_code,omitempty"`
+	IncidentID    string     `json:"incident_id"`
+	FirstSeen     *time.Time `json:"first_seen"`
+	LastSeen      *time.Time `json:"last_seen"`
+	Repeats       *int64     `json:"repeats"`
 	// Values are the numbers on both sides of the finding, rounded for
 	// reading. The list is empty, never null, when the finding carries no
 	// numbers or they could not be read.
 	Values []LearningFindingValue `json:"values"`
-	// Churn names the cluster churn the finding was made under, such as
-	// "node churn"; empty when there was none.
+	// Churn names what else changed in the cluster when the finding was
+	// made, as it reads after "During", such as "node changes"; empty when
+	// nothing did.
 	Churn string `json:"churn"`
 	// ShadowReason is why a shadow finding was not notified: one of the
 	// LearningShadow constants. It is empty only for a notified finding.
@@ -269,8 +289,12 @@ type LearningFinding struct {
 // (RoundLearningValue), Ratio to three (RoundLearningRatio). Against and
 // Ratio are null when the finding has no other side;
 // Ratio is Value over Against and is null when Against is not above zero.
+//
+// Name and AgainstWhat are written for the user; Code is the signal's stable
+// name.
 type LearningFindingValue struct {
 	Name        string   `json:"name"`
+	Code        string   `json:"code,omitempty"`
 	Unit        string   `json:"unit"`
 	Value       float64  `json:"value"`
 	Against     *float64 `json:"against"`
@@ -423,6 +447,9 @@ type LearningLayerState struct {
 	Layer  LearningLayer       `json:"layer"`
 	State  LearningLayerStatus `json:"state"`
 	Reason string              `json:"reason"`
+	// Detail is the worker's own notes behind the reason, for support and
+	// scripts.
+	Detail string `json:"detail,omitempty"`
 }
 
 var (
@@ -437,7 +464,7 @@ var (
 type learningNeedsEnterprise struct{}
 
 func (learningNeedsEnterprise) Status(context.Context, LearningStatusQuery) (LearningStatus, error) {
-	return LearningStatus{State: LearningNeedsEnterprise, Reason: "Learning needs Versus Enterprise", Warnings: []LearningWarning{}}, nil
+	return LearningStatus{State: LearningNeedsEnterprise, Reason: "Learning needs Versus Enterprise.", Warnings: []LearningWarning{}}, nil
 }
 
 func (learningNeedsEnterprise) Findings(context.Context, LearningFindingsQuery) (LearningFindingsPage, error) {

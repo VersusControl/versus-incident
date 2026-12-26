@@ -9,7 +9,7 @@ Multi-cluster connections are available in OSS and Enterprise. Enterprise
 adds per-member cluster permissions within the deployment's single
 organization; clusters are not assigned to separate organizations.
 
-![Synthetic east and west fleet rows: each has 12 of 12 ready nodes, 19 of 28 running Pods, 26 warnings, and 3 broken workloads; only east shows Last change 9 min ago](../../docs/images/kubernetes-multi-cluster.png)
+![Clusters page with two clusters, east and west, both Ready: each has 12 of 12 ready nodes, 19 of 28 running Pods, 26 warnings, and 3 broken; only east shows Last change 9 min ago](../../docs/images/kubernetes-multi-cluster.png)
 
 ## Setup
 
@@ -46,10 +46,8 @@ digits, or hyphens, begin and end with a letter or digit, and contain at most
 entry may use `auth.mode: in_cluster`. Optional `display_name` is limited to
 128 bytes; the UI uses the ID when no display name is set.
 
-Only `multiple` and `clusters` may appear directly under `kubernetes` in this
-mode. Each entry owns its reader `auth`, network/TLS settings, and optional
-`actions` settings; nothing is inherited from a top-level endpoint, auth, or
-actions block. Auth modes may differ across clusters. Actions remain disabled
+Put each cluster's `auth`, network/TLS settings, and optional `actions` settings
+inside its own entry. Auth modes may differ across clusters. Actions remain disabled
 unless enabled on that entry and require separate actor credentials; never
 reuse reader credentials for writes.
 
@@ -57,6 +55,26 @@ Each entry also owns its `change_capture`: east above records continuously,
 while west opts out with `change_capture: demand` and collects on reads. See
 [Change capture](/agent/kubernetes/configuration#change-capture) for history gaps
 and effective capture modes.
+
+To share [agent learning](agent-learning.md#customize-a-cluster) settings
+(_Enterprise_) across clusters, put `anomaly_detection` beside `clusters`. Add it
+inside an entry to override single settings for that cluster.
+
+This example lets findings from the Last version layer (`version`) send alerts in
+every cluster. In east, alerts start after 48 hours of learning instead of 24:
+
+```yaml
+connectors:
+  kubernetes:
+    multiple: true
+    anomaly_detection:            # every cluster
+      alert_layers: [version]
+    clusters:
+      - cluster_id: east
+        # endpoint, ca_data and auth as above
+        anomaly_detection:        # east only
+          first_grace: 48h
+```
 
 See [Configuration](/agent/kubernetes/configuration) for authentication modes,
 reader and actor RBAC, network restrictions, safety controls, and error codes.
@@ -93,26 +111,28 @@ URL parameter.
 ## Fleet Health
 
 Open **Connectors > Kubernetes** to see the fleet. Each cluster row shows its
-display name, ID, provider, Kubernetes version, and snapshot state and time.
+display name, ID, Kubernetes version, and snapshot state and time. The provider
+shows for Amazon EKS, Azure AKS, and Google GKE clusters.
+
 Ready/total nodes and running/total Pods have readiness meters. Signals show
 warnings, a broken count only when positive, and **Last change** only when a
 valid recorded timestamp is available. An absent Last change line does not
-mean no changes occurred. Unreachable counts and missing versions are
-unavailable. On phones, scroll the cluster rows horizontally to reach the
+mean no changes occurred. If the cluster doesn't report its version, the row
+shows "Version unknown". On phones, scroll the cluster rows horizontally to reach the
 remaining columns and actions; they do not become cards.
 
-Health is a bounded cluster check, not a claim that every workload is healthy:
+Health shows whether Versus can read the cluster, not whether every workload is healthy:
 
 | Label | Meaning |
 | --- | --- |
-| **Unreachable** | The cluster did not respond successfully within the summary budget. Counts are unavailable; use **Retry**. |
-| **Needs attention** | Some nodes are not ready, warnings exist, or the available issue summary reports issues. |
-| **Partial visibility** | Inventory was truncated, omitted, or includes failed resource reads. |
-| **No node evidence** | No nodes were observed, without evidence supporting another health state. |
-| **Node checks passing** | Nodes were observed and ready, with no warnings or reported issues changing the state. |
+| **Failed** | Versus can't read the cluster, or at least one resource type. Open the cluster and select the sync status in the top bar to see why, fix the cause, then use **Retry**. If it says reading stopped on an internal error, Versus tries again on its own. |
+| **Incomplete** | Some resource types were read only in part, or the data is out of date. |
+| **Not ready** | Versus has no sync report for the cluster. If the cluster did not respond, the row says so. |
+| **Preparing** | The first sync is still running. |
+| **Syncing** | The cluster was ready before, and Versus is reading some resource types again. |
+| **Ready** | Every resource type the connector may read is up to date. |
 
-Unreachable and attention states appear first, followed by partial, unknown,
-and healthy states. Name/ID filtering appears for more than six clusters. The
+Clusters are listed in this order, so the ones that need action come first. Name/ID filtering appears for more than six clusters. The
 catalog refreshes every 30 seconds while the page is active; successful
 summaries may be cached for 30 seconds. A failing cluster does not prevent the
 other configured clusters from appearing.
@@ -137,9 +157,8 @@ not disclosed as separate cases.
 
 ## Permissions
 
-OSS retains gateway authentication for admin access and exposes the configured
-clusters to authenticated operators. It does not add Enterprise organization
-or per-member cluster grants. Kubernetes RBAC still applies independently to
+OSS retains gateway authentication for admin access and exposes every configured
+cluster to all authenticated operators. Kubernetes RBAC still applies independently to
 every connector identity.
 
 Enterprise requires `infrastructure:view` and applies the signed-in member's
@@ -158,9 +177,9 @@ and actor identity's Kubernetes RBAC separately, as described in
 
 | Symptom | Check |
 | --- | --- |
-| Configuration is rejected at startup | With `multiple: true`, keep only `multiple` and `clusters` at the top level. Check entry count, IDs, duplicate endpoints, display-name length, and that no more than one entry uses `in_cluster`. |
-| A cluster is **Unreachable** | Check its endpoint, network/TLS restrictions, and reader credentials from the Versus runtime, then use **Retry**. Other cluster rows remain available. |
-| A cluster has **Partial visibility** | Inspect the dashboard's missing or failed evidence. Check the connector identity's Kubernetes read RBAC and collection limits before treating counts as complete. |
+| Configuration is rejected at startup | With `multiple: true`, move every setting except `clusters` and `anomaly_detection` into the cluster entries. Check entry count, IDs, duplicate endpoints, display-name length, and that no more than one entry uses `in_cluster`. |
+| A cluster row says **The cluster did not respond.** | Check its endpoint, network/TLS restrictions, and reader credentials from the Versus runtime, then use **Retry**. Other cluster rows remain available. |
+| A cluster is **Incomplete** | Open the cluster and select the sync status in the top bar to see which resource types are incomplete and why. Until it is Ready, treat the counts as incomplete. |
 | A cluster link returns to the fleet, or no clusters are available | Check that the cluster is still configured. In Enterprise, also check `infrastructure:view` and the member's effective cluster grants. Unknown and unauthorized IDs both remain undisclosed. |
 | An API request reports `cluster_required` | Supply the configured `cluster` ID explicitly in multi-cluster mode. |
 

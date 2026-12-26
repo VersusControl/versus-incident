@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="782" viewBox="0 0 760 782" style="max-width:100%;height:auto" role="img" aria-label="Prometheus sends the same warning DiskSpaceLow alert five times in a few minutes; before, with alert fatigue off, the alerts channel in Slack gets five identical Versus messages, each saying FIRING DiskSpaceLow, 1 alert, WARNING on worker-03:9100, Disk /var is 91% full, so every repeat is sent and on call stops reading alerts; after, with alert fatigue on, the channel gets one message and the next four are suppressed and recorded, not sent; the Alert fatigue fingerprints table shows one row with severity WARN, repeats 5, status Fatigued and routed channel suppressed; a side note says critical and high alerts always page, and so do alerts with priority 80 or more">
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="782" viewBox="0 0 760 782" style="max-width:100%;height:auto" role="img" aria-label="Prometheus sends the same warning DiskSpaceLow alert five times in a few minutes; before, with alert fatigue off, the alerts channel in Slack gets five identical Versus messages, each saying FIRING DiskSpaceLow, 1 alert, WARNING on worker-03:9100, Disk /var is 91% full, so every repeat is sent and on call stops reading alerts; after, with alert fatigue on, the channel gets one message and the next four are suppressed and recorded, not sent; the Repeating alerts table on the Alert fatigue screen shows one row with severity WARN, repeats 5, status Spam and Sent to: Not sent; a side note says critical and high alerts always page, and so do alerts with priority 80 or more">
   <title>Alert fatigue turns five repeat messages into one</title>
-  <desc>Before: five identical DiskSpaceLow warning messages in a Slack channel; after: one message, the other four suppressed and shown as one fingerprint row with WARN severity, 5 repeats, status Fatigued and routed channel suppressed; critical and high alerts always page</desc>
+  <desc>Before: five identical DiskSpaceLow warning messages in a Slack channel; after: one message, the other four suppressed and shown as one row under Repeating alerts with WARN severity, 5 repeats, status Spam and Sent to: Not sent; critical and high alerts always page</desc>
   <defs>
     <style>
       text{font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;fill:#000000}
@@ -78,19 +78,19 @@
   <text x="522" y="584" class="f12 sec">The next four are suppressed</text>
   <text x="522" y="602" class="f12 sec">and recorded, not sent</text>
 
-  <text x="36" y="664" class="zone">AI → ALERT FATIGUE: FINGERPRINTS</text>
+  <text x="36" y="664" class="zone">AI → ALERT FATIGUE: REPEATING ALERTS</text>
   <rect x="36" y="674" width="470" height="72" rx="10" fill="#FFFFFF" stroke="#C3CED8"/>
   <text x="52" y="694" class="zone">SEVERITY</text>
   <text x="148" y="694" class="zone">REPEATS</text>
   <text x="236" y="694" class="zone">STATUS</text>
-  <text x="352" y="694" class="zone">ROUTED CHANNEL</text>
+  <text x="352" y="694" class="zone">SENT TO</text>
   <path d="M37 702.5H505" stroke="#C3CED8"/>
   <rect x="52" y="715" width="48" height="18" rx="9" fill="#FEF3E2" stroke="#B54708"/>
   <text x="76" y="728" class="f11 b amb mid">WARN</text>
   <text x="148" y="728" class="f13 b nm">5</text>
   <rect x="236" y="714" width="72" height="20" rx="10" fill="#BACFE3" stroke="#12222F"/>
-  <text x="272" y="728" class="f12 b nm mid">Fatigued</text>
-  <text x="352" y="728" class="f13 nm">suppressed</text>
+  <text x="272" y="728" class="f12 b nm mid">Spam</text>
+  <text x="352" y="728" class="f13 nm">Not sent</text>
 
   <rect x="522" y="674" width="202" height="72" rx="10" fill="#F2F5F8"/>
   <text x="538" y="698" class="f13 b nm">Critical and high</text>

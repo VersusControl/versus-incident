@@ -12,7 +12,9 @@ import (
 
 	"github.com/VersusControl/versus-incident/pkg/config"
 	"github.com/VersusControl/versus-incident/pkg/core"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/VersusControl/versus-incident/pkg/storage"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 // CreateIncidentFromFinding maps an AI SRE finding into the standard
@@ -231,14 +233,15 @@ func emitGuardedDetection(guard storage.DetectionClaimGuard, quiet time.Duration
 	// an escalation, or a retry of a notification whose channels failed
 	// after on-call was started. The flag is set only after the on-call
 	// provider accepted the page, so an attempt that died before then
-	// left it off and its retry pages. Only an escalation needs the
+	// left it off and its retry pages. Somebody who acknowledged the
+	// incident is not paged for it again. Only an escalation needs the
 	// answer; an initial claim whose incident cannot be read is sent as
 	// before.
 	skipOnCall := false
 	existing, getErr := store.GetIncident(decision.IncidentID)
 	switch {
 	case getErr == nil:
-		skipOnCall = existing.OnCallTriggered
+		skipOnCall = existing.OnCallTriggered || existing.AckedAt != nil
 	case errors.Is(getErr, storage.ErrNotFound):
 	case decision.NotificationKind == storage.DetectionNotificationEscalation:
 		if emission != nil {
@@ -336,7 +339,7 @@ func startDetectionClaimHeartbeat(store storage.DetectionEpisodeStore, decision 
 		interval = time.Nanosecond
 	}
 	heartbeat := &detectionClaimHeartbeat{stopCh: make(chan struct{}), done: make(chan error, 1)}
-	go func() {
+	safego.Go("detection claim renewal", func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		var firstErr error
@@ -346,9 +349,11 @@ func startDetectionClaimHeartbeat(store storage.DetectionEpisodeStore, decision 
 				heartbeat.done <- firstErr
 				return
 			case <-ticker.C:
-				err := store.RenewDetectionNotificationClaim(storage.DetectionNotificationRenewal{
-					EpisodeID: decision.EpisodeID, ClaimToken: decision.ClaimToken,
-					ClaimLease: claimLease, RenewedAt: time.Now().UTC(),
+				err := safego.Call("detection claim renewal", func() error {
+					return store.RenewDetectionNotificationClaim(storage.DetectionNotificationRenewal{
+						EpisodeID: decision.EpisodeID, ClaimToken: decision.ClaimToken,
+						ClaimLease: claimLease, RenewedAt: time.Now().UTC(),
+					})
 				})
 				if err == nil {
 					continue
@@ -366,7 +371,7 @@ func startDetectionClaimHeartbeat(store storage.DetectionEpisodeStore, decision 
 				}
 			}
 		}
-	}()
+	})
 	return heartbeat
 }
 
@@ -410,7 +415,7 @@ func setDetectionEmissionError(emission *core.DetectionEmissionResult, err error
 	if emission == nil {
 		return
 	}
-	message := err.Error()
+	message := utils.SafeErrorText(err)
 	if len(message) > 256 {
 		message = message[:256]
 	}
@@ -475,7 +480,7 @@ func detectionNotificationOutcome(result incidentCreateResult) string {
 }
 
 func logBoundedEpisodeError(operation string, err error) {
-	message := err.Error()
+	message := utils.SafeErrorText(err)
 	if len(message) > 256 {
 		message = message[:256]
 	}

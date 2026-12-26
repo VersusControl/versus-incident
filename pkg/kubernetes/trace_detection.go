@@ -496,22 +496,22 @@ func TraceToggle(detection TraceDetection, linked []LinkedTraceSourceAnswer) Tra
 func traceToggle(detection TraceDetection, linked []LinkedTraceSourceAnswer) TraceToggleGate {
 	for _, answer := range linked {
 		if answer.Answered {
-			return TraceToggleGate{State: TraceToggleEnabled, Reason: TraceToggleLinkedSourceAnswers, Message: fmt.Sprintf("trace source %s answers", answer.Source)}
+			return TraceToggleGate{State: TraceToggleEnabled, Reason: TraceToggleLinkedSourceAnswers, Message: fmt.Sprintf("The linked trace source %s is answering.", answer.Source)}
 		}
 	}
 	switch detection.State {
 	case TraceDetectionStoreFound:
 		match := detection.Preferred()
-		return TraceToggleGate{State: TraceToggleEnabled, Reason: TraceToggleStoreFound, Message: fmt.Sprintf("tracing backend %s found in %s", match.Kind, match.Namespace)}
+		return TraceToggleGate{State: TraceToggleEnabled, Reason: TraceToggleStoreFound, Message: fmt.Sprintf("Found %s in namespace %s.", match.Kind, match.Namespace)}
 	case TraceDetectionCollectorOnly:
-		return TraceToggleGate{State: TraceToggleDisabled, Reason: TraceToggleCollectorOnly, Message: "collector found, no trace store"}
+		return TraceToggleGate{State: TraceToggleDisabled, Reason: TraceToggleCollectorOnly, Message: "Traces are collected here, but not stored in this cluster. Link the place they go to as a trace data source."}
 	case TraceDetectionCannotCheck:
-		reason := detection.Reason
-		if reason == "" {
-			reason = TraceCheckUnavailable
+		message := "Versus could not look for a tracing backend. Check the cluster connection, or link a trace data source."
+		if detection.Reason == TraceCheckPermission {
+			message = "Versus is not allowed to look for a tracing backend. Check its Kubernetes role, or link a trace data source."
 		}
-		return TraceToggleGate{State: TraceToggleDisabled, Reason: TraceToggleCannotCheck, Message: "cannot check for a tracing backend: " + reason}
+		return TraceToggleGate{State: TraceToggleDisabled, Reason: TraceToggleCannotCheck, Message: message}
 	default:
-		return TraceToggleGate{State: TraceToggleDisabled, Reason: TraceToggleNoBackend, Message: "No tracing backend found in this cluster"}
+		return TraceToggleGate{State: TraceToggleDisabled, Reason: TraceToggleNoBackend, Message: "No tracing backend was found in this cluster. Link one as a trace data source."}
 	}
 }

@@ -139,7 +139,7 @@ func TestTraceDetectionFindsTempoByChartLabelAndReturnsEveryObject(t *testing.T)
 		}
 	}
 	gate := TraceToggle(detection, nil)
-	if !gate.Enabled() || gate.Reason != TraceToggleStoreFound || gate.Message != "tracing backend tempo found in observability" {
+	if !gate.Enabled() || gate.Reason != TraceToggleStoreFound || gate.Message != "Found tempo in namespace observability." {
 		t.Fatalf("gate=%+v", gate)
 	}
 }
@@ -150,7 +150,7 @@ func TestTraceDetectionFindsSigNozStoreAndItsCollector(t *testing.T) {
 	if detection.State != TraceDetectionStoreFound || !detection.TraceStoreFound || !reflect.DeepEqual(matchedObjects(detection), want) {
 		t.Fatalf("detection=%+v matches=%v", detection, matchedObjects(detection))
 	}
-	if gate := TraceToggle(detection, nil); !gate.Enabled() || gate.Message != "tracing backend signoz found in trace-signoz" {
+	if gate := TraceToggle(detection, nil); !gate.Enabled() || gate.Message != "Found signoz in namespace trace-signoz." {
 		t.Fatalf("gate=%+v", gate)
 	}
 }
@@ -162,7 +162,7 @@ func TestTraceDetectionReadsDaemonSetCollectorButKeepsToggleOff(t *testing.T) {
 		t.Fatalf("detection=%+v matches=%v", detection, matchedObjects(detection))
 	}
 	gate := TraceToggle(detection, nil)
-	if gate.Enabled() || gate.Reason != TraceToggleCollectorOnly || gate.Message != "collector found, no trace store" {
+	if gate.Enabled() || gate.Reason != TraceToggleCollectorOnly || gate.Message != "Traces are collected here, but not stored in this cluster. Link the place they go to as a trace data source." {
 		t.Fatalf("gate=%+v", gate)
 	}
 }
@@ -200,12 +200,12 @@ func TestTraceDetectionCollectorOnlyNeedsAnsweringLinkedSource(t *testing.T) {
 		t.Fatalf("detection=%+v", detection)
 	}
 	failed := []LinkedTraceSourceAnswer{{Source: "tempo-prod", Class: "unauthorized"}}
-	if gate := TraceToggle(detection, failed); gate.Enabled() || gate.Message != "collector found, no trace store" {
+	if gate := TraceToggle(detection, failed); gate.Enabled() || gate.Message != "Traces are collected here, but not stored in this cluster. Link the place they go to as a trace data source." {
 		t.Fatalf("failed linked source enabled the toggle: %+v", gate)
 	}
 	answered := append(failed, LinkedTraceSourceAnswer{Source: "tempo-shared", Answered: true})
 	gate := TraceToggle(detection, answered)
-	if !gate.Enabled() || gate.Reason != TraceToggleLinkedSourceAnswers || gate.Message != "trace source tempo-shared answers" {
+	if !gate.Enabled() || gate.Reason != TraceToggleLinkedSourceAnswers || gate.Message != "The linked trace source tempo-shared is answering." {
 		t.Fatalf("gate=%+v", gate)
 	}
 	none := DetectTraceBackends(traceSnapshot(unrelatedWorkloads()))
@@ -262,7 +262,7 @@ func TestTraceDetectionNoneOnlyWhenEveryKindWasRead(t *testing.T) {
 		t.Fatalf("miss does not say what was checked: %+v", detection)
 	}
 	gate := TraceToggle(detection, nil)
-	if gate.Enabled() || gate.Reason != TraceToggleNoBackend || gate.Message != "No tracing backend found in this cluster" {
+	if gate.Enabled() || gate.Reason != TraceToggleNoBackend || gate.Message != "No tracing backend was found in this cluster. Link one as a trace data source." {
 		t.Fatalf("gate=%+v", gate)
 	}
 }
@@ -296,7 +296,7 @@ func TestTraceDetectionUnreadKindIsNeverNoneFound(t *testing.T) {
 					t.Fatalf("detection=%+v", detection)
 				}
 				gate := TraceToggle(detection, nil)
-				if gate.Enabled() || gate.Reason != TraceToggleCannotCheck || gate.Message != "cannot check for a tracing backend: "+test.reason {
+				if gate.Enabled() || gate.Reason != TraceToggleCannotCheck || gate.Message != cannotCheckMessage[test.reason] {
 					t.Fatalf("gate=%+v", gate)
 				}
 			}
@@ -472,7 +472,7 @@ func TestAgentSettingsTraceToggleWithoutLearningViewIsDetectionOnly(t *testing.T
 	if err != nil || value.Detected.TraceToggle == nil {
 		t.Fatalf("settings=%+v err=%v", value.Detected, err)
 	}
-	if gate := *value.Detected.TraceToggle; gate.Enabled() || gate.Reason != TraceToggleCollectorOnly || gate.Message != "collector found, no trace store" || gate.LinkedSource != nil {
+	if gate := *value.Detected.TraceToggle; gate.Enabled() || gate.Reason != TraceToggleCollectorOnly || gate.Message != "Traces are collected here, but not stored in this cluster. Link the place they go to as a trace data source." || gate.LinkedSource != nil {
 		t.Fatalf("gate=%+v", gate)
 	}
 }
@@ -489,7 +489,7 @@ func TestAgentSettingsTraceToggleUsesRecordedLinkedSourceAnswers(t *testing.T) {
 	if call := waitFor(t, view.calls, "linked trace answers read"); call.cluster != "cluster" || !call.bounded {
 		t.Fatalf("call=%+v", call)
 	}
-	if gate := *value.Detected.TraceToggle; !gate.Enabled() || gate.Reason != TraceToggleLinkedSourceAnswers || gate.Message != "trace source tempo-shared answers" {
+	if gate := *value.Detected.TraceToggle; !gate.Enabled() || gate.Reason != TraceToggleLinkedSourceAnswers || gate.Message != "The linked trace source tempo-shared is answering." {
 		t.Fatalf("gate=%+v", gate)
 	}
 	if got := value.Detected.TraceToggle.LinkedSource; got == nil || *got != (TraceLinkedSource{Name: "tempo-prod", Class: "unauthorized"}) {
@@ -582,7 +582,7 @@ func TestAgentSettingsTraceToggleSurvivesPanickingLearningView(t *testing.T) {
 			if cluster := waitFor(t, view.calls, "linked trace answers read"); cluster != "cluster" {
 				t.Fatalf("cluster=%q", cluster)
 			}
-			if gate := *value.Detected.TraceToggle; gate.Enabled() || gate.Reason != TraceToggleCollectorOnly || gate.Message != "collector found, no trace store" {
+			if gate := *value.Detected.TraceToggle; gate.Enabled() || gate.Reason != TraceToggleCollectorOnly || gate.Message != "Traces are collected here, but not stored in this cluster. Link the place they go to as a trace data source." {
 				t.Fatalf("a panicking view decided the toggle: %+v", gate)
 			}
 			var failures []string
@@ -711,4 +711,11 @@ func TestInventoryTraceKindReadStatesRefusesAnUndecodableHeader(t *testing.T) {
 			t.Fatalf("header %q gave %+v, %v; want an error", header, states, err)
 		}
 	}
+}
+
+// cannotCheckMessage is what a locked traces switch says for each cause: a
+// missing permission is fixed elsewhere than a cluster that does not answer.
+var cannotCheckMessage = map[string]string{
+	TraceCheckPermission:  "Versus is not allowed to look for a tracing backend. Check its Kubernetes role, or link a trace data source.",
+	TraceCheckUnavailable: "Versus could not look for a tracing backend. Check the cluster connection, or link a trace data source.",
 }

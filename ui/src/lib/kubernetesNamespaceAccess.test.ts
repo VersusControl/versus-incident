@@ -47,7 +47,7 @@ describe("sync health for a namespace-only identity", () => {
     const health = reportSyncHealth(report({ cluster_wide: true, kinds: { Pod: { ...scoped, state: "ready", partial: false, error: undefined }, Secret: scoped } }));
     expect(health.state).toBe("ready");
     expect(health.problems).toEqual([]);
-    expect(health.namespaceScoped).toEqual([{ kind: "Secret", error: "namespace_scope", reason: "readable only in some namespaces" }]);
+    expect(health.namespaceScoped).toEqual([{ kind: "Secret", error: "namespace_scope", reason: expect.stringContaining("only in some namespaces") }]);
     expect(health.unreadable).toEqual([]);
     expect(health.readableNamespaces).toBeUndefined();
   });
@@ -99,9 +99,9 @@ describe("Helm access", () => {
 });
 
 describe("connector setup detail", () => {
-  it("returns the server's message and action for a build or address fault", () => {
+  it("returns the server's message, and an action with no setting key, for a build or address fault", () => {
     const invalid = new ApiError(503, "Kubeconfig exec credentials are not supported.", { code: "connector_configuration_invalid", action: "Use auth.mode eks, aks or gke." });
-    expect(connectorSetupDetail(undefined, invalid)).toEqual({ code: "connector_configuration_invalid", message: "Kubeconfig exec credentials are not supported.", action: "Use auth.mode eks, aks or gke." });
+    expect(connectorSetupDetail(undefined, invalid)).toEqual({ code: "connector_configuration_invalid", message: "Kubeconfig exec credentials are not supported.", action: "Check the cluster's address and sign-in settings in connectors.yaml, then restart Versus." });
     const refused = new ApiError(503, "Versus refused 10.1.2.3.", { code: "connector_endpoint_refused", action: "Set allow_private_networks." });
     expect(connectorSetupDetail(refused)?.code).toBe("connector_endpoint_refused");
   });

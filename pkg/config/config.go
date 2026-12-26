@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/weborigin"
 	"github.com/go-viper/mapstructure/v2"
@@ -89,6 +90,9 @@ type StoragePostgresConfig struct {
 // storage.type == "file".
 type StorageFileConfig struct {
 	MaxIncidents int `mapstructure:"max_incidents"` // rolling cap; default 1000
+	// MaxHistoryBytes is the memory the kept incidents may use together. The
+	// oldest are dropped on save. Zero or less means the storage default.
+	MaxHistoryBytes int64 `mapstructure:"max_history_bytes"`
 }
 
 // StorageRedisConfig is the redis backend's options. Stub today.
@@ -116,21 +120,68 @@ type ProxyConfig struct {
 
 type AlertConfig struct {
 	DebugBody bool `mapstructure:"debug_body"`
-	Slack     SlackConfig
-	Telegram  TelegramConfig
-	Viber     ViberConfig
-	Email     EmailConfig
-	MSTeams   MSTeamsConfig
-	Lark      LarkConfig
+	// SendTimeout is the longest one send to a channel, on-call provider or
+	// the on-call Redis may take. Read it through SendLimit.
+	SendTimeout time.Duration `mapstructure:"send_timeout"`
+	// MaxRequestBytes is the largest alert request, after unpacking gzip.
+	MaxRequestBytes int `mapstructure:"max_request_bytes"`
+	// MaxAlertsPerRequest is the most alerts one request may hold as an array.
+	MaxAlertsPerRequest int `mapstructure:"max_alerts_per_request"`
+	// MaxWaitingAlerts is how many stored alerts may wait to be sent, and
+	// MaxWaitingAlertsPerSource how many of one sender. More are refused with a
+	// 503 answer. Read them through WaitingAlertLimits.
+	MaxWaitingAlerts          int `mapstructure:"max_waiting_alerts"`
+	MaxWaitingAlertsPerSource int `mapstructure:"max_waiting_alerts_per_source"`
+	// Tokens are the values senders may use to post alerts. Empty means no
+	// token is needed. Two at once let a token be changed without losing
+	// alerts.
+	Tokens   []string `mapstructure:"tokens"`
+	Slack    SlackConfig
+	Telegram TelegramConfig
+	Viber    ViberConfig
+	Email    EmailConfig
+	MSTeams  MSTeamsConfig
+	Lark     LarkConfig
+}
+
+const (
+	// DefaultSendTimeout is alert.send_timeout when it is not set.
+	DefaultSendTimeout = 10 * time.Second
+	minSendTimeout     = time.Second
+	// MaxSendTimeout is the largest alert.send_timeout. A large alert can take
+	// longer than its timeout, because it is rendered in turns before it is
+	// sent; see core.LongestSend.
+	MaxSendTimeout = 14 * time.Second
+	// MaxOnCallWaitMinutes is the longest acknowledgement wait one alert may
+	// ask for: one day.
+	MaxOnCallWaitMinutes = 1440
+)
+
+var lineBreaks = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ")
+
+// OneLine replaces line breaks with spaces, for values that become an email
+// header: a line break would start another header.
+func OneLine(s string) string { return lineBreaks.Replace(s) }
+
+// SendLimit is the effective send timeout. A config built in code without one
+// gets the default, so no send is ever unlimited.
+func (c AlertConfig) SendLimit() time.Duration {
+	if c.SendTimeout <= 0 {
+		return DefaultSendTimeout
+	}
+	return c.SendTimeout
 }
 
 type SlackConfig struct {
 	KubernetesIssueTemplatePath string `mapstructure:"kubernetes_issue_template_path"`
 	Enable                      bool
 	Token                       string
-	ChannelID                   string                 `mapstructure:"channel_id"`
-	TemplatePath                string                 `mapstructure:"template_path"`
-	MessageProperties           SlackMessageProperties `mapstructure:"message_properties"`
+	ChannelID                   string `mapstructure:"channel_id"`
+	// OtherChannelIDs are the channels a request may pick besides ChannelID. Empty
+	// allows any.
+	OtherChannelIDs   []string               `mapstructure:"other_channel_ids"`
+	TemplatePath      string                 `mapstructure:"template_path"`
+	MessageProperties SlackMessageProperties `mapstructure:"message_properties"`
 }
 
 type SlackMessageProperties struct {
@@ -144,8 +195,11 @@ type TelegramConfig struct {
 	Enable                      bool
 	BotToken                    string `mapstructure:"bot_token"`
 	ChatID                      string `mapstructure:"chat_id"`
-	TemplatePath                string `mapstructure:"template_path"`
-	UseProxy                    bool   `mapstructure:"use_proxy"`
+	// OtherChatIDs are the chats a request may pick besides ChatID. Empty
+	// allows any.
+	OtherChatIDs []string `mapstructure:"other_chat_ids"`
+	TemplatePath string   `mapstructure:"template_path"`
+	UseProxy     bool     `mapstructure:"use_proxy"`
 }
 
 type ViberConfig struct {
@@ -153,12 +207,24 @@ type ViberConfig struct {
 	Enable                      bool
 	APIType                     string `mapstructure:"api_type"` // "bot" or "channel" - defaults to "channel"
 	// Bot API configuration
-	BotToken     string `mapstructure:"bot_token"`
-	UserID       string `mapstructure:"user_id"`
-	TemplatePath string `mapstructure:"template_path"`
+	BotToken string `mapstructure:"bot_token"`
+	UserID   string `mapstructure:"user_id"`
+	// OtherUserIDs are the users a request may pick besides UserID. Empty
+	// allows any.
+	OtherUserIDs []string `mapstructure:"other_user_ids"`
+	TemplatePath string   `mapstructure:"template_path"`
 	// Channel configuration for Channels Post API
 	ChannelID string `mapstructure:"channel_id"`
-	UseProxy  bool   `mapstructure:"use_proxy"`
+	// OtherChannelIDs are the channels a request may pick besides ChannelID. Empty
+	// allows any.
+	OtherChannelIDs []string `mapstructure:"other_channel_ids"`
+	UseProxy        bool     `mapstructure:"use_proxy"`
+}
+
+// SendsToUser reports whether alerts go to UserID and not to ChannelID. The
+// Viber provider takes any API type but "channel" as the bot.
+func (c ViberConfig) SendsToUser() bool {
+	return c.APIType != "" && c.APIType != "channel"
 }
 
 type EmailConfig struct {
@@ -169,8 +235,11 @@ type EmailConfig struct {
 	Username                    string
 	Password                    string
 	To                          string
-	Subject                     string
-	TemplatePath                string `mapstructure:"template_path"`
+	// OtherRecipients are the addresses a request may pick besides To. Empty
+	// allows any.
+	OtherRecipients []string `mapstructure:"other_recipients"`
+	Subject         string
+	TemplatePath    string `mapstructure:"template_path"`
 }
 
 type MSTeamsConfig struct {
@@ -360,10 +429,15 @@ func loadConfigFromPath(path string) (*Config, error) {
 		return nil, fmt.Errorf("failed to merge config: %w", err)
 	}
 
+	writtenTokens := v.Get(tokenSetting)
 	for _, k := range v.AllKeys() {
 		if value, ok := v.Get(k).(string); ok {
 			v.Set(k, os.ExpandEnv(value))
 		}
+	}
+
+	if err := readLists(v, writtenTokens); err != nil {
+		return nil, err
 	}
 
 	// The history save part size is resolved before environment binding: a
@@ -390,6 +464,21 @@ func loadConfigFromPath(path string) (*Config, error) {
 		return nil, fmt.Errorf("failed to unmarshal config: %w", err)
 	}
 	loaded.Connectors = connectors
+
+	if timeout := loaded.Alert.SendTimeout; timeout < minSendTimeout || timeout > MaxSendTimeout {
+		return nil, fmt.Errorf("alert.send_timeout must be between %s and %s, for example 10s", minSendTimeout, MaxSendTimeout)
+	}
+	if err := loaded.Alert.checkIntakeLimits(); err != nil {
+		return nil, err
+	}
+	if tokens := os.Getenv("ALERT_TOKENS"); tokens != "" {
+		if loaded.Alert.Tokens = splitList(tokens); len(loaded.Alert.Tokens) == 0 {
+			return nil, errBlankTokens
+		}
+	}
+	if err := checkAlertTokens(loaded.Alert.Tokens); err != nil {
+		return nil, err
+	}
 
 	// Normalize the auto-promotion threshold at the single load chokepoint so
 	// every downstream consumer (worker brain, controller readiness, the
@@ -732,126 +821,8 @@ func GetConfigWitParamsOverwrite(paramsOverwrite *map[string]string) *Config {
 // ctx carries the effective org for a future multi-tenant build; the single-org
 // resolver uses its boot-pinned org (CreateIncident may pass context.Background).
 func GetConfigForAlert(ctx context.Context, paramsOverwrite *map[string]string) *Config {
-	hasParams := paramsOverwrite != nil && len(*paramsOverwrite) > 0
-	hasResolver := alertConfigResolver() != nil
-
-	// OSS fast path: nothing to overlay -> global cfg, no clone.
-	if !hasParams && !hasResolver {
-		return GetConfig()
-	}
-
-	clonedCfg := cloneConfig(cfg)
-	// Step 2: runtime channel override (fail-safe — a panicking/misbehaving
-	// resolver leaves the clone at its YAML floor, never breaking alerting).
-	applyAlertResolver(ctx, clonedCfg)
-	// Step 3: per-incident routing params overlay, unchanged, on top.
-	if hasParams {
-		applyParamsOverwrite(clonedCfg, paramsOverwrite)
-	}
-	return clonedCfg
-}
-
-// applyParamsOverwrite overlays the per-incident ROUTING params onto an
-// already-cloned config, in place. It is the existing per-incident overlay
-// (slack_channel_id, telegram_chat_id, email_to, …, oncall_*), extracted so the
-// runtime channel override can slot BENEATH it in GetConfigForAlert. It must
-// only ever be handed a clone — it mutates its argument.
-func applyParamsOverwrite(clonedCfg *Config, paramsOverwrite *map[string]string) {
-	if v := (*paramsOverwrite)["slack_channel_id"]; v != "" {
-		clonedCfg.Alert.Slack.ChannelID = v
-	}
-
-	if v := (*paramsOverwrite)["telegram_chat_id"]; v != "" {
-		clonedCfg.Alert.Telegram.ChatID = v
-	}
-
-	if v := (*paramsOverwrite)["viber_user_id"]; v != "" {
-		clonedCfg.Alert.Viber.UserID = v
-	}
-
-	if v := (*paramsOverwrite)["viber_channel_id"]; v != "" {
-		clonedCfg.Alert.Viber.ChannelID = v
-	}
-
-	if v := (*paramsOverwrite)["email_to"]; v != "" {
-		clonedCfg.Alert.Email.To = v
-	}
-
-	if v := (*paramsOverwrite)["email_subject"]; v != "" {
-		clonedCfg.Alert.Email.Subject = v
-	}
-
-	if v := (*paramsOverwrite)["msteams_other_power_url"]; v != "" {
-		if clonedCfg.Alert.MSTeams.OtherPowerURLs != nil {
-			powerUrl := clonedCfg.Alert.MSTeams.OtherPowerURLs[v]
-
-			if powerUrl != "" {
-				clonedCfg.Alert.MSTeams.PowerAutomateURL = powerUrl
-			}
-		}
-	}
-
-	if v := (*paramsOverwrite)["lark_other_webhook_url"]; v != "" {
-		if clonedCfg.Alert.Lark.OtherWebhookURLs != nil {
-			webhookURL := clonedCfg.Alert.Lark.OtherWebhookURLs[v]
-
-			if webhookURL != "" {
-				clonedCfg.Alert.Lark.WebhookURL = webhookURL
-			}
-		}
-	}
-
-	if v := (*paramsOverwrite)["oncall_enable"]; v != "" {
-		if parsedBool, err := strconv.ParseBool(v); err == nil {
-			clonedCfg.OnCall.Enable = parsedBool
-		}
-	}
-
-	if v := (*paramsOverwrite)["oncall_wait_minutes"]; v != "" {
-		if waitMinutesFloat, err := strconv.ParseFloat(v, 64); err == nil {
-			clonedCfg.OnCall.WaitMinutes = int(waitMinutesFloat) // Truncates to 3 if v is "3.14"
-		}
-	}
-
-	if v := (*paramsOverwrite)["awsim_other_response_plan"]; v != "" {
-		if clonedCfg.OnCall.AwsIncidentManager.OtherResponsePlanArns != nil {
-			responsePlanArn := clonedCfg.OnCall.AwsIncidentManager.OtherResponsePlanArns[v]
-
-			if responsePlanArn != "" {
-				clonedCfg.OnCall.AwsIncidentManager.ResponsePlanArn = responsePlanArn
-			}
-		}
-	}
-
-	if v := (*paramsOverwrite)["pagerduty_other_routing_key"]; v != "" {
-		if clonedCfg.OnCall.PagerDuty.OtherRoutingKeys != nil {
-			routingKey := clonedCfg.OnCall.PagerDuty.OtherRoutingKeys[v]
-
-			if routingKey != "" {
-				clonedCfg.OnCall.PagerDuty.RoutingKey = routingKey
-			}
-		}
-	}
-
-	if v := (*paramsOverwrite)["servicenow_other_instance"]; v != "" {
-		if clonedCfg.OnCall.ServiceNow.OtherInstanceURLs != nil {
-			instanceURL := clonedCfg.OnCall.ServiceNow.OtherInstanceURLs[v]
-
-			if instanceURL != "" {
-				clonedCfg.OnCall.ServiceNow.InstanceURL = instanceURL
-			}
-		}
-	}
-
-	if v := (*paramsOverwrite)["incidentio_other_alert_source"]; v != "" {
-		if clonedCfg.OnCall.Incidentio.OtherAlertSourceConfigIDs != nil {
-			alertSourceConfigID := clonedCfg.OnCall.Incidentio.OtherAlertSourceConfigIDs[v]
-
-			if alertSourceConfigID != "" {
-				clonedCfg.OnCall.Incidentio.AlertSourceConfigID = alertSourceConfigID
-			}
-		}
-	}
+	resolved, _ := ResolveForAlert(ctx, paramsOverwrite)
+	return resolved
 }
 
 // requireGatewaySecret fails the load when GATEWAY_SECRET_REQUIRED is on and

@@ -18,6 +18,7 @@ import (
 
 	kubechanges "github.com/VersusControl/versus-incident/pkg/kubernetes/changes"
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 )
 
 const kubernetesIndexRefreshInterval = 15 * time.Second
@@ -162,7 +163,10 @@ func (service *Service) IndexSnapshot(ctx context.Context, kinds ...string) (kub
 		service.changes.mu.Unlock()
 	}
 	if startRefresh {
-		go service.runIndexRefresh(ctx, key, index, changeStore, call)
+		safego.Go("kubernetes inventory refresh", func() {
+			defer service.endIndexRefresh(key, call)
+			service.runIndexRefresh(ctx, key, index, changeStore, call)
+		})
 	}
 	wait := kubernetesIndexReadinessWait
 	if requested, ok := ctx.Value(indexReadinessContextKey{}).(time.Duration); ok && requested > wait && requested <= 30*time.Second {
@@ -186,6 +190,23 @@ func (service *Service) IndexSnapshot(ctx context.Context, kinds ...string) (kub
 		return snapshot, status, err
 	}
 	return snapshot, status, nil
+}
+
+// endIndexRefresh frees the callers of a refresh that stopped before its end;
+// one that ended normally has done so itself.
+func (service *Service) endIndexRefresh(key indexRefreshKey, call *indexRefreshCall) {
+	if service.changes != nil {
+		service.changes.mu.Lock()
+		defer service.changes.mu.Unlock()
+		if service.changes.refreshes[key] == call {
+			delete(service.changes.refreshes, key)
+		}
+	}
+	select {
+	case <-call.done:
+	default:
+		close(call.done)
+	}
 }
 
 func (service *Service) runIndexRefresh(requestContext context.Context, key indexRefreshKey, index *kubeindex.Index, changeStore *kubechanges.Store, call *indexRefreshCall) {
@@ -221,142 +242,155 @@ func (service *Service) runIndexRefresh(requestContext context.Context, key inde
 				return
 			}
 		}
-		sort.Strings(kinds)
-		parent := call.ctx
-		owner, background := requestContext.Value(captureReadContextKey{}).(string)
+		service.refreshIndexKinds(requestContext, key, index, changeStore, call, kinds)
+	}
+}
+
+// refreshIndexKinds runs one refresh of kinds and captures what changed. What
+// it holds is released by defers, so a refresh that panics never stops the
+// next one.
+func (service *Service) refreshIndexKinds(requestContext context.Context, key indexRefreshKey, index *kubeindex.Index, changeStore *kubechanges.Store, call *indexRefreshCall, kinds []string) {
+	sort.Strings(kinds)
+	parent := call.ctx
+	owner, background := requestContext.Value(captureReadContextKey{}).(string)
+	if background {
+		parent = captureReadContext(parent, owner)
+	}
+	refreshContext, cancelRefresh := context.WithCancel(parent)
+	defer cancelRefresh()
+	refreshContext = context.WithValue(refreshContext, credentialEpochContextKey{}, service)
+	refreshOwner := ""
+	if background {
+		refreshOwner = owner
+		stopOwnership := context.AfterFunc(requestContext, cancelRefresh)
+		defer stopOwnership()
+	}
+	if loop := service.captureState(); loop != nil {
 		if background {
-			parent = captureReadContext(parent, owner)
+			stopLifetime := context.AfterFunc(loop.ctx, cancelRefresh)
+			defer stopLifetime()
 		}
-		refreshContext, cancelRefresh := context.WithCancel(parent)
-		refreshContext = context.WithValue(refreshContext, credentialEpochContextKey{}, service)
-		cancelBudget := func() {}
-		stopLifetime := func() bool { return false }
-		stopOwnership := func() bool { return false }
-		refreshOwner := ""
-		if background {
-			refreshOwner = owner
-			stopOwnership = context.AfterFunc(requestContext, cancelRefresh)
+		loop.mu.Lock()
+		if loop.owned && !background {
+			refreshOwner = loop.owner
 		}
-		if loop := service.captureState(); loop != nil {
-			if background {
-				stopLifetime = context.AfterFunc(loop.ctx, cancelRefresh)
-			}
-			loop.mu.Lock()
-			if loop.owned && !background {
-				refreshOwner = loop.owner
-			}
-			loop.mu.Unlock()
-		}
-		started := time.Now().UTC()
-		crashes := &crashCaptureBatch{}
-		refreshContext = context.WithValue(refreshContext, crashCaptureContextKey{}, crashes)
-		var cached inventoryGeneration
-		var cachedErr error
-		if key.cached {
-			cached, cachedErr = service.readInventory(context.WithValue(refreshContext, cachedCaptureContextKey{}, true))
-			if !cached.PodSampledAt.IsZero() {
-				crashes.events = append([]kubechanges.CrashEvent(nil), cached.Crashes...)
-				crashes.pods = make(map[string]kubeindex.Record)
-				for _, record := range cached.View.Records {
-					if record.Kind == "Pod" {
-						crashes.pods[record.UID] = record
-					}
+		loop.mu.Unlock()
+	}
+	started := time.Now().UTC()
+	crashes := &crashCaptureBatch{}
+	refreshContext = context.WithValue(refreshContext, crashCaptureContextKey{}, crashes)
+	var cached inventoryGeneration
+	var cachedErr error
+	if key.cached {
+		cached, cachedErr = service.readInventory(context.WithValue(refreshContext, cachedCaptureContextKey{}, true))
+		if !cached.PodSampledAt.IsZero() {
+			crashes.events = append([]kubechanges.CrashEvent(nil), cached.Crashes...)
+			crashes.pods = make(map[string]kubeindex.Record)
+			for _, record := range cached.View.Records {
+				if record.Kind == "Pod" {
+					crashes.pods[record.UID] = record
 				}
-				crashes.read, crashes.attempted = true, true
 			}
+			crashes.read, crashes.attempted = true, true
 		}
-		var deltas <-chan kubeindex.Delta
-		previous := index.Snapshot()
-		var captureLock *sync.Mutex
-		if changeStore != nil && service.changes != nil {
-			captureLock = service.changes.captureLock(key.scope)
-		}
-		semaphore := make(chan struct{}, 4)
-		var workers sync.WaitGroup
-		for _, kind := range kinds {
-			kind := kind
-			workers.Add(1)
-			go func() {
-				defer workers.Done()
-				select {
-				case semaphore <- struct{}{}:
-				case <-refreshContext.Done():
+	}
+	var deltas <-chan kubeindex.Delta
+	previous := index.Snapshot()
+	var captureLock *sync.Mutex
+	if changeStore != nil && service.changes != nil {
+		captureLock = service.changes.captureLock(key.scope)
+	}
+	semaphore := make(chan struct{}, 4)
+	var workers sync.WaitGroup
+	for _, kind := range kinds {
+		kind := kind
+		workers.Add(1)
+		safego.Go("kubernetes inventory refresh", func() {
+			defer workers.Done()
+			select {
+			case semaphore <- struct{}{}:
+			case <-refreshContext.Done():
+				return
+			}
+			defer func() { <-semaphore }()
+			if loop := service.captureState(); loop != nil {
+				loop.mu.Lock()
+				fresh := loop.owned && !loop.completed[kind].IsZero() && time.Since(loop.completed[kind]) < kubernetesIndexRefreshInterval
+				loop.mu.Unlock()
+				if fresh {
 					return
 				}
-				defer func() { <-semaphore }()
+			}
+			if key.cached && cached.View.Kinds[kind].ObservedAt.IsZero() {
+				return
+			}
+			observed := time.Now().UTC()
+			if key.cached && !cached.View.Kinds[kind].ObservedAt.IsZero() {
+				observed = cached.View.Kinds[kind].ObservedAt
+			}
+			refreshErr := index.RefreshGuarded(refreshContext, kind, kubernetesIndexRefreshInterval, observed, func(loadContext context.Context) ([]kubeindex.Record, bool, error) {
+				if key.cached {
+					if cachedErr != nil {
+						return nil, false, cachedErr
+					}
+					state := cached.View.Kinds[kind]
+					if state.ObservedAt.IsZero() {
+						return nil, false, indexReadError{error: inventorySyncError(), class: "syncing"}
+					}
+					if state.Error != "" && state.Error != "namespace_scope" {
+						return nil, false, indexReadError{error: inventorySyncError(), class: state.Error}
+					}
+					if state.Absent {
+						// The mirror relays a listing the cluster never gave:
+						// the kind is not served, so this is not a listing with
+						// no objects in it. Claiming otherwise would make the
+						// kind's first real listing read as created objects.
+						return nil, false, kubeindex.ErrKindNotServed
+					}
+					records := []kubeindex.Record{}
+					for _, record := range cached.View.Records {
+						if record.Kind == kind {
+							records = append(records, record)
+						}
+					}
+					return records, true, nil
+				}
+				records, complete, err := service.loadIndexKind(loadContext, kind)
+				if err == nil && !complete {
+					err = errors.New("kubernetes: incomplete inventory page chain")
+				}
+				return records, complete, err
+			}, func(commit func() error) error {
+				return service.commitCredential(refreshContext, func(context.Context) error { return commit() })
+			})
+			var throttled *ErrThrottled
+			if errors.As(refreshErr, &throttled) {
 				if loop := service.captureState(); loop != nil {
 					loop.mu.Lock()
-					fresh := loop.owned && !loop.completed[kind].IsZero() && time.Since(loop.completed[kind]) < kubernetesIndexRefreshInterval
+					loop.backoff = maxTime(loop.backoff, time.Now().UTC().Add(throttled.RetryAfter))
+					loop.status.Behind = true
 					loop.mu.Unlock()
-					if fresh {
-						return
-					}
 				}
-				if key.cached && cached.View.Kinds[kind].ObservedAt.IsZero() {
-					return
-				}
-				observed := time.Now().UTC()
-				if key.cached && !cached.View.Kinds[kind].ObservedAt.IsZero() {
-					observed = cached.View.Kinds[kind].ObservedAt
-				}
-				refreshErr := index.RefreshGuarded(refreshContext, kind, kubernetesIndexRefreshInterval, observed, func(loadContext context.Context) ([]kubeindex.Record, bool, error) {
-					if key.cached {
-						if cachedErr != nil {
-							return nil, false, cachedErr
-						}
-						state := cached.View.Kinds[kind]
-						if state.ObservedAt.IsZero() {
-							return nil, false, indexReadError{error: inventorySyncError(), class: "syncing"}
-						}
-						if state.Error != "" && state.Error != "namespace_scope" {
-							return nil, false, indexReadError{error: inventorySyncError(), class: state.Error}
-						}
-						if state.Absent {
-							// The mirror relays a listing the cluster never gave:
-							// the kind is not served, so this is not a listing with
-							// no objects in it. Claiming otherwise would make the
-							// kind's first real listing read as created objects.
-							return nil, false, kubeindex.ErrKindNotServed
-						}
-						records := []kubeindex.Record{}
-						for _, record := range cached.View.Records {
-							if record.Kind == kind {
-								records = append(records, record)
-							}
-						}
-						return records, true, nil
-					}
-					records, complete, err := service.loadIndexKind(loadContext, kind)
-					if err == nil && !complete {
-						err = errors.New("kubernetes: incomplete inventory page chain")
-					}
-					return records, complete, err
-				}, func(commit func() error) error {
-					return service.commitCredential(refreshContext, func(context.Context) error { return commit() })
-				})
-				var throttled *ErrThrottled
-				if errors.As(refreshErr, &throttled) {
-					if loop := service.captureState(); loop != nil {
-						loop.mu.Lock()
-						loop.backoff = maxTime(loop.backoff, time.Now().UTC().Add(throttled.RetryAfter))
-						loop.status.Behind = true
-						loop.mu.Unlock()
-					}
-				}
-			}()
-		}
-		workers.Wait()
-		if changeStore != nil {
-			deltas = inventoryDeltas(previous, index.Snapshot(), kinds)
-		}
-		if captureLock != nil {
-			captureLock.Lock()
-		}
-		if changeStore != nil && refreshContext.Err() == nil && service.validateCredential(refreshContext) == nil {
-			service.changes.mu.Lock()
-			crashes.omitted = crashes.omitted || service.changes.journalFailed[key.scope]
-			service.changes.mu.Unlock()
-			commitErr := service.commitCredential(refreshContext, func(ctx context.Context) error {
+			}
+		})
+	}
+	workers.Wait()
+	if changeStore != nil {
+		deltas = inventoryDeltas(previous, index.Snapshot(), kinds)
+	}
+	if captureLock != nil {
+		captureLock.Lock()
+		defer captureLock.Unlock()
+	}
+	if changeStore != nil && refreshContext.Err() == nil && service.validateCredential(refreshContext) == nil {
+		service.changes.mu.Lock()
+		crashes.omitted = crashes.omitted || service.changes.journalFailed[key.scope]
+		service.changes.mu.Unlock()
+		// A capture that panics is a failed one: history shows as behind until
+		// a capture succeeds. That one covers the time since the last success,
+		// and records it as a gap when it is longer than twice the cadence.
+		commitErr := safego.Call("kubernetes history capture", func() error {
+			return service.commitCredential(refreshContext, func(ctx context.Context) error {
 				snapshot := index.Snapshot()
 				if key.cached {
 					for _, kind := range kinds {
@@ -369,31 +403,23 @@ func (service *Service) runIndexRefresh(requestContext context.Context, key inde
 				}
 				return service.captureCycleWithCrashesContext(ctx, changeStore, deltas, snapshot, kinds, started, crashes, refreshOwner)
 			})
-			if !errors.Is(commitErr, kubechanges.ErrLeaseLost) {
-				service.changes.mu.Lock()
-				if commitErr != nil {
-					service.changes.journalFailed[key.scope] = true
-				} else {
-					delete(service.changes.journalFailed, key.scope)
-				}
-				service.changes.mu.Unlock()
-			}
+		})
+		if !errors.Is(commitErr, kubechanges.ErrLeaseLost) {
+			service.changes.mu.Lock()
 			if commitErr != nil {
-				if loop := service.captureState(); loop != nil {
-					loop.mu.Lock()
-					loop.status.Behind = true
-					loop.mu.Unlock()
-				}
+				service.changes.journalFailed[key.scope] = true
+			} else {
+				delete(service.changes.journalFailed, key.scope)
+			}
+			service.changes.mu.Unlock()
+		}
+		if commitErr != nil {
+			if loop := service.captureState(); loop != nil {
+				loop.mu.Lock()
+				loop.status.Behind = true
+				loop.mu.Unlock()
 			}
 		}
-		if captureLock != nil {
-			captureLock.Unlock()
-		}
-
-		cancelBudget()
-		cancelRefresh()
-		stopLifetime()
-		stopOwnership()
 	}
 }
 
@@ -492,6 +518,7 @@ func (service *Service) loadIndexKind(ctx context.Context, kind string, namespac
 			recordInventoryMaterialResult(ctx, kind, credential, resultErr)
 		}
 	}()
+	defer safego.Catch("kubernetes inventory read", &resultErr)
 	if kind == "Pod" {
 		if batch, ok := ctx.Value(crashCaptureContextKey{}).(*crashCaptureBatch); ok {
 			batch.attempted = true
@@ -765,9 +792,12 @@ func (service *Service) namespaceIssueSnapshot(ctx context.Context, namespace st
 	}
 	service.changes.fallbacks[scope][call] = struct{}{}
 	service.changes.mu.Unlock()
+	credentialErr := ErrCredentialUnavailable
 	defer func() {
-		credentialErr := service.validateCredential(ctx)
+		defer cancel()
+		defer stopLifetime()
 		service.changes.mu.Lock()
+		defer service.changes.mu.Unlock()
 		if credentialErr != nil || ctx.Err() != nil || service.changes.stopped[scope] || parent != nil && parent.Err() != nil {
 			snapshot = kubeindex.Snapshot{Records: []kubeindex.Record{}, Kinds: map[string]kubeindex.KindStatus{}}
 			status = kubeindex.Status{State: "unavailable", Partial: true}
@@ -777,16 +807,14 @@ func (service *Service) namespaceIssueSnapshot(ctx context.Context, namespace st
 			delete(service.changes.fallbacks, scope)
 		}
 		close(call.done)
-		service.changes.mu.Unlock()
-		stopLifetime()
-		cancel()
 	}()
+	defer func() { credentialErr = service.validateCredential(ctx) }()
 	var lock sync.Mutex
 	var workers sync.WaitGroup
 	slots := make(chan struct{}, 4)
 	for _, kind := range kinds {
 		workers.Add(1)
-		go func(kind string) {
+		safego.Go("kubernetes inventory read", func() {
 			defer workers.Done()
 			select {
 			case slots <- struct{}{}:
@@ -813,7 +841,7 @@ func (service *Service) namespaceIssueSnapshot(ctx context.Context, namespace st
 			snapshot.Kinds[kind] = state
 			snapshot.Records = append(snapshot.Records, records...)
 			lock.Unlock()
-		}(kind)
+		})
 	}
 	workers.Wait()
 	sort.Slice(snapshot.Records, func(left, right int) bool { return snapshot.Records[left].UID < snapshot.Records[right].UID })
@@ -908,17 +936,22 @@ func (service *Service) SubscribeIndex(ctx context.Context, buffer int, kinds ..
 	if admissionErr != nil {
 		return nil, func() {}, kubeindex.Status{}, admissionErr
 	}
+	subscribed := false
+	defer func() {
+		if !subscribed {
+			release()
+		}
+	}()
 	_, status, err := service.CachedIndexSnapshot(ctx, kinds...)
 	if err != nil {
-		release()
 		return nil, func() {}, status, err
 	}
 	index, err := service.indexes.ForScope(kubeindex.Scope{OrgID: service.scope.OrgID, ClusterID: service.scope.ClusterID, CredentialID: service.scope.CredentialID})
 	if err != nil {
-		release()
 		return nil, func() {}, status, err
 	}
 	deltas, unsubscribe := index.Subscribe(buffer)
+	subscribed = true
 	return deltas, func() { unsubscribe(); release() }, status, nil
 }
 

@@ -171,7 +171,7 @@ describe("Logs at break", () => {
     const search = screen.getByRole("textbox", { name: "Search in log window" }) as HTMLInputElement;
     fireEvent.change(search, { target: { value: "timeout" } }); await advance();
     search.focus(); search.setSelectionRange(1, 4);
-    const viewer = screen.getByRole("log"), marker = within(viewer).getByText("break"), message = within(viewer).getByText("timeout <script>not markup</script>");
+    const viewer = screen.getByRole("log"), marker = within(viewer).getByText("Break"), message = within(viewer).getByText("timeout <script>not markup</script>");
     const bracket = screen.getByRole("slider", { name: "Log window start" });
     const windowCaption = bracket.getAttribute("aria-valuenow");
     viewer.scrollTop = 80;
@@ -179,7 +179,7 @@ describe("Logs at break", () => {
     range.selectNodeContents(message); selection.removeAllRanges(); selection.addRange(range);
     await advance(15_000); await advance(1);
     expect(within(viewer).getByText("late earlier line")).toBeTruthy();
-    expect(within(viewer).getByText("break")).toBe(marker);
+    expect(within(viewer).getByText("Break")).toBe(marker);
     expect(within(viewer).getByText("timeout <script>not markup</script>")).toBe(message);
     expect(marker.compareDocumentPosition(within(viewer).getByText("late earlier line")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.getByRole("log")).toBe(viewer); expect(viewer.scrollTop).toBe(80);
@@ -189,7 +189,7 @@ describe("Logs at break", () => {
     expect(screen.getByRole("slider", { name: "Log window start" })).toBe(bracket);
     expect(bracket.getAttribute("aria-valuenow")).toBe(windowCaption);
     expect(read.mock.calls.at(-1)?.[0]).toMatchObject({ pods: ["checkout-deleted"], level: "error", q: "timeout" });
-    expect(screen.getByText(/Waiting for loki-prod to ingest/)).toBeTruthy();
+    expect(screen.getByText(/Waiting for loki-prod to receive the logs/)).toBeTruthy();
   });
 
   it("resumes a hidden historical initial load immediately without periodic polling", async () => {
@@ -311,6 +311,19 @@ describe("Logs at break", () => {
     expect(breakLogWindow(new URLSearchParams(query), issue.broke_at!)).toEqual({ from: "2026-10-14T11:59:00.000Z", to: "2026-10-14T12:06:00.000Z" });
   });
 
+  it.each([[1, "1 unique message"], [3, "3 unique messages"], [20, "20+ unique messages"]])("counts %i top messages in words, open-ended once the list is full", async (count, text) => {
+    vi.spyOn(api, "kubernetesBreakLogs").mockResolvedValue({ ...page, patterns: Array.from({ length: count }, (_, index) => ({ template: `message ${index}`, level: "info", count: 1 })) });
+    mount(scenario());
+    expect(await within(await screen.findByRole("region", { name: "Top messages" })).findByText(text, { exact: true })).toBeTruthy();
+  });
+
+  it("captions the log window in words", async () => {
+    vi.spyOn(api, "kubernetesBreakLogs").mockResolvedValue(page);
+    const { container } = mount(scenario());
+    await screen.findByText("timeout <value>");
+    expect(container.querySelector(".break-log-window-caption")!.textContent).toMatch(/^Logs from \d+ min before to \d+ min after the break$/);
+  });
+
   it("moves the URL-backed window by keyboard and pointer without remounting handles", async () => {
     const lookup = vi.spyOn(api, "kubernetesBreakLogs").mockResolvedValue(page);
     const { container } = mount(scenario());
@@ -357,9 +370,9 @@ describe("Logs at break", () => {
   it.each([{ state: "complete" as const, tip: true, visible: false }, { state: "partial" as const, tip: false, visible: false }, { state: "none" as const, tip: true, visible: true }])("honors coverage $state with backend tip=$tip", async ({ state, tip, visible }) => {
     vi.spyOn(api, "kubernetesBreakLogs").mockResolvedValue({ ...page, coverage: { ...page.coverage, state, tip } });
     mount(scenario()); await screen.findByText("timeout <value>");
-    expect(Boolean(screen.queryByRole("button", { name: "Log coverage tip" }))).toBe(visible);
+    expect(Boolean(screen.queryByRole("button", { name: "Why some logs are missing" }))).toBe(visible);
     if (visible) {
-      fireEvent.click(screen.getByRole("button", { name: "Log coverage tip" }));
+      fireEvent.click(screen.getByRole("button", { name: "Why some logs are missing" }));
       expect(screen.getByText(/The container restarted more than once/)).toBeTruthy();
       expect(screen.getByRole("link", { name: "Link a source in cluster settings" }).getAttribute("href")).toBe("/agent/kubernetes?view=settings&cluster=east");
     }
@@ -368,10 +381,10 @@ describe("Logs at break", () => {
   it.each([false, true])("shows the restart gap tip with linked_cannot_fill=%s", async (linkedCannotFill) => {
     vi.spyOn(api, "kubernetesBreakLogs").mockResolvedValue({ ...page, coverage: { ...page.coverage, state: "partial", tip: true, reason: "restarted_since", linked_cannot_fill: linkedCannotFill, gaps: page.coverage.gaps.map((gap) => ({ ...gap, reason: "restarted_since", linked_cannot_fill: linkedCannotFill })) } });
     mount(scenario()); await screen.findByText("timeout <value>");
-    fireEvent.click(screen.getByRole("button", { name: "Log coverage tip" }));
-    const tip = screen.getByRole("region", { name: "Log coverage tip" });
+    fireEvent.click(screen.getByRole("button", { name: "Why some logs are missing" }));
+    const tip = screen.getByRole("region", { name: "Why some logs are missing" });
     expect(Boolean(within(tip).queryByText(/The container restarted more than once/))).toBe(!linkedCannotFill);
-    expect(Boolean(within(tip).queryByText("This gap includes restarts Kubernetes didn't report, so a linked log source can't fill it."))).toBe(linkedCannotFill);
+    expect(Boolean(within(tip).queryByText("The container restarted in this gap without Kubernetes reporting it, so a linked log source can't fill it."))).toBe(linkedCannotFill);
     expect(Boolean(within(tip).queryByRole("link", { name: "Link a source in cluster settings" }))).toBe(!linkedCannotFill);
   });
 
@@ -497,8 +510,6 @@ describe("Break timeline", () => {
     await screen.findByText("older-workload");
     expect(header()).toBe("1,000+ events");
     expect(screen.queryByText(/900\+ changes|17\+ crashes|84\+ breaks/)).toBeNull();
-    // The note is small text, so it takes the secondary tone that clears AA.
-    expect(screen.getByText("Counts are lower bounds from a bounded sample.").className).toContain("text-ink-300");
   });
 
   it("does not claim healthy recovery from a sampled zero or replace last-good tile values on refresh failure", async () => {
@@ -534,15 +545,15 @@ describe("Break timeline", () => {
     const logs = vi.spyOn(api, "kubernetesBreakLogs").mockResolvedValue(emptyLogs);
     const { client } = mount(<ClickedBreak value={issue} />);
     fireEvent.click(screen.getByRole("button", { name: "Timeline for checkout" }));
-    expect(screen.queryByLabelText("Loading related root change history")).toBeNull();
+    expect(screen.queryByLabelText("Loading related changes")).toBeNull();
     expect(screen.getByRole("region", { name: "Resource timeline chart" })).toBeTruthy();
     await waitFor(() => expect(logs).toHaveBeenCalled());
     expect(changes).toHaveBeenCalled();
     expect(crashes).toHaveBeenCalled();
     await act(async () => rejectContext(new ApiError(503, "stored lookup timed out", { code: "history_store_timeout" })));
-    await screen.findByText(/Couldn't refresh — showing stored break evidence/);
-    expect(screen.queryByText("Retained root context is unavailable.")).toBeNull();
-    expect(screen.getByRole("button", { name: "Retry root context" })).toBeTruthy();
+    await screen.findByText(/Couldn't refresh — showing the saved break/);
+    expect(screen.queryByText("Could not load the saved history of this resource.")).toBeNull();
+    expect(screen.getByRole("button", { name: "Retry history" })).toBeTruthy();
     expect(screen.getByRole("region", { name: "Resource timeline chart" })).toBeTruthy();
     contextFailure.current = new ApiError(status, "authority failed", { code: status === 502 ? "root_context_mismatch" : "forbidden" });
     await act(async () => { await client.invalidateQueries({ queryKey: kubernetesKey("east", "kubernetes-issues", "timeline-root-context") }); });
@@ -591,46 +602,46 @@ describe("Break timeline", () => {
     fireEvent.click(screen.getByRole("link", { name: "Open break details" }));
     await act(async () => { await vi.advanceTimersByTimeAsync(1); });
     expect(screen.getByRole("region", { name: "Resource timeline chart" })).toBeTruthy();
-    expect(screen.queryByLabelText("Loading related root change history")).toBeNull();
+    expect(screen.queryByLabelText("Loading related changes")).toBeNull();
     const location = screen.getByLabelText("Location").textContent!;
     expect(new URLSearchParams(location.slice(location.indexOf("?"))).get("center")).toBe(issue.broke_at);
     const ranges = screen.getByRole("group", { name: "Timeline window" });
     expect(ranges.classList.contains("flex-wrap")).toBe(true);
     expect(ranges.classList.contains("max-w-full")).toBe(true);
-    expect(within(ranges).getByRole("button", { name: "All retained" })).toBeTruthy();
+    expect(within(ranges).getByRole("button", { name: "All saved" })).toBeTruthy();
   });
 
   it("keeps complete crash coverage neutral and capture details limited to the window and start", async () => {
     vi.spyOn(api, "kubernetesCrashes").mockResolvedValue(coveredJournalPage);
     mount(<JournalScenario />);
-    const journal = screen.getByRole("region", { name: "Captured crash evidence" });
+    const journal = screen.getByRole("region", { name: "Crashes" });
     await within(journal).findByText("1 crash");
     const summary = journal.querySelector("header > span")!;
     expect(summary.className).not.toContain("text-sev-warning");
     expect(summary.textContent).not.toContain("Partial history");
-    const disclosure = within(journal).getByText("Capture details").closest("details")!;
+    const disclosure = within(journal).getByText("Time range").closest("details")!;
     expect(disclosure.open).toBe(false);
     expect(within(journal).queryByRole("button", { name: "Incomplete data" })).toBeNull();
     const lines = disclosure.querySelectorAll("p");
     expect(lines).toHaveLength(2);
     expect(lines[0].textContent).toMatch(/^Window:/);
-    expect(lines[1].textContent).toMatch(/^Capture started:/);
+    expect(lines[1].textContent).toMatch(/^Recording since:/);
     for (const caveat of baselineLimitations) expect(disclosure.textContent).not.toContain(caveat.replaceAll("_", " "));
   });
 
   it.each(["journal_not_started_for_full_window", "outside_retention", "journal_commit_failed"])("discloses window-specific crash limitation %s through one neutral coverage marker", async (limitation) => {
     vi.spyOn(api, "kubernetesCrashes").mockResolvedValue({ ...coveredJournalPage, limitations: [...baselineLimitations, limitation] });
     mount(<JournalScenario />);
-    const journal = screen.getByRole("region", { name: "Captured crash evidence" });
+    const journal = screen.getByRole("region", { name: "Crashes" });
     await within(journal).findByText("1 crash");
     const marker = within(journal).getByRole("button", { name: "Incomplete data" });
     expect(within(journal).getAllByRole("button", { name: "Incomplete data" })).toHaveLength(1);
     expect(marker.className).toContain("text-ink-300");
     expect(marker.className).not.toContain("text-sev-warning");
-    expect(screen.queryByText("Crash capture does not cover the whole range")).toBeNull();
+    expect(screen.queryByText("Crashes are missing for part of this time range")).toBeNull();
     fireEvent.click(marker);
-    expect(screen.getByRole("region", { name: "Resource coverage details" }).textContent).toContain("Crash capture does not cover the whole range");
-    expect(within(journal).getByText("Capture details").closest("details")?.open).toBe(false);
+    expect(screen.getByRole("region", { name: "Resource coverage details" }).textContent).toContain("Crashes are missing for part of this time range");
+    expect(within(journal).getByText("Time range").closest("details")?.open).toBe(false);
   });
 
   it.each([
@@ -639,57 +650,57 @@ describe("Break timeline", () => {
   ])("keeps actual ambiguous crash evidence visible despite otherwise complete coverage ($time_source, ancestry=$ancestry_partial)", async (event) => {
     vi.spyOn(api, "kubernetesCrashes").mockResolvedValue({ ...coveredJournalPage, items: [event] });
     mount(<JournalScenario />);
-    const journal = screen.getByRole("region", { name: "Captured crash evidence" });
+    const journal = screen.getByRole("region", { name: "Crashes" });
     await within(journal).findByText("1 crash");
     fireEvent.click(within(journal).getByRole("button", { name: "Incomplete data" }));
-    expect(screen.getByText("Crash capture does not cover the whole range")).toBeTruthy();
+    expect(screen.getByText("Crashes are missing for part of this time range")).toBeTruthy();
   });
 
   it("keeps incomplete coverage in a closed portal and excludes invalid capture timestamps", async () => {
     vi.spyOn(api, "kubernetesCrashes").mockResolvedValue({ ...journalPage, items: [], started_at: "0001-01-01T00:00:00Z", retention_from: "0001-01-01T00:00:00Z" });
     mount(<JournalScenario />);
-    const journal = screen.getByRole("region", { name: "Captured crash evidence" });
-    await within(journal).findByText("No captured observations in the loaded range.");
+    const journal = screen.getByRole("region", { name: "Crashes" });
+    await within(journal).findByText("No crashes in this range.");
     const header = journal.querySelector("header")!;
     expect(header.textContent).toContain("0 crashes");
     const marker = within(header).getByRole("button", { name: "Incomplete data" });
     expect(marker.getAttribute("aria-expanded")).toBe("false");
     expect(screen.queryByRole("region", { name: "Resource coverage details" })).toBeNull();
-    const disclosure = within(journal).getByText("Capture details").closest("details")!;
+    const disclosure = within(journal).getByText("Time range").closest("details")!;
     expect(disclosure.open).toBe(false);
     expect(disclosure.querySelector("details")).toBeNull();
     expect(disclosure.querySelectorAll("p")).toHaveLength(2);
     expect(journal.textContent).not.toContain("0001-");
     expect(within(journal).getAllByRole("status")).toHaveLength(1);
-    fireEvent.click(within(journal).getByText("Capture details"));
+    fireEvent.click(within(journal).getByText("Time range"));
     expect(disclosure.open).toBe(true);
     fireEvent.click(marker);
-    expect(screen.getByText("Crash capture does not cover the whole range")).toBeTruthy();
+    expect(screen.getByText("Crashes are missing for part of this time range")).toBeTruthy();
   });
 
   it("counts server termination totals rather than status rows and preserves safe time and signal provenance", async () => {
     vi.spyOn(api, "kubernetesCrashes").mockResolvedValue({ ...journalPage, crash_count: 73, items: [observation, { ...observation, id: "status", type: "status", waiting_reason: "CrashLoopBackOff", time_source: "observed_at", ancestry_partial: true }] });
     const { container } = mount(<JournalScenario />);
     await screen.findByText("CrashLoopBackOff", { exact: true, selector: "summary [data-crash-summary-row] > span" });
-    const journal = screen.getByRole("region", { name: "Captured crash evidence" });
+    const journal = screen.getByRole("region", { name: "Crashes" });
     expect(container.querySelectorAll('[data-marker="crash"]')).toHaveLength(1);
-    expect(journal.textContent).toContain("not proof of SIGKILL");
+    expect(journal.textContent).toContain("often means it ran out of memory");
     expect(journal.textContent).not.toContain(", signal 9");
-    expect(journal.textContent).toContain("observation time; finish time unknown");
-    expect(journal.textContent).toContain("Capture-time ancestry is incomplete");
+    expect(journal.textContent).toContain("when Versus saw it");
+    expect(journal.textContent).toContain("not fully known");
     expect(within(journal).getByText("73 crashes")).toBeTruthy();
     expect(within(journal).queryByText("2 crashes")).toBeNull();
     fireEvent.click(within(journal).getByRole("button", { name: "Incomplete data" }));
-    expect(screen.getByText("Crash capture does not cover the whole range")).toBeTruthy();
+    expect(screen.getByText("Crashes are missing for part of this time range")).toBeTruthy();
   });
 
   it.each([0, 1])("counts only %s termination rows when the server total is absent", async (terminations) => {
     const status: KubernetesCrashEvent = { ...observation, id: "status", type: "status", waiting_reason: "CrashLoopBackOff", time_source: "observed_at" };
     vi.spyOn(api, "kubernetesCrashes").mockResolvedValue({ ...coveredJournalPage, items: [...(terminations ? [observation] : []), status] });
     const { container } = mount(<JournalScenario />);
-    const journal = screen.getByRole("region", { name: "Captured crash evidence" });
+    const journal = screen.getByRole("region", { name: "Crashes" });
     await within(journal).findByText(`${terminations} ${terminations === 1 ? "crash" : "crashes"}`);
-    expect(within(within(journal).getByRole("list", { name: "Crash observations" })).getAllByRole("listitem")).toHaveLength(terminations + 1);
+    expect(within(within(journal).getByRole("list", { name: "Crash list" })).getAllByRole("listitem")).toHaveLength(terminations + 1);
     expect(container.querySelectorAll('[data-marker="crash"]')).toHaveLength(terminations);
   });
 
@@ -697,9 +708,9 @@ describe("Break timeline", () => {
     const long = { ...observation, id: "long", namespace: "break-visual", pod: "nightly-db-maintenance-debug-shell-with-a-very-long-generated-name-7f9c2" };
     vi.spyOn(api, "kubernetesCrashes").mockResolvedValue({ ...journalPage, items: [long] });
     mount(<JournalScenario />);
-    const journal = screen.getByRole("region", { name: "Captured crash evidence" });
+    const journal = screen.getByRole("region", { name: "Crashes" });
     const path = await waitFor(() => {
-      const el = within(journal).getByRole("list", { name: "Crash observations" }).querySelector("summary [title^='break-visual/']") as HTMLElement | null;
+      const el = within(journal).getByRole("list", { name: "Crash list" }).querySelector("summary [title^='break-visual/']") as HTMLElement | null;
       expect(el).toBeTruthy();
       return el as HTMLElement;
     });
@@ -727,8 +738,8 @@ describe("Break timeline", () => {
     const init: KubernetesCrashEvent = { ...observation, id: "init", init: true, container: "setup", reason: "CrashLoopBackOff", observed_at: "2026-10-14T12:08:00Z" };
     vi.spyOn(api, "kubernetesCrashes").mockResolvedValue({ ...journalPage, items: [observation, status, init] });
     mount(<JournalScenario />);
-    const journal = screen.getByRole("region", { name: "Captured crash evidence" });
-    await waitFor(() => expect(within(within(journal).getByRole("list", { name: "Crash observations" })).getAllByRole("listitem")).toHaveLength(3));
+    const journal = screen.getByRole("region", { name: "Crashes" });
+    await waitFor(() => expect(within(within(journal).getByRole("list", { name: "Crash list" })).getAllByRole("listitem")).toHaveLength(3));
     const rows = Array.from(journal.querySelectorAll<HTMLElement>("summary [data-crash-summary-row]"));
     expect(rows).toHaveLength(3);
     // One column template for every row, so the reason, pod, container and time line up down the list.
@@ -748,9 +759,9 @@ describe("Break timeline", () => {
       const time = row.querySelector<HTMLElement>(':scope > [data-crash-cell="observed"]')!;
       expect(time.className.split(" ")).toEqual(expect.arrayContaining(["whitespace-nowrap", "tabular-nums", "text-right", "sm:col-start-5"]));
       expect(time.querySelectorAll("time")).toHaveLength(1);
-      expect(time.textContent).toMatch(/^Observed /);
+      expect(time.textContent).toMatch(/^Seen /);
     }
-    expect(rows.map((row) => row.querySelector('[data-crash-cell="reason"]')!.textContent)).toEqual(["CrashLoopBackOff", "Status observation", "Error"]);
+    expect(rows.map((row) => row.querySelector('[data-crash-cell="reason"]')!.textContent)).toEqual(["CrashLoopBackOff", "Status change", "Error"]);
     expect(rows[0].querySelector('[data-crash-cell="container"]')!.getAttribute("title")).toBe("Init container setup");
   });
 
@@ -760,7 +771,7 @@ describe("Break timeline", () => {
     const items = [at("a", "2026-10-14T12:03:00Z"), at("b", "2026-10-14T12:14:00Z"), at("c", "2026-10-14T12:05:00Z")];
     const journal = { data: { ...coveredJournalPage, items }, isPending: false, isError: false, refetch: vi.fn() } as unknown as ReturnType<typeof useKubernetesCrashes>;
     mount(<CrashJournal journal={journal} />);
-    const list = screen.getByRole("list", { name: "Crash observations" });
+    const list = screen.getByRole("list", { name: "Crash list" });
     expect(Array.from(list.querySelectorAll("summary [data-crash-pod]")).map((cell) => cell.textContent)).toEqual(["shop/pod-a", "shop/pod-b", "shop/pod-c"]);
   });
 
@@ -768,12 +779,12 @@ describe("Break timeline", () => {
     const oldTermination = { ...observation, id: "old-finish", pod: "old-finish-pod", at: "2026-10-12T12:06:00Z" };
     vi.spyOn(api, "kubernetesCrashes").mockResolvedValue({ ...journalPage, items: [oldTermination, observation] });
     const { container } = mount(<JournalScenario />);
-    const journal = screen.getByRole("region", { name: "Captured crash evidence" });
-    await waitFor(() => expect(within(within(journal).getByRole("list", { name: "Crash observations" })).getAllByRole("listitem")).toHaveLength(2));
+    const journal = screen.getByRole("region", { name: "Crashes" });
+    await waitFor(() => expect(within(within(journal).getByRole("list", { name: "Crash list" })).getAllByRole("listitem")).toHaveLength(2));
     expect(within(journal).getByText(/^Window:/)).toBeTruthy();
-    const summary = within(journal).getByText("Reported finish outside observed window").closest("summary")!;
+    const summary = within(journal).getByText("It stopped outside this time range").closest("summary")!;
     expect(summary.textContent).toContain("shop/old-finish-pod");
-    expect(summary.textContent).toContain("Observed");
+    expect(summary.textContent).toContain("Seen ");
     expect(summary.querySelector("time")?.dateTime).toBe(oldTermination.observed_at);
     expect(container.querySelectorAll('[data-marker="crash"]')).toHaveLength(1);
     expect(container.querySelector('[data-event-id="old-finish"]')).toBeNull();
@@ -781,35 +792,35 @@ describe("Break timeline", () => {
     fireEvent.click(summary);
     const details = summary.closest("details")!;
     expect(crashFact(details, "Event time").querySelector("time")?.dateTime).toBe(oldTermination.at);
-    expect(crashFact(details, "Event time").textContent).toContain("reported finish time");
-    expect(crashFact(details, "Observed").querySelector("time")?.dateTime).toBe(oldTermination.observed_at);
+    expect(crashFact(details, "Event time").textContent).toContain("when it stopped");
+    expect(crashFact(details, "Seen by Versus").querySelector("time")?.dateTime).toBe(oldTermination.observed_at);
   });
 
   it("lists every crash observation fact as a label and value, with both warnings", async () => {
     const outside: KubernetesCrashEvent = { ...observation, id: "outside-window", pod: "checkout-7d9f", init: true, container: "migrate", signal: 15, ancestry_partial: true, at: "2026-10-14T11:00:00Z" };
     vi.spyOn(api, "kubernetesCrashes").mockResolvedValue({ ...coveredJournalPage, items: [outside] });
     mount(<JournalScenario />);
-    const journal = screen.getByRole("region", { name: "Captured crash evidence" });
-    const summary = (await within(journal).findByText("Reported finish outside observed window")).closest("summary")!;
+    const journal = screen.getByRole("region", { name: "Crashes" });
+    const summary = (await within(journal).findByText("It stopped outside this time range")).closest("summary")!;
     expect(summary.textContent).toContain("shop/checkout-7d9f");
     expect(summary.textContent).toContain("Init migrate");
     expect(within(summary).getByText("shop/checkout-7d9f").title).toBe("shop/checkout-7d9f");
     expect(within(summary).getByText("Init migrate").title).toBe("Init container migrate");
     fireEvent.click(summary);
     const details = summary.closest("details")!;
-    expect(within(details).getByText("Capture-time ancestry is incomplete.")).toBeTruthy();
+    expect(within(details).getByText("The workload that owns this Pod is not fully known.")).toBeTruthy();
     const facts = details.querySelector("dl")!;
-    expect(within(facts).getAllByRole("term").map((term) => term.textContent)).toEqual(["Cluster", "Namespace", "Deployment", "Pod", "Init container", "Reason", "Lifetime restarts", "Event time", "Observed", "Root UID", "Pod UID", "Observation ID"]);
-    const values: Record<string, string> = { Cluster: "east", Namespace: "shop", Deployment: "checkout", Pod: "checkout-7d9f", "Init container": "migrate", "Root UID": "checkout-uid", "Pod UID": "old-pod-uid", "Observation ID": "outside-window" };
+    expect(within(facts).getAllByRole("term").map((term) => term.textContent)).toEqual(["Cluster", "Namespace", "Deployment", "Pod", "Init container", "Reason", "Restarts since the Pod was created", "Event time", "Seen by Versus", "Workload UID", "Pod UID", "Record ID"]);
+    const values: Record<string, string> = { Cluster: "east", Namespace: "shop", Deployment: "checkout", Pod: "checkout-7d9f", "Init container": "migrate", "Workload UID": "checkout-uid", "Pod UID": "old-pod-uid", "Record ID": "outside-window" };
     for (const [label, value] of Object.entries(values)) {
       expect(crashFact(facts, label).textContent).toBe(value);
       expect(crashFact(facts, label).title).toBe(value);
     }
-    expect(crashFact(facts, "Reason").textContent).toBe("Error, exit 137, signal 15, exit hint: 137 conventionally means 128 + 9; not proof of SIGKILL, previous termination");
-    expect(crashFact(facts, "Lifetime restarts").textContent).toBe("41");
+    expect(crashFact(facts, "Reason").textContent).toBe("Error, exit 137, signal 15, which often means it ran out of memory");
+    expect(crashFact(facts, "Restarts since the Pod was created").textContent).toBe("41");
     expect(crashFact(facts, "Event time").querySelector("time")?.dateTime).toBe(outside.at);
-    expect(crashFact(facts, "Event time").textContent).toContain("reported finish time");
-    expect(crashFact(facts, "Observed").querySelector("time")?.dateTime).toBe(outside.observed_at);
+    expect(crashFact(facts, "Event time").textContent).toContain("when it stopped");
+    expect(crashFact(facts, "Seen by Versus").querySelector("time")?.dateTime).toBe(outside.observed_at);
   });
 
   it.each([
@@ -818,14 +829,14 @@ describe("Break timeline", () => {
   ] as const)("names the workload path once for %s", async (_name, fields, path, partial) => {
     vi.spyOn(api, "kubernetesCrashes").mockResolvedValue({ ...coveredJournalPage, items: [{ ...observation, ...fields }] });
     mount(<JournalScenario />);
-    const journal = screen.getByRole("region", { name: "Captured crash evidence" });
+    const journal = screen.getByRole("region", { name: "Crashes" });
     const summary = (await within(journal).findByText(`shop/${fields.pod ?? observation.pod}`)).closest("summary")!;
     fireEvent.click(summary);
     const details = summary.closest("details")!;
     const terms = within(details.querySelector("dl")!).getAllByRole("term").map((term) => term.textContent);
     expect(terms.slice(0, path.length)).toEqual([...path]);
     expect(terms.filter((term) => term === "Pod")).toHaveLength(1);
-    expect(within(details).queryByText("Capture-time ancestry is incomplete.") !== null).toBe(partial);
+    expect(within(details).queryByText("The workload that owns this Pod is not fully known.") !== null).toBe(partial);
     if (fields.root_kind === "ReplicaSet") expect(crashFact(details, "ReplicaSet").textContent).toBe("checkout-7d9f");
   });
 
@@ -835,22 +846,22 @@ describe("Break timeline", () => {
     await screen.findByRole("alert");
     expect(container.querySelectorAll('[data-marker="crash"]')).toHaveLength(0);
     expect(screen.queryByText(/private upstream body/)).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Retry crash journal" }));
-    await waitFor(() => expect(screen.getByRole("region", { name: "Captured crash evidence" }).textContent).toContain("shop/checkout-old"));
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.getByRole("region", { name: "Crashes" }).textContent).toContain("shop/checkout-old"));
     expect(lookup).toHaveBeenCalledTimes(2);
   });
 
-  it("shows a lifetime restart count of one in a crash observation", async () => {
+  it("shows a restart count of one in a crash observation", async () => {
     window.history.replaceState(null, "", `/agent/kubernetes?view=timeline&center=${issue.broke_at}&root_uid=checkout-uid&namespace=shop`);
     vi.spyOn(api, "kubernetesCrashes").mockResolvedValue({ ...journalPage, items: [{ ...observation, restart_count: 1 }] });
     vi.spyOn(api, "kubernetesIssues").mockImplementation(rootIssueResponses({ items: [], totals: {}, truncated: false, sync: journalPage.sync }));
     vi.spyOn(api, "kubernetesChanges").mockRejectedValue(new Error("Unavailable"));
     vi.spyOn(api, "kubernetesRelated").mockResolvedValue({ nodes: [], edges: [], omitted: {}, sync: journalPage.sync });
     mount(<KubernetesExplorerTabContent tab="timeline" onSelectResource={vi.fn()} />);
-    await waitFor(() => expect(screen.getByRole("region", { name: "Captured crash evidence" }).textContent).toContain("checkout-old"));
-    const journal = screen.getByRole("region", { name: "Captured crash evidence" });
-    fireEvent.click(within(journal).getByRole("list", { name: "Crash observations" }).querySelector("summary")!);
-    expect(crashFact(journal, "Lifetime restarts").textContent).toBe("1");
+    await waitFor(() => expect(screen.getByRole("region", { name: "Crashes" }).textContent).toContain("checkout-old"));
+    const journal = screen.getByRole("region", { name: "Crashes" });
+    fireEvent.click(within(journal).getByRole("list", { name: "Crash list" }).querySelector("summary")!);
+    expect(crashFact(journal, "Restarts since the Pod was created").textContent).toBe("1");
   });
 
   it("shows retained journal evidence without current issue or change data for a selected root", async () => {
@@ -861,7 +872,7 @@ describe("Break timeline", () => {
     const graph = vi.spyOn(api, "kubernetesGraph");
     const related = vi.spyOn(api, "kubernetesRelated").mockResolvedValue({ nodes: [], edges: [], omitted: {}, sync: journalPage.sync });
     const { container } = mount(<KubernetesExplorerTabContent tab="timeline" onSelectResource={vi.fn()} />);
-    await waitFor(() => expect(screen.getByRole("region", { name: "Captured crash evidence" }).textContent).toContain("checkout-old"));
+    await waitFor(() => expect(screen.getByRole("region", { name: "Crashes" }).textContent).toContain("checkout-old"));
     expect(container.querySelectorAll('[data-marker="crash"]')).toHaveLength(1);
     expect(graph).not.toHaveBeenCalled();
     expect(related).not.toHaveBeenCalled();
@@ -876,8 +887,8 @@ describe("Break timeline", () => {
     vi.spyOn(api, "kubernetesRelated").mockResolvedValue({ nodes: [], edges: [], omitted: {}, sync: journalPage.sync });
     mount(<KubernetesExplorerTabContent tab="timeline" onSelectResource={vi.fn()} />);
     const bar = await screen.findByRole("toolbar", { name: "Break log actions" });
-    await waitFor(() => expect(screen.getByRole("region", { name: "Captured crash evidence" }).textContent).toContain("checkout-old"));
-    const journal = screen.getByRole("region", { name: "Captured crash evidence" });
+    await waitFor(() => expect(screen.getByRole("region", { name: "Crashes" }).textContent).toContain("checkout-old"));
+    const journal = screen.getByRole("region", { name: "Crashes" });
     const space = document.querySelector<HTMLElement>("[data-break-log-actions-space]")!;
     expect(space).toBeTruthy();
     expect(journal.compareDocumentPosition(space) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -976,11 +987,20 @@ describe("Break timeline", () => {
     expect(screen.queryByRole("log", { name: "Break log lines" })).toBeNull();
   });
 
-  it.each([["pod.config_error", "Container config error"], ["pod.evicted", "Evicted"], ["pod.unschedulable", "Unschedulable"]])("names rule %s and singular affected Pods", (rule, label) => {
+  it.each([["workload.rollout_stalled", "Rollout is stuck"], ["event.warning", "Warning events"], ["pod.config_error", "Container config error"], ["pod.evicted", "Evicted"], ["pod.unschedulable", "Unschedulable"]])("names rule %s and singular affected Pods", (rule, label) => {
     mount(<BreakRow issue={{ ...issue, rule, count: 1, of: 1, evidence: undefined }} resource={resource} onSelectResource={vi.fn()} />);
-    expect(screen.getByLabelText(label)).toBeTruthy();
+    expect(screen.getByText(label, { exact: true })).toBeTruthy();
     expect(screen.getByText("1 of 1 pod affected")).toBeTruthy();
-    expect(screen.queryByLabelText("Crash evidence")).toBeNull();
+    expect(screen.queryByLabelText("Crashes")).toBeNull();
+  });
+
+  it.each([
+    ["event.warning", "Deployment", 1, "1 event"], ["event.warning", "Deployment", 4, "4 events"],
+    ["workload.unavailable", "Deployment", 2, "2 pods affected"], ["pod.failed", "Job", 1, "1 pod affected"],
+    ["node.pressure", "Node", 1, "1 node affected"], ["workload.rollout_stalled", "Deployment", 1, "1 workload affected"],
+  ])("says what an issue that is not a break counts: %s on a %s, %i", (rule, kind, count, text) => {
+    mount(<BreakRow issue={{ ...issue, root: { ...issue.root, kind }, rule, count, of: undefined, broken: false, evidence: undefined }} resource={resource} onSelectResource={vi.fn()} />);
+    expect(screen.getByText(text, { exact: true })).toBeTruthy();
   });
 
   it("never reads as more Pods affected than the total, as when a rollout's surge Pod is counted against one replica", () => {
@@ -1000,22 +1020,22 @@ describe("Break timeline", () => {
     } };
     const lookup = vi.spyOn(api, "kubernetesIssues").mockImplementation(rootIssueResponses({ items: [enriched], totals: {}, truncated: false, sync: { state: "ready", age_s: 0, partial: false } }));
     const { container } = mount(<BreakRow issue={enriched} resource={resource} onSelectResource={vi.fn()} collapsed={collapsed} />);
-    const toggle = screen.getByRole("button", { name: "+2 more evidence for checkout" });
+    const toggle = screen.getByRole("button", { name: "+2 more details for checkout" });
     const extra = document.getElementById(toggle.getAttribute("aria-controls")!)!;
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     expect(extra.className).toBe("hidden sm:contents");
     expect(screen.getByText("OOMKilled on 6 pods")).toBeTruthy();
     expect(screen.getByText("Init CreateContainerConfigError on 1 pod")).toBeTruthy();
     expect(screen.getByText("Evicted on 2 pods")).toBeTruthy();
-    expect(screen.queryByText("Partial crash evidence")).toBeNull();
+    expect(screen.queryByText("Some crash details are missing")).toBeNull();
     if (collapsed) expect(screen.queryByRole("button", { name: "Incomplete data" })).toBeNull();
     else {
       const marker = screen.getByRole("button", { name: "Incomplete data" });
       fireEvent.click(marker);
-      expect(screen.getByText("Some crash evidence could not be captured")).toBeTruthy();
+      expect(screen.getByText("Some crash details could not be saved")).toBeTruthy();
       fireEvent.keyDown(marker, { key: "Escape" });
     }
-    expect(screen.getByText("44 lifetime restarts")).toBeTruthy();
+    expect(screen.getByText("44 restarts since the Pods were created")).toBeTruthy();
     expect(screen.getByText("12 warning events: FailedScheduling 8, Other 4")).toBeTruthy();
     expect(lookup).not.toHaveBeenCalled();
     toggle.focus();
@@ -1045,7 +1065,7 @@ describe("Break timeline", () => {
     expect(screen.queryByRole("region", { name: "Resource coverage details" })).toBeNull();
     fireEvent.click(marker);
     const reasons = screen.getByRole("region", { name: "Resource coverage details" });
-    expect(within(reasons).getByText("Change capture does not cover the whole range")).toBeTruthy();
+    expect(within(reasons).getByText("Changes are missing for part of this time range")).toBeTruthy();
     expect(within(reasons).getByText("Secret history is not tracked")).toBeTruthy();
   });
 
@@ -1056,12 +1076,12 @@ describe("Break timeline", () => {
       return <><button onClick={() => setScope(scope === "east" ? "west" : "east")}>Change evidence scope</button><BreakRow issue={enriched} resource={resource} onSelectResource={vi.fn()} warningScope={scope} /></>;
     }
     mount(<Scenario />);
-    fireEvent.click(screen.getByRole("button", { name: "+1 more evidence for checkout" }));
-    expect(screen.getByRole("button", { name: "Show less evidence for checkout" }).getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "+1 more details for checkout" }));
+    expect(screen.getByRole("button", { name: "Show fewer details for checkout" }).getAttribute("aria-expanded")).toBe("true");
     fireEvent.click(screen.getByRole("button", { name: "Change evidence scope" }));
-    expect(screen.getByRole("button", { name: "+1 more evidence for checkout" }).getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByRole("button", { name: "+1 more details for checkout" }).getAttribute("aria-expanded")).toBe("false");
     fireEvent.click(screen.getByRole("button", { name: "Change evidence scope" }));
-    expect(screen.getByRole("button", { name: "+1 more evidence for checkout" }).getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByRole("button", { name: "+1 more details for checkout" }).getAttribute("aria-expanded")).toBe("false");
   });
 
   it("keeps marker buckets and roots distinct with actual timestamps and keyboard details", async () => {
@@ -1074,13 +1094,13 @@ describe("Break timeline", () => {
     expect(markers).toHaveLength(5);
     expect(new Set(markers.map((marker) => marker.dataset.eventId)).size).toBe(5);
     expect(markers.every((marker) => marker.dataset.at === termination.last)).toBe(true);
-    expect(screen.getByText("Partial crash evidence")).toBeTruthy();
+    expect(screen.getByText("Some crash details are missing")).toBeTruthy();
     const opener = screen.getByRole("button", { name: /^Error 1 pod, Error 1 pod, Error 1 pod, Init Error 1 pod, 4 events: / });
     opener.focus();
     await user.keyboard("{Enter}");
     const details = screen.getByRole("region", { name: "Timeline event details" });
-    expect(details.textContent).toContain("signal SIGKILL on 1 pod, 1 lifetime restart (last occurrence)");
-    expect(details.textContent).toContain("exit hint: SIGKILL");
+    expect(details.textContent).toContain("signal SIGKILL on 1 pod, 1 restart since the Pod was created (last occurrence)");
+    expect(details.textContent).toContain("(SIGKILL)");
     expect(details.textContent).toContain("Init Error exit 137 on 1 pod");
     expect(details.textContent).not.toContain("·");
     await user.keyboard("{Escape}");
@@ -1088,11 +1108,11 @@ describe("Break timeline", () => {
     expect(document.activeElement).toBe(opener);
   });
 
-  it("omits unknown lifetime restarts while keeping singular warning events", () => {
+  it("omits unknown restarts while keeping singular warning events", () => {
     mount(<BreakRow issue={{ ...issue, evidence: { ...issue.evidence!, warning_events: 1 } }} resource={resource} onSelectResource={vi.fn()} />);
     expect(screen.getByText("1 warning event")).toBeTruthy();
-    expect(screen.queryByText(/lifetime restart/)).toBeNull();
-    expect(screen.queryByText("Partial crash evidence")).toBeNull();
+    expect(screen.queryByText(/restarts? since/)).toBeNull();
+    expect(screen.queryByText("Some crash details are missing")).toBeNull();
   });
 
   it("collapses deduplicated warnings without hiding primary break evidence and resets scope", () => {
@@ -1181,7 +1201,7 @@ describe("Break timeline", () => {
     expect(lookup.mock.calls.map(([options]) => options?.cursor)).toEqual(cursors.slice(0, 5));
     expect(lookup.mock.calls.every(([options]) => options?.root_uid === "checkout-uid" && options.namespace === "shop" && options.limit === 100)).toBe(true);
     expect(screen.queryByRole("button", { name: "Next page" })).toBeNull();
-    expect(screen.getByText(/Change evidence is incomplete for this range/)).toBeTruthy();
+    expect(screen.getByText(/Not every change in this range is shown/)).toBeTruthy();
   });
 
   it("delegates root and URL kind filtering to the server and hides namespace and kind selectors in break detail", async () => {
@@ -1199,7 +1219,7 @@ describe("Break timeline", () => {
     expect(screen.queryByRole("combobox", { name: "Timeline kind" })).toBeNull();
     expect(screen.queryByRole("combobox", { name: "Timeline namespace" })).toBeNull();
     expect(screen.getByRole("link", { name: "Clear root filter" })).toBeTruthy();
-    expect(screen.getByText(/^centred /)).toBeTruthy();
+    expect(screen.getByText(/^Around /)).toBeTruthy();
     expect(screen.getByRole("group", { name: "Timeline window" })).toBeTruthy();
   });
 
@@ -1213,7 +1233,7 @@ describe("Break timeline", () => {
     await screen.findByRole("button", { name: "Open change details" });
     expect(screen.getByRole("list", { name: "Breaks and changes" })).toBeTruthy();
     expect(screen.queryByRole("region", { name: "Resource timeline chart" })).toBeNull();
-    expect(screen.queryByRole("region", { name: "Captured crash evidence" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Crashes" })).toBeNull();
     expect(screen.queryByRole("log")).toBeNull();
     fireEvent.change(screen.getByRole("combobox", { name: "Timeline kind" }), { target: { value: "Deployment" } });
     await waitFor(() => expect(lookup).toHaveBeenLastCalledWith(expect.objectContaining({ namespace: "shop", kind: "Deployment" }), expect.any(AbortSignal)));
@@ -1246,7 +1266,7 @@ describe("Break timeline", () => {
     expect(select).toHaveBeenCalledWith(expect.objectContaining({ uid: "uid-99", name: "workload-99" }), "timeline");
     expect(lookup).toHaveBeenCalledOnce();
     expect(screen.queryByRole("region", { name: "Resource timeline chart" })).toBeNull();
-    expect(screen.queryByRole("region", { name: "Captured crash evidence" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Crashes" })).toBeNull();
     expect(logs).not.toHaveBeenCalled();
   });
 
@@ -1334,14 +1354,14 @@ describe("Break timeline", () => {
     mount(<KubernetesExplorerTabContent tab="timeline" onSelectResource={vi.fn()} />);
     await screen.findByRole("button", { name: "Open change details" });
     fireEvent.click(screen.getByRole("button", { name: "Next page" }));
-    const restart = await screen.findByRole("button", { name: "Restart Timeline" });
+    const restart = await screen.findByRole("button", { name: "Back to the first page" });
     expect(lookup).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole("button", { name: "Open change details" })).toBeNull();
     fireEvent.click(restart);
     await screen.findByText("replacement-workload", { exact: false });
     expect(lookup).toHaveBeenCalledTimes(3);
     expect(lookup.mock.calls[2][0]).toEqual({ ...lookup.mock.calls[0][0], cursor: undefined });
-    expect(screen.queryByRole("button", { name: "Restart Timeline" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Back to the first page" })).toBeNull();
     // A single page renders no pager at all, so nothing invites a first-page move.
     expect(screen.queryByRole("button", { name: "Prev page" })).toBeNull();
   });
@@ -1359,7 +1379,7 @@ describe("Break timeline", () => {
     await screen.findByRole("button", { name: "Retry Timeline" });
     expect(lookup).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole("button", { name: "Open change details" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Restart Timeline" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Back to the first page" })).toBeNull();
     for (const legacy of [changes, crashes, issues]) expect(legacy).not.toHaveBeenCalled();
   });
 
@@ -1410,7 +1430,7 @@ describe("Break timeline", () => {
     expect(screen.queryByText(/Related-resource graph unavailable/)).toBeNull();
     expect(api.kubernetesRelated).not.toHaveBeenCalled();
     expect(screen.getByText("ConfigMap is not readable with this connector's permissions.")).toBeTruthy();
-    expect(screen.getByText("Change capture does not cover the whole range")).toBeTruthy();
+    expect(screen.getByText("Changes are missing for part of this time range")).toBeTruthy();
   });
 
   it("stops repeated internal root cursors and reports incomplete evidence without a pager", async () => {
@@ -1421,10 +1441,10 @@ describe("Break timeline", () => {
     vi.spyOn(api, "kubernetesCrashes").mockResolvedValue(coveredJournalPage);
     const lookup = vi.spyOn(api, "kubernetesChanges").mockResolvedValue({ items: [], next: "repeat", sync });
     mount(<KubernetesExplorerTabContent tab="timeline" onSelectResource={vi.fn()} />);
-    await screen.findByText(/Change evidence is incomplete for this range/);
+    await screen.findByText(/Not every change in this range is shown/);
     expect(screen.queryByRole("button", { name: "Next page" })).toBeNull();
     expect(lookup).toHaveBeenCalledTimes(2);
-    expect(screen.queryByText("Related change history is unavailable.")).toBeNull();
+    expect(screen.queryByText("Could not load the related changes.")).toBeNull();
   });
 
   it("keeps a retained cluster-scoped root independent of name-only related-resource lookups", async () => {
@@ -1439,7 +1459,7 @@ describe("Break timeline", () => {
     expect(await screen.findByRole("button", { name: /Deployment checkout:.* at / })).toBeTruthy();
     expect(graph).not.toHaveBeenCalled();
     expect(related).not.toHaveBeenCalled();
-    expect(screen.queryByText("Related change history is unavailable.")).toBeNull();
+    expect(screen.queryByText("Could not load the related changes.")).toBeNull();
   });
 
   it("retries a failed persisted context read without any live graph fallback", async () => {
@@ -1458,7 +1478,7 @@ describe("Break timeline", () => {
     vi.spyOn(api, "kubernetesCrashes").mockResolvedValue(coveredJournalPage);
     vi.spyOn(api, "kubernetesChanges").mockResolvedValue({ items: [change], sync });
     mount(<KubernetesExplorerTabContent tab="timeline" onSelectResource={vi.fn()} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Retry root context" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Retry history" }));
     expect(await screen.findByRole("button", { name: /Deployment checkout:.* at / })).toBeTruthy();
     expect(issues.mock.calls.filter(([options]) => options?.context === "persisted")).toHaveLength(2);
     expect(graph).not.toHaveBeenCalled();
@@ -1510,7 +1530,7 @@ describe("Break timeline", () => {
 
   it.each(["gap", "reconstructed", undefined] as const)("never claims no changes for %s history", (history) => {
     mount(<BreakRow issue={{ ...issue, history, rebuilt: history === "reconstructed" ? ["image"] : undefined }} resource={resource} onSelectResource={vi.fn()} />);
-    expect(screen.getByText("No recorded change in available evidence")).toBeTruthy();
+    expect(screen.getByText("No recorded change")).toBeTruthy();
     expect(screen.queryByText(/No change on it/)).toBeNull();
   });
 
@@ -1543,7 +1563,7 @@ describe("Break timeline", () => {
 
   it("qualifies partial correlation instead of declaring complete no-change evidence", () => {
     mount(<BreakRow issue={{ ...issue, partial: true }} resource={resource} onSelectResource={vi.fn()} sourceSync={{ state: "ready", age_s: 0, partial: false }} />);
-    expect(screen.getByText("No recorded change in available evidence")).toBeTruthy();
+    expect(screen.getByText("No recorded change")).toBeTruthy();
     expect(screen.queryByText(/No change on it/)).toBeNull();
   });
 
@@ -1553,7 +1573,7 @@ describe("Break timeline", () => {
     const toggle = screen.getByRole("button", { name: "Incomplete data" });
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     fireEvent.click(toggle);
-    expect(screen.getByText("Change capture does not cover the whole range")).toBeTruthy();
+    expect(screen.getByText("Changes are missing for part of this time range")).toBeTruthy();
     expect(screen.getByText("OOMKilled on 6 pods")).toBeTruthy();
   });
 
@@ -1616,7 +1636,7 @@ describe("Break timeline", () => {
     fireEvent.click(screen.getByRole("button", { name: "Expand checkout" }));
     expect(await screen.findByText("OOMKilled on 6 pods")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Incomplete data" })).toBeNull();
-    expect(screen.getByText("No recorded change in available evidence")).toBeTruthy();
+    expect(screen.getByText("No recorded change")).toBeTruthy();
     expect(screen.queryByText("No change on it, its config or its nodes")).toBeNull();
     expect(lookup).toHaveBeenCalledOnce();
   });
@@ -1647,7 +1667,7 @@ describe("Break timeline", () => {
     expect(marker.closest("article")).toBeNull();
     fireEvent.click(marker);
     const reasons = screen.getByRole("region", { name: "Resource coverage details" });
-    for (const text of ["Secret history is not tracked", "Change capture does not cover the whole range", "Some crash evidence could not be captured"]) {
+    for (const text of ["Secret history is not tracked", "Changes are missing for part of this time range", "Some crash details could not be saved"]) {
       expect(within(reasons).getAllByText(text)).toHaveLength(1);
     }
     expect(screen.getByText("CrashLoopBackOff")).toBeTruthy();
@@ -1714,7 +1734,7 @@ describe("Break timeline", () => {
     const tile = await within(card).findByRole("button", { name: /Changes in 60 min/ });
     expect(tile.querySelector("strong")?.textContent).toBe("2");
     fireEvent.click(within(card).getByRole("button", { name: "Incomplete data" }));
-    expect(within(screen.getByRole("region", { name: "Resource coverage details" })).getByText("Change capture does not cover the whole range")).toBeTruthy();
+    expect(within(screen.getByRole("region", { name: "Resource coverage details" })).getByText("Changes are missing for part of this time range")).toBeTruthy();
   });
 
   it("delegates Timeline coverage entirely to its parent when warnings are parent-owned", async () => {
@@ -1745,7 +1765,7 @@ describe("Break timeline", () => {
     expect(screen.queryByText(/Image history rebuilt from ReplicaSets/)).toBeNull();
     expect(screen.getByText("Secret history is not tracked")).toBeTruthy();
     expect(screen.getByText("ConfigMap is not readable with this connector's permissions.")).toBeTruthy();
-    expect(screen.getAllByText("Change capture does not cover the whole range")).toHaveLength(1);
+    expect(screen.getAllByText("Changes are missing for part of this time range")).toHaveLength(1);
     const toggle = screen.getByRole("button", { name: "Incomplete data" });
     toggle.focus();
     await act(async () => { client.setQueryData(kubernetesKey("east", "kubernetes-issues", "timeline-root", "checkout-uid", "shop"), { ...page, sync: { ...sync, age_s: 30 } }); });
@@ -1754,7 +1774,7 @@ describe("Break timeline", () => {
     expect(document.activeElement).toBe(toggle);
     lookup.mockRejectedValue(new ApiError(403, "Forbidden"));
     await act(async () => { await client.invalidateQueries({ queryKey: kubernetesKey("east", "kubernetes-issues", "timeline-root", "checkout-uid", "shop") }); });
-    expect(await screen.findByText("Root history unavailable.")).toBeTruthy();
+    expect(await screen.findByText("Break history unavailable.")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Incomplete data" })).toBeNull();
     expect(screen.queryByRole("region", { name: "Resource coverage details" })).toBeNull();
   });
@@ -1784,7 +1804,7 @@ describe("Break timeline", () => {
     expect(screen.getByText(/cached-east-config/)).toBeTruthy();
     lookup.mockRejectedValue(new ApiError(status, "Denied"));
     await act(async () => { await client.invalidateQueries({ queryKey: kubernetesKey("east", "kubernetes-issues", "root", "shop", "checkout-uid") }); });
-    expect(await screen.findByText("Root history unavailable.")).toBeTruthy();
+    expect(await screen.findByText("Break history unavailable.")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Collapse checkout" }));
     expect(coverageReasons()).toEqual(["Secret history is not tracked"]);
     expect(screen.queryByText(/cached-east-config|Private history|CachedKind/)).toBeNull();
@@ -1796,7 +1816,7 @@ describe("Break timeline", () => {
     expect(coverageReasons()).toEqual(["Secret history is not tracked"]);
     expect(lookup).toHaveBeenCalledTimes(2);
     fireEvent.click(screen.getByRole("button", { name: "Expand checkout" }));
-    expect(await screen.findByText("Root history unavailable.")).toBeTruthy();
+    expect(await screen.findByText("Break history unavailable.")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Collapse checkout" }));
     expect(coverageReasons()).toEqual(["Secret history is not tracked"]);
     expect(screen.queryByText(/cached-east-config|cached-west-config|Private history|CachedKind|OOMKilled/)).toBeNull();
@@ -1816,7 +1836,7 @@ describe("Break timeline", () => {
     await waitFor(() => expect(screen.queryByText("Loading root history…")).toBeNull());
     expect(screen.getByText("OOMKilled on 6 pods")).toBeTruthy();
     const complete = sync.state === "ready" && !sync.partial;
-    expect(screen.getByText(complete ? "No change on it, its config or its nodes" : "No recorded change in available evidence")).toBeTruthy();
+    expect(screen.getByText(complete ? "No change on it, its config or its nodes" : "No recorded change")).toBeTruthy();
     if (!complete) expect(screen.queryByText("No change on it, its config or its nodes")).toBeNull();
   });
 
@@ -1839,13 +1859,13 @@ describe("Break timeline", () => {
     mount(<TimelineCard windowEnd={Date.now()} clusterId="east" resourceFor={() => resource} onSelectView={vi.fn()} onSelectResource={vi.fn()} />);
     const row = await screen.findByRole("article", { name: "Deployment checkout" });
     const complete = sync.state === "ready" && !sync.partial;
-    expect(within(row).getByText(complete ? "No change on it, its config or its nodes" : "No recorded change in available evidence")).toBeTruthy();
+    expect(within(row).getByText(complete ? "No change on it, its config or its nodes" : "No recorded change")).toBeTruthy();
     if (!complete) expect(within(row).queryByText("No change on it, its config or its nodes")).toBeNull();
   });
 
   it("qualifies complete detail without source sync", () => {
     mount(<BreakRow issue={issue} resource={resource} onSelectResource={vi.fn()} />);
-    expect(screen.getByText("No recorded change in available evidence")).toBeTruthy();
+    expect(screen.getByText("No recorded change")).toBeTruthy();
     expect(screen.queryByText("No change on it, its config or its nodes")).toBeNull();
   });
 
@@ -1901,16 +1921,18 @@ describe("Break timeline", () => {
 
   it.each([["invalid", "invalid"], [change.at, change.at]])("handles unavailable and zero-length chart windows without invalid coordinates", (since, until) => {
     const { container } = render(<ResourceTimelineChart changes={[change]} since={since} until={until} onSelectChange={vi.fn()} />);
-    expect(screen.getByRole("status").textContent).toBe("Window unavailable.");
+    expect(screen.getByRole("status").textContent).toBe("Time range unknown.");
     expect(container.querySelector("[data-x]")).toBeNull();
   });
 
-  it("excludes invalid and out-of-window markers and clips the suspect window", () => {
+  it("excludes invalid and out-of-window markers and clips the shaded time before the break", () => {
     const { container } = render(<ResourceTimelineChart issue={issue} changes={[change, { ...change, id: "bad", at: "invalid" }, { ...change, id: "old", at: "2026-10-14T10:00:00Z" }]} since="2026-10-14T12:00:00Z" until="2026-10-14T12:10:00Z" now={Date.parse("2026-10-14T12:20:00Z")} onSelectChange={vi.fn()} />);
     expect(container.querySelectorAll('[data-marker="change"]')).toHaveLength(1);
     expect(container.querySelector<HTMLElement>(".resource-timeline-window")?.style.left).toBe("0%");
     expect(container.querySelector<HTMLElement>(".resource-timeline-window")?.style.width).toBe("60%");
     expect(container.querySelector(".resource-timeline-now-line")).toBeNull();
+    expect(container.querySelector(".resource-timeline-window")?.textContent).toBe("Look here for the cause");
+    expect(container.querySelector(".resource-timeline-legend")?.textContent).toContain("30 minutes before to 2 minutes after the break");
   });
 
   it("keeps asynchronously loaded changes in the default list and opens only a selected root's chart", async () => {
@@ -1933,14 +1955,14 @@ describe("Break timeline", () => {
     mount(<KubernetesExplorerTabContent tab="timeline" onSelectResource={vi.fn()} />);
     await screen.findByRole("button", { name: "Open change details" });
     expect(screen.queryByRole("region", { name: "Resource timeline chart" })).toBeNull();
-    expect(screen.queryByRole("region", { name: "Captured crash evidence" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Crashes" })).toBeNull();
     expect(related).not.toHaveBeenCalled();
     expect(logs).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("link", { name: "Open break details" }));
     const chart = await screen.findByRole("region", { name: "Resource timeline chart" });
     expect(chart.getAttribute("data-since")).toBe("2026-10-14T11:34:00.000Z");
     expect(chart.getAttribute("data-until")).toBe("2026-10-14T12:34:00.000Z");
-    expect(screen.getByRole("region", { name: "Captured crash evidence" })).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Crashes" })).toBeTruthy();
     await waitFor(() => expect(logs).toHaveBeenCalled());
     expect(related).not.toHaveBeenCalled();
   });
@@ -1948,7 +1970,7 @@ describe("Break timeline", () => {
   it("renders now only at its real coordinate when inside the shared axis", () => {
     const { container } = render(<ResourceTimelineChart changes={[]} since="2026-10-14T12:00:00Z" until="2026-10-14T13:00:00Z" now={Date.parse("2026-10-14T12:15:00Z")} onSelectChange={vi.fn()} />);
     expect(container.querySelector<HTMLElement>(".resource-timeline-now-line")?.style.left).toBe("25%");
-    expect(screen.getByText("No recorded markers in this window.")).toBeTruthy();
+    expect(screen.getByText("No changes, breaks or crashes in this time range.")).toBeTruthy();
   });
 
   it("preserves focused markers, selected IDs and pan across moving windows, then resets explicit filters", () => {
@@ -2167,7 +2189,7 @@ describe("Overview Timeline card times and refresh failures", () => {
     mount(<BreakRow issue={{ ...issue, broke_at: brokeAt }} resource={resource} onSelectResource={vi.fn()} />);
     await step(500);
     const time = document.querySelector(`time[datetime="${brokeAt}"]`);
-    expect(time?.textContent).toBe(`${new Date(brokeAt).toLocaleDateString([], { month: "short", day: "numeric" })}, ${new Date(brokeAt).toLocaleTimeString([], { hour12: false })}`);
+    expect(time?.textContent).toBe(`${new Date(brokeAt).toLocaleDateString([], { month: "short", day: "numeric" })}, ${new Date(brokeAt).toLocaleTimeString([], { hourCycle: "h23" })}`);
   });
 
   it.each([
@@ -2183,7 +2205,7 @@ describe("Overview Timeline card times and refresh failures", () => {
     mount(<TimelineCard changes={{ items: [], sync }} changesAsOf={asOf} changesError={new ApiError(status, "failed", { code })} onRetryChanges={retry} windowEnd={now} clusterId="east" onSelectView={vi.fn()} onSelectResource={vi.fn()} resourceFor={() => null} />);
     await step(500);
     const notice = document.querySelector<HTMLElement>("[data-refresh-failure]")!;
-    expect(notice.textContent).toBe(`${lead}${new Date(asOf).toLocaleDateString([], { month: "short", day: "numeric" })}, ${new Date(asOf).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} Try again`);
+    expect(notice.textContent).toBe(`${lead}${new Date(asOf).toLocaleDateString([], { month: "short", day: "numeric" })}, ${new Date(asOf).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })} Try again`);
     expect(notice.textContent).not.toMatch(/Couldn't refresh/);
     fireEvent.click(within(notice).getByRole("button", { name: "Try again" }));
     expect(retry).toHaveBeenCalledTimes(1);
@@ -2206,6 +2228,6 @@ describe("Overview break card header at phone width", () => {
     expect(name.className.split(/\s+/)).toEqual(expect.arrayContaining(["truncate", "min-w-0", "max-w-full"]));
     expect(name.getAttribute("title")).toBe("harness-evidence-node");
     // The reason follows the head group, not beside it on the same flex line.
-    expect(head.nextElementSibling?.textContent).toContain("NotReady");
+    expect(head.nextElementSibling?.textContent).toContain("Node not ready");
   });
 });

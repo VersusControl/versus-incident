@@ -46,7 +46,7 @@ export function ResourceRelations({
     retry: false,
     refetchInterval: (query) => query.state.data?.sync.state === "syncing" ? 1000 : query.state.data?.sync.pending?.length ? 5000 : false,
   });
-  if (kubernetesAccessLost(graph.error)) return <section aria-label="Related resources"><p role="status" className="text-xs text-ink-400">Relationship health is unavailable.</p></section>;
+  if (kubernetesAccessLost(graph.error)) return <section aria-label="Related resources"><p role="status" className="text-xs text-ink-400">Could not load the related resources.</p></section>;
   const nodes = graph.data?.nodes ?? [];
   const namespaceFor = (item: Related) => ["Node", "Namespace"].includes(item.kind) ? "" : item.namespace || resource.namespace || "";
   const nodeFor = (item: Related) => nodes.find((node) => node.kind === item.kind && node.name === item.name && namespaceFor(node) === namespaceFor(item));
@@ -166,7 +166,7 @@ export function ResourceRelations({
     if (item.kind === "PersistentVolumeClaim") return "Referenced volume";
     if (item.kind === "Service") {
       const pods = new Set(edges.filter((edge) => edge.from === node?.id && edge.type === "exposes" && nodes.some((candidate) => candidate.id === edge.to && candidate.kind === "Pod")).map((edge) => edge.to));
-      if (pods.size) return `Selects ${pods.size} indexed ${pods.size === 1 ? "Pod" : "Pods"}`;
+      if (pods.size) return `Selects ${pods.size} ${pods.size === 1 ? "Pod" : "Pods"}`;
     }
     return node?.health === "healthy" ? item.kind === "Node" ? "Ready" : "Healthy workload" : node?.health === "degraded" || node?.health === "unhealthy" ? "Workload degraded" : "Status unavailable";
   };
@@ -317,7 +317,7 @@ export function ResourceRelations({
       })}
       {graph.isError && (
         <p role="status" className="text-xs text-ink-400">
-          Relationship health is unavailable; projected references are shown.
+          The health of related resources is unknown.
         </p>
       )}
     </section>

@@ -164,10 +164,8 @@ connectors:
         client_id: OPTIONAL_USER_ASSIGNED_IDENTITY_CLIENT_ID
 ```
 
-Managed identity calls only Azure's fixed link-local IMDS endpoint. There is no
-configurable token URL, device code, browser, refresh-token persistence, or
-Azure CLI flow. The cluster must use Entra integration with the configured
-server audience. Grant the identity cluster access and Kubernetes RBAC.
+Managed identity gets its token from Azure's fixed link-local IMDS endpoint.
+The cluster must use Entra integration with the configured server audience. Grant the identity cluster access and Kubernetes RBAC.
 
 ### GKE credentials
 
@@ -252,32 +250,50 @@ connectors:
     changeCapture: demand
 ```
 
-With `multiple: true`, only `multiple` and `clusters` belong directly under
-`kubernetes`. Each cluster entry owns its `change_capture`; there is no inherited
-top-level setting. See the [per-cluster example](/agent/kubernetes/multi-cluster#setup)
-for continuous capture in east and demand capture in west. Restart Versus after configuration changes.
+For several clusters, set `change_capture` in each cluster entry. Settings for
+agent learning (_Enterprise_) can also go beside `clusters`, to apply to all of them.
+This example lets findings from the Last version layer (`version`) send alerts in
+both clusters:
+
+```yaml
+connectors:
+  kubernetes:
+    multiple: true
+    anomaly_detection:            # every cluster
+      alert_layers: [version]
+    clusters:
+      - cluster_id: east
+        change_capture: continuous
+        # endpoint, ca_data and auth for east
+      - cluster_id: west
+        change_capture: demand
+        # endpoint, ca_data and auth for west
+```
+
+See the [per-cluster example](/agent/kubernetes/multi-cluster#setup) for complete
+entries. Restart Versus after configuration changes.
 
 ### Linked break-log source
 
 Open the cluster's **Settings** gear at the far right of the Kubernetes tab bar.
 Under Log capture at break, link an already configured Loki, Elasticsearch,
 SigNoz, Graylog, CloudWatch Logs or Splunk source. Verify its Kubernetes field
-mapping and workload scope with **Test link**, then **Save**. This extends
-[Logs at break](auto-detect-issue.md#linked-source-and-ingestion-delays);
+mapping and workload scope with **Test link**, then click **Use this source**. This extends
+[Logs at break](auto-detect-issue.md#linked-source-and-wait-for-logs);
 it does not change current/live logs.
 
 | Saved cluster setting | Value |
 | --- | --- |
 | `break_logs.linked_source` | Name of the configured log source selected in cluster Settings. |
 | `break_logs.fields` | Existing per-source Kubernetes field mappings. |
-| `break_logs.ingest_delay` | Optional integer seconds, **0–3600** inclusive. Blank/absent uses the source default; `0` is an explicit zero-delay estimate. |
+| `break_logs.ingest_delay` | Optional integer seconds, **0–3600** inclusive. Leave it empty to use the usual time for the source; `0` is an explicit zero-delay estimate. |
 
 These are saved cluster settings, not `connectors.kubernetes` YAML keys.
-Use **Ingestion delay override (seconds)** only when needed. Built-in estimates
+Use **Wait for logs (seconds)** only when needed. Built-in estimates
 are **30s** for Loki, **60s** for Elasticsearch/SigNoz/Graylog, and **120s** for
-CloudWatch Logs/Splunk. Readiness is the selected window end plus this delay:
-there is no ingestion watermark or guaranteed completion time. Background
-settling is automatic when a source is linked; it has no separate enable setting.
+CloudWatch Logs/Splunk. Readiness is the selected window end plus this delay.
+It is an estimate, so some lines can arrive later. Background settling is
+automatic when a source is linked.
 
 ### Break-log evidence limits
 
@@ -413,21 +429,21 @@ changes anything in the cluster. Each grant below is a trade-off you can change.
 
 Because the default role has no `secrets`, the chart also sets
 `exclude_resources: ["secrets"]`, so Versus never tries to list Secrets. Secret
-is then reported as not collected, not as a warning or a permission error.
+is then reported as turned off, not as a warning or a permission error.
 
 ### Where to see what is not read
 
 On the Kubernetes page, a grey info marker sits next to **Last synced** in the
-top bar, for example **1 not collected**. Hover, focus or press it to open the
+top bar, for example **1 turned off**. Hover, focus or press it to open the
 sync details. They list:
 
-- **Not readable with this connector identity:** each kind the identity may not
+- **The connector may not read:** each kind the identity may not
   read, with its reason, then **Everything else is shown.**
-- **Not collected by configuration:** the kinds excluded by `exclude_resources`,
-  for example `Not collected by configuration: Secret`.
-- A **Reader permissions and exclusions** link to this section.
+- **Turned off in the connector settings:** the kinds excluded by `exclude_resources`,
+  for example `Turned off in the connector settings: Secret`.
+- A **How to change what the connector reads** link to this page.
 
-When the sync has failed or is degraded, or with namespace-only access, the same
+When the sync has failed or is incomplete, or with namespace-only access, the same
 lines appear at the end of that status's details. The marker is not shown when
 every kind is read.
 
@@ -442,7 +458,7 @@ connectors:
 
 | Reader role | What you see | History |
 | --- | --- | --- |
-| Default role (one-file manifest, or the chart with `connectors.kubernetes.enabled: true`) | Everything except Secrets and Helm releases. The sync details next to **Last synced** list Secret as not collected by configuration; the Helm tab says it needs Secret access. | Saved every cycle |
+| Default role (one-file manifest, or the chart with `connectors.kubernetes.enabled: true`) | Everything except Secrets and Helm releases. The sync details next to **Last synced** list Secret as turned off; the Helm tab says it needs Secret access. | Saved every cycle |
 | Default role plus `secrets` (`kubernetesReaderRBAC.secrets: true`) | Everything, including Helm releases | Saved every cycle |
 | Without the optional kinds (`kubernetesReaderRBAC.optionalKinds: false`) | Everything except Gateway, HTTPRoute, and the Argo CD, Argo Rollouts and Flux kinds | Saved every cycle |
 | Namespace-only `Role`/`RoleBinding` | Live, partial view of the granted namespaces only | Not saved |
@@ -462,7 +478,7 @@ is why the default role leaves it off. Grant it only if you accept that.
 
 With the Helm chart, turn it on and upgrade. `kubernetesReaderRBAC.secrets: true`
 does two things: it adds `list` on `secrets` to the reader role, and it removes
-`secrets` from `exclude_resources`, so Secret is no longer listed as not collected
+`secrets` from `exclude_resources`, so Secret is no longer listed as turned off
 in the sync details next to **Last synced**.
 
 ```bash
@@ -539,7 +555,7 @@ These keys apply to the single connector or to each multi-cluster entry.
 | `discovery_ttl` | Discovery cache duration, such as `5m`. |
 | `allow_private_networks` | Permit private API-server addresses. |
 | `endpoint_cidrs` | Explicit allowed endpoint network ranges. |
-| `exclude_resources` | Resources, by plural API name such as `secrets`, that Versus never lists. They show as not collected by configuration, not as permission denied. |
+| `exclude_resources` | Resources, by plural API name such as `secrets`, that Versus never lists. They show as turned off in the connector settings, not as permission denied. |
 | `namespaces` | Namespaces to read when the identity may read only inside some namespaces. See [Namespace-only access](/agent/kubernetes/configuration#namespace-only-access). |
 | `allow_loopback` | Test-only loopback access; not for production. |
 | `actions.enable` | Enable separately authenticated action clients; disabled by default. |

@@ -13,14 +13,14 @@ fix. You can run it again at any time; earlier analyses stay on the incident.
 
 ## Example
 
-At 14:07 an incident opens: `Anomaly: checkout-api — … acme-pay did not answer
-within 30s`. The on-call engineer has not worked on checkout before. They open
+At 14:07 an incident opens: `New log message in checkout-api: … acme-pay did not
+answer within <*> …`. The on-call engineer has not worked on checkout before. They open
 the incident and click **Run analysis**.
 
 Seconds later the analysis is titled `checkout-api: calls to acme-pay time
 out`, rated high, and points at the dependency rather than `checkout-api`
 itself. It ranks three root cause hypotheses: acme-pay is slow or unreachable
-(78%), a recent `checkout-api` change lowered its timeout (34%), or the network
+(78%), a recent `checkout-api` change lowered its connection pool (34%), or the network
 path to acme-pay is degraded (21%). The next steps start with "check the
 acme-pay status page". The **Tool calls** section lists every lookup the AI
 made, so the engineer can see exactly which evidence it used.
@@ -32,24 +32,24 @@ finishes, an **Analysis complete** window shows the result:
 
 | Part | What it shows |
 |---|---|
-| Header | The analysis title, severity, category, confidence percentage and model. |
+| Header | The analysis title, severity, category, how sure the AI is ("78% confident") and model. |
 | Summary | A short explanation of what is going on. |
 | **Root cause hypotheses** | Possible causes, each with its own likelihood and the reason for it. |
-| **Evidence** | What each tool lookup found, in one line per tool. |
+| **Evidence** | What each tool lookup and the incident itself show, in one line each. |
 | **Next steps** | What to check or do first. |
-| **Tool calls** | Every lookup, with its arguments, output and duration. |
+| **Tool calls** | Every lookup and how long it took. Technical details holds its request and answer. |
 
-![The Analysis complete window for checkout-api: title checkout-api: calls to acme-pay time out with HIGH, dependency and 78% conf badges, a summary, three root cause hypotheses at 78%, 34% and 21%, evidence from get_related_logs, list_patterns and the incident snapshot, four next steps, and the start of the expanded Tool calls (2) list](../docs/images/sre-analyze-ui-dark.png)
+![The Analysis complete window for checkout-api: calls to acme-pay time out, marked HIGH, Dependency and 78% confident, with a summary, three root cause hypotheses at 78%, 34% and 21%, evidence from Get related logs, List patterns and This incident, four next steps, and the start of the Tool calls (2) list](../docs/images/sre-analyze-ui-dark.png)
 
-Expand **Tool calls** to audit the lookups:
+Expand **Tool calls** to check what the AI asked for and what it got back:
 
-![The Tool calls (2) section of the same analysis: get_related_logs with arguments limit 20, service checkout-api and time_range_minutes 30 and its log output from loki:quickstart-loki, and list_patterns with arguments limit 20, query checkout-api and service checkout-api and its output of 2 matching patterns](../docs/images/sre-analyze-tools-ui-dark.png)
+![The Tool calls (2) section of the same analysis: Get related logs and List patterns, each with how long it took and its technical details, the request and the start of the answer](../docs/images/sre-analyze-tools-ui-dark.png)
 
 Use **View full analysis** to open it on its own page. Every analysis is also
 listed under **AI → Analyses**, and earlier analyses stay on the incident.
 
-When AI is not set up, **Run analysis** is disabled and says that AI is not
-enabled.
+When **Run analysis** is disabled and says "AI is off or has no key", turn on AI
+and check its API key.
 
 ## Turn it on
 

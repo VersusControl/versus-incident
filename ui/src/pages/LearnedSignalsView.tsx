@@ -202,8 +202,8 @@ function rowKey(r: BaselineRow): string {
 // still settling the value is shown but prefixed "So far …" so the operator
 // reads it as provisional, never authoritative.
 function NormalValue({ row, compact }: { row: BaselineRow; compact?: boolean }) {
-  const value = formatNormalValue(row.display_mean, row.unit);
-  const wiggle = formatWiggle(row.display_std, row.unit, !compact);
+  const value = formatNormalValue(row.display_mean, row.unit, row.kind);
+  const wiggle = formatWiggle(row.display_std, row.unit);
   const body = compact ? `${value} ${wiggle}` : `${value}, usually ${wiggle}`;
   if (!row.confident) {
     return (
@@ -402,7 +402,7 @@ export function LearnedSignalsView({ variant }: { variant: Variant }) {
     <>
       <TopBar
         title={PAGE_TITLE}
-        subtitle={data ? `${data.count} learned` : undefined}
+        subtitle={data ? `${data.count.toLocaleString("en-US")} learned` : undefined}
       />
 
       <main className="flex-1 overflow-auto p-4 lg:p-6">
@@ -547,11 +547,10 @@ export function LearnedSignalsView({ variant }: { variant: Variant }) {
                       />
                     </th>
                     <th className="w-44 whitespace-nowrap">
-                      To known
+                      Learning progress
                       <InfoHint
-                        label="About the To known"
-                        text="How much more evidence until the agent treats this signal as known and starts flagging anomalies on it — a progress meter, not a status. '8 / 20' means it has 8 of the ~20 samples it needs; a full bar with a check means it got there. This is distinct from Verdict, which is the current classification (still learning / known / spike)."
-                        example="'8 / 20' means 12 more samples to go; once it reaches 20 the bar fills and shows a check."
+                        label="About learning progress"
+                        text="How many samples the agent has read, of the number it needs to know what's normal. When it has enough, it can find problems with this signal."
                       />
                     </th>
                     <SortHeader
@@ -562,7 +561,7 @@ export function LearnedSignalsView({ variant }: { variant: Variant }) {
                         <InfoHint
                           label="About the Seen"
                           text="How many data points (samples) the agent has collected for this signal so far. More samples mean a more trustworthy normal range."
-                          example="'18' means 18 measurements have been folded in; the agent usually needs about 20 before it's ready."
+                          example="'18' means 18 measurements have been read; the agent usually needs about 20 before it's ready."
                         />
                       }
                       {...sorted.headerProps("observations")}
@@ -589,12 +588,12 @@ export function LearnedSignalsView({ variant }: { variant: Variant }) {
                         {rows.length === 0 ? (
                           <EmptyState
                             title="Nothing learned yet"
-                            hint="The agent starts learning the moment a metric or trace source runs in training mode. Give it a few minutes, then refresh."
+                            hint="The agent starts learning the moment a metric or trace source runs in Training mode. Give it a few minutes, then refresh."
                           />
                         ) : scope === "ignored" ? (
                           <EmptyState
                             title="No signals ignored"
-                            hint="Select a noisy signal and choose Ignore from the action bar and it moves here, held out of learning until you resume it."
+                            hint="To stop the agent learning a noisy signal, select it and choose Ignore. It stays here until you choose Resume."
                           />
                         ) : (
                           <EmptyState
@@ -691,13 +690,13 @@ export function LearnedSignalsView({ variant }: { variant: Variant }) {
         onClose={() => setPeekKey(null)}
         title={
           peek
-            ? `${displayService(peek.service)} · ${humanSignal(peek.signal)}`
+            ? `${displayService(peek.service)}: ${humanSignal(peek.signal)}`
             : ""
         }
       >
         {peek && (
           <dl className="space-y-3 text-xs">
-            <Field label="To known">
+            <Field label="Learning progress">
               <ReadinessProgress readiness={peek.readiness} />
             </Field>
             <Field label="What's normal right now">

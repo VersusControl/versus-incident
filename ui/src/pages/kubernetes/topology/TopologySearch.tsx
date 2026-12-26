@@ -95,7 +95,7 @@ export const TopologySearch = forwardRef<HTMLInputElement, { onOpen: (ref: strin
             >
               <span className="block truncate font-medium">{hit.name}</span>
               <span className="block truncate text-2xs text-ink-200">
-                {hit.kind} · {hit.namespace}
+                <span className="mr-1">{hit.kind}</span>{" "}{hit.namespace}
               </span>
             </li>
           ))}

@@ -14,6 +14,7 @@ import (
 	kubebreaks "github.com/VersusControl/versus-incident/pkg/kubernetes/breaks"
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
 	"github.com/VersusControl/versus-incident/pkg/logging"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 )
 
 func breakLogPods(records []kubeindex.Record, namespace, rootUID string) []kubeindex.Record {
@@ -85,7 +86,7 @@ func (service *Service) enqueueBreakLogs(snapshot kubeindex.Snapshot, owner stri
 	service.changes.logDone[scope] = done
 	service.changes.logCancel[scope] = cancel
 	service.changes.mu.Unlock()
-	go func() {
+	safego.Go("kubernetes break logs", func() {
 		defer func() {
 			service.changes.mu.Lock()
 			delete(service.changes.logActive, scope)
@@ -100,7 +101,7 @@ func (service *Service) enqueueBreakLogs(snapshot kubeindex.Snapshot, owner stri
 		ctx = captureReadContext(ctx, owner)
 		ctx = context.WithValue(ctx, credentialEpochContextKey{}, service)
 		service.captureBreakLogs(ctx, snapshot, owner)
-	}()
+	})
 }
 
 func (service *Service) captureBreakLogs(ctx context.Context, snapshot kubeindex.Snapshot, owner string) {

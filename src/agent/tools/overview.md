@@ -196,13 +196,11 @@ tools:
     embedding_model: text-embedding-3-small
 ```
 
-Then place your `*.md` runbooks in the data folder under `runbooks/`
-(`./data/runbooks`). The server auto-ingests them at boot.
+Then upload your `*.md` runbooks on the Runbooks page.
 
 > **See the full guide:** [`find_runbook` Tool](./find-runbook.md)
-> covers arguments, runbook front-matter, the security/redaction posture,
-> pre-baking the corpus with `runbook-ingest`, and managing runbooks from
-> the admin UI.
+> covers setup, the runbook format, loading runbooks from a folder, and what
+> is sent to the AI provider.
 
 ## Complete example
 

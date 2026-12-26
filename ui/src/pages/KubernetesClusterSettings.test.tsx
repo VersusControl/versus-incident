@@ -32,7 +32,7 @@ function mount(value = settings) {
   return { get, status, client };
 }
 const card = () => screen.getByRole("region", { name: "Log capture at break" });
-const delayInput = () => screen.getByRole("spinbutton", { name: "Ingestion delay override (seconds)" }) as HTMLInputElement;
+const delayInput = () => screen.getByRole("spinbutton", { name: "Wait for logs (seconds)" }) as HTMLInputElement;
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 describe("Kubernetes cluster settings view", () => {
@@ -50,15 +50,15 @@ describe("Kubernetes cluster settings view", () => {
     expect(view.textContent).not.toMatch(/[·•∙]| \. /);
   });
 
-  it("puts the ingestion delay under the mapping fields and before the query preview", async () => {
+  it("puts the ingestion delay under the mapping fields and before the query", async () => {
     mount();
     const mapping = await screen.findByRole("region", { name: "Loki mapping" });
     const container = within(mapping).getByLabelText("Container label");
-    const delay = within(mapping).getByRole("spinbutton", { name: "Ingestion delay override (seconds)" });
-    const preview = within(mapping).getByText("Query preview");
+    const delay = within(mapping).getByRole("spinbutton", { name: "Wait for logs (seconds)" });
+    const preview = within(mapping).getByText("Query sent to Loki");
     expect(container.compareDocumentPosition(delay) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(delay.compareDocumentPosition(preview) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect((delay as HTMLInputElement).placeholder).toBe("Source default");
+    expect((delay as HTMLInputElement).placeholder).toBe("Usual time for this source");
   });
 
   it("shows the default hint only for a value that differs from the default", async () => {
@@ -71,14 +71,16 @@ describe("Kubernetes cluster settings view", () => {
     expect(within(mapping).queryByText(/^default/)).toBeNull();
   });
 
-  it("shows the Test link result on one line with no response time, the range in UTC and the preview on ink 800", async () => {
+  it("shows the Test link result on one line with no response time, the range in UTC and the query alone, not the settings around it", async () => {
     vi.spyOn(api, "kubernetesTestLink").mockResolvedValue({ lines: 1284, namespace: "payments", workload: "payment-service", duration_ms: 4800, preview: JSON.stringify([{ type: "loki", query: "{cluster=\"east\"}", from: "2026-12-22T17:14:00Z", to: "2026-12-22T17:29:00Z", limit: 500 }]), truncated: false });
     mount();
     const mapping = await screen.findByRole("region", { name: "Loki mapping" });
-    expect(within(mapping).getByText("Not tested").className).toContain("bg-ink-800");
+    expect(within(mapping).getByText("Test the link to see the query.")).toBeTruthy();
+    expect(within(mapping).getByText(/^Reads log lines that match/)).toBeTruthy();
     fireEvent.click(within(mapping).getByRole("button", { name: "Test link" }));
     const found = await within(mapping).findByText("Found 1,284 lines");
     const workload = within(mapping).getByText("payments/payment-service in the last 15 minutes");
+    expect(within(mapping).getByLabelText("Query").textContent).toBe('{cluster="east"}');
     // Result, workload and Save share the action row.
     const row = within(mapping).getByRole("button", { name: "Test link" }).parentElement!;
     expect(found.parentElement).toBe(row);
@@ -183,7 +185,7 @@ describe("Kubernetes cluster settings view", () => {
     fireEvent.change(await screen.findByLabelText("Namespace label"), { target: { value: "custom_namespace" } });
     get.mockResolvedValue({ ...settings, break_logs: { ...settings.break_logs, ingest_delay: 45 } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    expect((await screen.findByRole("alert")).textContent).toBe("Save failed");
+    expect((await screen.findByRole("alert")).textContent).toMatch(/^Changes not saved\. /);
     await waitFor(() => expect(delayInput().value).toBe("45"));
     expect((screen.getByLabelText("Namespace label") as HTMLInputElement).value).toBe("custom_namespace");
   });
@@ -197,7 +199,7 @@ describe("Kubernetes cluster settings view", () => {
     expect(await screen.findByRole("button", { name: "Warnings 1" })).toBeTruthy();
     // The mapping went with its source; the card still says so and can save.
     expect(screen.queryByRole("region", { name: / mapping$/ })).toBeNull();
-    expect(within(card()).getByRole("alert").textContent).toBe("Save failed");
+    expect(within(card()).getByRole("alert").textContent).toMatch(/^Changes not saved\. /);
     fireEvent.click(within(card()).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
     expect(save.mock.calls[1][0].break_logs?.fields.loki.namespace).toBe("custom_namespace");
@@ -211,7 +213,7 @@ describe("Kubernetes cluster settings view", () => {
     await act(async () => { await client.refetchQueries({ queryKey: kubernetesKey("east", "kubernetes-agent-settings") }); });
     fireEvent.focus(await screen.findByRole("button", { name: "Warnings 1" }));
     expect((await screen.findByRole("list", { name: "Settings warnings" })).textContent).toContain("Settings could not be refreshed");
-    expect(screen.queryByText(/Settings unavailable/)).toBeNull();
+    expect(screen.queryByText(/Could not load the settings/)).toBeNull();
     expect(document.body.contains(namespace)).toBe(true);
     expect(namespace.value).toBe("custom_namespace");
   });
@@ -223,7 +225,7 @@ describe("Kubernetes cluster settings view", () => {
     fireEvent.change(namespace, { target: { value: "custom_namespace" } });
     get.mockRejectedValue(new Error("offline"));
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    expect((await screen.findByRole("alert")).textContent).toBe("Save failed");
+    expect((await screen.findByRole("alert")).textContent).toMatch(/^Changes not saved\. /);
     expect(save).not.toHaveBeenCalled();
     expect(namespace.value).toBe("custom_namespace");
   });
@@ -259,7 +261,7 @@ describe("Kubernetes cluster settings view", () => {
     mount();
     fireEvent.change(await screen.findByLabelText("Namespace label"), { target: { value: "custom_namespace" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    expect((await screen.findByRole("alert")).textContent).toBe("Save failed");
+    expect((await screen.findByRole("alert")).textContent).toMatch(/^Changes not saved\. /);
   });
 
   it.each(types)("preserves absent defaults when saving a %s source and mapping without an override", async (type) => {
@@ -399,7 +401,7 @@ describe("Kubernetes cluster settings view", () => {
     fireEvent.click(within(picker).getByRole("button", { name: new RegExp(`^source-${type}`) }));
     const form = screen.getByRole("region", { name: / mapping$/ });
     expect(within(form).getAllByRole("textbox")).toHaveLength(type === "elasticsearch" ? 5 : type === "cloudwatchlogs" ? 4 : 3);
-    if (type === "cloudwatchlogs") expect(within(form).getByText(/FilterLogEvents preserves/)).toBeTruthy();
+    if (type === "cloudwatchlogs") expect(within(form).getByText(/Versus searches the log group/)).toBeTruthy();
     fireEvent.click(within(form).getByRole("button", { name: "Test link" }));
     await within(form).findByText("Found 12 lines");
     expect(test).toHaveBeenCalledWith(`source-${type}`, settings.break_logs.fields[type]);
@@ -411,6 +413,25 @@ describe("Kubernetes cluster settings view", () => {
     await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
     expect(save.mock.calls[0][0].break_logs!.linked_source).toBe(`source-${type}`);
     expect(save.mock.calls[0][0].break_logs!.fields[type].namespace).toBe("custom_namespace");
+  });
+
+  it.each([
+    ["the server's sentence", { error: "timeout", code: "timeout", message: "The log source is slow today. Try again." }, "The log source is slow today. Try again."],
+    ["our sentence for an older server's bare code", { error: "unauthorized" }, "The log source refused the read. Check the permissions of its credentials."],
+    ["the code before the text", { error: "Reworded later.", code: "not_found" }, "The log source or the workload was not found. Check the source and the cluster."],
+  ])("explains a failed link test with %s", async (_name, body, text) => {
+    vi.spyOn(api, "kubernetesTestLink").mockRejectedValue(new ApiError(502, "private provider response", body));
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Test link" }));
+    expect((await screen.findByRole("alert")).textContent).toContain(text);
+  });
+
+  it("explains a refused link test by the reader's role, not by the source", async () => {
+    const text = "Your role doesn't allow this. Ask an admin for access.";
+    vi.spyOn(api, "kubernetesTestLink").mockRejectedValue(new ApiError(403, text, { error: text, code: "permission_required" }));
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Test link" }));
+    expect((await screen.findByRole("alert")).textContent).toContain(text);
   });
 
   it.each(["unauthorized", "not_found", "timeout", "invalid_mapping"])("renders a safe %s test-link result and Retry", async (code) => {
@@ -471,7 +492,7 @@ describe("Kubernetes cluster settings view", () => {
 
   it("renders the no-source state with no Save", async () => {
     mount({ ...settings, sources: [], break_logs: { ...settings.break_logs, linked_source: "" } });
-    await screen.findByText("No log data source is configured");
+    await screen.findByText("Add a log data source");
     expect(screen.getByRole("button", { name: "None available" }).hasAttribute("disabled")).toBe(true);
     expect(screen.getByRole("link", { name: "Read the data sources guide" }).getAttribute("target")).toBe("_blank");
     expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
@@ -481,7 +502,7 @@ describe("Kubernetes cluster settings view", () => {
     vi.spyOn(api, "kubernetesAgentSettings").mockRejectedValue(new ApiError(500, "boom"));
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(<QueryClientProvider client={client}><KubernetesClusterContext.Provider value={{ client: api, cluster: "east", multiple: true, clusters: [], key: (...parts) => kubernetesKey("east", ...parts) }}><MemoryRouter><KubernetesClusterSettings /></MemoryRouter></KubernetesClusterContext.Provider></QueryClientProvider>);
-    expect((await screen.findByRole("alert")).textContent).toContain("Settings unavailable.");
+    expect((await screen.findByRole("alert")).textContent).toContain("Could not load the settings.");
     expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
   });
 });

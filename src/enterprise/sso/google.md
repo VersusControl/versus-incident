@@ -19,7 +19,7 @@ screen shows **Sign in with Google**. `maria@acme.com` signs in and lands as a
 | Item | Where it comes from |
 |---|---|
 | A Google Cloud project | [console.cloud.google.com](https://console.cloud.google.com) |
-| The Versus redirect URL | **Admin → Identity providers → Add identity provider**, field **Redirect URL (callback)** |
+| The Versus redirect URL | **Admin → Identity providers**, click **Add**, field **Redirect URL (callback)** |
 | Your Workspace domain | For example `acme.com` |
 
 ## 1. Create the OAuth client in Google Cloud
@@ -39,7 +39,8 @@ screen shows **Sign in with Google**. `maria@acme.com` signs in and lands as a
 
 ## 2. Add the provider in Versus
 
-In **Admin → Identity providers**, click **Add identity provider**:
+Open **Admin → Identity providers**. At the top right of the Identity providers
+card, click **Add** and fill in the form:
 
 | Field | Value |
 |---|---|

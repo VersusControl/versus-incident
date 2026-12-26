@@ -23,14 +23,14 @@ func TestModelResponseDiagnosticClassifiesWithoutLeakingProviderBody(t *testing.
 		failure string
 		want    string
 	}{
-		{name: "authentication", failure: "status 401 invalid_api_key sk-secret", want: `Claude authentication failed for model "claude-sonnet-5"; verify the configured API key.`},
-		{name: "model", failure: "status 404 model_not_found sk-secret", want: `Claude model "claude-sonnet-5" was not found or is unavailable to this account.`},
-		{name: "quota", failure: "status 429 rate_limit sk-secret", want: `Claude rate limit or quota was reached for model "claude-sonnet-5"; retry later or check provider limits.`},
-		{name: "temperature", failure: "status 400 invalid_request_error: `temperature` is deprecated for this model", want: `Claude model "claude-sonnet-5" rejected the configured temperature; set AGENT_AI_TEMPERATURE=-1 to omit it, restart Versus, and retry.`},
-		{name: "message ordering", failure: `status 400 {"type":"error","error":{"type":"invalid_request_error","message":"messages.1: role 'system' must precede an 'assistant' message or end the array"}}`, want: `Claude rejected the request for model "claude-sonnet-5" as invalid; verify model compatibility and token limits.`},
-		{name: "spaced message ordering", failure: `status 400 prefix {"type": "error", "error": {"type": "invalid_request_error", "message": "messages.2: roles must alternate"}} trailing`, want: `Claude rejected the request for model "claude-sonnet-5" as invalid; verify model compatibility and token limits.`},
-		{name: "unsafe validation body", failure: `status 400 {"type":"error","error":{"type":"invalid_request_error","message":"messages.1: leaked sk-secret"}}`, want: `Claude rejected the request for model "claude-sonnet-5" as invalid; verify model compatibility and token limits.`},
-		{name: "unknown", failure: "provider exploded with sk-secret", want: `Claude could not produce a response with model "claude-sonnet-5"; verify provider configuration and model access.`},
+		{name: "authentication", failure: "status 401 invalid_api_key sk-secret", want: `Claude did not accept the API key for model "claude-sonnet-5". Check the API key in the AI settings, then try again.`},
+		{name: "model", failure: "status 404 model_not_found sk-secret", want: `Claude model "claude-sonnet-5" was not found, or this account can't use it. Choose another model.`},
+		{name: "quota", failure: "status 429 rate_limit sk-secret", want: `Claude reached its request limit or quota for model "claude-sonnet-5". Try again later, or check the limits of the provider account.`},
+		{name: "temperature", failure: "status 400 invalid_request_error: `temperature` is deprecated for this model", want: `Claude model "claude-sonnet-5" does not accept the temperature that is set. Set the temperature to -1 to leave it out, as the AI section of the agent configuration guide explains, then restart Versus.`},
+		{name: "message ordering", failure: `status 400 {"type":"error","error":{"type":"invalid_request_error","message":"messages.1: role 'system' must precede an 'assistant' message or end the array"}}`, want: `Claude refused the request for model "claude-sonnet-5" as not valid. Check the model and the longest response length in the AI settings, then try again.`},
+		{name: "spaced message ordering", failure: `status 400 prefix {"type": "error", "error": {"type": "invalid_request_error", "message": "messages.2: roles must alternate"}} trailing`, want: `Claude refused the request for model "claude-sonnet-5" as not valid. Check the model and the longest response length in the AI settings, then try again.`},
+		{name: "unsafe validation body", failure: `status 400 {"type":"error","error":{"type":"invalid_request_error","message":"messages.1: leaked sk-secret"}}`, want: `Claude refused the request for model "claude-sonnet-5" as not valid. Check the model and the longest response length in the AI settings, then try again.`},
+		{name: "unknown", failure: "provider exploded with sk-secret", want: `Claude did not answer with model "claude-sonnet-5". Check the provider and the model in the AI settings, then try again.`},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

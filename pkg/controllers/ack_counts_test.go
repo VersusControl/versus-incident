@@ -16,8 +16,8 @@ import (
 // the cached count until it ages out.
 func TestSignedLinkAckRecountsTheCachedCounts(t *testing.T) {
 	installAckKey(t)
-	ackCalls := 0
-	core.SetOnCallWorkflow(core.NewOnCallWorkflow(ackRedis{delCalls: &ackCalls}, nil))
+	cleared := make(chan string, 1)
+	core.SetOnCallWorkflow(core.NewOnCallWorkflow(ackRedis{cleared: cleared}, nil))
 	t.Cleanup(func() { core.SetOnCallWorkflow(nil) })
 	store, clock := installCountingStore(t, 2)
 	app := countsApp(NewIncidentAdminController())
@@ -31,8 +31,11 @@ func TestSignedLinkAckRecountsTheCachedCounts(t *testing.T) {
 		t.Fatalf("ack request: %v", err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != fiber.StatusCreated || ackCalls != 1 {
-		t.Fatalf("ack status = %d, on-call acks = %d; want 201 and one ack", resp.StatusCode, ackCalls)
+	if resp.StatusCode != fiber.StatusCreated {
+		t.Fatalf("ack status = %d, want 201", resp.StatusCode)
+	}
+	if id := <-cleared; id != "open-0" {
+		t.Fatalf("cleared the mark of %q", id)
 	}
 
 	// Past the recount gap but well inside FreshFor: only the ack can make

@@ -9,6 +9,7 @@ import (
 
 	"github.com/VersusControl/versus-incident/pkg/config"
 	"github.com/VersusControl/versus-incident/pkg/kubernetes"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/VersusControl/versus-incident/pkg/tenancy"
 )
 
@@ -41,11 +42,13 @@ func NewKubernetesRegistry(cfg config.KubernetesConnectorConfig, scope tenancy.O
 	var wg sync.WaitGroup
 	for i, entry := range resolved {
 		wg.Add(1)
-		go func() {
+		safego.Go("kubernetes connector start", func() {
 			defer wg.Done()
-			service, err := NewKubernetesService(entry.KubernetesToolConfig, scope)
-			results[i] = built{service: service, err: err}
-		}()
+			results[i].err = safego.Call("kubernetes connector start", func() (err error) {
+				results[i].service, err = NewKubernetesService(entry.KubernetesToolConfig, scope)
+				return err
+			})
+		})
 	}
 	wg.Wait()
 	for i, entry := range resolved {
@@ -73,22 +76,22 @@ func NewKubernetesRegistry(cfg config.KubernetesConnectorConfig, scope tenancy.O
 
 func NewKubernetesService(cfg config.KubernetesToolConfig, scope tenancy.OrgScope) (*kubernetes.Service, error) {
 	if cfg.ChangeCapture != "" && cfg.ChangeCapture != "continuous" && cfg.ChangeCapture != "demand" {
-		return nil, kubernetes.NewSetupError("invalid change capture configuration", "Set connectors.kubernetes.change_capture to continuous or demand, or leave it empty.")
+		return nil, kubernetes.NewSetupError("the way to record changes is not known", "Set change capture to continuous or demand in connectors.yaml, or leave it out, then restart Versus.", "change_capture")
 	}
 	mode := strings.TrimSpace(cfg.Auth.Mode)
 	if mode == "" && !reflect.ValueOf(cfg.Auth).IsZero() {
-		return nil, kubernetes.NewSetupError("auth.mode is required when auth.* is configured", "Set connectors.kubernetes.auth.mode to the mode the auth settings belong to, then restart Versus.")
+		return nil, kubernetes.NewSetupError("the cluster has sign-in settings but no way to sign in is chosen", "Choose the way to sign in that the settings belong to in connectors.yaml, then restart Versus.", "auth.mode")
 	}
 	if mode == "" && strings.TrimSpace(cfg.Endpoint) == "" {
 		return nil, nil
 	}
 	timeout, err := time.ParseDuration(cfg.Timeout)
 	if err != nil && cfg.Timeout != "" {
-		return nil, kubernetes.NewSetupError("invalid timeout configuration", "Set connectors.kubernetes.timeout to a duration such as 10s.")
+		return nil, kubernetes.NewSetupError("the timeout is not a duration", "Set the timeout to a duration such as 10s in connectors.yaml, then restart Versus.", "timeout")
 	}
 	ttl, err := time.ParseDuration(cfg.DiscoveryTTL)
 	if err != nil && cfg.DiscoveryTTL != "" {
-		return nil, kubernetes.NewSetupError("invalid discovery TTL configuration", "Set connectors.kubernetes.discovery_ttl to a duration such as 5m.")
+		return nil, kubernetes.NewSetupError("the time to keep the list of resource types is not a duration", "Set this time to a duration such as 5m in connectors.yaml, then restart Versus.", "discovery_ttl")
 	}
 	clientConfig := kubernetes.Config{Endpoint: cfg.Endpoint, TokenFile: cfg.TokenFile, CAFile: cfg.CAFile, ServerName: cfg.ServerName}
 	if cfg.CAData != "" {
@@ -99,7 +102,7 @@ func NewKubernetesService(cfg config.KubernetesToolConfig, scope tenancy.OrgScop
 	}
 	if mode != "" {
 		if cfg.TokenFile != "" {
-			return nil, kubernetes.NewSetupError("legacy token_file conflicts with auth.mode", "Move connectors.kubernetes.token_file to auth.token_file with auth.mode token_file, then restart Versus.")
+			return nil, kubernetes.NewSetupError("a token file is set outside the sign-in settings", "Move the token file into the sign-in settings of the cluster in connectors.yaml, then restart Versus.", "token_file, auth.token_file and auth.mode")
 		}
 		auth := cfg.Auth
 		clientConfig, err = kubernetes.ResolveAuthentication(kubernetes.AuthOptions{

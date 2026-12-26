@@ -4,6 +4,7 @@
 // pattern). The page slices the filtered list through usePagination at 100/page.
 
 import type { IncidentSummary, OriginCounts } from "./api";
+import { serviceMatches } from "./serviceNames";
 
 export type IncidentStatusFilter = "all" | "open" | "acked" | "resolved";
 
@@ -36,12 +37,12 @@ export function originLabel(o: IncidentOrigin): string {
 // formatOriginCounts renders the separated open-incident badge in the header
 // so the two feeds are never lumped into one total. Returns undefined while
 // the counts are still loading, so the badge stays blank rather than flashing
-// "AI: 0 · Webhook: 0".
+// "AI: 0, Webhook: 0".
 export function formatOriginCounts(
   counts: OriginCounts | undefined,
 ): string | undefined {
   if (!counts) return undefined;
-  return `AI: ${counts.ai_detect} · Webhook: ${counts.webhook}`;
+  return `AI: ${counts.ai_detect}, Webhook: ${counts.webhook}`;
 }
 
 // incidentOrigin classifies a loaded incident into one of the two feeds.
@@ -123,7 +124,7 @@ export function filterIncidentsByText(
   return list.filter(
     (i) =>
       (i.title ?? "").toLowerCase().includes(needle) ||
-      (i.service ?? "").toLowerCase().includes(needle) ||
+      (!!i.service && serviceMatches(i.service, needle)) ||
       i.id.toLowerCase().includes(needle),
   );
 }

@@ -193,7 +193,7 @@ describe("Pending linked break logs", () => {
     mount(selection === "fallback" ? { ...issue, occurrence_id: undefined } : issue); await advance();
     if (selection === "fallback") await advance(15_000);
     expect(screen.getByLabelText("Lines").textContent).toBe("");
-    expect(screen.getByLabelText("Error").textContent).toContain("selected occurrence");
+    expect(screen.getByLabelText("Error").textContent).toContain("another break");
     await advance(300_000); expect(read).toHaveBeenCalledTimes(selection === "explicit" ? 1 : 2);
   });
 
@@ -338,7 +338,7 @@ describe("Stable break log merge", () => {
       mountPanel(); await advance();
       const pane = screen.getByRole("log");
       const originalRows = Array.from(pane.children);
-      const readiness = screen.getByText(/Waiting for logs to ingest/);
+      const readiness = screen.getByText(/to receive the logs/);
       expect(readiness.textContent).toContain("Logs update automatically while this panel is open.");
       const readySeconds = Math.ceil((Date.parse(page.coverage.gaps[0].ready_at!) - Date.now()) / 1000);
       expect(readiness.textContent).toContain(`about ${readySeconds} s`);
@@ -354,7 +354,7 @@ describe("Stable break log merge", () => {
       expect(screen.queryByRole("dialog")).toBeNull();
       expect(screen.getByRole("log")).toBe(pane);
       expect(pane.scrollTop).toBe(200);
-      expect(screen.getByText(/Waiting for logs to ingest/)).toBe(readiness);
+      expect(screen.getByText(/to receive the logs/)).toBe(readiness);
       expect(pane.lastElementChild?.textContent).toContain("earlier arrival");
     });
 
@@ -436,8 +436,8 @@ describe("Stable break log merge", () => {
         .mockResolvedValueOnce({ ...pending, lines: [line, line, line, extra] })
         .mockResolvedValue({ ...pending, lines: [], next: undefined, coverage: { state: "partial", tip: false, reason: "no_logs", gaps: [] } });
       const { cache } = mountPanel(); await advance();
-      expect(screen.getByText(/Waiting for logs to ingest/)).toBeTruthy();
-      expect(screen.queryByRole("button", { name: "Log coverage tip" })).toBeNull();
+      expect(screen.getByText(/to receive the logs/)).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Why some logs are missing" })).toBeNull();
       const pane = screen.getByRole("log");
       const originalRows = Array.from(pane.children);
       const bracket = screen.getByRole("slider", { name: "Log window start" });

@@ -41,19 +41,34 @@ email:
   username: ${SMTP_USERNAME}
   password: ${SMTP_PASSWORD}
   to: ${EMAIL_TO}              # "ops@example.com,sre@example.com"
+  other_recipients: ${EMAIL_OTHER_RECIPIENTS} # optional: allow only these addresses and the default in alert URLs
   subject: ${EMAIL_SUBJECT}
   template_path: "config/email_message.tmpl"
 ```
 
 ## Per-request override
 
-Change the recipient and subject for a single incident:
+To send one incident to another address, name it in the alert URL. You can change
+the subject too:
 
 ```bash
 curl -X POST "http://localhost:3000/api/incidents?email_to=oncall@example.com&email_subject=DB%20down" \
   -H "Content-Type: application/json" \
   -d '{ "Logs": "PostgreSQL primary unreachable" }'
 ```
+
+To pick several addresses, separate them with commas.
+
+For more safety, allow only the addresses you list and the default one:
+
+```yaml
+alert:
+  email:
+    other_recipients: ["oncall@example.com"]
+```
+
+For any other address, the alert then goes to your default recipient and the
+incident says which setting to change.
 
 ## Template
 
@@ -62,4 +77,3 @@ values are HTML-escaped automatically — write real HTML in the body. Agent
 detections use `config/agent_email.tmpl` when present. See
 [Template Syntax](../../webhook/template-syntax.md) for the available fields and
 functions.
-</content>

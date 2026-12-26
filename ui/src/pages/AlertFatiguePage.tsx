@@ -16,11 +16,12 @@ import {
   type AlertFatigueSort,
   type AlertFatigueSortDir,
 } from "@/lib/api";
-import { displayService, fmtAbs, fmtRel } from "@/lib/format";
+import { alertService, alertServiceWords, displayService, fmtAbs, fmtRel } from "@/lib/format";
 import { adminGateState } from "@/lib/role";
 import { useEffectiveRole } from "@/lib/useEffectiveRole";
 import { TopBar } from "@/components/TopBar";
 import { Pill } from "@/components/Pill";
+import { InfoHint } from "@/components/InfoHint";
 import { SeverityBadge } from "@/components/SeverityBadge";
 import { EmptyState } from "@/components/feedback";
 import { EnterpriseLockedBody } from "@/components/EnterpriseLocked";
@@ -28,6 +29,10 @@ import { AdminAccessNotice } from "@/components/AdminAccessNotice";
 import { PeekPanel, PeekField } from "@/components/PeekPanel";
 import { SegmentedControl } from "@/components/SegmentedControl";
 import { SkRows } from "@/components/Skeleton";
+import { useToast } from "@/components/toastContext";
+import { errorSentence, readableLabel } from "@/lib/plainText";
+import { priorityWords, sentToWords } from "@/lib/alertPriority";
+import { REVIEW_LABEL, UNCONFIRMED_CHANGE, savedToast, saveError } from "@/lib/alertFatigueSettings";
 
 // AlertFatiguePage — the operator surface for the Enterprise alert-fatigue
 // feature. Modeled on the SLI/SLO auto-define page: a default-OFF master enable
@@ -51,38 +56,44 @@ const PAGE_TITLE = "Alert fatigue";
 const LOCKED_TITLE = "Alert fatigue is an Enterprise capability";
 const LOCKED_BODY =
   "Alert fatigue deduplicates repeat alerts and suppresses the noise so your " +
-  "on-call channel stays clean — with a reviewable record of every fingerprint " +
-  "so you can reclaim anything that was not actually noise. Optionally, send " +
+  "on-call channel stays clean — with a record of every alert it held back, " +
+  "so you can bring back anything that was not noise. Optionally, send " +
   "the suppressed alerts to a channel of your choice from Admin settings.";
 
-// PENDING_REVIEW_NOTE is the exact operator guidance shown beside the
-// "Require review before spam" switch (per the implementation plan §4.1).
 const PENDING_REVIEW_NOTE =
-  "Alerts are auto-marked as spam by default — some alerts may stop being " +
-  "sent. If you notice alerts missing and want to approve them before " +
-  "they're marked as spam, enable pending review.";
+  "On: a repeating alert is still sent until you click Confirm spam, and Alert groups and Dependencies hold nothing back. " +
+  "Off: an alert that comes again within 10 minutes is marked as spam on its own.";
 
 const PAGE_SIZE = 50;
 
 // FLOORED_SUPPRESS_HINT is the short explanation shown wherever a floored row's
 // suppression action is blocked or its "fatigued" status could read as silenced.
 const FLOORED_SUPPRESS_HINT =
-  "High and critical alerts always page and can't be suppressed.";
+  "High and critical alerts are always sent, even when marked as spam. So is the message that they ended.";
 
-// UNREACHABLE_HINT explains why an unreachable row offers no action. Same tone
-// as FLOORED_SUPPRESS_HINT: state the fact, then why the button is gone, so it
-// doesn't read as a broken table.
+// MARK_HINT is what Mark as spam and Confirm spam do. Both do the same.
+const MARK_HINT =
+  "Stops messages about this problem until someone clicks Not spam. High and critical alerts are still sent.";
+
+// UNREACHABLE_HINT explains why an unreachable row offers no action, and what
+// to do instead. It also stands on an empty tab, so it doesn't say "these".
 const UNREACHABLE_HINT =
-  "These are stale records from an older fingerprint format. No new alert can " +
-  "ever match them, so they can't be confirmed or reclaimed — they age out on " +
-  "retention.";
+  "Marks on alerts from an earlier version of Versus no longer do anything. " +
+  "When such an alert comes again, mark its new entry.";
+
+/** Why a spam decision failed. Only a refusal (4xx) says that nothing was saved. */
+function changeError(err: unknown): string {
+  if (!(err instanceof ApiError) || err.status >= 500 || err.status === 408) return UNCONFIRMED_CHANGE;
+  if (err.status === 409) return UNREACHABLE_HINT;
+  if (err.status === 404) return "This alert no longer exists. Reload the page.";
+  return errorSentence(err, "This alert can't be changed. Reload the page.");
+}
 
 // UNREACHABLE_UNSUPPORTED_HINT covers an older server that has neither the
 // field nor the filter: it answers 400 for this tab, which is a missing
 // capability, not a failure worth a red error + Retry.
 const UNREACHABLE_UNSUPPORTED_HINT =
-  "This server doesn't offer the unreachable view yet. Upgrade to review stale " +
-  "records left by the older fingerprint format.";
+  "Upgrade Versus to review alerts recorded by an earlier version.";
 
 // FINGERPRINTS_ANCHOR_ID lets the top-noisy drill-down scroll the Fingerprints
 // table into view after it flips the status tab + service filter.
@@ -98,10 +109,10 @@ const UNREACHABLE_FILTER = "unreachable";
 const STATUS_FILTERS: Array<{ value: string; label: string }> = [
   { value: "", label: "All" },
   { value: "tracking", label: "Tracking" },
-  { value: "fatigued", label: "Fatigued" },
+  { value: "fatigued", label: "Spam" },
   { value: "pending_review", label: "Pending review" },
-  { value: "reclaimed", label: "Reclaimed" },
-  { value: UNREACHABLE_FILTER, label: "Unreachable" },
+  { value: "reclaimed", label: "Not spam" },
+  { value: UNREACHABLE_FILTER, label: "Outdated" },
 ];
 
 function AlertFatigueShell({ children }: { children: React.ReactNode }) {
@@ -173,7 +184,8 @@ export function AlertFatiguePage() {
 // the role gate (no conditional hooks).
 function AdminBody() {
   const qc = useQueryClient();
-  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const toast = useToast();
+  const [msg, setMsg] = useState<string | null>(null);
 
   const cfg = useQuery({
     queryKey: ["alert-fatigue-config"],
@@ -190,19 +202,20 @@ function AdminBody() {
   });
 
   const save = useMutation({
-    mutationFn: (next: AlertFatigueConfig) => api.setAlertFatigueConfig(next),
+    mutationFn: (change: Partial<AlertFatigueConfig>) => api.setAlertFatigueConfig(change),
+    // A read from before the save must not replace its answer.
+    onMutate: () => qc.cancelQueries({ queryKey: ["alert-fatigue-config"] }),
     onSuccess: (data) => {
-      // Share the config key + invalidate so the Admin control reflects an
-      // Enable / Require-review change without a reload.
+      // The answer has all settings, also what somebody else changed.
       qc.setQueryData(["alert-fatigue-config"], data);
-      qc.invalidateQueries({ queryKey: ["alert-fatigue-config"] });
+      toast.push(
+        data.enabled
+          ? savedToast("Settings saved")
+          : { title: "Alert fatigue is off", description: "Every alert is sent.", tone: "ok" },
+      );
     },
     onError: (err: unknown) => {
-      setMsg({
-        ok: false,
-        text:
-          err instanceof ApiError ? err.message : "Could not update settings",
-      });
+      setMsg(saveError(err));
     },
   });
 
@@ -229,9 +242,7 @@ function AdminBody() {
     return (
       <div className="card flex items-center justify-between gap-3 p-4 text-xs">
         <span className="text-sev-critical">
-          {cfg.error instanceof Error
-            ? cfg.error.message
-            : "Couldn't read alert-fatigue settings."}
+          {errorSentence(cfg.error, "Couldn't read alert-fatigue settings.")}
         </span>
         <button className="btn" onClick={() => cfg.refetch()}>
           Retry
@@ -241,22 +252,18 @@ function AdminBody() {
   }
 
   const config = cfg.data;
-  // Read-modify-write: read the FRESHEST cached config (not the render-time
-  // closure), merge only the fields this surface edits, then PUT the whole
-  // object so a sibling field is never clobbered. The shared config key is
-  // invalidated on success so any other reader stays in sync.
-  const patch = (partial: Partial<AlertFatigueConfig>) => {
+  // Only what the user changed is sent, so a page that is out of date doesn't
+  // undo what somebody else changed.
+  const patch = (change: Partial<AlertFatigueConfig>) => {
     setMsg(null);
-    const current =
-      qc.getQueryData<AlertFatigueConfig>(["alert-fatigue-config"]) ?? config;
-    save.mutate({ ...current, ...partial });
+    save.mutate(change);
   };
 
   return (
-    <div className="grid gap-4">
+    <div className="grid grid-cols-1 gap-4">
       {/* Enable + config card */}
       <div className="card p-4" data-testid="alert-fatigue-config">
-        <div className="flex flex-wrap items-start gap-3">
+        <div className="flex items-start gap-3">
           <button
             type="button"
             role="switch"
@@ -281,23 +288,23 @@ function AdminBody() {
               Enable alert fatigue
             </div>
             <div className="text-2xs text-ink-400">
-              When enabled, repeat alerts are auto-marked as spam using agent algorithms.
+              Marks repeating alerts as spam and stops sending them to your usual channels. High and critical alerts are always sent.
             </div>
           </div>
         </div>
 
         {config.enabled && (
           <div className="mt-4 grid gap-4 border-t border-ink-700 pt-4">
-            {/* Require review before spam */}
+            {/* Review before spam */}
             <div
-              className="flex flex-wrap items-start gap-3"
+              className="flex items-start gap-3"
               data-testid="alert-fatigue-pending-control"
             >
               <button
                 type="button"
                 role="switch"
                 aria-checked={config.pending_review}
-                aria-label="Require review before spam"
+                aria-label={REVIEW_LABEL}
                 disabled={save.isPending}
                 data-testid="alert-fatigue-pending-toggle"
                 onClick={() =>
@@ -315,7 +322,7 @@ function AdminBody() {
               </button>
               <div className="min-w-0 max-w-2xl">
                 <div className="text-xs font-semibold text-ink-100">
-                  Require review before spam
+                  {REVIEW_LABEL}
                 </div>
                 <div
                   className="mt-0.5 flex items-start gap-1.5 text-2xs text-ink-400"
@@ -323,7 +330,7 @@ function AdminBody() {
                 >
                   <Info
                     size={12}
-                    className="mt-0.5 shrink-0 text-ink-500"
+                    className="mt-0.5 shrink-0 text-ink-400"
                     aria-hidden
                   />
                   <span>{PENDING_REVIEW_NOTE}</span>
@@ -335,12 +342,10 @@ function AdminBody() {
 
         {msg && (
           <div
-            className={`mt-3 text-2xs ${
-              msg.ok ? "text-sev-ok" : "text-sev-critical"
-            }`}
+            className="mt-3 text-2xs text-sev-critical"
             role="status"
           >
-            {msg.text}
+            {msg}
           </div>
         )}
       </div>
@@ -379,6 +384,7 @@ function ReviewTable() {
   // shared react-query cache serves both with a single fetch. Missing status → 0.
   const analytics = useAlertFatigueAnalytics(DEFAULT_ANALYTICS_WINDOW);
   const byStatus = analytics.data?.by_status;
+  const countsFailed = analytics.isError;
 
   const q = useInfiniteQuery({
     queryKey: [
@@ -450,27 +456,31 @@ function ReviewTable() {
             ? { ...f, badge: total }
             : f;
         }
+        // Counts that can't be read show no number, not a 0 or an old count.
+        if (countsFailed) return f;
         return { ...f, badge: byStatus?.[f.value] ?? 0 };
       }),
-    [byStatus, statusFilter, total],
+    [byStatus, countsFailed, statusFilter, total],
   );
 
-  const invalidate = () =>
-    qc.invalidateQueries({ queryKey: ["alert-fatigue-fingerprints"] });
+  // refresh re-reads the list and the counts on the tabs and in the analytics
+  // strip together, so they never disagree after a decision. The counts read is
+  // costly on the server, so it runs only after a decision and is never polled.
+  const refresh = () => {
+    void qc.invalidateQueries({ queryKey: ["alert-fatigue-fingerprints"] });
+    void qc.invalidateQueries({ queryKey: ["alert-fatigue-analytics"] });
+  };
 
-  // onActionError surfaces what the SERVER said instead of a generic failure.
-  // The case that matters is 409 `{ unreachable: true }`: the row is a dead key
-  // the server refuses to transition, so the list is refreshed too and the row
-  // leaves the view it was acted on from.
+  // onActionError says why the change was refused instead of a generic failure.
+  // Everything is re-read after any failure: a refused row (409) leaves the view
+  // it was acted on from, and a change that failed halfway may still be saved.
   const onActionError = (err: unknown) => {
-    setActionError(
-      err instanceof ApiError ? err.message : "Could not update fingerprint",
-    );
-    if (err instanceof ApiError && err.status === 409) invalidate();
+    setActionError(changeError(err));
+    refresh();
   };
   const onActionSuccess = () => {
     setActionError(null);
-    invalidate();
+    refresh();
   };
 
   const confirm = useMutation({
@@ -487,14 +497,14 @@ function ReviewTable() {
 
   const peek = peekId ? items.find((r) => r.id === peekId) : undefined;
 
-  // totalNoun labels the Fingerprints header count by the active filter so it
+  // totalNoun labels the header count by the active filter so it
   // never reads as a grand total that contradicts the analytics "Alerts
   // tracked" number. The "All" tab lists REVIEWABLE (non-tracking) rows, so its
   // count is a subset of the analytics total; the per-status pills below spell
   // out the full composition via the per-status tab badges.
   const totalNoun =
     statusFilter === ""
-      ? "reviewable"
+      ? total === 1 ? "spam decision to review" : "spam decisions to review"
       : (
           STATUS_FILTERS.find((f) => f.value === statusFilter)?.label ??
           "matching"
@@ -514,7 +524,7 @@ function ReviewTable() {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-sm font-semibold text-ink-50">
-              Fingerprints
+              Repeating alerts
               {total !== undefined && (
                 <span className="ml-2 text-2xs font-normal text-ink-400">
                   {total.toLocaleString()} {totalNoun}
@@ -557,7 +567,7 @@ function ReviewTable() {
           className="flex items-start gap-1.5 border-b border-ink-700 bg-ink-950/40 px-4 py-2 text-2xs text-ink-400"
           data-testid="alert-fatigue-unreachable-note"
         >
-          <Info size={12} className="mt-0.5 shrink-0 text-ink-500" aria-hidden />
+          <Info size={12} className="mt-0.5 shrink-0 text-ink-400" aria-hidden />
           <span>{UNREACHABLE_HINT}</span>
         </div>
       )}
@@ -574,15 +584,13 @@ function ReviewTable() {
 
       {unsupportedFilter ? (
         <EmptyState
-          title="Unreachable view not available"
+          title="Outdated alerts are not available"
           hint={UNREACHABLE_UNSUPPORTED_HINT}
         />
       ) : q.isError ? (
         <div className="flex items-center justify-between gap-3 p-4 text-xs">
           <span className="text-sev-critical">
-            {q.error instanceof Error
-              ? q.error.message
-              : "Couldn't load fingerprints."}
+            {errorSentence(q.error, "Couldn't load the alerts.")}
           </span>
           <button className="btn" onClick={() => q.refetch()}>
             Retry
@@ -598,21 +606,21 @@ function ReviewTable() {
         <EmptyState
           title={
             statusFilter === UNREACHABLE_FILTER
-              ? "No unreachable fingerprints"
-              : "No fingerprints yet"
+              ? "No outdated alerts"
+              : "No repeating alerts"
           }
           hint={
             statusFilter === UNREACHABLE_FILTER
               ? UNREACHABLE_HINT
               : statusFilter === "tracking"
-                ? "Tracking alerts appear here as the interceptor counts repeat alerts that are still being sent. Suppress a noisy one with “Mark as spam”."
-                : "Fatigued and pending-review fingerprints appear here as the interceptor records repeat, low-signal alerts."
+                ? "Repeat alerts that are still being sent appear here. Stop a noisy one with “Mark as spam”."
+                : "Alerts that keep repeating appear here."
           }
         />
       ) : (
         <>
           <div className="max-h-[calc(100vh-210px)] overflow-auto">
-            <table className="ddt w-full table-fixed">
+            <table className="ddt w-full min-w-[60rem] table-fixed">
               <thead>
                 <tr>
                 <th className="w-[14%]">Service</th>
@@ -648,8 +656,13 @@ function ReviewTable() {
                   />
                 </th>
                 <th className="w-[10%]">Status</th>
-                <th className="w-[10%]">Routed channel</th>
-                <th className="w-[14%] text-right">Actions</th>
+                <th className="w-[10%]">Sent to</th>
+                <th className="w-[14%] text-right">
+                  Actions
+                  {statusFilter !== UNREACHABLE_FILTER && (
+                    <InfoHint label="What marking as spam does" text={MARK_HINT} />
+                  )}
+                </th>
                 </tr>
               </thead>
               <tbody>
@@ -693,17 +706,12 @@ function ReviewTable() {
       <PeekPanel
         open={Boolean(peek)}
         onClose={() => setPeekId(null)}
-        title="Fingerprint detail"
+        title="Alert details"
       >
         {peek && (
           <dl className="grid gap-3">
-            <PeekField label="Service">{displayService(peek.service)}</PeekField>
+            <PeekField label="Service">{alertServiceWords(peek.service)}</PeekField>
             <PeekField label="Source">{peek.source || "—"}</PeekField>
-            <PeekField label="Fingerprint">
-              <span className="break-all font-mono text-2xs">
-                {peek.fingerprint}
-              </span>
-            </PeekField>
             <PeekField label="Repeat count">{peek.repeat_count}</PeekField>
             <PeekField label="Detection occurrences">
               {occurrenceText(peek.detection_occurrence_count)}
@@ -718,25 +726,22 @@ function ReviewTable() {
                 {fmtRel(peek.last_seen)}
               </span>
             </PeekField>
-            <PeekField label="Routed channel">
-              {peek.routed_channel || "—"}
+            <PeekField label="Sent to">
+              {sentToWords(peek.routed_channel) || "—"}
             </PeekField>
-            {peek.priority_score !== undefined && (
-              <PeekField label="Priority">
-                <div className="flex flex-col gap-1">
-                  <PriorityBadge
-                    score={peek.priority_score}
-                    reason={peek.priority_reason}
-                  />
-                  {peek.priority_reason && (
-                    <span className="text-2xs text-ink-400">
-                      {peek.priority_reason}
-                    </span>
-                  )}
+            {peek.status.toLowerCase() === "fatigued" && !peek.floor && !peek.unreachable && (
+              <PeekField label="Spam mark">
+                <div className="grid gap-1.5">
+                  {spamMarkWords(peek).map((line) => <p key={line}>{line}</p>)}
                 </div>
               </PeekField>
             )}
-            <PeekField label="Alert content (redacted)">
+            {peek.priority_score !== undefined && (
+              <PeekField label="Priority">
+                <PriorityDetail row={peek} />
+              </PeekField>
+            )}
+            <PeekField label={peek.repeat_count > 1 ? "Alert content when it last changed" : "Alert content"}>
               <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-all rounded-md border border-ink-600 bg-ink-950/40 p-2 font-mono text-2xs text-ink-200">
                 {peek.alert_content
                   ? JSON.stringify(peek.alert_content, null, 2)
@@ -789,13 +794,55 @@ function SortHeader({
   );
 }
 
-function StatusPill({ status }: { status: string }) {
+/**
+ * Who marked an alert as spam, how long that lasts and what it covers. The page
+ * can't tell whether an alert says which problem it is about, so it says both.
+ */
+function spamMarkWords(row: AlertFatigueFinding): string[] {
+  if (row.decision_by || row.decision_at) {
+    return [
+      "Marked by a person. It lasts until someone clicks Not spam.",
+      "It covers this problem on every channel, in the same cluster, account and Region.",
+      "Some alerts don't say which problem they are about, such as those from Kibana, Datadog, Fluent Bit and custom webhooks. " +
+        "The mark then covers only the same alert to the same channels. If another team gets it too, mark it there as well.",
+      "High and critical alerts are always sent. The first message that the problem is resolved may still be sent once.",
+    ];
+  }
+  if (row.mark_ended) return ["Marked by Versus. The mark has ended, so the alert is sent when it comes again."];
+  return ["Marked by Versus. It ends when the alert stays away for 10 minutes, or after a day at the latest."];
+}
+
+function StatusPill({ status, markEnded }: { status: string; markEnded?: boolean }) {
   const s = status.toLowerCase();
-  if (s === "fatigued") return <Pill tone="bad">Fatigued</Pill>;
+  if (s === "fatigued" && markEnded) return <Pill title="This alert is sent when it comes again.">Spam mark ended</Pill>;
+  if (s === "fatigued") return <Pill tone="bad">Spam</Pill>;
   if (s === "pending_review") return <Pill tone="warn">Pending review</Pill>;
-  if (s === "reclaimed") return <Pill tone="good">Reclaimed</Pill>;
+  if (s === "reclaimed") return <Pill tone="good">Not spam</Pill>;
   if (s === "tracking") return <Pill>Tracking</Pill>;
-  return <Pill>{status || "—"}</Pill>;
+  return <Pill>{status ? readableLabel(status) : "—"}</Pill>;
+}
+
+// PriorityDetail says how important Versus rates the alert, what raised or
+// lowered it and what the user can change. A breakdown it can't read leaves
+// only the number.
+function PriorityDetail({ row }: { row: AlertFatigueFinding }) {
+  const words = priorityWords(row);
+  return (
+    <div className="flex flex-col gap-1.5" data-testid="alert-fatigue-priority-detail">
+      <div className="flex items-center gap-2">
+        <PriorityBadge score={row.priority_score} />
+        {words && <span className="text-xs text-ink-100">{words.level}</span>}
+      </div>
+      {words && words.reasons.length > 0 && (
+        <ul className="grid gap-0.5 text-2xs text-ink-300">
+          {words.reasons.map((r) => (
+            <li key={r}>{r}</li>
+          ))}
+        </ul>
+      )}
+      {words?.advice && <p className="text-2xs text-ink-300">{words.advice}</p>}
+    </div>
+  );
 }
 
 // PriorityBadge renders the deterministic priority scorecard as a compact,
@@ -804,18 +851,18 @@ function StatusPill({ status }: { status: string }) {
 // scorer had no signal for that row).
 function PriorityBadge({
   score,
-  reason,
+  title,
 }: {
   score?: number;
-  reason?: string;
+  title?: string;
 }) {
   if (score === undefined || score === null) {
-    return <span className="text-2xs text-ink-500">—</span>;
+    return <span className="text-2xs text-ink-400">—</span>;
   }
   const pct = Math.round(score * 100);
   const tone = score >= 0.8 ? "bad" : score >= 0.5 ? "warn" : "default";
   return (
-    <Pill tone={tone} title={reason || undefined}>
+    <Pill tone={tone} title={title}>
       {pct}
     </Pill>
   );
@@ -848,6 +895,8 @@ function FingerprintRow({
   // disabled and, if it somehow already reads "fatigued", the status is
   // annotated so it doesn't look silenced.
   const floored = row.floor === true;
+  const priority = priorityWords(row);
+  const sentTo = sentToWords(row.routed_channel);
 
   // An unreachable row is a stale key from an older fingerprint format: no
   // future alert can match it, so the server refuses confirm/reclaim (409).
@@ -862,16 +911,17 @@ function FingerprintRow({
     <span
       data-testid="alert-fatigue-mark-spam-floored"
       title={FLOORED_SUPPRESS_HINT}
-      aria-label={`Cannot be suppressed: ${FLOORED_SUPPRESS_HINT}`}
-      className="inline-flex max-w-full items-center gap-1 truncate text-2xs text-ink-500"
+      aria-label={FLOORED_SUPPRESS_HINT}
+      className="inline-flex max-w-full items-center gap-1 truncate text-2xs text-ink-400"
     >
       <Info size={11} aria-hidden />
-      <span className="truncate">Always pages</span>
+      <span className="truncate">Always sent</span>
     </span>
   ) : (
     <button
       type="button"
       className="btn px-2 py-1 text-2xs"
+      title={MARK_HINT}
       disabled={acting}
       onClick={onConfirm}
     >
@@ -882,8 +932,8 @@ function FingerprintRow({
   return (
     <tr>
       <td className="font-mono text-2xs text-ink-200">
-        <span className="block truncate" title={displayService(row.service)}>
-          {displayService(row.service)}
+        <span className="block truncate" title={alertService(row.service) || undefined}>
+          {alertService(row.service)}
         </span>
       </td>
       <td className="text-2xs text-ink-300">
@@ -895,7 +945,7 @@ function FingerprintRow({
         <SeverityBadge severity={row.severity} />
       </td>
       <td>
-        <PriorityBadge score={row.priority_score} reason={row.priority_reason} />
+        <PriorityBadge score={row.priority_score} title={priority ? [`${priority.level}.`, ...priority.reasons].join(" ") : undefined} />
       </td>
       <td className="text-right tabular-nums text-ink-200">
         {row.repeat_count}
@@ -908,7 +958,7 @@ function FingerprintRow({
       </td>
       <td>
         <div className="flex min-w-0 flex-col items-start gap-0.5">
-          <StatusPill status={row.status} />
+          <StatusPill status={row.status} markEnded={row.mark_ended} />
           {floored && s === "fatigued" && (
             <span
               data-testid="alert-fatigue-still-pages"
@@ -916,14 +966,14 @@ function FingerprintRow({
               className="inline-flex max-w-full items-center gap-1 truncate text-2xs text-sev-warn"
             >
               <Info size={11} aria-hidden />
-              still pages (high priority)
+              Still sent
             </span>
           )}
         </div>
       </td>
       <td className="text-2xs text-ink-300">
-        <span className="block truncate" title={row.routed_channel || undefined}>
-          {row.routed_channel || "—"}
+        <span className="block truncate" title={sentTo || undefined}>
+          {sentTo || "—"}
         </span>
       </td>
       <td className="text-right">
@@ -932,8 +982,8 @@ function FingerprintRow({
             type="button"
             className="btn px-2 py-1 text-2xs"
             onClick={onPeek}
-            aria-label={`Details for fingerprint ${row.fingerprint}`}
-            title="Open the fingerprint to see the alert's content"
+            aria-label={`Details for ${alertServiceWords(row.service)}, ${row.severity || "no"} severity`}
+            title="See the alert's content and priority"
           >
             <Eye size={11} aria-hidden />
             Details
@@ -942,19 +992,20 @@ function FingerprintRow({
             <span
               data-testid="alert-fatigue-unreachable-action"
               title={UNREACHABLE_HINT}
-              aria-label={`No action available: ${UNREACHABLE_HINT}`}
-              className="inline-flex max-w-full items-center gap-1 truncate text-2xs text-ink-500"
+              aria-label={`Outdated. ${UNREACHABLE_HINT}`}
+              className="inline-flex max-w-full items-center gap-1 truncate text-2xs text-ink-400"
             >
               <Info size={11} aria-hidden />
-              <span className="truncate">Stale key — no action</span>
+              <span className="truncate">Outdated</span>
             </span>
           ) : (
             <div className="flex flex-wrap justify-end gap-1.5">
-              {s === "tracking" && markAsSpam}
+              {(s === "tracking" || (s === "fatigued" && row.mark_ended)) && markAsSpam}
               {s === "pending_review" && (
                 <button
                   type="button"
                   className="btn px-2 py-1 text-2xs"
+                  title={MARK_HINT}
                   disabled={acting}
                   onClick={onConfirm}
                 >
@@ -1108,9 +1159,7 @@ function AnalyticsStrip() {
       {q.isError ? (
         <div className="flex items-center justify-between gap-3 text-xs">
           <span className="text-sev-critical">
-            {q.error instanceof Error
-              ? q.error.message
-              : "Couldn't load analytics."}
+            {errorSentence(q.error, "Couldn't load analytics.")}
           </span>
           <button className="btn" onClick={() => q.refetch()}>
             Retry
@@ -1123,14 +1172,14 @@ function AnalyticsStrip() {
         </div>
       ) : (
         <>
-          <div className="grid grid-flow-col auto-cols-fr gap-3 overflow-x-auto">
+          <div className="grid grid-flow-col auto-cols-[minmax(9rem,1fr)] gap-3 overflow-x-auto">
             <Stat
               label="Alerts tracked"
               value={q.data.total.toLocaleString()}
               hint="across all statuses"
               testId="alert-fatigue-stat-total"
             />
-            <Stat label="Noise ratio" value={pct(q.data.noise_ratio)} />
+            <Stat label="Marked as spam" value={pct(q.data.noise_ratio)} />
             {/* Honest split of the fatigued count: alerts ROUTED to a custom
                 fatigue channel vs SILENTLY SUPPRESSED (dropped). Each renders
                 only when the read-model exposes it; when neither is present the
@@ -1155,22 +1204,22 @@ function AnalyticsStrip() {
             )}
             {q.data.routed === undefined && q.data.suppressed === undefined && (
               <Stat
-                label="Fatigued"
+                label="Spam"
                 value={q.data.diverted.toLocaleString()}
                 hint="kept off on-call"
                 testId="alert-fatigue-stat-fatigued"
               />
             )}
             <Stat
-              label="Reclaimed"
+              label="Marked not spam"
               value={q.data.reclaim_count.toLocaleString()}
             />
-            <Stat label="Reclaim rate" value={pct(q.data.reclaim_rate)} />
+            <Stat label="Spam marks undone" value={pct(q.data.reclaim_rate)} />
           </div>
           {q.data.top_noisy.length > 0 && (
             <div className="mt-4">
               <div className="mb-1.5 text-2xs font-semibold uppercase tracking-wide text-ink-400">
-                Top-noisy services
+                Noisiest services
               </div>
               <ul
                 className="grid gap-1"
@@ -1181,7 +1230,7 @@ function AnalyticsStrip() {
                     <button
                       type="button"
                       data-testid={`alert-fatigue-top-noisy-${s.service}`}
-                      aria-label={`Filter fingerprints by service ${displayService(s.service)}`}
+                      aria-label={`Show the alerts of ${displayService(s.service)}`}
                       onClick={() => filterByService(s.service)}
                       className="flex w-full items-center justify-between gap-3 rounded px-1.5 py-1 text-left text-2xs hover:bg-ink-800/60 focus-visible:outline focus-visible:outline-1 focus-visible:outline-link"
                     >
@@ -1189,16 +1238,16 @@ function AnalyticsStrip() {
                         {displayService(s.service)}
                       </span>
                       <span className="shrink-0 tabular-nums text-ink-400">
-                        {s.repeat_total.toLocaleString()} repeats ·{" "}
-                        {s.findings.toLocaleString()} fingerprints
+                        {s.repeat_total.toLocaleString()} repeats,{" "}
+                        {s.findings.toLocaleString()} {s.findings === 1 ? "alert" : "alerts"}
                       </span>
                     </button>
                   </li>
                 ))}
               </ul>
-              <p className="mt-1.5 text-2xs text-ink-500">
-                Click a service to see its still-tracking alerts and mark noise
-                as spam.
+              <p className="mt-1.5 text-2xs text-ink-400">
+                Click a service to see its alerts that are still sent, and mark
+                noise as spam.
               </p>
             </div>
           )}
@@ -1230,7 +1279,7 @@ function Stat({
       <div className="mt-1 text-lg font-semibold tabular-nums text-ink-50">
         {value}
       </div>
-      {hint && <div className="mt-0.5 text-2xs text-ink-500">{hint}</div>}
+      {hint && <div className="mt-0.5 text-2xs text-ink-400">{hint}</div>}
     </div>
   );
 }

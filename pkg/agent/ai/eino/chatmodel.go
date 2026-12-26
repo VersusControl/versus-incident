@@ -25,6 +25,7 @@ import (
 
 	"github.com/VersusControl/versus-incident/pkg/agent/egress"
 	"github.com/VersusControl/versus-incident/pkg/config"
+	"github.com/VersusControl/versus-incident/pkg/core"
 )
 
 type Options struct {
@@ -51,10 +52,16 @@ const (
 
 var credentialHeaders = []string{"Authorization", "x-api-key", "x-goog-api-key"}
 
+// errNoAPIKey stops a request that would reach a provider without a key.
+var errNoAPIKey = errors.New("eino: no API key for the provider, request not sent")
+
 type runtimeKeyRoundTripper struct {
 	base   http.RoundTripper
 	keyFn  func(ctx context.Context) (key string, ok bool)
 	policy credentialPolicy
+	// needsKey is set for a provider's own address. A configured address may
+	// be a server that takes requests without a key.
+	needsKey bool
 }
 
 func (t runtimeKeyRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -62,15 +69,18 @@ func (t runtimeKeyRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	if t.keyFn == nil && t.policy != credentialNone {
-		return base.RoundTrip(req)
-	}
 	key, ok := "", false
 	if t.keyFn != nil {
 		key, ok = t.keyFn(req.Context())
 	}
 	if !ok && t.policy != credentialNone {
+		if t.needsKey && !hasCredential(req.Header) {
+			return nil, errNoAPIKey
+		}
 		return base.RoundTrip(req)
+	}
+	if key == "" && t.needsKey && t.policy != credentialNone {
+		return nil, errNoAPIKey
 	}
 	clone := req.Clone(req.Context())
 	for _, header := range credentialHeaders {
@@ -89,11 +99,21 @@ func (t runtimeKeyRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 	return base.RoundTrip(clone)
 }
 
+// hasCredential reports whether the SDK put a configured key on the request.
+func hasCredential(headers http.Header) bool {
+	for _, name := range credentialHeaders {
+		if strings.TrimSpace(strings.TrimPrefix(headers.Get(name), "Bearer")) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func (o Options) runtimeKeyFunc() func(context.Context) (string, bool) {
 	return o.RuntimeKeyFunc
 }
 
-func withGuardedRuntimeKeyRoundTripper(c *http.Client, timeout time.Duration, keyFn func(ctx context.Context) (key string, ok bool), policy credentialPolicy, guard egress.Guard) *http.Client {
+func withGuardedRuntimeKeyRoundTripper(c *http.Client, timeout time.Duration, keyFn func(ctx context.Context) (key string, ok bool), policy credentialPolicy, baseURL string, guard egress.Guard) *http.Client {
 	if c == nil {
 		c = &http.Client{Timeout: timeout}
 	}
@@ -101,7 +121,7 @@ func withGuardedRuntimeKeyRoundTripper(c *http.Client, timeout time.Duration, ke
 		guard = egress.NewDefaultGuard()
 	}
 	wrapped := *c
-	wrapped.Transport = guardedRoundTripper{base: runtimeKeyRoundTripper{base: c.Transport, keyFn: keyFn, policy: policy}, guard: guard}
+	wrapped.Transport = guardedRoundTripper{base: runtimeKeyRoundTripper{base: c.Transport, keyFn: keyFn, policy: policy, needsKey: strings.TrimSpace(baseURL) == ""}, guard: guard}
 	checkRedirect := c.CheckRedirect
 	wrapped.CheckRedirect = func(request *http.Request, via []*http.Request) error {
 		if policy != credentialNone && len(via) > 0 && !sameOrigin(request.URL, via[len(via)-1].URL) {
@@ -124,6 +144,9 @@ type guardedRoundTripper struct {
 }
 
 func (transport guardedRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+	if request != nil && !aiAllowed(request.Context()) {
+		return nil, core.ErrAIOff
+	}
 	if request == nil || request.Body == nil || request.Body == http.NoBody {
 		return nil, egress.ErrEgressBlocked
 	}

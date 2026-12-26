@@ -12,14 +12,15 @@ import {
   ChevronDown,
   ChevronUp,
   Eye,
+  Info,
   Loader2,
   UserPlus,
 } from "lucide-react";
 import { api, type IncidentIndex, type IncidentSummary, type IntakeSettings, type OriginCounts } from "@/lib/api";
-import { deliveryErrorLabel, hasDeliveryError, notifyStatusDisplay } from "@/lib/incidentPresentation";
+import { channelName, deliveryErrorLabel, deliveryErrorText, deliveryNotes, deliveryStatusLabel, hasDeliveryError, notifyStatusDisplay } from "@/lib/incidentPresentation";
 import { countWindowLabel } from "@/lib/countWindow";
 import { countsUnavailable, staleCountHint } from "@/lib/incidentCounts";
-import { fmtAbs, fmtRel, incidentTitle, truncate } from "@/lib/format";
+import { alertService, alertServiceWords, fmtAbs, fmtRel, incidentTitle, truncate } from "@/lib/format";
 import { incidentSeverity } from "@/lib/severity";
 import { useTableKeys } from "@/lib/hooks";
 import {
@@ -32,6 +33,7 @@ import {
   type IncidentStatusFilter,
 } from "@/lib/incidentList";
 import { usePagination } from "@/lib/pagination";
+import { usePermission } from "@/lib/usePermission";
 import { useBulkSelection } from "@/lib/useBulkSelection";
 import { SortHeader } from "@/components/SortHeader";
 import { tsValue, useSortableRows } from "@/lib/sortRows";
@@ -57,6 +59,7 @@ import { RefreshButton, REFRESH_FAILED_TEXT } from "@/components/RefreshButton";
 import { ReportsButton } from "@/components/ReportsDialog";
 import { RunAnalysisButton } from "@/components/RunAnalysisButton";
 import { useToast } from "@/components/toastContext";
+import { errorSentence } from "@/lib/plainText";
 
 type StatusFilter = IncidentStatusFilter;
 
@@ -64,6 +67,7 @@ const STATUS_VALUES = INCIDENT_STATUS_VALUES;
 
 // Column count for colSpan cells (skeleton / empty / notify-error rows):
 // select · service · sev · when · title · channels · assigned · notify · status · id · actions
+// Without the select column there is one fewer.
 const COLS = 11;
 
 // useDebounced returns a value that only updates after `delay` ms of no
@@ -79,7 +83,7 @@ function useDebounced<T>(value: T, delay = 300): T {
 
 // useIncidentIndex fetches the incident list one BOUNDED page at a time and
 // accumulates the loaded pages into a single IncidentIndex. The server sends
-// only the most-recent page (default 1000) plus the true whole-set counts, so
+// only the most-recent page plus the true whole-set counts, so
 // the first render is fast on a 100k+ history; further chunks load on demand
 // via the returned listQuery.fetchNextPage (wired to next_offset). Counts and
 // total come from the first page — the true totals, never `incidents.length`.
@@ -133,6 +137,7 @@ function useIncidentIndex(
 // flow — a toast on success/failure. It is only mounted on the webhook tab, so
 // the intake request never fires on the AI-detected tab.
 function WebhookAutoResolveToggle() {
+  const canManage = usePermission("runtime:manage");
   const qc = useQueryClient();
   const toast = useToast();
 
@@ -152,7 +157,7 @@ function WebhookAutoResolveToggle() {
       toast.push({
         tone: "error",
         title: "Couldn't save intake settings",
-        description: err instanceof Error ? err.message : String(err),
+        description: errorSentence(err),
       });
     },
   });
@@ -160,6 +165,7 @@ function WebhookAutoResolveToggle() {
   // Defaults ON — the backend default — until the current value loads.
   const value = intake.data?.auto_resolve_webhook ?? true;
   const busy = intake.isLoading || save.isPending;
+  const locked = busy || !canManage;
 
   return (
     <label
@@ -170,8 +176,8 @@ function WebhookAutoResolveToggle() {
         type="checkbox"
         data-testid="intake-auto-resolve"
         checked={value}
-        disabled={busy}
-        aria-disabled={busy}
+        disabled={locked}
+        aria-disabled={locked}
         onChange={(e) => save.mutate({ auto_resolve_webhook: e.target.checked })}
       />
       Auto-resolve
@@ -191,6 +197,8 @@ function WebhookAutoResolveToggle() {
 export function IncidentsPage() {
   const qc = useQueryClient();
   const toast = useToast();
+  const canAct = usePermission("incidents:act");
+  const cols = canAct ? COLS : COLS - 1;
   const [q, setQ] = useState("");
   const [params] = useSearchParams();
   const rawStatus = params.get("status") ?? "open";
@@ -450,7 +458,7 @@ export function IncidentsPage() {
       toast.push({
         tone: "error",
         title: "Resolve failed",
-        description: err.message,
+        description: errorSentence(err),
         action: { label: "Retry", onClick: () => resolveMut.mutate(i) },
       });
     },
@@ -480,7 +488,7 @@ export function IncidentsPage() {
     },
     extra: (key, i) => {
       const row = pg.pageItems[i];
-      if (!row) return;
+      if (!row || !canAct) return;
       if (key === "a") {
         setAssignFor(row);
         return true;
@@ -596,7 +604,7 @@ export function IncidentsPage() {
               ariaLabel="Search incidents"
               placeholder={
                 searchSupported
-                  ? "Search incidents (title, service, payload)…"
+                  ? "Search incidents (title, service, content)…"
                   : "Filter loaded incidents by id, title or service…"
               }
             />
@@ -622,7 +630,7 @@ export function IncidentsPage() {
           />
         ) : (
           <div className="card overflow-hidden">
-            {bulk.count > 0 && (
+            {canAct && bulk.count > 0 && (
               <BulkActionBar
                 count={bulk.count}
                 actions={bulkActions}
@@ -640,13 +648,15 @@ export function IncidentsPage() {
               <table className="ddt">
                 <thead>
                   <tr>
-                    <th className="w-8">
-                      <SelectAllCheckbox
-                        state={bulk.headerState}
-                        onChange={bulk.toggleAll}
-                      />
-                    </th>
-                    <th className="w-24" />
+                    {canAct && (
+                      <th className="w-8">
+                        <SelectAllCheckbox
+                          state={bulk.headerState}
+                          onChange={bulk.toggleAll}
+                        />
+                      </th>
+                    )}
+                    <th className={canAct ? "w-24" : "w-12"} />
                     <th className="w-28">Service</th>
                     <th className="w-24">Severity</th>
                     <SortHeader
@@ -663,10 +673,10 @@ export function IncidentsPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {isLoading && <SkRows rows={8} cols={COLS} />}
+                  {isLoading && <SkRows rows={8} cols={cols} />}
                   {!isLoading && filtered.length === 0 && (
                     <tr>
-                      <td colSpan={COLS}>
+                      <td colSpan={cols}>
                         <EmptyState
                           title={
                             status === "open"
@@ -695,6 +705,8 @@ export function IncidentsPage() {
                         teamById={teamById}
                         memberById={memberById}
                         rosterLoading={rosterLoading}
+                        selectable={canAct}
+                        cols={cols}
                         selected={bulk.isSelected(i.id)}
                         onToggleSelect={() => bulk.toggle(i.id)}
                         onPeek={() => setPeekId(i.id)}
@@ -729,8 +741,15 @@ export function IncidentsPage() {
                 )}
               </div>
             )}
-            <div className="hidden border-t border-ink-600 px-3 py-1.5 text-2xs text-ink-400 md:block">
-              j/k navigate · Enter open · a assign · r resolve · / search
+            <div
+              data-testid="incident-shortcuts"
+              className="hidden gap-4 border-t border-ink-600 px-3 py-1.5 text-2xs text-ink-400 md:flex"
+            >
+              <span>j/k navigate</span>
+              <span>Enter open</span>
+              {canAct && <span>a assign</span>}
+              {canAct && <span>r resolve</span>}
+              <span>/ search</span>
             </div>
           </div>
         )}
@@ -833,6 +852,7 @@ export function IncidentsPage() {
             i={peek}
             teamById={teamById}
             memberById={memberById}
+            canAct={canAct}
             onAssign={() => {
               setPeekId(null);
               setAssignFor(peek);
@@ -855,12 +875,14 @@ function IncidentPeekBody({
   i,
   teamById,
   memberById,
+  canAct,
   onAssign,
   onResolve,
 }: {
   i: IncidentSummary;
   teamById: Map<string, string>;
   memberById: Map<string, string>;
+  canAct: boolean;
   onAssign: () => void;
   onResolve: () => void;
 }) {
@@ -884,7 +906,7 @@ function IncidentPeekBody({
 
       <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
         <PeekField label="Service">
-          {i.service && i.service !== "_unknown" ? i.service : "—"}
+          {alertServiceWords(i.service)}
         </PeekField>
         <PeekField label="When">
           <span title={fmtAbs(i.created_at)}>{fmtRel(i.created_at)}</span>
@@ -893,7 +915,7 @@ function IncidentPeekBody({
           {i.channels_notified && i.channels_notified.length > 0 ? (
             <span className="flex flex-wrap gap-1">
               {i.channels_notified.map((c) => (
-                <Pill key={c}>{c}</Pill>
+                <Pill key={c}>{channelName(c)}</Pill>
               ))}
             </span>
           ) : (
@@ -912,7 +934,7 @@ function IncidentPeekBody({
             "—"
           )}
         </PeekField>
-        <PeekField label="Notify">{notifyStatusDisplay(i) || "—"}</PeekField>
+        <PeekField label="Notify">{notifyStatusDisplay(i) ? deliveryStatusLabel(notifyStatusDisplay(i)) : "—"}</PeekField>
         <PeekField label="ID">
           <span className="font-mono text-2xs" title={i.id}>
             {i.id.slice(0, 8)}
@@ -922,31 +944,43 @@ function IncidentPeekBody({
 
       {hasDeliveryError(i) && i.notify_error && (
         <div className="rounded-control border border-sev-critical/40 bg-sev-critical/5 p-2 text-2xs text-sev-critical">
-          <span className="font-semibold">{deliveryErrorLabel(i.notify_status)}:</span> {i.notify_error}
+          <span className="font-semibold">{deliveryErrorLabel(i.notify_status)}:</span> <span className="whitespace-pre-line">{deliveryErrorText(i.notify_error)}</span>
         </div>
       )}
 
-      <div className="flex flex-wrap gap-2 border-t border-ink-600 pt-3">
-        <button
-          className="btn"
-          aria-label="Assign team or member"
-          onClick={onAssign}
-        >
-          <UserPlus size={12} aria-hidden />{" "}
-          {hasAssignment ? "Change assignment" : "Assign"}
-        </button>
-        {/* Run analysis mirrors the detail page's action so an operator can
-            trigger it from the list without opening the incident. */}
-        <RunAnalysisButton incidentID={i.id} />
-        <button
-          className="btn"
-          aria-label="Mark incident resolved"
-          disabled={i.resolved}
-          onClick={onResolve}
-        >
-          <CheckCircle2 size={12} aria-hidden /> Resolve
-        </button>
-      </div>
+      {i.notify_status === "pending" && i.notify_error && (
+        <p className="whitespace-pre-line break-words rounded-control bg-sev-warn/10 p-2 text-2xs text-ink-200">{deliveryErrorText(i.notify_error)}</p>
+      )}
+
+      {deliveryNotes(i.notify_notes).map(({ channel, note }) => (
+        <p key={channel} className="break-words rounded-control bg-surface-sunken p-2 text-2xs text-ink-300">
+          <span className="font-semibold">{channelName(channel)}:</span> {note}
+        </p>
+      ))}
+
+      {canAct && (
+        <div className="flex flex-wrap gap-2 border-t border-ink-600 pt-3">
+          <button
+            className="btn"
+            aria-label="Assign team or member"
+            onClick={onAssign}
+          >
+            <UserPlus size={12} aria-hidden />{" "}
+            {hasAssignment ? "Change assignment" : "Assign"}
+          </button>
+          {/* Run analysis mirrors the detail page's action so an operator can
+              trigger it from the list without opening the incident. */}
+          <RunAnalysisButton incidentID={i.id} />
+          <button
+            className="btn"
+            aria-label="Mark incident resolved"
+            disabled={i.resolved}
+            onClick={onResolve}
+          >
+            <CheckCircle2 size={12} aria-hidden /> Resolve
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -957,6 +991,8 @@ function IncidentRow({
   teamById,
   memberById,
   rosterLoading,
+  selectable,
+  cols,
   selected,
   onToggleSelect,
   onPeek,
@@ -968,6 +1004,8 @@ function IncidentRow({
   teamById: Map<string, string>;
   memberById: Map<string, string>;
   rosterLoading: boolean;
+  selectable: boolean;
+  cols: number;
   selected: boolean;
   onToggleSelect: () => void;
   onPeek: () => void;
@@ -988,17 +1026,20 @@ function IncidentRow({
   const hasAssignment =
     !!i.assigned_team_id || (i.assigned_member_ids ?? []).length > 0;
   const notifyFailed = hasDeliveryError(i);
+  const notes = deliveryNotes(i.notify_notes).map(({ channel, note }) => `${channelName(channel)}: ${note}`).join("\n");
 
   return (
     <>
       <tr {...rowProps}>
-        <td className="w-8">
-          <RowSelectCheckbox
-            checked={selected}
-            onChange={onToggleSelect}
-            label={`Select incident ${i.id.slice(0, 8)}`}
-          />
-        </td>
+        {selectable && (
+          <td className="w-8">
+            <RowSelectCheckbox
+              checked={selected}
+              onChange={onToggleSelect}
+              label={`Select incident ${i.id.slice(0, 8)}`}
+            />
+          </td>
+        )}
         <td>
           <div className="flex justify-end gap-1">
             <button
@@ -1012,11 +1053,7 @@ function IncidentRow({
           </div>
         </td>
         <td>
-          {i.service && i.service !== "_unknown" ? (
-            <span className="text-ink-200">{i.service}</span>
-          ) : (
-            <EmptyValue label="Unknown" />
-          )}
+          <span className="text-ink-200">{alertService(i.service)}</span>
         </td>
         <td>
           <SeverityBadge
@@ -1041,10 +1078,10 @@ function IncidentRow({
               {truncate(incidentTitle(i), 80)}
             </Link>
             {!!i.detection_episode_id && (
-              <span className="text-2xs text-ink-400">
-                {(i.occurrence_count ?? 1).toLocaleString()} occurrences
+              <span className="flex flex-wrap gap-x-3 text-2xs text-ink-400">
+                <span>{(i.occurrence_count ?? 1).toLocaleString()} occurrences</span>
                 {i.detection_last_seen && (
-                  <> · last seen {fmtRel(i.detection_last_seen)}</>
+                  <span>last seen {fmtRel(i.detection_last_seen)}</span>
                 )}
               </span>
             )}
@@ -1053,7 +1090,7 @@ function IncidentRow({
         <td>
           <div className="flex flex-wrap gap-1">
             {(i.channels_notified ?? []).map((c) => (
-              <Pill key={c}>{c}</Pill>
+              <Pill key={c}>{channelName(c)}</Pill>
             ))}
             {!i.channels_notified?.length && <EmptyValue label="None" />}
           </div>
@@ -1087,8 +1124,8 @@ function IncidentRow({
               className="-m-1.5 rounded p-1.5"
               onClick={onToggleNotify}
             >
-              <Pill tone="bad" className="gap-0.5">
-                {i.notify_status || "failed"}
+              <Pill tone="bad" className="gap-0.5 whitespace-nowrap">
+                {deliveryStatusLabel(i.notify_status || "failed")}
                 {notifyExpanded ? (
                   <ChevronUp size={10} aria-hidden />
                 ) : !i.notify_status ? (
@@ -1103,7 +1140,10 @@ function IncidentRow({
           ) : notifyStatusDisplay(i) === "nothing sent" ? (
             <span className="text-2xs text-ink-400">nothing sent</span>
           ) : i.notify_status ? (
-            <Pill tone="accent">{i.notify_status}</Pill>
+            <span className="inline-flex items-center gap-1">
+              <Pill tone="accent" className="whitespace-nowrap">{deliveryStatusLabel(i.notify_status)}</Pill>
+              {notes && <span role="img" aria-label={notes} title={notes} className="text-ink-300"><Info size={12} aria-hidden /></span>}
+            </span>
           ) : (
             <EmptyValue />
           )}
@@ -1118,11 +1158,11 @@ function IncidentRow({
       {notifyFailed && notifyExpanded && (
         <tr id={`notify-err-${i.id}`}>
           <td
-            colSpan={COLS}
+            colSpan={cols}
             className="bg-sev-critical/5 px-3 py-2 text-2xs text-sev-critical"
           >
             <span className="font-semibold">{deliveryErrorLabel(i.notify_status)}:</span>{" "}
-            {i.notify_error || "No error detail was recorded for this send."}
+            {i.notify_error ? <span className="whitespace-pre-line">{deliveryErrorText(i.notify_error)}</span> : "The reason was not recorded."}
           </td>
         </tr>
       )}

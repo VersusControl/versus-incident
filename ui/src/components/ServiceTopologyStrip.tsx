@@ -58,7 +58,7 @@ function NodeButton({
 }) {
   const affected = health && ["degraded", "critical", "pressure", "creeping"].includes(health.severity);
   const Icon = affected ? ShieldAlert : health?.severity === "nominal" ? CheckCircle2 : CircleHelp;
-  const status = health ? (impactLabels[health.severity] ?? "Unknown") : "No health snapshot";
+  const status = health ? (impactLabels[health.severity] ?? "Unknown") : "No health data";
   return (
     <button
       type="button"
@@ -77,8 +77,8 @@ function NodeButton({
 function emptyCopy(availability: string) {
   if (availability === "not_configured") return "No service dependencies are configured.";
   if (availability === "no_data") return "No service dependency data is available.";
-  if (availability === "restricted") return "Service topology is unavailable for this session.";
-  if (availability === "error") return "Service topology is currently unavailable.";
+  if (availability === "restricted") return "Your role does not allow the service map. Ask an admin for access.";
+  if (availability === "error") return "Could not load the service map. Try again.";
   return "No service dependencies were returned.";
 }
 
@@ -109,7 +109,7 @@ export function ServiceTopologyStrip({
     if (!unavailableActivation) return;
     setAnnouncement("");
     const announceTimer = window.setTimeout(() => {
-      setAnnouncement(`${unavailableActivation.service} is not represented in the current health snapshot.`);
+      setAnnouncement(`${unavailableActivation.service} has no health data right now.`);
     }, 0);
     const clearTimer = window.setTimeout(() => setAnnouncement(""), 5_000);
     return () => {
@@ -159,7 +159,7 @@ export function ServiceTopologyStrip({
       {refreshWarning}
       <div className="mb-2 flex flex-wrap items-center gap-2 text-2xs text-ink-400">
         {provenance.map((label) => <span key={label} className="topology-provenance">{label}</span>)}
-        {topology.availability === "partial" && <span className="inline-flex items-center gap-1 text-sev-warn"><AlertCircle size={12} aria-hidden />Partial coverage</span>}
+        {topology.availability === "partial" && <span className="inline-flex items-center gap-1 text-sev-warn"><AlertCircle size={12} aria-hidden />Some data is missing</span>}
       </div>
       <div className="topology-scroll" data-testid="service-topology-strip" tabIndex={0} aria-label="Service dependency relationships; scroll horizontally for more">
         <div className="topology-track" role="list">

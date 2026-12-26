@@ -13,6 +13,7 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/core"
 	"github.com/VersusControl/versus-incident/pkg/stats"
 	"github.com/VersusControl/versus-incident/pkg/storage"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 // Pattern is one entry in the on-disk catalog (`patterns.json`).
@@ -335,7 +336,7 @@ func (c *Catalog) All() []*Pattern {
 	if s := catalogStore(); s != nil {
 		out, _, err := s.Snapshot()
 		if err != nil {
-			log.Printf("agent: catalog snapshot failed, serving local view: %v", err)
+			log.Printf("agent: catalog snapshot failed, serving local view: %v", utils.SafeErrorText(err))
 		} else {
 			sort.Slice(out, func(i, j int) bool { return out[i].Count > out[j].Count })
 			return out
@@ -383,7 +384,7 @@ func (c *Catalog) PatternsPage(opts CatalogPageOptions) ([]*Pattern, int, error)
 		// and page it in Go. On a snapshot error fall through to the local
 		// in-memory view, exactly as All() does.
 		if all, _, err := s.Snapshot(); err != nil {
-			log.Printf("agent: catalog snapshot failed, serving local view: %v", err)
+			log.Printf("agent: catalog snapshot failed, serving local view: %v", utils.SafeErrorText(err))
 		} else {
 			page, total := pagePatterns(all, opts)
 			return page, total, nil
@@ -450,7 +451,7 @@ func (c *Catalog) ServicesPage(opts CatalogPageOptions) ([]ServiceRow, int, erro
 			return pager.ListServicesPage(opts)
 		}
 		if _, services, err := s.Snapshot(); err != nil {
-			log.Printf("agent: catalog snapshot failed, serving local services view: %v", err)
+			log.Printf("agent: catalog snapshot failed, serving local services view: %v", utils.SafeErrorText(err))
 		} else {
 			page, total := pageServices(services, opts)
 			return page, total, nil
@@ -984,7 +985,7 @@ func (c *Catalog) AllServices() map[string]ServiceInfo {
 	if s := catalogStore(); s != nil {
 		_, services, err := s.Snapshot()
 		if err != nil {
-			log.Printf("agent: catalog snapshot failed, serving local services view: %v", err)
+			log.Printf("agent: catalog snapshot failed, serving local services view: %v", utils.SafeErrorText(err))
 		} else {
 			return services
 		}

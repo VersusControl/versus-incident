@@ -5,6 +5,7 @@
 // shell over these helpers.
 
 import { ApiError } from "@/lib/api";
+import { errorSentence } from "@/lib/plainText";
 import type { ChannelSettingsView, ChannelFieldSchema } from "@/lib/api";
 
 // CHANNELS is the closed, ordered set of notification channels the override
@@ -99,7 +100,7 @@ export function fieldSetLabel(set: boolean, hint: string): string {
 // NO_ENCRYPTION_KEY_FALLBACK is shown when the server omits a remedy on the
 // no_encryption_key denial for a channel secret write.
 export const NO_ENCRYPTION_KEY_FALLBACK =
-  "The server has no master key configured, so the channel secret cannot be stored. Set VERSUS_ENTERPRISE_SECRET_KEY on the server and retry.";
+  "Set VERSUS_ENTERPRISE_SECRET_KEY on the server so Versus can store the channel secret safely, then try again.";
 
 // extractCode pulls the structured `code` discriminator out of an ApiError body.
 export function extractCode(err: unknown): string {
@@ -167,6 +168,25 @@ export function buildChannelPut(
     fields[f.name] = raw;
   }
   return { enable, fields };
+}
+
+/** Why the SMTP password has to be entered again: the saved one is not sent to another mail server. */
+export function smtpPasswordNeeded(channel: string, view: ChannelSettingsView | undefined, values: Record<string, string>): string | null {
+  if (channel !== "email" || !view?.fields.password?.set || (values.password ?? "").trim()) return null;
+  const changed = ["smtp_host", "smtp_port"].some((name) => (values[name] ?? "").trim().toLowerCase() !== (view.fields[name]?.hint ?? "").trim().toLowerCase());
+  return changed ? "Enter the password again, because the mail server changed." : null;
+}
+
+/** The server's own sentence when it refuses a save without the SMTP password. */
+export function passwordRequiredMessage(err: unknown): string | null {
+  return extractCode(err) === "password_required" ? errorSentence(err, "Enter the password again, because the mail server changed.") : null;
+}
+
+/** The server's own sentence when it refuses to send a saved client secret to another issuer. */
+export function clientSecretRequiredMessage(err: unknown): string | null {
+  return ["client_secret_required", "secret_required", "password_required"].includes(extractCode(err))
+    ? errorSentence(err, "Enter the client secret again, because the issuer changed.")
+    : null;
 }
 
 // initialChannelValues seeds a channel's form from its masked view: non-secret

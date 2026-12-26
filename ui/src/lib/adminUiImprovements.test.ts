@@ -156,9 +156,7 @@ describe("Services page — grace bar + Grace column + status fix", () => {
   });
 
   it("fixes Status to read the server in_grace (same source as the detail page)", () => {
-    // The old hard-coded <Pill tone="good">tracked</Pill> for every row is gone;
-    // status now branches on info.in_grace.
-    expect(/info\.in_grace \?/.test(servicesPage)).toBe(true);
+    expect(servicesPage.includes("<GracePill inGrace={info.in_grace} />")).toBe(true);
   });
 });
 

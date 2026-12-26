@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -327,7 +328,7 @@ func TestReportCaption_UsesConfiguredTitle(t *testing.T) {
 // the built model so the renderer and caption draw it.
 func TestBuildWindowModel_CarriesConfiguredTitle(t *testing.T) {
 	st := windowStore(t)
-	model, err := buildWindowModel(st, testScrubber(t),
+	model, err := buildWindowModel(t.Context(), st, testScrubber(t),
 		ReportSettings{Enable: true, IncludeChart: true, Title: "Weekly Ops Digest"}, "24h")
 	if err != nil {
 		t.Fatalf("buildWindowModel: %v", err)
@@ -459,6 +460,14 @@ func TestReport_EndToEnd_NoSecretInRenderedPNG(t *testing.T) {
 	}
 }
 
+func trendOf(recs []*storage.IncidentRecord, start, end time.Time, unit string, loc *time.Location) []core.Bucket {
+	trend := newTrendTally(start, end, unit, loc)
+	for _, rec := range recs {
+		trend.add(rec)
+	}
+	return trend.buckets
+}
+
 func TestBuildTrend_HourlyBucketing(t *testing.T) {
 	start := time.Date(2026, 7, 4, 8, 0, 0, 0, time.UTC)
 	end := time.Date(2026, 7, 4, 12, 0, 0, 0, time.UTC) // 4 hourly slots: 08,09,10,11
@@ -467,7 +476,7 @@ func TestBuildTrend_HourlyBucketing(t *testing.T) {
 		rec("b", "s", "high", storage.OriginWebhook, "webhook", false, time.Date(2026, 7, 4, 8, 45, 0, 0, time.UTC)),
 		rec("c", "s", "high", storage.OriginAIDetect, "agent", false, time.Date(2026, 7, 4, 11, 5, 0, 0, time.UTC)),
 	}
-	buckets := buildTrend(recs, start, end, "hour", time.UTC)
+	buckets := trendOf(recs, start, end, "hour", time.UTC)
 	if len(buckets) != 4 {
 		t.Fatalf("buckets = %d, want 4", len(buckets))
 	}
@@ -486,7 +495,7 @@ func TestBuildTrend_DailyBoundedTo7(t *testing.T) {
 	start := time.Date(2026, 6, 28, 0, 0, 0, 0, time.UTC)
 	end := time.Date(2026, 7, 5, 0, 0, 0, 0, time.UTC) // 7 daily slots
 	var recs []*storage.IncidentRecord
-	buckets := buildTrend(recs, start, end, "day", time.UTC)
+	buckets := trendOf(recs, start, end, "day", time.UTC)
 	if len(buckets) != 7 {
 		t.Fatalf("daily buckets = %d, want 7 (bounded)", len(buckets))
 	}
@@ -507,6 +516,16 @@ func (r *rangeStore) ListIncidentsInRange(start, end time.Time, _ int) ([]*stora
 	return r.recs, nil
 }
 
+func walkedIncidents(t *testing.T, st storage.Provider, start, end time.Time) ([]*storage.IncidentRecord, error) {
+	t.Helper()
+	var got []*storage.IncidentRecord
+	err := storage.WalkIncidentsInRange(t.Context(), st, start, end, func(rec *storage.IncidentRecord) error {
+		got = append(got, rec)
+		return nil
+	})
+	return got, err
+}
+
 func TestIncidentsInWindow_FallbackFilter(t *testing.T) {
 	st := storage.NewMemory()
 	now := time.Now().UTC()
@@ -515,9 +534,9 @@ func TestIncidentsInWindow_FallbackFilter(t *testing.T) {
 	_ = st.SaveIncident(in)
 	_ = st.SaveIncident(old)
 
-	got, err := incidentsInWindow(st, now.Add(-24*time.Hour), now)
+	got, err := walkedIncidents(t, st, now.Add(-24*time.Hour), now)
 	if err != nil {
-		t.Fatalf("incidentsInWindow: %v", err)
+		t.Fatalf("WalkIncidentsInRange: %v", err)
 	}
 	if len(got) != 1 || got[0].ID != "in" {
 		t.Fatalf("window filter = %+v, want just the in-window record", got)
@@ -528,9 +547,9 @@ func TestIncidentsInWindow_UsesRangeLister(t *testing.T) {
 	rs := &rangeStore{Provider: storage.NewMemory(), recs: []*storage.IncidentRecord{rec("r", "s", "high", storage.OriginAIDetect, "agent", false, time.Now())}}
 	start := time.Now().Add(-24 * time.Hour)
 	end := time.Now()
-	got, err := incidentsInWindow(rs, start, end)
+	got, err := walkedIncidents(t, rs, start, end)
 	if err != nil {
-		t.Fatalf("incidentsInWindow: %v", err)
+		t.Fatalf("WalkIncidentsInRange: %v", err)
 	}
 	if len(got) != 1 || rs.gotStart.IsZero() {
 		t.Fatalf("RangeLister not used: got=%v start=%v", got, rs.gotStart)
@@ -890,4 +909,79 @@ func providerNames(providers []core.AlertProvider) []string {
 		names = append(names, p.Name())
 	}
 	return names
+}
+
+// walkingStore hands out its incidents one by one and refuses every read that
+// returns them together.
+type walkingStore struct {
+	storage.Provider
+	t       *testing.T
+	records func(yield func(*storage.IncidentRecord) error) error
+	ctx     context.Context
+}
+
+func (s *walkingStore) ListIncidents(int) ([]*storage.IncidentRecord, error) {
+	s.t.Error("the report listed its window")
+	return nil, nil
+}
+
+func (s *walkingStore) ListIncidentsInRange(time.Time, time.Time, int) ([]*storage.IncidentRecord, error) {
+	return s.ListIncidents(0)
+}
+
+func (s *walkingStore) WalkIncidentsInRange(ctx context.Context, _, _ time.Time, visit func(*storage.IncidentRecord) error) error {
+	s.ctx = ctx
+	return s.records(visit)
+}
+
+// The rows a report walks carry no content; their severity, verdict and title
+// come from the row, and the caller's context reaches the store.
+func TestBuildWindowModel_WalksRowsWithoutContent(t *testing.T) {
+	now := time.Now()
+	st := &walkingStore{Provider: storage.NewMemory(), t: t, records: func(visit func(*storage.IncidentRecord) error) error {
+		for _, r := range []*storage.IncidentRecord{
+			{ID: "severe-one", Title: "Payments down", Service: "payments", Severity: "critical", CreatedAt: now.Add(-time.Minute)},
+			{ID: "verdict-one", Title: "Slow", Service: "payments", Verdict: "warning", Resolved: true, CreatedAt: now.Add(-2 * time.Minute)},
+			{ID: "plain-one", Service: "db", CreatedAt: now.Add(-3 * time.Minute)},
+		} {
+			if err := visit(r); err != nil {
+				return err
+			}
+		}
+		return nil
+	}}
+	type key struct{}
+	ctx := context.WithValue(t.Context(), key{}, "caller")
+	model, err := buildWindowModel(ctx, st, testScrubber(t), ReportSettings{Enable: true}, "24h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bands := map[string]int{}
+	for _, bucket := range model.BySeverity {
+		bands[bucket.Label] = bucket.Count
+	}
+	if model.Total != 3 || model.Open != 2 || model.Resolved != 1 || bands["critical"] != 1 || bands["medium"] != 1 || bands["unknown"] != 1 {
+		t.Fatalf("model = %+v bands=%v", model, bands)
+	}
+	if len(model.Notable) != 1 || model.Notable[0].Title != "Payments down" || model.TopServices[0].Label != "payments" || model.TopServices[0].Count != 2 {
+		t.Fatalf("notable=%+v services=%+v", model.Notable, model.TopServices)
+	}
+	if st.ctx.Value(key{}) != "caller" {
+		t.Fatal("the walk did not get the caller's context")
+	}
+}
+
+func TestReportTallyBoundsTheServicesItKeeps(t *testing.T) {
+	now := time.Now()
+	tally := newReportTally("24h", now.Add(-24*time.Hour), now, "hour", nil, true, time.UTC)
+	const extra = 50
+	for i := range maxReportServices + extra {
+		tally.add(&storage.IncidentRecord{ID: "incident", Service: fmt.Sprintf("service-%d", i), CreatedAt: now.Add(-time.Minute)})
+	}
+	if len(tally.services) != maxReportServices {
+		t.Fatalf("kept %d services, want %d", len(tally.services), maxReportServices)
+	}
+	if model := tally.finish(); model.Total != maxReportServices+extra || len(model.TopServices) != 5 {
+		t.Fatalf("total=%d top=%d", model.Total, len(model.TopServices))
+	}
 }

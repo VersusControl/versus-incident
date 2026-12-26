@@ -250,7 +250,7 @@ test.describe("Kubernetes explorer flow and first-sync experience", () => {
       return prog.counts?.Deployment && prog.counts?.Namespace === 27 && prog.node_count === 12 ? prog : null;
     }, { timeout: 30_000, intervals: [300, 500] }).not.toBeNull();
 
-    // Verify Listing resources step shows initial counts before Pods finish.
+    // Verify Reading resources step shows initial counts before Pods finish.
     // The first-sync steps render each count as its own chip, so the separator-free chips and
     // the comma-joined group name are asserted instead of a dotted phrase.
     const initialSteps = firstPage.getByRole("list", { name: "First sync steps", exact: true });
@@ -298,7 +298,7 @@ test.describe("Kubernetes explorer flow and first-sync experience", () => {
 
       await expect(stepItems.nth(1)).toHaveAttribute("data-step", "listing");
       await expect(stepItems.nth(1)).toHaveAttribute("data-state", "active");
-      await expect(stepItems.nth(1)).toContainText("Listing resources");
+      await expect(stepItems.nth(1)).toContainText("Reading resources");
       // Each listed count is its own chip, separated by spacing only; the group
       // name is the readable comma-joined phrase.
       const listingCounts = stepItems.nth(1).locator("[data-first-sync-counts]");
@@ -354,7 +354,7 @@ test.describe("Kubernetes explorer flow and first-sync experience", () => {
       await saveCapture(page, "kubernetes-explorer-pending-note", vp.width, theme, "core-published");
     }
 
-    // Verify Issues tab during core-published phase counts pending-only as ready and shows "Evidence loading" note when expanded
+    // Verify Issues tab during core-published phase counts pending-only as ready and shows "Loading" note when expanded
     const firstTabs = firstPage.getByRole("tablist", { name: "Kubernetes views", exact: true }).getByRole("tab");
     await firstTabs.nth(2).click();
     const coreIssuesSection = firstPage.getByRole("region", { name: "Kubernetes issues", exact: true });
@@ -363,7 +363,7 @@ test.describe("Kubernetes explorer flow and first-sync experience", () => {
     const coreAppArticle = coreIssuesSection.getByRole("article", { name: "Deployment app-00000", exact: true }).first();
     await expect(coreAppArticle).toBeVisible({ timeout: 15_000 });
     await coreAppArticle.getByRole("button", { name: "Expand app-00000", exact: true }).click();
-    await expect(coreAppArticle.locator("[data-pending-note]").first()).toHaveText("Evidence loading", { timeout: 15_000 });
+    await expect(coreAppArticle.locator("[data-pending-note]").first()).toHaveText("Loading", { timeout: 15_000 });
     await firstTabs.nth(0).click();
 
     // 3. Release configmaps hold so the full set lands and the quiet pending note disappears
@@ -587,7 +587,7 @@ test.describe("Kubernetes explorer flow and first-sync experience", () => {
         await expect(rangeGroup).toHaveAttribute("aria-busy", "true");
         await expect(rangeGroup.getByRole("status", { name: "Loading timeline range", exact: true })).toBeVisible();
         await expect(timelineSection.locator("[data-timeline-list]")).toHaveClass(/opacity-60/);
-        await expect(timelineSection.getByLabel("Loading projected change history")).toHaveCount(0);
+        await expect(timelineSection.getByLabel("Loading change history")).toHaveCount(0);
         expect(await timelineList.getByRole("listitem").count()).toBeGreaterThan(0);
         expect(await timelineList.evaluate((el) => (el as HTMLElement).dataset.qaKeepInstance)).toBe("timeline-list-1");
 
@@ -649,7 +649,7 @@ test.describe("Kubernetes explorer flow and first-sync experience", () => {
         await expect(timelineSection.getByRole("combobox", { name: "Timeline kind" })).toHaveCount(0);
         await expect(timelineSection.getByText("Deployment load-0000/app-00000", { exact: true })).toBeVisible();
         await expect(timelineSection.getByRole("link", { name: "Clear root filter", exact: true })).toBeVisible();
-        await expect(timelineSection.getByText(/^centred \d{2}:\d{2}:\d{2}$/)).toBeVisible();
+        await expect(timelineSection.getByText(/^Around \d{2}:\d{2}:\d{2}$/)).toBeVisible();
 
         // Wait for chart lane and Logs at break section to be mounted while break-logs is still in flight
         await expect(timelineSection.getByRole("region", { name: "Timeline lane app-00000", exact: true })).toBeVisible({ timeout: 20_000 });
@@ -752,7 +752,7 @@ test.describe("Kubernetes explorer flow and first-sync experience", () => {
         await expect(detailRangeGroup).toHaveAttribute("aria-busy", "true");
         await expect(detailRangeGroup.getByRole("status", { name: "Loading timeline range", exact: true })).toBeVisible();
         await expect(detailChartArea).toHaveClass(/opacity-60/);
-        await expect(timelineSection.getByLabel("Loading related root change history")).toHaveCount(0);
+        await expect(timelineSection.getByLabel("Loading related changes")).toHaveCount(0);
         expect(await detailChartArea.evaluate((el) => (el as HTMLElement).dataset.qaDetailChart)).toBe("kept");
 
         await saveCapture(page, "kubernetes-explorer-break-detail", vp.width, theme, "range-loading");
@@ -772,7 +772,7 @@ test.describe("Kubernetes explorer flow and first-sync experience", () => {
         const sourcesRegion = sidePanel.getByRole("region", { name: "Sources", exact: true });
         await expect(topMessagesRegion).toBeVisible();
         await expect(sourcesRegion).toBeVisible();
-        await expect(topMessagesRegion.getByText("9 unique", { exact: true })).toBeVisible();
+        await expect(topMessagesRegion.getByText("9 unique messages", { exact: true })).toBeVisible();
         await expect(topMessagesRegion.getByRole("listitem")).toHaveCount(5);
 
         const firstMsgText = topMessagesRegion.getByRole("listitem").first().locator("span[title]");

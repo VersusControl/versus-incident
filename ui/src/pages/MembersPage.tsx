@@ -1,3 +1,4 @@
+import { isNotConfiguredAnswer } from "@/lib/kubernetesConnector";
 import { useId, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Pencil, Plus, Trash2 } from "lucide-react";
@@ -31,6 +32,7 @@ import { SkRows } from "@/components/Skeleton";
 import { FilterBar } from "@/components/FilterBar";
 import { SearchInput } from "@/components/SearchInput";
 import { useToast } from "@/components/toastContext";
+import { errorSentence } from "@/lib/plainText";
 
 // RbacBinding is what the enterprise RBAC members surface contributes to one
 // roster row: the member's effective role and the subject the role-change
@@ -128,7 +130,7 @@ export function MembersPanel() {
       toast.push({
         tone: "error",
         title: `Couldn't delete ${m.name}`,
-        description: err.message,
+        description: errorSentence(err),
         action: { label: "Retry", onClick: () => del.mutate(m) },
       });
     },
@@ -149,7 +151,7 @@ export function MembersPanel() {
       toast.push({
         tone: "error",
         title: "Couldn't change the role",
-        description: err instanceof Error ? err.message : String(err),
+        description: errorSentence(err),
       });
     },
     onSettled: () => setPendingRoleSubject(null),
@@ -244,7 +246,7 @@ export function MembersPanel() {
                   const direct = assignments.data?.assignments.find((assignment) => assignment.subject === binding?.subject);
                   const roleClusters = direct ? direct.clusters ?? [] : binding?.clusters;
                   const canPreserveScope = !clusterCatalog.data?.multiple || Boolean(roleClusters?.length) || binding?.clusters === null || Boolean(direct && binding?.clusters?.length);
-                  const connectorAbsent = clusterCatalog.error instanceof ApiError && clusterCatalog.error.status === 503 && clusterCatalog.error.message === "Kubernetes connector is not configured";
+                  const connectorAbsent = isNotConfiguredAnswer(clusterCatalog.error);
                   const canManageScope = connectorAbsent || clusterCatalog.isSuccess && (!clusterCatalog.data.multiple || assignments.isSuccess);
                   const aff = memberAffordances({
                     rbacActive,
@@ -553,7 +555,7 @@ function MemberEditor({
       toast.push({
         tone: "error",
         title: isNew ? "Couldn't create member" : "Couldn't save member",
-        description: err.message,
+        description: errorSentence(err),
       });
     },
   });

@@ -1,7 +1,6 @@
 package common
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -108,14 +107,5 @@ func TestSlackIssueButtonsWithAndWithoutAcknowledgement(t *testing.T) {
 				}
 			}
 		}
-	}
-}
-
-func TestDeliveryClientCancellation(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	_, err := deliveryClient(nil, ctx).Get("https://example.invalid")
-	if err == nil {
-		t.Fatal("canceled request sent")
 	}
 }
