@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="410" viewBox="0 0 760 410" style="max-width:100%;height:auto" role="img" aria-label="On the left, the trained log stream in detect mode: known declined card and cart read lines stay quiet while a new line, checkout error: payment processor acme-pay did not answer within 30s, repeats 60 times; on the right, one incident, Anomaly: checkout-api, with WARN and open badges, a summary saying the new pattern repeated, with sample lines, and the next step check acme-pay status; the incident is sent to your channels, Slack and Teams, and a dashed branch shows it also goes to on call only when it is high or critical; without an AI key the summary is templated, with an AI key the AI writes the summary and next steps">
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="410" viewBox="0 0 760 410" style="max-width:100%;height:auto" role="img" aria-label="On the left, the trained log stream in detect mode: known declined card and cart read lines stay quiet while a new line, checkout error: payment processor acme-pay did not answer within 30s, repeats 60 times; on the right, one incident, New log message in checkout-api, with WARN and open badges, a summary saying the new pattern repeated, with sample lines, and the next step check acme-pay status; the incident is sent to your channels, Slack and Teams, and a dashed branch shows it also goes to on call only when it is high or critical; without an AI key the summary is templated, with an AI key the AI writes the summary and next steps">
   <title>Detect mode turns a new pattern into an incident</title>
   <desc>Left: a trained log stream where a new acme-pay timeout appears among known checkout-api lines; right: one incident for checkout-api with severity, status, summary and next steps, sent to Slack and Teams, and to on call only when high or critical, with a templated summary when there is no AI key</desc>
   <defs>
@@ -53,7 +53,7 @@
   <text x="454" y="145" class="f11 b amb mid">WARN</text>
   <rect x="486" y="132" width="44" height="18" rx="9" fill="#FFFFFF" stroke="#12222F"/>
   <text x="508" y="145" class="f11 nm mid">open</text>
-  <text x="430" y="174" class="f14 b nm">Anomaly: checkout-api</text>
+  <text x="430" y="174" class="f14 b nm">New log message in checkout-api</text>
   <text x="430" y="196" class="f12 nm">New pattern, repeated, with sample lines</text>
   <text x="430" y="216" class="f12 nm">Next steps: check acme-pay status</text>
 

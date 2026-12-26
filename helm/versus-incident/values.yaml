@@ -322,6 +322,9 @@ storage:
   type: file        # file | postgres  (env: STORAGE_TYPE)
   file:
     maxIncidents: 1000
+    # Memory the kept incidents may use, in bytes (48 MiB). The oldest are
+    # dropped first. Raise it only together with resources.limits.memory.
+    maxHistoryBytes: 50331648
   # Persistence for the file backend. The data path is fixed at /app/data.
   # Required when storage.type=file and you want detect-log / pattern-catalog
   # / incident-history to survive pod restarts. When disabled, an emptyDir is
@@ -519,8 +522,9 @@ agent:
     # time (search-only; never executes remediation). The tool is registered
     # only when embeddingModel is set AND a storage backend is available.
     # The query is scrubbed through the redactor BEFORE it is embedded; set
-    # agent.ai.provider to ollama (or gemini) to keep embeddings inside the
-    # cluster. Place your *.md runbooks under <data>/runbooks (mount
+    # agent.ai.provider to ollama, or agent.ai.baseUrl to a server in your own
+    # network, to keep embeddings there. Every other provider, Gemini included,
+    # is a cloud service. Place your *.md runbooks under <data>/runbooks (mount
     # them into the pod); the server auto-ingests them at boot.
     #
     findRunbook:
@@ -639,11 +643,41 @@ alert:
   # Log the body of every incoming alert. Off by default because bodies can
   # carry sensitive data.
   debugBody: false
+  # Longest one send to a channel or on-call provider may take (1s to 14s).
+  sendTimeout: 10s
+  # Largest alert request in bytes, after unpacking gzip (65536 to 4194304). A
+  # larger one is refused with 413, and most senders do not send it again.
+  maxRequestBytes: 1048576
+  # Most alerts in one request when the body is an array (1 to 5000).
+  maxAlertsPerRequest: 500
+  # Stored alerts that may wait to be sent, when a flood arrives or a channel
+  # does not answer (100 to 1000000). More are refused with 503, and the sender
+  # sends them again.
+  maxWaitingAlerts: 100000
+  # The same for one sender (100 to maxWaitingAlerts). Senders behind one ingress
+  # or proxy count as one, so raise this when many of them share it.
+  maxWaitingAlertsPerSource: 10000
+  # Token that senders need to post alerts to /api/incidents. Empty (the
+  # default) means none: anyone who can reach the URL can send alerts. Senders
+  # send it as "Authorization: Bearer <token>" or in the X-Alert-Token header.
+  # At least 16 characters, for example from: openssl rand -hex 32
+  # To change it without losing alerts, set both tokens separated by a comma,
+  # update the senders, then remove the old one.
+  tokens: ""
+  # Read the token from a Secret you create instead. The app refuses to start
+  # until the Secret holds one, for example:
+  #   kubectl -n <namespace> create secret generic versus-alert-token \
+  #     --from-literal=alert_tokens=$(openssl rand -hex 32)
+  # The app reads the Secret only when it starts. After changing it, restart
+  # the pods with "kubectl rollout restart".
+  tokensExistingSecret: ""
+  tokensExistingSecretKey: "alert_tokens"
   
   slack:
     enable: false
     token: ""
     channelId: ""
+    otherChannelIds: [] # Optional. When set, a request may pick only these besides the default, with ?slack_channel_id=
     templatePath: "/app/config/slack_message.tmpl"
     kubernetesIssueTemplatePath: "" # Empty selects the shipped Kubernetes issue template.
     messageProperties:
@@ -655,6 +689,7 @@ alert:
     enable: false
     botToken: ""
     chatId: ""
+    otherChatIds: [] # Optional. When set, a request may pick only these besides the default, with ?telegram_chat_id=
     templatePath: "/app/config/telegram_message.tmpl"
     kubernetesIssueTemplatePath: "" # Empty selects the shipped Kubernetes issue template.
     useProxy: false  # Set to true to use global proxy settings for Telegram API calls
@@ -663,7 +698,9 @@ alert:
     enable: false
     botToken: ""
     userId: ""
+    otherUserIds: [] # Optional. When set, a request may pick only these besides the default, with ?viber_user_id=
     channelId: ""
+    otherChannelIds: [] # Optional. When set, a request may pick only these besides the default, with ?viber_channel_id=
     apiType: "channel" # "bot" or "channel"
     templatePath: "/app/config/viber_message.tmpl"
     kubernetesIssueTemplatePath: "" # Empty selects the shipped Kubernetes issue template.
@@ -676,6 +713,7 @@ alert:
     username: ""
     password: ""
     to: ""
+    otherRecipients: [] # Optional. When set, a request may pick only these besides the default, with ?email_to=
     subject: "Incident Alert"
     templatePath: "/app/config/email_message.tmpl"
     kubernetesIssueTemplatePath: "" # Empty selects the shipped Kubernetes issue template.
@@ -864,67 +902,89 @@ externalRedis:
 # Templates configuration
 # If not provided, the default templates included in the container will be used
 # To use a custom template, uncomment the relevant template section and modify it
+# An alert holds text that others wrote. Keep escapeSlack, escapeHTML,
+# escapeTeams or escapeLark before each field you add, and slackURL, linkURL or
+# markdownURL before each address, so that it cannot turn into a link or a
+# mention. The email template needs only linkURL.
 templates: {}
   # Custom Slack template (optional - if not defined, the default from the container will be used)
+  # Put the Slack member ID of your on-call engineer in place of U0123456789.
   # slack: |
-  #   *Critical Error in {{.ServiceName}}*
-  #   ----------
-  #   Error Details:
+  #   {{- range $alert := describeAlerts . }}
+  #   *{{ upper $alert.Status }}: {{ escapeSlack (or $alert.Title "Alert") }}*
+  #   Service: {{ escapeSlack (or $alert.Service "Not given") }}
   #   ```
-  #   {{.Logs}}
+  #   {{ escapeSlack (codeBlock (or $alert.Text $alert.Logs "No description.")) }}
   #   ```
-  #   ----------
-  #   Owner <@{{.UserID}}> please investigate
-  
+  #   {{- end }}
+  #   Owner <@U0123456789> please investigate
+  #   {{ if slackURL .AckURL }}<{{ slackURL .AckURL }}|Acknowledge>{{ else if .AckURL }}Acknowledge: {{ escapeSlack .AckURL }}{{ end }}
+
   # Custom Telegram template (optional - if not defined, the default from the container will be used)
   # telegram: |
-  #   🚨 <b>Critical Error Detected!</b> 🚨
-  #   📌 <b>Service:</b> {{.ServiceName}}
-  #   ⚠️ <b>Error Details:</b>
-  #   {{.Logs}}
-  
+  #   {{- range $alert := describeAlerts . }}
+  #   🚨 <b>{{ upper $alert.Status }}: {{ escapeHTML (or $alert.Title "Alert") }}</b>
+  #   📌 <b>Service:</b> {{ escapeHTML (or $alert.Service "Not given") }}
+  #   ⚠️ <b>Details:</b>
+  #   {{ escapeHTML (or $alert.Text $alert.Logs "No description.") }}
+  #   {{- end }}
+  #   {{ if linkURL .AckURL }}<a href="{{ escapeHTML (linkURL .AckURL) }}">Acknowledge</a>{{ else if .AckURL }}Acknowledge: {{ escapeHTML .AckURL }}{{ end }}
+
   # Custom Microsoft Teams template (optional - if not defined, the default from the container will be used)
   # msteams: |
-  #   # Critical Error in {{.ServiceName}}
-  #    
-  #   ### Error Details:
+  #   {{- range $alert := describeAlerts . }}
+  #   **{{ upper $alert.Status }}: {{ escapeTeams (or $alert.Title "Alert") }}**
   #   
-  #   ```{{.Logs}}```
+  #   **Service:** {{ escapeTeams (or $alert.Service "Not given") }}
   #   
-  #   ## Additional Information
+  #   **Severity:** {{ escapeTeams (or $alert.Severity "Not given") }}
   #   
-  #   - Source: {{.Source}}
-  #   - Severity: {{.Severity}}
-  #   - Incident ID: {{.IncidentID}}
-  #   
-  #   Please [investigate immediately](https://your-dashboard-url.com/incidents/{{.IncidentID}})
-  #   
-  #   *Alert sent by Versus Incident Management*
-  
+  #   {{ escapeTeams (or $alert.Text $alert.Logs "No description.") }}
+  #   {{ range $link := $alert.Links }}{{ if markdownURL $link.URL }}
+  #   [{{ escapeTeams $link.Label }}]({{ markdownURL $link.URL }})
+  #   {{ end }}{{ end }}
+  #   {{ range $address := $alert.Addresses }}
+  #   {{ escapeTeams $address.Label }}: {{ escapeTeams $address.URL }}
+  #   {{ end }}
+  #   {{- end }}
+  #   {{ if markdownURL .AckURL }}[Acknowledge]({{ markdownURL .AckURL }}){{ else if .AckURL }}Acknowledge: {{ escapeTeams .AckURL }}{{ end }}
+
   # Custom Email template (optional - if not defined, the default from the container will be used)
   # email: |
-  #   Subject: Critical Error Alert - {{.ServiceName}}
-  #   
-  #   Critical Error Detected in {{.ServiceName}}
-  #   ----------------------------------------
-  #   
-  #   Error Details:
-  #   {{.Logs}}
-  #   
-  #   Please investigate this issue immediately.
-  #   
-  #   Best regards,
-  #   Versus Incident Management System
+  #   <html>
+  #   <body>
+  #     <h2>{{ alertStatus . }}: {{ or (describeAlert .).Title "Alert" }}</h2>
+  #     {{ range $alert := describeAlerts . }}
+  #     <p>
+  #       <b>Status:</b> {{ $alert.Status }}<br>
+  #       <b>Severity:</b> {{ or $alert.Severity "Not given" }}<br>
+  #       <b>Service:</b> {{ or $alert.Service "Not given" }}
+  #     </p>
+  #     <pre>{{ or $alert.Text $alert.Logs }}</pre>
+  #     {{ if linkURL $alert.Runbook }}<a href="{{ linkURL $alert.Runbook }}">Runbook</a>
+  #     {{ else if $alert.Runbook }}Runbook: {{ $alert.Runbook }}{{ end }}
+  #     {{ range $link := $alert.Links }}<a href="{{ linkURL $link.URL }}">{{ $link.Label }}</a> {{ end }}
+  #     {{ range $address := $alert.Addresses }}{{ $address.Label }}: {{ $address.URL }} {{ end }}
+  #     {{ end }}
+  #     {{ if linkURL .AckURL }}<p><a href="{{ linkURL .AckURL }}">Acknowledge</a></p>{{ else if .AckURL }}<p>Acknowledge: {{ .AckURL }}</p>{{ end }}
+  #   </body>
+  #   </html>
   
   # Custom Lark template (optional - if not defined, the default from the container will be used)
   # lark: |
-  #   Critical Error in {{.ServiceName}}
+  #   {{- range $alert := describeAlerts . }}
+  #   **{{ upper $alert.Status }}: {{ escapeLark (or $alert.Title "Alert") }}**
   #   
-  #   **Error Details:**
+  #   **Service:** {{ escapeLark (or $alert.Service "Not given") }}
   #   
-  #   ```{{.Logs}}```
+  #   **Severity:** {{ escapeLark (or $alert.Severity "Not given") }}
   #   
-  #   {{ if .AckURL }}
-  #   
-  #   [Click here to acknowledge]({{.AckURL}})
+  #   {{ escapeLark (or $alert.Text $alert.Logs "No description.") }}
+  #   {{ range $link := $alert.Links }}{{ if markdownURL $link.URL }}
+  #   [{{ escapeLark $link.Label }}]({{ markdownURL $link.URL }})
+  #   {{ end }}{{ end }}
+  #   {{ range $address := $alert.Addresses }}
+  #   {{ escapeLark $address.Label }}: {{ escapeLark $address.URL }}
   #   {{ end }}
+  #   {{- end }}
+  #   {{ if markdownURL .AckURL }}[Acknowledge]({{ markdownURL .AckURL }}){{ else if .AckURL }}Acknowledge: {{ escapeLark .AckURL }}{{ end }}

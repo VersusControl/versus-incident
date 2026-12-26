@@ -1,16 +1,19 @@
 // @vitest-environment jsdom
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import {
+  act,
   render,
   screen,
   cleanup,
   fireEvent,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ToastProvider } from "@/components/Toast";
 import { AlertFatigueSettingsControl } from "./AlertFatigueSettingsControl";
 import {
+  ApiError,
   api,
   getSsoSession,
   type AlertFatigueConfig,
@@ -125,13 +128,13 @@ describe("AlertFatigueSettingsControl — moved config renders + saves (manager)
     signInAs("admin");
     vi.mocked(api.getAlertFatigueConfig).mockResolvedValue(cfg());
     vi.mocked(api.setAlertFatigueConfig).mockImplementation((c) =>
-      Promise.resolve(c),
+      Promise.resolve(cfg(c)),
     );
     vi.mocked(api.setAlertFatigueCorrelation).mockImplementation((b) =>
-      Promise.resolve({ ...b, effective_window_seconds: 300 }),
+      Promise.resolve({ correlation_enabled: false, correlation_window_seconds: 0, effective_window_seconds: 300, ...b }),
     );
     vi.mocked(api.setAlertFatigueDependency).mockImplementation((b) =>
-      Promise.resolve({ ...b, effective_lookback_seconds: 3600 }),
+      Promise.resolve({ dependency_suppress_enabled: false, dependency_lookback_seconds: 0, effective_lookback_seconds: 3600, ...b }),
     );
   });
 
@@ -142,7 +145,7 @@ describe("AlertFatigueSettingsControl — moved config renders + saves (manager)
     expect(await screen.findByTestId("alert-fatigue-correlation")).toBeTruthy();
     expect(await screen.findByTestId("alert-fatigue-dependency")).toBeTruthy();
     // The two config cards use the plain-language headings.
-    expect(await screen.findByRole("heading", { name: "Correlation" })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "Alert groups" })).toBeTruthy();
     expect(await screen.findByRole("heading", { name: "Dependencies" })).toBeTruthy();
     // The old named-default picker is gone.
     expect(screen.queryByTestId("alert-fatigue-channel-select")).toBeNull();
@@ -154,7 +157,7 @@ describe("AlertFatigueSettingsControl — moved config renders + saves (manager)
     fireEvent.click(toggle);
     await waitFor(() =>
       expect(api.setAlertFatigueCorrelation).toHaveBeenCalledWith(
-        expect.objectContaining({ correlation_enabled: true }),
+        { correlation_enabled: true },
       ),
     );
   });
@@ -165,11 +168,132 @@ describe("AlertFatigueSettingsControl — moved config renders + saves (manager)
     fireEvent.click(toggle);
     await waitFor(() =>
       expect(api.setAlertFatigueDependency).toHaveBeenCalledWith(
-        expect.objectContaining({ dependency_suppress_enabled: true }),
+        { dependency_suppress_enabled: true },
       ),
     );
   });
 
+});
+
+describe("AlertFatigueSettingsControl — cards that hold nothing back during review", () => {
+  const review = '"Review alerts before they are marked as spam" is on. Every alert is sent until you mark it as spam.';
+  const groupsPaused = `No alerts are grouped while ${review} To group alerts, turn that off on the Alert fatigue page.`;
+  const dependenciesPaused = `No alerts are held back here while ${review} To hold alerts back, turn that off on the Alert fatigue page.`;
+
+  let client: QueryClient;
+  const renderCards = async (config: AlertFatigueConfig, groups: boolean, dependencies: boolean) => {
+    signInAs("admin");
+    vi.mocked(api.getAlertFatigueConfig).mockResolvedValue(config);
+    vi.mocked(api.getAlertFatigueCorrelation).mockResolvedValue({
+      correlation_enabled: groups, correlation_window_seconds: 0, effective_window_seconds: 300,
+    });
+    vi.mocked(api.getAlertFatigueDependency).mockResolvedValue({
+      dependency_suppress_enabled: dependencies, dependency_lookback_seconds: 0, effective_lookback_seconds: 3600,
+    });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client = qc;
+    render(
+      <QueryClientProvider client={qc}>
+        <ToastProvider>
+          <AlertFatigueSettingsControl />
+        </ToastProvider>
+      </QueryClientProvider>,
+    );
+    await screen.findByTestId("alert-fatigue-correlation-toggle");
+    await screen.findByTestId("alert-fatigue-dependency-toggle");
+    await waitFor(() => expect(qc.getQueryData(["alert-fatigue-config"])).toEqual(config));
+    return {
+      groups: screen.getByTestId("alert-fatigue-correlation").textContent,
+      dependencies: screen.getByTestId("alert-fatigue-dependency").textContent,
+    };
+  };
+
+  afterEach(() => {
+    vi.mocked(api.getAlertFatigueCorrelation).mockResolvedValue({
+      correlation_enabled: false, correlation_window_seconds: 0, effective_window_seconds: 300,
+    });
+    vi.mocked(api.getAlertFatigueDependency).mockResolvedValue({
+      dependency_suppress_enabled: false, dependency_lookback_seconds: 0, effective_lookback_seconds: 3600,
+    });
+  });
+
+  it.each([
+    ["both cards on", true, true],
+    ["only groups on", true, false],
+    ["only dependencies on", false, true],
+    ["both cards off", false, false],
+  ])("says so on each card that is on: %s", async (_name, groups, dependencies) => {
+    const shown = await renderCards(cfg({ enabled: true, pending_review: true }), groups, dependencies);
+    expect(shown.groups?.includes(groupsPaused)).toBe(groups);
+    expect(shown.dependencies?.includes(dependenciesPaused)).toBe(dependencies);
+    expect(groupsPaused + dependenciesPaused).not.toMatch(/[·•∙]|[a-z]_[a-z]/);
+  });
+
+  it.each([
+    ["review is off", cfg({ enabled: true, pending_review: false })],
+    ["alert fatigue is off", cfg({ enabled: false, pending_review: true })],
+  ])("says nothing of it while %s", async (_name, config) => {
+    const shown = await renderCards(config, true, true);
+    expect(shown.groups).toContain("Alerts that name different AWS accounts, Regions, clusters, or Alertmanager or Grafana servers never group. Critical and high alerts never group either.");
+    expect(shown.dependencies).toContain("Never holds back the cause, anything more severe, or alerts that name a different AWS account, Region, cluster, or Alertmanager or Grafana server.");
+    expect(`${shown.groups}${shown.dependencies}`).not.toContain("Review alerts before");
+  });
+
+  it("sends only a changed time, and shows what somebody else changed", async () => {
+    vi.mocked(api.setAlertFatigueCorrelation).mockResolvedValue({ correlation_enabled: false, correlation_window_seconds: 600, effective_window_seconds: 600 });
+    vi.mocked(api.setAlertFatigueDependency).mockResolvedValue({ dependency_suppress_enabled: false, dependency_lookback_seconds: 900, effective_lookback_seconds: 900 });
+    await renderCards(cfg({ enabled: true }), true, true);
+    fireEvent.change(screen.getByTestId("alert-fatigue-correlation-window"), { target: { value: "600" } });
+    fireEvent.click(screen.getByTestId("alert-fatigue-correlation-window-apply"));
+    fireEvent.change(screen.getByTestId("alert-fatigue-dependency-lookback"), { target: { value: "900" } });
+    fireEvent.click(screen.getByTestId("alert-fatigue-dependency-lookback-apply"));
+    for (const id of ["alert-fatigue-correlation-toggle", "alert-fatigue-dependency-toggle"])
+      await waitFor(() => expect(screen.getByTestId(id).getAttribute("aria-checked")).toBe("false"));
+    expect(api.setAlertFatigueCorrelation).toHaveBeenCalledWith({ correlation_window_seconds: 600 });
+    expect(api.setAlertFatigueDependency).toHaveBeenCalledWith({ dependency_lookback_seconds: 900 });
+  });
+
+  it("asks to reload when others changed a card's settings at the same time", async () => {
+    vi.mocked(api.setAlertFatigueCorrelation).mockRejectedValue(new ApiError(409, "conflict"));
+    vi.mocked(api.setAlertFatigueDependency).mockRejectedValue(new ApiError(409, "conflict"));
+    await renderCards(cfg({ enabled: true }), false, false);
+    fireEvent.click(screen.getByTestId("alert-fatigue-correlation-toggle"));
+    fireEvent.click(screen.getByTestId("alert-fatigue-dependency-toggle"));
+    expect(await screen.findAllByText(
+      "Your change wasn't saved, because someone else changed these settings at the same time. Reload the page, then try again.",
+    )).toHaveLength(2);
+  });
+
+  it("shows an error and no switch on a card whose settings can't be read, also after they were read before", async () => {
+    await renderCards(cfg({ enabled: true }), true, true);
+    const failed = new ApiError(503, "Versus can't read these settings.");
+    vi.mocked(api.getAlertFatigueCorrelation).mockRejectedValue(failed);
+    vi.mocked(api.getAlertFatigueDependency).mockRejectedValue(failed);
+    await act(() => client.refetchQueries());
+    for (const id of ["alert-fatigue-correlation", "alert-fatigue-dependency"]) {
+      const card = within(screen.getByTestId(id));
+      expect(await card.findByText("Versus can't read these settings.")).toBeTruthy();
+      expect(card.getByRole("button", { name: "Retry" })).toBeTruthy();
+      expect(card.queryByRole("switch")).toBeNull();
+      expect(card.queryByRole("button", { name: "Apply" })).toBeNull();
+    }
+  });
+
+  const again = "Ongoing alerts may be sent again, even if marked as spam.";
+  it.each([
+    ["groups", "alert-fatigue-correlation-toggle", "Alert groups saved", true],
+    ["dependencies", "alert-fatigue-dependency-toggle", "Dependencies saved", true],
+    ["groups while alert fatigue is off", "alert-fatigue-correlation-toggle", "Alert groups saved", false],
+    ["dependencies while alert fatigue is off", "alert-fatigue-dependency-toggle", "Dependencies saved", false],
+  ])("says what a save does to ongoing alerts: %s", async (_name, testId, title, enabled) => {
+    vi.mocked(api.setAlertFatigueCorrelation).mockImplementation((b) => Promise.resolve({ correlation_enabled: false, correlation_window_seconds: 0, effective_window_seconds: 300, ...b }));
+    vi.mocked(api.setAlertFatigueDependency).mockImplementation((b) => Promise.resolve({ dependency_suppress_enabled: false, dependency_lookback_seconds: 0, effective_lookback_seconds: 3600, ...b }));
+    await renderCards(cfg({ enabled }), false, false);
+    expect(screen.queryByText(again)).toBeNull();
+    fireEvent.click(screen.getByTestId(testId));
+    expect(await screen.findByText(title)).toBeTruthy();
+    expect(screen.queryByText(again) !== null).toBe(enabled);
+  });
 });
 
 describe("AlertFatigueSettingsControl — custom fatigue channel form", () => {
@@ -202,7 +326,7 @@ describe("AlertFatigueSettingsControl — custom fatigue channel form", () => {
     const toggle = await screen.findByTestId("alert-fatigue-send-toggle");
     expect(toggle.getAttribute("aria-checked")).toBe("false");
     expect(screen.getByTestId("alert-fatigue-suppress-note").textContent).toContain(
-      "Off suppresses fatigued alerts",
+      "When off, alerts marked as spam are not sent",
     );
     expect(screen.queryByTestId("alert-fatigue-custom-save")).toBeNull();
     expect(screen.queryByTestId("alert-fatigue-custom-type")).toBeNull();

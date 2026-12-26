@@ -315,6 +315,29 @@ func TestWorker_Seam_DetectKnownContinuationErrorDoesNotEmit(t *testing.T) {
 	}
 }
 
+func TestKnownContinuationErrorHoldsNoSecret(t *testing.T) {
+	detectLog, err := LoadDetectLog(storage.NewMemory(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &Worker{detect: detectLog}
+	w.continueDetectionEpisode = func(storage.DetectionOccurrence) (storage.DetectionEpisodeDecision, error) {
+		return storage.DetectionEpisodeDecision{}, errors.New("write: postgres://versus:Zx9fakeSecretValue77@db:5432/versus is down")
+	}
+	text := captureLog(t, func() {
+		w.recordKnownDetectionContinuation("source", "logs", core.Observation{Key: "condition", Service: "checkout", Frequency: 1, Timestamp: time.Now().UTC()})
+	})
+	events := detectLog.All()
+	if len(events) != 1 {
+		t.Fatalf("%d events, want 1", len(events))
+	}
+	for _, got := range []string{text, events[0].EpisodeError} {
+		if strings.Contains(got, "Zx9") || !strings.Contains(got, "write: postgres://db:5432 is down") {
+			t.Errorf("text = %s", got)
+		}
+	}
+}
+
 func TestWorker_Seam_DetectKnownContinuationUnsupportedIsSilent(t *testing.T) {
 	w := &Worker{}
 	detectLog, err := LoadDetectLog(storage.NewMemory(), 10)

@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { BellRing, Cloud, Inbox, Server, SlidersHorizontal, Siren, Ticket, Zap } from "lucide-react";
 import { ChannelIcon } from "@/components/ChannelIcon";
 import { RetryableError } from "@/components/RetryableError";
-import { CardPad, SettingsCard, SettingsSkeleton } from "@/components/settings/SettingsCard";
+import { SettingsCard, SettingsSkeleton } from "@/components/settings/SettingsCard";
 import {
   ChipList,
   EmptyValue,
@@ -11,8 +11,9 @@ import {
   ValueList,
   ValueRow,
 } from "@/components/settings/ReadOnlyValues";
-import { api, type ConfigField, type QueueProviderConfig } from "@/lib/api";
+import { api, type ConfigField } from "@/lib/api";
 import { monoValue, onOff, sentenceLabel, yesNo } from "@/lib/settingsValues";
+import { readableLabel } from "@/lib/plainText";
 
 export type IncidentsConfigPart = "server" | "channels" | "queues" | "oncall";
 
@@ -58,9 +59,9 @@ export function IncidentsConfigSection({ part }: { part: IncidentsConfigPart }) 
       >
         <ValueList>
           <ValueRow k="Name" mono>{data.name || <EmptyValue />}</ValueRow>
-          <ValueRow k="Listen" mono>{`${data.host}:${data.port}`}</ValueRow>
+          <ValueRow k="Listens on" mono>{`${data.host}:${data.port}`}</ValueRow>
           <ValueRow k="Public host" mono>{data.public_host || <EmptyValue />}</ValueRow>
-          <ValueRow k="Storage type">{data.storage.type || "file"}</ValueRow>
+          <ValueRow k="Storage">{readableLabel(data.storage.type || "file")}</ValueRow>
           <ValueRow k="Max incidents">{String(data.storage.file.max_incidents || 0)}</ValueRow>
         </ValueList>
       </SettingsCard>
@@ -76,7 +77,7 @@ export function IncidentsConfigSection({ part }: { part: IncidentsConfigPart }) 
           description="Applies to every channel"
         >
           <ValueList>
-            <ValueRow k="Debug body">{onOff(data.alert.debug_body)}</ValueRow>
+            <ValueRow k="Log alert content">{onOff(data.alert.debug_body)}</ValueRow>
           </ValueList>
         </SettingsCard>
         {data.alert.channels.map((ch) => (
@@ -126,13 +127,13 @@ export function IncidentsConfigSection({ part }: { part: IncidentsConfigPart }) 
             {disabled.length > 0 && (
               <SettingsCard
                 icon={<Inbox size={15} />}
-                title="Not enabled"
+                title="Off"
                 meta={<span className="text-2xs tabular-nums text-ink-300">{disabled.length}</span>}
               >
                 <ValueList>
                   {disabled.map((p) => (
                     <ValueRow key={p.id} k={p.name}>
-                      {notImplemented(p) ? "Disabled, not implemented yet" : "Disabled"}
+                      Disabled
                     </ValueRow>
                   ))}
                 </ValueList>
@@ -157,9 +158,9 @@ export function IncidentsConfigSection({ part }: { part: IncidentsConfigPart }) 
         meta={<EnablePill enabled={oncall.enable} />}
       >
         <ValueList>
-          <ValueRow k="Provider" mono>{oncall.provider || <EmptyValue />}</ValueRow>
-          <ValueRow k="Wait minutes">{String(oncall.wait_minutes)}</ValueRow>
-          <ValueRow k="Initialized only">{onOff(oncall.initialized_only)}</ValueRow>
+          <ValueRow k="Provider">{oncall.provider ? readableLabel(oncall.provider) : <EmptyValue />}</ValueRow>
+          <ValueRow k="Wait before escalating">{`${oncall.wait_minutes} ${oncall.wait_minutes === 1 ? "minute" : "minutes"}`}</ValueRow>
+          <ValueRow k="Ready, waiting for the first alert">{onOff(oncall.initialized_only)}</ValueRow>
         </ValueList>
       </SettingsCard>
 
@@ -221,13 +222,9 @@ function letters(s: string): string {
   return s.toLowerCase().replace(/[^a-z]/g, "");
 }
 
-function notImplemented(p: QueueProviderConfig): boolean {
-  return p.fields.some((f) => typeof f.value === "string" && f.value.includes("not implemented"));
-}
-
 function FieldList({ fields }: { fields: ConfigField[] }) {
   if (fields.length === 0) {
-    return <CardPad className="text-2xs text-ink-400">No details</CardPad>;
+    return null;
   }
   return (
     <ValueList>

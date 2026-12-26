@@ -1,3 +1,4 @@
+import { serverError } from "@/lib/plainText";
 import type { KubernetesChangesPage, KubernetesIssue, KubernetesIssuePage } from "@/lib/api";
 import { settledSync } from "@/lib/kubernetesPending";
 import { historyOff } from "@/lib/kubernetesNamespaceAccess";
@@ -38,7 +39,7 @@ function failureName(failure: PartialFailure): string {
 }
 
 /** Why a live issues page has no break times: saved history did not answer. */
-export const savedBreakHistoryUnavailable = "Issues are live, but saved break history is temporarily unavailable, so break times and occurrence links are hidden. It is retried on the next refresh.";
+export const savedBreakHistoryUnavailable = "Saved break history could not be read, so break times are hidden. Versus tries again on the next refresh.";
 
 /** Whether a page was answered live while its saved break history was unavailable. */
 export function breakHistoryUnavailable(failures?: readonly unknown[] | null): boolean {
@@ -55,7 +56,8 @@ function failureSentence(name: string, failureClass: string): string {
     case "credential_unavailable": return `${name} could not be read because the cluster rejected the connector's credential.`;
     case "timeout": return `${name} took too long to read; the next sync tries again.`;
     case "throttled": return `The cluster throttled the ${name} read; the next sync tries again.`;
-    case "unsupported": return `${name} is not served by this cluster.`;
+    case "unsupported": return `${name} is not offered by this cluster.`;
+    case "internal_error": return `Reading ${name} stopped on an internal error. Versus tries again on its own. If this repeats, report it with the server log.`;
     case "not_found": return `${name} is not installed or unavailable.`;
     case "budget_exhausted": case "record_limit": case "incomplete_pages": case "encoded_result_size": case "cursor_limit":
       return `${name} was read only in part because it is larger than one read allows.`;
@@ -71,7 +73,7 @@ function failureSentence(name: string, failureClass: string): string {
 export function failureWarnings(failures?: Array<PartialFailure> | null): KubernetesWarning[] {
   return (failures ?? []).filter((failure) => !["item_limit", "request_limit", "budget", "page_limit", "syncing"].includes(failure.class)).map((failure) => ({
     id: `failure:${failure.resource_id ?? ""}:${failure.scope ?? ""}:${failure.class}`,
-    content: typeof failure.message === "string" && failure.message.trim() ? failure.message.trim()
+    content: typeof failure.message === "string" && failure.message.trim() ? serverError(failure.message, failureSentence(failureName(failure), failure.class))
       : !failure.resource_id && failure.scope === "discovery" ? discoveryWarning(failure.class)
         : failureSentence(failureName(failure), failure.class),
   }));
@@ -86,6 +88,7 @@ function discoveryWarning(failureClass: string): string {
     case "timeout": return "The cluster did not list its resource types in time";
     case "forbidden":
     case "unauthorized": return "The cluster's resource types could not be listed: access denied";
+    case "internal_error": return "Listing the cluster's resource types stopped on an internal error. Versus tries again on its own. If this repeats, report it with the server log.";
     default: return "The cluster's resource types could not be listed";
   }
 }
@@ -97,7 +100,7 @@ export function issueWarnings(issue?: KubernetesIssue): KubernetesWarning[] {
   if (!issue) return [];
   const warnings: KubernetesWarning[] = [];
   if (issue.gaps?.length) {
-    warnings.push({ id: "history", content: "Change capture does not cover the whole range" });
+    warnings.push({ id: "history", content: "Changes are missing for part of this time range" });
   }
 
   for (const kind of [...new Set(issue.untracked ?? [])].sort()) warnings.push({ id: `untracked:${kind}`, content: `${kind} history is not tracked` });
@@ -115,10 +118,10 @@ export function timelineWarnings(issues?: KubernetesIssuePage, history?: Kuberne
     ...failureWarnings(changes?.partial_failures),
     ...(issues?.items ?? []).flatMap(issueWarnings),
   ];
-  if (issues?.items.some((issue) => issue.evidence?.partial)) warnings.push({ id: "crash-capture", content: "Some crash evidence could not be captured" });
-  if (issues?.sync.state === "stale") warnings.push({ id: "break-stale", content: "Break evidence is stale." });
-  if (settledSync(issues?.sync, issues?.partial_failures)?.partial && !issues?.partial_failures?.length && !issues?.truncated) warnings.push({ id: "break-partial", content: "Some issue evidence could not be read" });
-  if (changes?.gaps?.length) warnings.push({ id: "changes-gaps", content: "Change capture does not cover the whole range" });
+  if (issues?.items.some((issue) => issue.evidence?.partial)) warnings.push({ id: "crash-capture", content: "Some crash details could not be saved" });
+  if (issues?.sync.state === "stale") warnings.push({ id: "break-stale", content: "Break details may be out of date." });
+  if (settledSync(issues?.sync, issues?.partial_failures)?.partial && !issues?.partial_failures?.length && !issues?.truncated) warnings.push({ id: "break-partial", content: "Some issue details could not be read" });
+  if (changes?.gaps?.length) warnings.push({ id: "changes-gaps", content: "Changes are missing for part of this time range" });
   if (changes?.sync.state === "stale") warnings.push({ id: "changes-stale", content: "Change activity is stale." });
   if (changes?.sync.partial && !changes.gaps?.length && !changes.partial_failures?.length) warnings.push({ id: "changes-partial", content: "Change activity reflects incomplete history." });
   return warnings;

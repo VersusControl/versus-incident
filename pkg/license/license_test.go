@@ -449,3 +449,35 @@ func TestLoadPrefersFreshestExpiredCacheOverEnvSeed(t *testing.T) {
 		t.Fatal("malformed cache must fall through to the env seed token")
 	}
 }
+
+// The organization outlives the license, and a license nobody issued names none.
+func TestOrgIsKnownAfterTheLicenseExpired(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, foreign, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	past, future := time.Now().Add(-time.Hour).Unix(), time.Now().Add(time.Hour).Unix()
+	for name, tc := range map[string]struct {
+		token, want string
+	}{
+		"valid":   {mintToken(t, priv, Claims{Org: "acme", ExpiresAt: future}), "acme"},
+		"expired": {mintToken(t, priv, Claims{Org: " acme ", ExpiresAt: past}), "acme"},
+		"foreign": {mintToken(t, foreign, Claims{Org: "acme", ExpiresAt: past}), ""},
+		"none":    {"", ""},
+	} {
+		lic, _ := loadFrom(tc.token, pub)
+		if got := lic.Org(); got != tc.want {
+			t.Errorf("%s: org %q, want %q", name, got, tc.want)
+		}
+		if name == "expired" && (lic.IsEnterpriseEnabled() || lic.Claims().Org != "") {
+			t.Error("an expired license still grants something")
+		}
+	}
+	if got := (*License)(nil).Org(); got != "" {
+		t.Errorf("no license names %q", got)
+	}
+}

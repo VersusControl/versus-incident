@@ -1,3 +1,4 @@
+import { readableLabel } from "@/lib/plainText";
 import { useContext } from "react";
 import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
@@ -25,15 +26,17 @@ import { ShellContext } from "./shellContext";
 // TopBar truth table (the old bar showed a red "Agent
 // unreachable" alarm during its own initial load and treated "disabled"
 // and "down" identically):
-//   config says enable:false      → neutral gray "agent off"
+//   config says enable:false      → neutral gray "Agent off"
 //   liveness loading (first time) → dim pulse, never red
-//   liveness error ×3 consecutive → red "unreachable"
-//   liveness error <3             → amber "reconnecting…"
+//   liveness error ×3 consecutive → red "Unreachable"
+//   liveness error <3             → amber "Reconnecting…"
 //   ok                            → mode chip; the MODE is the status
 //                                   (training=info, shadow=warn, detect=ok)
 interface Props {
   title: string;
   subtitle?: string;
+  /** The page's warnings, behind one icon beside the title. */
+  warning?: React.ReactNode;
   actions?: React.ReactNode;
   /** A compact control (e.g. RefreshButton) placed in the right-hand group
       beside the theme toggle. Unlike `actions` it never wraps the bar onto a
@@ -45,6 +48,7 @@ interface Props {
 export function TopBar({
   title,
   subtitle,
+  warning,
   actions,
   control,
   showCountWindow = true,
@@ -63,7 +67,7 @@ export function TopBar({
   const windowLabel = countWindowLabel(countWindow, "short");
   // Only poll the agent liveness endpoint when the agent is actually enabled.
   // /api/agent/status does not exist when agent.enable=false, so polling it
-  // would 404 forever and the chip would show "reconnecting…" for a deployment
+  // would 404 forever and the chip would show "Reconnecting…" for a deployment
   // that is simply running without the agent. Gate on the config.
   const liveness = useQuery({
     queryKey: ["status-pulse"],
@@ -104,6 +108,7 @@ export function TopBar({
               {subtitle}
             </span>
           )}
+          {warning}
         </div>
       </div>
 
@@ -143,7 +148,7 @@ export function TopBar({
         {open !== undefined && open > 0 && (
           <Link
             to="/incidents?status=open"
-            title={`${open} open in the ${windowLabel} window — AI-detected vs webhook/alerts${countedAtHint ? ` · ${countedAtHint}` : ""}`}
+            title={`${open} open in the ${windowLabel} window — AI-detected vs webhook/alerts${countedAtHint ? `, ${countedAtHint}` : ""}`}
             className="flex items-center gap-1.5 rounded-full bg-sev-critical/15 px-2 py-0.5 text-2xs font-semibold tabular-nums text-sev-critical hover:bg-sev-critical/25"
           >
             {formatOriginCounts(originCounts)}
@@ -184,28 +189,28 @@ export function AgentChip({
 }) {
   let cls = "border-ink-500 bg-ink-700 text-ink-300";
   let dot = "bg-ink-400";
-  let label = "agent";
+  let label = "Agent status unknown";
 
   if (agentEnabled === false) {
     // Config says the agent is off — this is a deliberate state, not an
     // error. A 404 from the (unmounted) status endpoint must NOT surface as
-    // "reconnecting…"/"unreachable", so this check comes first.
-    label = "agent off";
+    // "Reconnecting…"/"Unreachable", so this check comes first.
+    label = "Agent off";
   } else if (livenessLoading || configLoading) {
-    label = "connecting…";
+    label = "Connecting…";
     dot = "motion-safe:animate-pulse bg-ink-300";
   } else if (livenessError) {
     if (failures >= 3) {
-      label = "unreachable";
+      label = "Unreachable";
       cls = statusChipTone.critical;
       dot = "bg-sev-critical";
     } else {
-      label = "reconnecting…";
+      label = "Reconnecting…";
       cls = statusChipTone.warn;
       dot = "motion-safe:animate-pulse bg-sev-warn";
     }
   } else if (mode) {
-    label = mode;
+    label = readableLabel(mode);
     if (mode === "detect") {
       cls = agentModeTone.detect;
       dot = "bg-sev-ok";

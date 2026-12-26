@@ -25,6 +25,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"strings"
 	"time"
 
@@ -49,7 +50,7 @@ var ErrUnknownDomain = errors.New("storage: unknown lifecycle domain")
 
 // ErrReadOnlyIncident is returned when a mutation targets an incident that is
 // visible through a read scope but does not belong to its write org.
-var ErrReadOnlyIncident = errors.New("storage: incident belongs to read-only archive")
+var ErrReadOnlyIncident = errors.New("This incident belongs to an earlier installation and can't be changed")
 
 // ErrReadOnlyAnalysis is returned when a mutation targets an analysis that is
 // visible through a read scope but does not belong to its write org.
@@ -194,7 +195,10 @@ type Provider interface {
 	UpdateIncidentAck(id string, ackedAt time.Time) error
 	// GetIncident returns one incident or ErrNotFound.
 	GetIncident(id string) (*IncidentRecord, error)
-	// ListIncidents returns the most recent incidents, newest first.
+	// ListIncidents returns the most recent incidents, newest first. Like
+	// every read of more than one incident it leaves Content out and fills
+	// Severity and Verdict instead (see ListedIncident); GetIncident returns
+	// the content of one.
 	// limit <= 0 returns the full window.
 	ListIncidents(limit int) ([]*IncidentRecord, error)
 
@@ -855,8 +859,11 @@ type IncidentRecord struct {
 	// "failed"  — no channel succeeded
 	// "none"    — no channel was enabled, so nothing was sent
 	// "diverted" — an external interceptor completed delivery
-	NotifyStatus            string                 `json:"notify_status,omitempty"`
-	NotifyError             string                 `json:"notify_error,omitempty"`
+	NotifyStatus string `json:"notify_status,omitempty"`
+	NotifyError  string `json:"notify_error,omitempty"`
+	// NotifyNotes says for channels that got the alert how it differs from
+	// what their template makes, by channel. It is no failure.
+	NotifyNotes             map[string]string      `json:"notify_notes,omitempty"`
 	CreatedAt               time.Time              `json:"created_at"`
 	AckedAt                 *time.Time             `json:"acked_at,omitempty"`
 	ResolvedAt              *time.Time             `json:"resolved_at,omitempty"`
@@ -868,6 +875,12 @@ type IncidentRecord struct {
 	HighestObservedSeverity string                 `json:"highest_observed_severity,omitempty"`
 	HighestNotifiedSeverity string                 `json:"highest_notified_severity,omitempty"`
 	Content                 map[string]interface{} `json:"content,omitempty"`
+
+	// Severity and Verdict are filled by the reads that leave Content out, so
+	// their rows can still show them. They are never set on a full record;
+	// SeverityLabel and VerdictLabel read either kind.
+	Severity string `json:"severity,omitempty"`
+	Verdict  string `json:"-"`
 
 	// AssignedTeamID and AssignedMemberIDs record an operator's
 	// assignment for this incident. Routing logic will read
@@ -884,6 +897,7 @@ func CloneIncidentRecord(rec *IncidentRecord) *IncidentRecord {
 	clone := *rec
 	clone.ChannelsEnabled = append([]string(nil), rec.ChannelsEnabled...)
 	clone.ChannelsNotified = append([]string(nil), rec.ChannelsNotified...)
+	clone.NotifyNotes = maps.Clone(rec.NotifyNotes)
 	clone.AssignedMemberIDs = append([]string(nil), rec.AssignedMemberIDs...)
 	clone.AckedAt = utcPtrCopy(rec.AckedAt)
 	clone.ResolvedAt = utcPtrCopy(rec.ResolvedAt)
@@ -943,10 +957,14 @@ func (r *IncidentRecord) ServiceLabel() string {
 		return ""
 	}
 	if r.Service != "" {
-		return r.Service
+		return utils.FirstBytes(utils.ValidText(r.Service), maxServiceBytes)
 	}
-	return utils.ExtractService(r.Content)
+	return utils.FirstBytes(utils.ValidText(utils.ExtractService(r.Content)), maxServiceBytes)
 }
+
+// maxServiceBytes keeps a service name small enough for the database indexes
+// it is in, which refuse an entry over about 2,700 bytes.
+const maxServiceBytes = 1024
 
 func mergeDetectionIncident(existing, incoming *IncidentRecord) {
 	if existing == nil || incoming == nil || incoming.DetectionEpisodeID == "" ||
@@ -962,7 +980,7 @@ func mergeDetectionIncident(existing, incoming *IncidentRecord) {
 	incoming.OnCallTriggered = existing.OnCallTriggered
 	incoming.OnCallError = existing.OnCallError
 	incoming.NotifyStatus = existing.NotifyStatus
-	incoming.NotifyError = existing.NotifyError
+	incoming.NotifyError, incoming.NotifyNotes = existing.NotifyError, maps.Clone(existing.NotifyNotes)
 	mergeDetectionProgress(existing, incoming)
 	incoming.Content = cloneIncidentContent(existing.Content)
 	if incoming.Content == nil {
@@ -1012,7 +1030,7 @@ func detectionIncidentUpdate(existing, incoming *IncidentRecord) *IncidentRecord
 		updated.OnCallTriggered = incoming.OnCallTriggered
 		updated.OnCallError = incoming.OnCallError
 		updated.NotifyStatus = incoming.NotifyStatus
-		updated.NotifyError = incoming.NotifyError
+		updated.NotifyError, updated.NotifyNotes = incoming.NotifyError, maps.Clone(incoming.NotifyNotes)
 	}
 	updated.DetectionFingerprint = incoming.DetectionFingerprint
 	updated.DetectionEpisodeID = incoming.DetectionEpisodeID

@@ -30,6 +30,7 @@ import { CardPad, SettingsCard } from "@/components/settings/SettingsCard";
 import { ValueList, ValueRow } from "@/components/settings/ReadOnlyValues";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useToast } from "@/components/toastContext";
+import { errorSentence } from "@/lib/plainText";
 
 // AdminMembersControl — the operator surface for Enterprise RBAC membership.
 // It lists provisioned members joined with their EFFECTIVE role and lets
@@ -108,7 +109,7 @@ export function AdminMembersControl() {
     onError: (err) => {
       toast.push({
         title: "Couldn't change the role",
-        description: err instanceof Error ? err.message : String(err),
+        description: errorSentence(err),
         tone: "error",
       });
     },
@@ -129,7 +130,7 @@ export function AdminMembersControl() {
       // message and the dialog error both explain the block.
       toast.push({
         title: "Couldn't disable the default admin",
-        description: err instanceof Error ? err.message : String(err),
+        description: errorSentence(err),
         tone: "error",
       });
     },
@@ -145,7 +146,7 @@ export function AdminMembersControl() {
     onError: (err) => {
       toast.push({
         title: "Couldn't enable the default admin",
-        description: err instanceof Error ? err.message : String(err),
+        description: errorSentence(err),
         tone: "error",
       });
     },
@@ -227,9 +228,7 @@ export function AdminMembersControl() {
           <CardPad className="flex items-center justify-between gap-3 text-xs">
             <span className="flex items-center gap-1.5 text-sev-critical">
               <AlertCircle size={13} />
-              {members.error instanceof Error
-                ? members.error.message
-                : "Couldn't read members."}
+              {errorSentence(members.error, "Couldn't read members.")}
             </span>
             <button className="btn" onClick={() => members.refetch()}>
               Retry
@@ -404,8 +403,7 @@ function BootstrapAdminCard({
             role="alert"
             className="text-2xs text-sev-warning-text"
           >
-            Disabling is blocked: no other owner or admin exists yet. Grant the
-            admin or owner role to another member first.
+            Give another member the admin or owner role first.
           </p>
         </CardPad>
       )}

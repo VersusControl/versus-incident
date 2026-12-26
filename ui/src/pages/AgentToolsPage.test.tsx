@@ -208,6 +208,14 @@ describe("AgentToolsPage", () => {
     expect(screen.getAllByRole("heading", { name: /^SigNoz (Logs|Metrics|Traces)$/ })).toHaveLength(3);
   });
 
+  it("lists only providers that have a tool, and never says one is unavailable", async () => {
+    renderPage();
+    await screen.findByText("Loki");
+    expect(document.body.textContent).not.toMatch(/Unavailable|in place of|[Dd]evelopment|coming soon/i);
+    // Every provider card can be used now or says which data source to add.
+    for (const provider of Object.keys(providerStates)) expect(["Configured", "Data source needed", "Enterprise"]).toContain(screen.getByRole("heading", { name: provider }).nextElementSibling?.textContent);
+  });
+
   it("uses public provider logos with decorative accessible presentation", async () => {
     renderPage();
     await screen.findByText("Elasticsearch");
@@ -238,8 +246,8 @@ describe("AgentToolsPage", () => {
       expect(within(card).getByRole("link", { name: `Open ${provider}` }).getAttribute("href")).toBe("/agent/logs");
       fireEvent.click(screen.getByRole("button", { name: `${provider} settings` }));
       const dialog = screen.getByRole("dialog", { name: provider });
-      expect(dialog.textContent).toContain(`${provider} is configured.`);
-      expect(dialog.textContent).not.toContain("Provider-native agent tools are in development.");
+      expect(dialog.textContent).toContain(`${provider} is ready.`);
+      expect(dialog.textContent).not.toContain("Use another log or metrics tool");
       expect(dialog.textContent).not.toContain("Disabled");
       expect(dialog.textContent).not.toContain("Setup required");
       expect(dialog.textContent).not.toMatch(/shared (Logs|Metrics|Trace) agent capability/i);
@@ -284,7 +292,7 @@ describe("AgentToolsPage", () => {
     expect(screen.queryByRole("link", { name: "Open Grafana Tempo" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Prometheus settings" }));
     const dialog = screen.getByRole("dialog", { name: "Prometheus" });
-    expect(dialog.textContent).toContain("Prometheus is not configured.");
+    expect(dialog.textContent).toContain("Add a Prometheus data source to use this tool.");
     expect(dialog.textContent).not.toContain("configured outside agent sources");
     expect(within(dialog).queryByRole("switch")).toBeNull();
   });
@@ -299,7 +307,7 @@ describe("AgentToolsPage", () => {
     expect(screen.getByRole("link", { name: "Open Prometheus" }).getAttribute("href")).toBe("/agent/metrics");
     fireEvent.click(screen.getByRole("button", { name: "Prometheus settings" }));
     const dialog = screen.getByRole("dialog", { name: "Prometheus" });
-    expect(dialog.textContent).toContain("Prometheus is configured.");
+    expect(dialog.textContent).toContain("Prometheus is ready.");
     expect(dialog.textContent).toContain("Prometheus primary");
     expect(within(dialog).queryByRole("switch")).toBeNull();
   });
@@ -314,7 +322,7 @@ describe("AgentToolsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Prometheus settings" }));
     const dialog = screen.getByRole("dialog", { name: "Prometheus" });
     expect(dialog.textContent).toContain("Metric tools need an Enterprise source.");
-    expect(dialog.textContent).not.toContain("Prometheus is configured.");
+    expect(dialog.textContent).not.toContain("Prometheus is ready.");
   });
 
   it("does not infer Prometheus from a configured sibling metrics provider", async () => {
@@ -338,13 +346,13 @@ describe("AgentToolsPage", () => {
     expect(screen.getByText("SigNoz Logs").closest("article")?.textContent).toContain("Unhealthy");
     fireEvent.click(screen.getByRole("button", { name: "SigNoz Logs settings" }));
     const dialog = screen.getByRole("dialog", { name: "SigNoz Logs" });
-    expect(dialog.textContent).toContain("shared Logs agent capability is unhealthy");
+    expect(dialog.textContent).toContain("SigNoz Logs is not answering. Check its data source.");
     expect(dialog.textContent).not.toContain("backend unavailable");
     expect(within(dialog).queryByRole("switch")).toBeNull();
     fireEvent.click(within(dialog).getByRole("button", { name: "Close dialog" }));
     fireEvent.click(screen.getByRole("button", { name: "Logs tools settings" }));
     const baseDialog = screen.getByRole("dialog", { name: "Logs tools" });
-    expect(baseDialog.textContent).toContain("backend unavailable");
+    expect(baseDialog.textContent).toContain("Backend unavailable");
     expect((within(baseDialog).getByRole("switch") as HTMLButtonElement).disabled).toBe(true);
   });
 
@@ -534,7 +542,7 @@ describe("AgentToolsPage", () => {
     expect(screen.getByText("Grafana Tempo").closest("article")?.querySelector('a[href="/agent/traces"]')).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "SigNoz Logs settings" }));
     const dialog = screen.getByRole("dialog", { name: "SigNoz Logs" });
-    expect(dialog.textContent).toContain("Provider configuration is unavailable.");
+    expect(dialog.textContent).toContain("The data source settings could not be read.");
     expect(within(dialog).queryByRole("switch")).toBeNull();
   });
 

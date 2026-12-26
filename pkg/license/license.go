@@ -300,6 +300,18 @@ func (l *License) Claims() Claims {
 	return c
 }
 
+// Org returns the organization the license was issued to, also when the license
+// has expired: its settings are still those of that organization. "" when no
+// genuine license is there. It grants nothing; ask IsEnterpriseEnabled for that.
+func (l *License) Org() string {
+	if l == nil {
+		return ""
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return strings.TrimSpace(l.claims.Org)
+}
+
 // Raw returns the original compact token this license currently holds, or
 // "" in community mode. The enterprise renewer presents it as the Bearer
 // credential when asking the platform for a fresh lease.

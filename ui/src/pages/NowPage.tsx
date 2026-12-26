@@ -1,3 +1,4 @@
+import { readableLabel } from "@/lib/plainText";
 import { useMemo } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { useQuery, type UseQueryResult } from "@tanstack/react-query";
@@ -25,13 +26,7 @@ import {
   type OriginCounts,
   type Status,
 } from "@/lib/api";
-import {
-  fmtAbs,
-  fmtRel,
-  hourlyBuckets,
-  incidentTitle,
-  truncate,
-} from "@/lib/format";
+import { alertService, fmtAbs, fmtRel, hourlyBuckets, incidentTitle, truncate } from "@/lib/format";
 import { TopBar } from "@/components/TopBar";
 import { Pill } from "@/components/Pill";
 import { SeverityBadge } from "@/components/SeverityBadge";
@@ -53,7 +48,7 @@ import { RefreshButton, REFRESH_FAILED_TEXT } from "@/components/RefreshButton";
 import { EmptyState } from "@/components/feedback";
 import { countWindowLabel } from "@/lib/countWindow";
 import { countsUnavailable, staleCountHint } from "@/lib/incidentCounts";
-import { notifyStatusDisplay } from "@/lib/incidentPresentation";
+import { deliveryErrorText, deliveryStatusLabel, notifyStatusDisplay } from "@/lib/incidentPresentation";
 import { incidentSeverity } from "@/lib/severity";
 
 // NowPage — the primary "what's on fire / how bad" surface (UX_REDESIGN
@@ -240,8 +235,8 @@ export function NowPage() {
   const agentMode = config.data?.mode;
   const agentValue = config.data
     ? config.data.enable === false
-      ? "off"
-      : agentMode || "—"
+      ? "Off"
+      : (agentMode && readableLabel(agentMode)) || "—"
     : undefined;
   const agentTone =
     config.data && config.data.enable !== false
@@ -259,7 +254,7 @@ export function NowPage() {
         subtitle={
           refreshFailed
             ? REFRESH_FAILED_TEXT
-            : `auto-refresh 15s${countWindow ? ` · counts over ${countWindow}` : ""}`
+            : `Refreshes every 15 s${countWindow ? `, counts over ${countWindow}` : ""}`
         }
         showCountWindow={false}
         actions={
@@ -333,7 +328,7 @@ export function NowPage() {
                   <span title={fmtAbs(lastResolved.resolved_at!)}>
                     {fmtRel(lastResolved.resolved_at!)}
                   </span>
-                  {" · "}
+                  {": "}
                   {truncate(incidentTitle(lastResolved), 60)}
                 </div>
               )}
@@ -366,7 +361,7 @@ export function NowPage() {
                         {truncate(incidentTitle(i), 96)}
                       </span>
                       <span className="ml-2 text-2xs text-ink-300">
-                        {i.service ? `${i.service} · ` : ""}
+                        {i.service ? `${alertService(i.service)}, ` : ""}
                         <span title={fmtAbs(i.created_at)}>
                           {fmtRel(i.created_at)}
                         </span>
@@ -377,7 +372,7 @@ export function NowPage() {
                       <BellOff size={11} aria-hidden />
                       not acked
                       {i.assigned_team_id || i.assigned_member_ids?.length ? (
-                        <span className="text-ink-200"> · {assignText(i)}</span>
+                        <span className="ml-1 text-ink-200">{assignText(i)}</span>
                       ) : null}
                     </span>
                   </Link>
@@ -407,7 +402,7 @@ export function NowPage() {
             spark={incidents.data ? trends.created : undefined}
             sparkLabel={`${trends.created24} incidents created in the last 24 hours`}
             foot={
-              incidents.data ? `${trends.created24} created · 24h` : undefined
+              incidents.data ? `${trends.created24} created in 24 h` : undefined
             }
           />
           <KpiTile
@@ -420,7 +415,7 @@ export function NowPage() {
             tone={byStatus && counts.acked > 0 ? "warn" : undefined}
             spark={incidents.data ? trends.acked : undefined}
             sparkLabel={`${trends.acked24} incidents acknowledged in the last 24 hours`}
-            foot={incidents.data ? `${trends.acked24} acked · 24h` : undefined}
+            foot={incidents.data ? `${trends.acked24} acked in 24 h` : undefined}
           />
           <KpiTile
             label="Resolved"
@@ -432,7 +427,7 @@ export function NowPage() {
             spark={incidents.data ? trends.resolved : undefined}
             sparkLabel={`${trends.resolved24} incidents resolved in the last 24 hours`}
             foot={
-              incidents.data ? `${trends.resolved24} resolved · 24h` : undefined
+              incidents.data ? `${trends.resolved24} resolved in 24 h` : undefined
             }
           />
           <KpiTile
@@ -487,7 +482,7 @@ export function NowPage() {
                         {...keys.rowProps(idx)}
                       >
                         <td className="text-2xs text-ink-200">
-                          {i.service || "—"}
+                          {alertService(i.service)}
                         </td>
                         <td>
                           <SeverityBadge
@@ -512,7 +507,7 @@ export function NowPage() {
                           {/* Failure reason inline, never tooltip-only. */}
                           {i.notify_status === "failed" && i.notify_error && (
                             <div className="mt-0.5 text-2xs text-sev-critical">
-                              ✗ {truncate(i.notify_error, 90)}
+                              ✗ {truncate(deliveryErrorText(i.notify_error), 90)}
                             </div>
                           )}
                         </td>
@@ -553,7 +548,7 @@ function assignText(i: IncidentSummary): string {
   if (i.assigned_team_id) parts.push(`team ${i.assigned_team_id}`);
   const n = i.assigned_member_ids?.length ?? 0;
   if (n > 0) parts.push(`${n} assignee${n === 1 ? "" : "s"}`);
-  return parts.length ? parts.join(" · ") : "unassigned";
+  return parts.length ? parts.join(", ") : "unassigned";
 }
 
 // NotifyCell — per-channel icon plus a ✓/✗ outcome. The API exposes one
@@ -588,8 +583,8 @@ function NotifyCell({ incident }: { incident: IncidentSummary }) {
           failed
         </span>
       )}
-      {st === "pending" && (
-        <span className="text-2xs text-ink-300">pending…</span>
+      {st && !["sent", "failed", "none"].includes(st) && (
+        <span className="text-2xs text-ink-300">{deliveryStatusLabel(st)}</span>
       )}
     </div>
   );
@@ -651,9 +646,9 @@ function AgentPulse({
       <div className="min-w-0 p-4 sm:p-5">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-2xs font-medium uppercase tracking-wide text-ink-400">Signal activity</h3>
-          <span className="text-2xs text-ink-400">Current catalog · recorded events</span>
+          <span className="text-2xs text-ink-400">What the agent has learned and recorded</span>
         </div>
-        {config.isPending && <p role="status" className="py-6 text-sm text-ink-400">Awaiting runtime configuration</p>}
+        {config.isPending && <p role="status" className="py-6 text-sm text-ink-400">Loading agent settings</p>}
         {config.isError && (
           <RetryableError
             context="Couldn't load agent config"

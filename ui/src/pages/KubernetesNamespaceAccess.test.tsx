@@ -130,7 +130,7 @@ describe("namespace-only access", () => {
 		const { container } = renderPage();
 		const trigger = await screen.findByRole("button", { name: "Namespace access — showing payments, shop" });
 		expect(container.querySelector("[data-sync-state]")?.getAttribute("data-sync-state")).toBe("ready");
-		expect(screen.queryByText(/Sync degraded/)).toBeNull();
+		expect(screen.queryByText(/Sync incomplete/)).toBeNull();
 		expect(screen.queryByText(/Sync failed/)).toBeNull();
 		expect(container.querySelector("[data-sync-health]")).toBeNull();
 		fireEvent.mouseEnter(trigger);
@@ -146,7 +146,7 @@ describe("namespace-only access", () => {
 		await waitFor(() => expect(within(health).getByRole("button", { name: "0 broken" })).toBeTruthy());
 		expect(within(health).getByText("Namespace access — showing payments, shop")).toBeTruthy();
 		expect(screen.queryByText("Broken unknown")).toBeNull();
-		expect(screen.queryByText(/Sync degraded/)).toBeNull();
+		expect(screen.queryByText(/Sync incomplete/)).toBeNull();
 	});
 
 	it("leaves the broken count out rather than calling it unknown when no total is reported", async () => {
@@ -173,7 +173,7 @@ describe("namespace-only access", () => {
 		expect(options).toEqual(["All readable namespaces", "payments", "shop"]);
 		expect(api.kubernetesNamespaces).not.toHaveBeenCalled();
 		expect(screen.queryByText("Namespaces unavailable.")).toBeNull();
-		expect(screen.queryByText(/Inventory unavailable/)).toBeNull();
+		expect(screen.queryByText(/Resources unavailable/)).toBeNull();
 	});
 
 	it("lists the readable namespaces in topology without reading Namespaces", async () => {
@@ -202,9 +202,9 @@ describe("history off for namespace-only access", () => {
 		namespaceOnly();
 		renderPage();
 		const timeline = await screen.findByRole("region", { name: "Break timeline" });
-		const notice = await within(timeline).findByText(/History is off for namespace-only access\./);
+		const notice = await within(timeline).findByText(/History needs read access to the whole cluster\./);
 		expect(within(notice).getByRole("link", { name: /Learn why/ }).getAttribute("href")).toBe("https://docs.versusincident.com/#/agent/kubernetes/configuration?id=least-privilege");
-		expect(screen.queryByText(/Recent change history unavailable/)).toBeNull();
+		expect(screen.queryByText(/Could not load recent changes/)).toBeNull();
 		expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
 		expect(within(timeline).getByText("Off")).toBeTruthy();
 	});
@@ -213,9 +213,9 @@ describe("history off for namespace-only access", () => {
 		namespaceOnly();
 		renderPage("timeline");
 		const section = await screen.findByRole("region", { name: "Kubernetes change timeline" });
-		await within(section).findByText(/History is off for namespace-only access\./);
+		await within(section).findByText(/History needs read access to the whole cluster\./);
 		expect(screen.queryByRole("button", { name: "Retry Timeline" })).toBeNull();
-		expect(screen.queryByText("Timeline unavailable.")).toBeNull();
+		expect(screen.queryByText("Could not load the timeline.")).toBeNull();
 		expect(screen.queryByText("Some history could not be read")).toBeNull();
 	});
 
@@ -225,7 +225,7 @@ describe("history off for namespace-only access", () => {
 		vi.mocked(api.kubernetesTimeline).mockRejectedValue(new ApiError(403, denied.error, denied));
 		renderPage("timeline");
 		const section = await screen.findByRole("region", { name: "Kubernetes change timeline" });
-		await within(section).findByText(/History is off for namespace-only access\./);
+		await within(section).findByText(/History needs read access to the whole cluster\./);
 		expect(screen.queryByRole("button", { name: "Retry Timeline" })).toBeNull();
 	});
 
@@ -233,7 +233,7 @@ describe("history off for namespace-only access", () => {
 		vi.useFakeTimers({ shouldAdvanceTime: true });
 		namespaceOnly();
 		renderPage();
-		await screen.findByText(/History is off for namespace-only access\./);
+		await screen.findByText(/History needs read access to the whole cluster\./);
 		const changes = vi.mocked(api.kubernetesChanges).mock.calls.length;
 		await act(async () => { vi.advanceTimersByTime(95_000); });
 		expect(vi.mocked(api.kubernetesChanges).mock.calls.length).toBe(changes);
@@ -243,7 +243,7 @@ describe("history off for namespace-only access", () => {
 		vi.useFakeTimers({ shouldAdvanceTime: true });
 		namespaceOnly();
 		renderPage("timeline");
-		await screen.findByText(/History is off for namespace-only access\./);
+		await screen.findByText(/History needs read access to the whole cluster\./);
 		const reads = vi.mocked(api.kubernetesTimeline).mock.calls.length;
 		await act(async () => { vi.advanceTimersByTime(95_000); });
 		expect(vi.mocked(api.kubernetesTimeline).mock.calls.length).toBe(reads);
@@ -257,7 +257,7 @@ describe("history off for namespace-only access", () => {
 		const changes = vi.mocked(api.kubernetesChanges).mock.calls.length;
 		await act(async () => { vi.advanceTimersByTime(31_000); });
 		await waitFor(() => expect(vi.mocked(api.kubernetesChanges).mock.calls.length).toBeGreaterThan(changes));
-		expect(screen.queryByText(/History is off/)).toBeNull();
+		expect(screen.queryByText(/History needs read access/)).toBeNull();
 	});
 });
 
@@ -274,15 +274,15 @@ describe("Helm releases without Secret access", () => {
 		const section = await screen.findByRole("region", { name: "Helm releases" });
 		const notice = await within(section).findByText(/Helm releases need list access to Secrets\./);
 		expect(within(notice).getByRole("link").getAttribute("href")).toBe(needsAccess.docs_url);
-		expect(screen.queryByText("No Helm release labels were found.")).toBeNull();
+		expect(screen.queryByText("No Helm releases found.")).toBeNull();
 	});
 
 	it("says why on the Overview card and never claims there are no releases", async () => {
 		vi.mocked(api.kubernetesReleases).mockResolvedValue(needsAccess);
 		renderPage();
 		await screen.findByText(/Helm releases need list access to Secrets\./);
-		expect(screen.queryByText("No Helm release labels were found.")).toBeNull();
-		expect(screen.queryByText("Release summary unavailable.")).toBeNull();
+		expect(screen.queryByText("No Helm releases found.")).toBeNull();
+		expect(screen.queryByText("Could not load the releases.")).toBeNull();
 	});
 
 	it("says the same for a refused read coded helm_needs_secret_list", async () => {
@@ -291,8 +291,8 @@ describe("Helm releases without Secret access", () => {
 		renderPage("releases");
 		const section = await screen.findByRole("region", { name: "Helm releases" });
 		await within(section).findByText(/Helm releases need list access to Secrets\./);
-		expect(screen.queryByText("No Helm release labels were found.")).toBeNull();
-		expect(screen.queryByText("Release metadata is unavailable.")).toBeNull();
+		expect(screen.queryByText("No Helm releases found.")).toBeNull();
+		expect(screen.queryByText("Could not load the releases.")).toBeNull();
 	});
 
 	it("sizes the release status and health pills to their text, not the grid column", async () => {
@@ -302,7 +302,7 @@ describe("Helm releases without Secret access", () => {
 		const section = await screen.findByRole("region", { name: "Helm releases" });
 		const row = (await within(section).findByText("checkout")).closest("button");
 		expect(row).not.toBeNull();
-		for (const word of ["deployed", "healthy"]) {
+		for (const word of ["Deployed", "Healthy"]) {
 			const pill = within(row as HTMLElement).getByText(word);
 			expect(pill.classList.contains("pill")).toBe(true);
 			// A grid cell stretches to its column unless it opts out.
@@ -313,7 +313,7 @@ describe("Helm releases without Secret access", () => {
 
 	it("still says there are no releases when Secrets can be listed", async () => {
 		renderPage("releases");
-		expect(await screen.findByText("No Helm release labels were found.")).toBeTruthy();
+		expect(await screen.findByText("No Helm releases found.")).toBeTruthy();
 	});
 });
 
@@ -326,11 +326,11 @@ describe("connector errors in the server's words", () => {
 		await screen.findByRole("heading", { name: "Cannot connect to this cluster" });
 		const detail = container.querySelector('[data-connector-detail="connector_configuration_invalid"]');
 		expect(detail?.textContent).toContain("Kubeconfig exec credentials are not supported.");
-		expect(detail?.textContent).toContain("Use auth.mode eks, aks or gke.");
+		expect(detail?.textContent).toContain("Check the cluster's address and sign-in settings in connectors.yaml, then restart Versus.");
 		expect(screen.queryByText(/did not respond/)).toBeNull();
 	});
 
-	it("names the refused address and the setting that allows it", async () => {
+	it("names the refused address, says how to allow it with no setting key, and links the settings guide", async () => {
 		const body = { error: "Versus refused the Kubernetes API address 10.1.2.3 because it is a private address.", code: "connector_endpoint_refused", action: "Set connectors.kubernetes.allow_private_networks: true, then restart Versus.", retryable: false };
 		vi.mocked(api.kubernetesOverview).mockRejectedValue(new ApiError(503, body.error, body));
 		vi.mocked(api.kubernetesSyncHealth).mockRejectedValue(new ApiError(503, body.error, body));
@@ -338,7 +338,9 @@ describe("connector errors in the server's words", () => {
 		await screen.findByRole("heading", { name: "Cannot connect to this cluster" });
 		const detail = container.querySelector('[data-connector-detail="connector_endpoint_refused"]');
 		expect(detail?.textContent).toContain("10.1.2.3");
-		expect(detail?.textContent).toContain("allow_private_networks");
+		expect(detail?.textContent).toContain("Allow this address in the cluster's network settings in connectors.yaml, then restart Versus.");
+		expect(detail?.textContent).not.toMatch(/allow_private_networks|connectors\.kubernetes/);
+		expect(screen.getByRole("link", { name: "Connector settings guide" }).getAttribute("href")).toBe("https://docs.versusincident.com/#/agent/kubernetes/configuration");
 	});
 
 	it("links the not-configured card to the quickstart", async () => {
@@ -348,7 +350,7 @@ describe("connector errors in the server's words", () => {
 		renderPage();
 		const card = await screen.findByRole("article", { name: "Kubernetes connector" });
 		expect(within(card).getByRole("link", { name: "Quickstart" }).getAttribute("href")).toBe("https://docs.versusincident.com/#/agent/kubernetes/quickstart");
-		expect(within(card).getByText("Kubernetes connector is not configured.")).toBeTruthy();
+		expect(within(card).getByText("Connect a Kubernetes cluster to see it here.")).toBeTruthy();
 	});
 });
 
@@ -373,7 +375,7 @@ describe("resource history for namespace-only access", () => {
 		render(<QueryClientProvider client={client}><KubernetesNamespaceAccessContext.Provider value={{ clusterWide: false, namespaces: ["shop"] }}>
 			<ResourceTimeline resource={{ resource_id: "apps~v1~deployments", kind: "Deployment", namespace: "shop", name: "web", uid: "web-uid" }} onCrash={() => undefined} />
 		</KubernetesNamespaceAccessContext.Provider></QueryClientProvider>);
-		await screen.findByText(/History is off for namespace-only access\./);
+		await screen.findByText(/History needs read access to the whole cluster\./);
 		expect(screen.queryByRole("button", { name: "Retry history" })).toBeNull();
 		expect(screen.queryByText("History unavailable.")).toBeNull();
 		expect(screen.queryByRole("button", { name: "Incomplete data" })).toBeNull();
@@ -396,11 +398,11 @@ describe("unreadable and not-collected kinds in the top-bar sync details", () =>
 	it("keeps the page body free of the note and the healthy label in the top bar", async () => {
 		vi.mocked(api.kubernetesSyncHealth).mockResolvedValue(report(gaps));
 		const { container } = renderPage();
-		const trigger = await screen.findByRole("button", { name: "Resource types not fully shown: 1 not readable, 1 not collected" });
+		const trigger = await screen.findByRole("button", { name: "Resource types not fully shown: 1 not readable, 1 turned off" });
 		expect(container.querySelector("[data-sync-state]")?.textContent).toMatch(/^Last synced/);
 		expect(trigger.className).not.toMatch(/sev-(warning|critical)|pill-(warn|bad)/);
-		expect(screen.queryByText(/Not readable with this connector identity/)).toBeNull();
-		expect(screen.queryByText(/Not collected by configuration/)).toBeNull();
+		expect(screen.queryByText(/The connector may not read/)).toBeNull();
+		expect(screen.queryByText(/Turned off in the connector settings/)).toBeNull();
 		expect(document.querySelector("[data-read-coverage]")).toBeNull();
 	});
 
@@ -410,15 +412,15 @@ describe("unreadable and not-collected kinds in the top-bar sync details", () =>
 		fireEvent.mouseEnter(await screen.findByRole("button", { name: /^Resource types not fully shown/ }));
 		const details = screen.getByRole("region", { name: "Sync status details" });
 		const unreadable = details.querySelector("[data-unreadable-note]")!;
-		expect(unreadable.textContent).toContain("Not readable with this connector identity:");
-		expect(unreadable.textContent).toContain("Node — permission denied");
+		expect(unreadable.textContent).toContain("The connector may not read:");
+		expect(unreadable.textContent).toContain("Node — The connector has no permission to read this.");
 		expect(unreadable.textContent).toContain("Everything else is shown.");
 		expect(unreadable.textContent).not.toContain("Secret");
 		const skipped = details.querySelector("[data-not-collected]")!;
-		expect(skipped.textContent).toBe("Not collected by configuration: Secret");
+		expect(skipped.textContent).toBe("Turned off in the connector settings: Secret");
 		expect(skipped.className).toContain("text-ink-400");
 		expect(details.outerHTML).not.toMatch(/sev-(warning|critical)|pill-(warn|bad)/);
-		expect(within(details).getByRole("link", { name: /Reader permissions/ }).getAttribute("href")).toBe("https://docs.versusincident.com/#/agent/kubernetes/configuration?id=least-privilege");
+		expect(within(details).getByRole("link", { name: /How to change/ }).getAttribute("href")).toBe("https://docs.versusincident.com/#/agent/kubernetes/configuration?id=least-privilege");
 	});
 
 	it("opens from the keyboard and closes on Escape", async () => {
@@ -500,11 +502,11 @@ describe("default install polish", () => {
 		const { container } = renderPage();
 		await waitFor(() => expect(container.querySelectorAll("[data-metrics-server-missing]")).toHaveLength(2));
 		const line = container.querySelector("[data-metrics-server-missing]")!;
-		expect(line.textContent).toContain("CPU and memory need metrics-server.");
+		expect(line.textContent).toContain("Install metrics-server in the cluster to see CPU and memory.");
 		expect(line.querySelector("a")?.getAttribute("href")).toBe("https://github.com/kubernetes-sigs/metrics-server#installation");
 		expect(line.className).not.toMatch(/sev-/);
 		expect(screen.queryByText(/Aggregate .* CPU/)).toBeNull();
-		expect(screen.queryByText("Usage ranking unavailable; no list was returned.")).toBeNull();
+		expect(screen.queryByText("Could not load the usage ranking.")).toBeNull();
 	});
 });
 
@@ -524,10 +526,10 @@ describe("metrics API states", () => {
 		vi.mocked(api.kubernetesUsage).mockResolvedValue({ observed_at: observed, metrics: "syncing", availability: "unavailable", fresh: false, truncated: false, pod_metrics: none, node_metrics: none });
 		vi.mocked(api.kubernetesTop).mockResolvedValue({ items: [], items_available: false, total: 0, truncated: false, metrics: "syncing", availability: "unavailable", fresh: false, sync: { state: "direct", age_s: 0, partial: false } });
 		const { container } = renderPage();
-		expect(await screen.findByText("Loading usage snapshot")).toBeTruthy();
+		expect(await screen.findByText("Loading CPU and memory usage")).toBeTruthy();
 		expect(screen.getByLabelText("Loading usage ranking")).toBeTruthy();
 		expect(container.querySelector("[data-metrics-server-missing]")).toBeNull();
-		expect(screen.queryByText("Usage ranking unavailable; no list was returned.")).toBeNull();
+		expect(screen.queryByText("Could not load the usage ranking.")).toBeNull();
 	});
 });
 
@@ -592,7 +594,7 @@ describe("namespace-only steady view", () => {
 		await waitFor(() => expect(api.kubernetesCommitStream).toHaveBeenCalled());
 		expect(screen.queryByText(/Updates disconnected/)).toBeNull();
 		fireEvent.mouseEnter(trigger);
-		expect(screen.getByRole("region", { name: "Namespace access details" }).querySelector("[data-namespace-freshness]")?.textContent).toBe("Live updates are off for namespace access; this view refreshes every 30 seconds.");
+		expect(screen.getByRole("region", { name: "Namespace access details" }).querySelector("[data-namespace-freshness]")?.textContent).toBe("This view refreshes every 30 seconds.");
 		// The periodic refresh stays the source of truth while the feed is open.
 		const reads = vi.mocked(api.kubernetesOverview).mock.calls.length;
 		await act(async () => { vi.advanceTimersByTime(31_000); });
@@ -616,8 +618,8 @@ describe("namespace-only steady view", () => {
 		const topRow = screen.getByText("shop/web-1").parentElement!.parentElement!;
 		expect(topRow.querySelectorAll(".text-2xs").length).toBeGreaterThan(0);
 		for (const line of topRow.querySelectorAll(".text-2xs")) expect(line.className).toContain("text-ink-300");
-		expect(screen.queryByText("Usage ranking unavailable.")).toBeNull();
-		expect(screen.queryByText(/Break timeline unavailable/)).toBeNull();
+		expect(screen.queryByText("Could not load the usage ranking.")).toBeNull();
+		expect(screen.queryByText(/Could not load the breaks/)).toBeNull();
 		// The refusal is final for this identity, so the feed is not retried.
 		await act(async () => { await new Promise((resolve) => setTimeout(resolve, 1200)); });
 		expect(api.kubernetesCommitStream).toHaveBeenCalledTimes(1);
@@ -628,7 +630,7 @@ describe("namespace-only steady view", () => {
 		vi.mocked(api.kubernetesIssues).mockRejectedValue(new ApiError(503, "busy", { code: "history_store_timeout" }));
 		renderPage();
 		const card = await screen.findByRole("region", { name: "Break timeline" });
-		await within(card).findByText(/Break timeline unavailable/);
+		await within(card).findByText(/Could not load the breaks/);
 		expect(within(card).queryByRole("button", { name: "Retry" })).toBeNull();
 	});
 
@@ -658,7 +660,7 @@ describe("mixed role", () => {
 		expect(await screen.findByRole("region", { name: "Cluster health" })).toBeTruthy();
 		expect(screen.queryByRole("heading", { name: /Cannot finish syncing this cluster/ })).toBeNull();
 		expect(container.querySelector("[data-sync-health]")).toBeNull();
-		expect(screen.queryByText(/Sync degraded/)).toBeNull();
+		expect(screen.queryByText(/Sync incomplete/)).toBeNull();
 		fireEvent.mouseEnter(await screen.findByRole("button", { name: "Resource types not fully shown: 1 readable only in some namespaces" }));
 		const details = screen.getByRole("region", { name: "Sync status details" });
 		expect(details.querySelector("[data-namespace-scoped]")?.textContent).toBe("Readable only in some namespaces: Secret");
@@ -679,9 +681,9 @@ describe("a kind failing in one namespace", () => {
 			total_kinds: 2, ready_kinds: 1, failing_kinds: 1, pending_kinds: 0, truncated: false, cluster_wide: true,
 		});
 		renderPage();
-		fireEvent.mouseEnter(await screen.findByRole("button", { name: /^Sync degraded/ }));
+		fireEvent.mouseEnter(await screen.findByRole("button", { name: /^Sync incomplete/ }));
 		const row = screen.getByRole("region", { name: "Sync status details" }).querySelector('[data-sync-problem="Pod"]');
-		expect(row?.textContent).toContain("Pod: the cluster read failed in payments");
+		expect(row?.textContent).toContain("Pod: The cluster could not be read. Affects payments.");
 	});
 });
 

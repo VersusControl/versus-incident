@@ -1,14 +1,18 @@
 import { Link, useParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowLeft, ExternalLink } from "lucide-react";
+import { ArrowLeft } from "lucide-react";
 import { api, type AIFinding } from "@/lib/api";
-import { fmtAbs } from "@/lib/format";
+import { alertServiceWords, confidenceLabel, fmtAbs, formatDuration } from "@/lib/format";
 import { TopBar } from "@/components/TopBar";
 import { Pill, VerdictPill } from "@/components/Pill";
 import { SeverityBadge } from "@/components/SeverityBadge";
 import { SkCard } from "@/components/Skeleton";
 import { RetryableError } from "@/components/RetryableError";
+import { PatternLink } from "@/components/PatternLink";
 import { OutcomePill } from "./DecisionsPage";
+import { outcomeReason, seenLabel, usualLevel } from "@/lib/decisionLabels";
+import { categoryLabel, serverError } from "@/lib/plainText";
+import { incidentSourceLabel } from "@/lib/incidentPresentation";
 
 export function DetectDetailPage() {
   const { id = "" } = useParams();
@@ -17,6 +21,7 @@ export function DetectDetailPage() {
     queryFn: () => api.getDetect(id),
     enabled: !!id,
   });
+  const confidence = confidenceLabel(event.data?.finding?.Confidence);
 
   return (
     <>
@@ -43,7 +48,7 @@ export function DetectDetailPage() {
             error={event.error}
             onRetry={() => event.refetch()}
             retrying={event.isRefetching}
-            context="Couldn't load this detect event"
+            context="Couldn't load this Detect event"
           />
         )}
         {event.data && (
@@ -65,7 +70,7 @@ export function DetectDetailPage() {
                   />
                   <Field
                     label="Outcome"
-                    valueNode={<OutcomePill outcome={event.data.outcome} />}
+                    valueNode={<OutcomePill event={event.data} />}
                   />
                   <Field
                     label="Verdict"
@@ -77,56 +82,46 @@ export function DetectDetailPage() {
                       <SeverityBadge severity={event.data.finding?.Severity} />
                     }
                   />
-                  <Field label="Source" value={event.data.source} />
-                  <Field label="Service" value={event.data.service || "—"} />
-                  <Field label="Frequency" value={String(event.data.frequency)} />
+                  <Field label="Source" value={incidentSourceLabel(event.data.source)} />
+                  <Field label="Service" value={alertServiceWords(event.data.service)} />
+                  <Field label="Seen" value={seenLabel(event.data)} />
                   <Field
-                    label="Baseline"
-                    value={event.data.baseline.toFixed(2)}
+                    label={usualLevel(event.data).label}
+                    value={usualLevel(event.data).value}
                   />
                   {event.data.explanation && (
-                    <Field label="Why" value={event.data.explanation} />
+                    <div className="col-span-full"><Field label="Why it tripped" value={event.data.explanation} /></div>
                   )}
-                  <Field label="Model" value={event.data.model || "—"} />
+                  <Field label="Model" value={event.data.model === "heuristic" ? "No AI used" : event.data.model || "—"} />
                   <Field
-                    label="Duration"
+                    label="AI time"
                     value={
                       event.data.duration_ms != null
-                        ? `${event.data.duration_ms} ms`
+                        ? formatDuration(event.data.duration_ms)
                         : "—"
                     }
                   />
                   <Field
                     label="Pattern"
                     valueNode={
-                      <Link
-                        to={`/agent/logs/${encodeURIComponent(event.data.pattern_id)}`}
-                        className="font-mono text-2xs text-link hover:underline"
-                      >
-                        {event.data.pattern_id}{" "}
-                        <ExternalLink size={10} className="inline" aria-hidden />
-                      </Link>
+                      <PatternLink id={event.data.pattern_id} />
                     }
                   />
-                  <Field
-                    label="Confidence"
-                    value={
-                      event.data.finding?.Confidence != null
-                        ? event.data.finding.Confidence.toFixed(2)
-                        : "—"
-                    }
-                  />
+                  {confidence && <Field label="Confidence" value={confidence} />}
                 </dl>
+                {outcomeReason(event.data) && (
+                  <p className="mt-3 text-xs text-ink-300">{outcomeReason(event.data)}</p>
+                )}
                 {event.data.error && (
                   <div className="mt-3 rounded-md border border-sev-critical/40 bg-sev-critical/10 px-3 py-2 text-xs text-sev-critical">
-                    <span className="font-medium">Error:</span> {event.data.error}
+                    <span className="font-medium">Error:</span> {serverError(event.data.error)}
                   </div>
                 )}
               </div>
             </div>
 
-            {/* Pattern template */}
-            <Card title="Pattern template">
+            {/* Pattern */}
+            <Card title="Pattern">
               <pre className="whitespace-pre-wrap break-words font-mono text-2xs text-ink-200">
                 {event.data.template || "—"}
               </pre>
@@ -150,7 +145,7 @@ export function DetectDetailPage() {
 
             {/* Finding */}
             {event.data.finding && (
-              <Card title="AI Finding">
+              <Card title="Finding">
                 <FindingBlock f={event.data.finding} />
               </Card>
             )}
@@ -163,14 +158,14 @@ export function DetectDetailPage() {
               {event.data.user_prompt ? (
                 <FullPrompt userPrompt={event.data.user_prompt} />
               ) : (
-                <EmptyHint text="No prompt recorded for this outcome (cache hit, dry run, or quota skip)." />
+                <EmptyHint text="The model was not called for this decision, so there is no prompt." />
               )}
             </Card>
 
             {/* Raw response */}
             <Card
               title="Raw response"
-              subtitle="Verbatim model output before JSON parsing."
+              subtitle="The answer exactly as the model sent it."
             >
               {event.data.raw_response ? (
                 <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-md border border-ink-600 bg-surface-sunken p-3 font-mono text-2xs text-ink-100">
@@ -251,7 +246,7 @@ function FindingBlock({ f }: { f: AIFinding }) {
         </div>
       )}
       <div className="flex flex-wrap gap-2">
-        {f.Category && <Pill tone="accent">{f.Category}</Pill>}
+        {f.Category && <Pill tone="accent">{categoryLabel(f.Category)}</Pill>}
         {f.SampleIDs?.map((s) => (
           <Pill key={s}>{s}</Pill>
         ))}

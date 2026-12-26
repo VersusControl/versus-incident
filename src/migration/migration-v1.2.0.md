@@ -145,15 +145,19 @@ POST /api/incidents?msteams_other_power_url=qc
 
 The template syntax remains the same, but you might want to review your templates to ensure they work correctly with the new integration. Here's a sample template for reference:
 
-```
-# Critical Error in {{.ServiceName}}
- 
+````
+# Critical Error in {{ escapeTeams .ServiceName }}
+
 **Error Details:**
 
-```{{.Logs}}```
+```
+{{ codeBlock .Logs }}
+```
 
 Please investigate immediately
-```
+````
+
+Escape alert text with `escapeTeams`, and with `codeBlock` between code fences.
 
 ## Testing the Migration
 

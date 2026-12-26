@@ -15,6 +15,7 @@ vi.mock("@/lib/api", async (importActual) => {
     api: {
       ...actual.api,
       listAllAnalysesIndex: vi.fn(),
+      listAnalyses: vi.fn(),
       listIncidents: vi.fn(),
     },
   };
@@ -156,6 +157,25 @@ describe("AnalysesListPage server pagination", () => {
     const calls = vi.mocked(api.listAllAnalysesIndex).mock.calls;
     expect(calls[0][0]).toEqual({ offset: 0 });
     expect(calls.some((c) => c[0]?.offset === 2)).toBe(true);
+  });
+});
+
+describe("AnalysesListPage for one incident", () => {
+  it("asks for the analyses of that incident, however old they are", async () => {
+    vi.mocked(api.listIncidents).mockResolvedValue([]);
+    vi.mocked(api.listAllAnalysesIndex).mockReset();
+    vi.mocked(api.listAnalyses).mockResolvedValue({ analyses: [rec({ id: "old", incident_id: "inc-7" })], more: false });
+    renderPage("/analyses?incident=inc-7");
+    expect(await screen.findByLabelText("View analysis old")).toBeTruthy();
+    expect(screen.getByText("1 of this incident")).toBeTruthy();
+    expect(vi.mocked(api.listAnalyses)).toHaveBeenCalledWith("inc-7");
+    expect(vi.mocked(api.listAllAnalysesIndex)).not.toHaveBeenCalled();
+  });
+
+  it("says that these are the newest ones when there are more", async () => {
+    vi.mocked(api.listAnalyses).mockResolvedValue({ analyses: [rec({ id: "new", incident_id: "inc-7" })], more: true });
+    renderPage("/analyses?incident=inc-7");
+    expect(await screen.findByText("The newest 1 of this incident")).toBeTruthy();
   });
 });
 

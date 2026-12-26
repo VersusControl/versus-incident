@@ -52,8 +52,7 @@ func (c *RunbookAdminController) Register(router fiber.Router) {
 
 func (c *RunbookAdminController) requireManager(ctx *fiber.Ctx) error {
 	if c.mgr == nil {
-		return ctx.Status(fiber.StatusServiceUnavailable).
-			JSON(fiber.Map{"error": "runbooks unavailable: no storage backend configured"})
+		return refusal{fiber.StatusServiceUnavailable, "runbooks_unavailable", "Runbooks need the agent and its AI. Turn them on in the Versus configuration, then restart Versus. If they are on, check the server log."}.send(ctx)
 	}
 	return ctx.Next()
 }
@@ -120,45 +119,40 @@ func (c *RunbookAdminController) delete(ctx *fiber.Ctx) error {
 func (c *RunbookAdminController) upload(ctx *fiber.Ctx) error {
 	form, err := ctx.MultipartForm()
 	if err != nil {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid multipart form"})
+		return refusal{fiber.StatusBadRequest, "invalid_upload", "Versus could not read the upload. Choose the files again."}.send(ctx)
 	}
 	headers := form.File["files"]
 	if len(headers) == 0 {
-		return ctx.Status(fiber.StatusBadRequest).
-			JSON(fiber.Map{"error": `no files uploaded (use multipart field "files")`})
+		return refusal{fiber.StatusBadRequest, "no_files", "Choose at least one file to upload."}.send(ctx)
 	}
 
 	files := make([]runbook.UploadFile, 0, len(headers))
 	for _, fh := range headers {
 		if !strings.EqualFold(filepath.Ext(fh.Filename), ".md") {
-			return ctx.Status(fiber.StatusBadRequest).
-				JSON(fiber.Map{"error": fmt.Sprintf("%q is not a .md file", fh.Filename)})
+			return refusal{fiber.StatusBadRequest, "not_markdown", fmt.Sprintf("%q is not a Markdown file. Choose files with a name that ends in .md.", fh.Filename)}.send(ctx)
 		}
 		if fh.Size > maxRunbookUploadBytes {
-			return ctx.Status(fiber.StatusRequestEntityTooLarge).
-				JSON(fiber.Map{"error": fmt.Sprintf("%q exceeds the %d-byte limit", fh.Filename, maxRunbookUploadBytes)})
+			return runbookTooLarge(fh.Filename).send(ctx)
 		}
 		f, openErr := fh.Open()
 		if openErr != nil {
-			return ctx.Status(fiber.StatusInternalServerError).
-				JSON(fiber.Map{"error": fmt.Sprintf("open %q: %v", fh.Filename, openErr)})
+			return runbookUnreadable(fh.Filename).sendFailure(ctx, "open an uploaded runbook", openErr)
 		}
 		data, readErr := io.ReadAll(io.LimitReader(f, maxRunbookUploadBytes+1))
 		_ = f.Close()
 		if readErr != nil {
-			return ctx.Status(fiber.StatusInternalServerError).
-				JSON(fiber.Map{"error": fmt.Sprintf("read %q: %v", fh.Filename, readErr)})
+			return runbookUnreadable(fh.Filename).sendFailure(ctx, "read an uploaded runbook", readErr)
 		}
 		if len(data) > maxRunbookUploadBytes {
-			return ctx.Status(fiber.StatusRequestEntityTooLarge).
-				JSON(fiber.Map{"error": fmt.Sprintf("%q exceeds the %d-byte limit", fh.Filename, maxRunbookUploadBytes)})
+			return runbookTooLarge(fh.Filename).send(ctx)
 		}
 		files = append(files, runbook.UploadFile{Name: fh.Filename, Content: data})
 	}
 
 	n, err := c.mgr.Upload(ctx.UserContext(), files)
 	if err != nil {
-		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		return refusal{fiber.StatusInternalServerError, "not_saved", "The runbooks could not be saved. Check the AI provider settings and the server log, then upload them again."}.
+			sendFailure(ctx, "save the uploaded runbooks", err)
 	}
 	return ctx.Status(fiber.StatusCreated).JSON(fiber.Map{
 		"ingested":   n,
@@ -166,10 +160,18 @@ func (c *RunbookAdminController) upload(ctx *fiber.Ctx) error {
 	})
 }
 
+func runbookTooLarge(name string) refusal {
+	return refusal{fiber.StatusRequestEntityTooLarge, "too_large", fmt.Sprintf("%q is larger than %d MB. Make it smaller, then upload it again.", name, maxRunbookUploadBytes>>20)}
+}
+
+func runbookUnreadable(name string) refusal {
+	return refusal{fiber.StatusInternalServerError, "unreadable_file", fmt.Sprintf("%q could not be read. Upload it again.", name)}
+}
+
 // mapRunbookErr maps manager errors onto HTTP status codes.
 func mapRunbookErr(ctx *fiber.Ctx, err error) error {
 	if errors.Is(err, runbook.ErrNotFound) {
-		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "runbook not found"})
+		return refusal{fiber.StatusNotFound, "not_found", "This runbook was not found. It may have been deleted. Reload the list of runbooks."}.send(ctx)
 	}
-	return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+	return answerInternal.sendFailure(ctx, "read or delete a runbook", err)
 }

@@ -97,7 +97,7 @@ describe("chat integration policy", () => {
     expect(screen.getByRole("link", { name: "Kubernetes" }).getAttribute("title")).toBeNull();
     await waitFor(() =>
       expect(screen.getByRole("link", { name: /Chat/ }).getAttribute("title")).toContain(
-        "AI agent is disabled",
+        "Turn on the AI agent",
       ),
     );
   });

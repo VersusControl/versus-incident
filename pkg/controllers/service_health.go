@@ -46,38 +46,43 @@ func (controller *ServiceHealthController) getServiceTopology(ctx *fiber.Ctx) er
 	return ctx.JSON(controller.topology.Snapshot(ctx.UserContext(), middleware.OrgFromContext(ctx)))
 }
 
+var (
+	answerHealthUnread         = refusal{fiber.StatusServiceUnavailable, "unavailable", "The service health could not be read. Try again in a moment."}
+	answerHealthSettingsUnread = refusal{fiber.StatusServiceUnavailable, "unavailable", "The service health settings could not be read. Try again in a moment."}
+)
+
 func (controller *ServiceHealthController) getServiceHealth(ctx *fiber.Ctx) error {
 	if controller.manager == nil {
-		return ctx.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "service health unavailable"})
+		return answerHealthUnread.send(ctx)
 	}
 	snapshot, err := controller.manager.SnapshotFor(ctx.UserContext(), middleware.OrgFromContext(ctx))
 	if err != nil {
-		return ctx.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "service health unavailable"})
+		return answerHealthUnread.sendFailure(ctx, "read the service health", err)
 	}
 	return ctx.JSON(snapshot)
 }
 
 func (controller *ServiceHealthController) getServiceHealthSettings(ctx *fiber.Ctx) error {
 	if controller.manager == nil {
-		return ctx.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "service health settings unavailable"})
+		return answerHealthSettingsUnread.send(ctx)
 	}
 	settings, err := controller.manager.LoadSettings(middleware.OrgFromContext(ctx))
 	if err != nil {
-		return ctx.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "service health settings unavailable"})
+		return answerHealthSettingsUnread.sendFailure(ctx, "read the service health settings", err)
 	}
 	return ctx.JSON(settings)
 }
 
 func (controller *ServiceHealthController) patchServiceHealthSettings(ctx *fiber.Ctx) error {
-	deny := func(status int, message string) error {
+	deny := func(answer refusal) error {
 		middleware.RecordAdminAudit(ctx, auditActionServiceHealthSettingsChanged, "service-health", middleware.AdminAuditDenied)
-		return ctx.Status(status).JSON(fiber.Map{"error": message})
+		return answer.send(ctx)
 	}
 	if allowed, explicit := middleware.RequestPermission(ctx, string(core.PermissionServiceHealthSettingsWrite)); !explicit || !allowed {
-		return deny(fiber.StatusForbidden, "settings write permission required")
+		return deny(refusal{fiber.StatusForbidden, "permission_required", "Your role doesn't allow this. Ask an admin for access."})
 	}
 	if controller.manager == nil {
-		return deny(fiber.StatusServiceUnavailable, "service health settings unavailable")
+		return deny(answerHealthSettingsUnread)
 	}
 	var request struct {
 		IntervalSeconds *int    `json:"interval_seconds"`
@@ -85,18 +90,20 @@ func (controller *ServiceHealthController) patchServiceHealthSettings(ctx *fiber
 		Revision        *uint64 `json:"revision"`
 	}
 	if err := ctx.BodyParser(&request); err != nil || request.IntervalSeconds == nil || request.WindowSeconds == nil || request.Revision == nil {
-		return deny(fiber.StatusBadRequest, "interval_seconds, window_seconds, and revision are required")
+		return deny(refusal{fiber.StatusBadRequest, "invalid_settings", "Enter how often to check services and how far to look back, then save again."})
 	}
 	settings, err := controller.manager.UpdateSettings(middleware.OrgFromContext(ctx), servicehealth.Settings{IntervalSeconds: *request.IntervalSeconds, WindowSeconds: *request.WindowSeconds, Revision: *request.Revision})
 	var validation *servicehealth.ValidationError
 	switch {
 	case errors.As(err, &validation):
 		middleware.RecordAdminAudit(ctx, auditActionServiceHealthSettingsChanged, "service-health", middleware.AdminAuditDenied)
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": validation.Error(), "fields": validation.Fields})
+		return refusal{fiber.StatusBadRequest, "invalid_settings", "Some values are not valid. Check them, then save again."}.
+			sendWith(ctx, fiber.Map{"fields": validation.Fields})
 	case errors.Is(err, servicehealth.ErrConflict):
-		return deny(fiber.StatusConflict, "service health settings changed concurrently; retry")
+		return deny(refusal{fiber.StatusConflict, "settings_changed", "Someone else changed these settings. Reload the page, then save again."})
 	case err != nil:
-		return deny(fiber.StatusServiceUnavailable, "service health settings unavailable")
+		logFailure("save the service health settings", err)
+		return deny(refusal{fiber.StatusServiceUnavailable, "not_saved", "The service health settings could not be saved. Try again in a moment."})
 	}
 	middleware.RecordAdminAudit(ctx, auditActionServiceHealthSettingsChanged, "service-health", middleware.AdminAuditSuccess)
 	return ctx.JSON(settings)

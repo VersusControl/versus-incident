@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { machineWords } from "@/lib/machineWords";
 import { ApiError } from "@/lib/api";
 import type {
   SLOBurnAlert,
@@ -18,7 +19,6 @@ import {
   formatAdoptAdjustment,
   formatBudgetMinutes,
   formatBurnAlert,
-  formatBurnAlertDetail,
   formatConfidence,
   formatConsumed,
   formatErrorBudget,
@@ -36,7 +36,6 @@ import {
   isLockedStatus,
   latencyObjectiveRatio,
   latencyThresholdMs,
-  MANUAL_ADOPTION_NOTE,
   normalizeCadence,
   pickConfidence,
   priorityBand,
@@ -269,17 +268,17 @@ describe("formatObjectiveHuman", () => {
 
 describe("formatObserved", () => {
   it("renders current attainment as a percentage", () => {
-    expect(formatObserved(sli({ observed: 0.9987 }))).toBe("99.87%");
+    expect(formatObserved(sli({ observed: 0.9987 }))).toBe("99.87% of requests succeed.");
+    expect(formatObserved(sli({ type: "throughput", observed: 0.9987 }))).toBe("99.87% of readings meet the target.");
   });
   it("renders a latency observation as compliance, NOT as milliseconds", () => {
     const out = formatObserved(latencySLI({ observed: 0.9912 }));
-    expect(out).toBe("99.12%");
-    expect(out).not.toContain("ms");
+    expect(out).toBe("99.12% of requests finish within 250 ms.");
   });
   it("still renders an older server's millisecond attainment as ms", () => {
     expect(
       formatObserved(sli({ type: "latency", observed: 412.6 })),
-    ).toBe("413 ms");
+    ).toBe("Requests take 413 ms.");
   });
   it("is null when the server sent no observation", () => {
     expect(formatObserved(sli({}))).toBeNull();
@@ -290,7 +289,7 @@ describe("formatObserved", () => {
 describe("formatObservedP99", () => {
   it("renders the p99 as supporting evidence", () => {
     expect(formatObservedP99(latencySLI({ observed_p99_ms: 312 }))).toBe(
-      "observed p99 312 ms",
+      "P99 latency: 312 ms.",
     );
   });
   it("is null when the server sent no p99", () => {
@@ -363,7 +362,7 @@ describe("formatAdoptAdjustment", () => {
       formatAdoptAdjustment({
         adjusted: { threshold_ms: { from: 300, to: 250, reason: "bucket" } },
       }),
-    ).toBe("Adopted at the discovered threshold 250 ms.");
+    ).toBe("The limit is 250 ms, a value the metric can measure.");
   });
   it("is null when nothing moved", () => {
     expect(formatAdoptAdjustment({ ok: true })).toBeNull();
@@ -393,7 +392,7 @@ describe("formatThresholdResync", () => {
           at: "2026-08-16T09:00:00Z",
         },
       }),
-    ).toBe("threshold re-synced 250 ms → 500 ms");
+    ).toBe("Versus moved the limit from 250 ms to 500 ms to match the metric.");
   });
 
   it("names only the destination when the origin is missing", () => {
@@ -406,7 +405,7 @@ describe("formatThresholdResync", () => {
           at: "2026-08-16T09:00:00Z",
         },
       }),
-    ).toBe("threshold re-synced to 500 ms");
+    ).toBe("Versus moved the limit to 500 ms to match the metric.");
   });
 
   it("is null when the server records no re-sync", () => {
@@ -429,13 +428,16 @@ describe("formatThresholdResync", () => {
 });
 
 describe("formatHeadroom", () => {
-  it("signs the distance from the objective", () => {
-    expect(formatHeadroom(0.37)).toBe("+0.37pp headroom");
-    expect(formatHeadroom(-0.3)).toBe("0.3pp below target");
-    expect(formatHeadroom(0)).toBe("at target");
+  it("says whether the target is met, by how much, and where to look", () => {
+    expect(formatHeadroom(sli({ headroom_pp: 0.37 }))).toBe("The target is met, with 0.37 percentage points to spare.");
+    expect(formatHeadroom(sli({ headroom_pp: 1 }))).toBe("The target is met, with 1 percentage point to spare.");
+    expect(formatHeadroom(sli({ headroom_pp: 0.004 }))).toBe("The target is met, with less than 0.01 percentage points to spare.");
+    expect(formatHeadroom(sli({ headroom_pp: 0 }))).toBe("The target is just met, with nothing to spare.");
+    expect(formatHeadroom(sli({ headroom_pp: -0.3 }))).toBe("The target is missed by 0.3 percentage points. Check this service's errors and recent incidents.");
+    expect(formatHeadroom(latencySLI({ headroom_pp: -0.3 }))).toContain("Check what slows this service down.");
   });
   it("is null when absent", () => {
-    expect(formatHeadroom(undefined)).toBeNull();
+    expect(formatHeadroom(sli({}))).toBeNull();
   });
 });
 
@@ -454,24 +456,28 @@ describe("formatBudgetMinutes", () => {
 });
 
 describe("formatErrorBudget", () => {
-  it("states the allowance per window", () => {
-    expect(formatErrorBudget({ ratio: 0.005, minutes: 219 }, 30)).toBe(
-      "3h 39m per 30 days",
-    );
+  const error_budget = { ratio: 0.005, minutes: 219 };
+  it("says how much may go wrong, with the outage time only for failed requests", () => {
+    expect(formatErrorBudget(sli({ error_budget }))).toBe("Up to 0.5% of requests may fail in 30 days, the same as a full outage of 3h 39m.");
+    expect(formatErrorBudget(latencySLI({ error_budget }))).toBe("Up to 0.5% of requests may take longer than 250 ms in 30 days.");
+    expect(formatErrorBudget(sli({ type: "saturation", error_budget }))).toBe("Up to 0.5% of readings may miss the target in 30 days.");
   });
   it("is null without a budget", () => {
-    expect(formatErrorBudget(undefined, 30)).toBeNull();
+    expect(formatErrorBudget(sli({}))).toBeNull();
   });
 });
 
 describe("formatConsumed", () => {
-  it("never rounds a live burn down to 0%", () => {
-    expect(formatConsumed(0.62)).toBe("62% consumed");
-    expect(formatConsumed(0.004)).toBe("<1% consumed");
-    expect(formatConsumed(0)).toBe("0% consumed");
+  it.each([
+    [0.62, "At the current rate, 62% of it gets used."],
+    [0.004, "At the current rate, less than 1% of it gets used."],
+    [0, "At the current rate, none of it gets used."],
+    [1.4, "At the current rate, it runs out before the 30 days end."],
+  ])("reads %d as a sentence", (consumed_ratio, text) => {
+    expect(formatConsumed(sli({ error_budget: { ratio: 0.005, minutes: 219, consumed_ratio } }))).toBe(text);
   });
   it("is null when absent", () => {
-    expect(formatConsumed(undefined)).toBeNull();
+    expect(formatConsumed(sli({}))).toBeNull();
   });
 });
 
@@ -540,51 +546,28 @@ describe("formatBurnAlert", () => {
     bad_ratio_threshold: 0.072,
     budget_pct_per_window: 2,
   };
-  it("reads as the sentence an on-call needs", () => {
-    expect(formatBurnAlert(alert)).toBe(
-      "Fast: >14.4× burn over 1h (bad ratio > 7.2%)",
+  it("says what has to happen for it to go off", () => {
+    expect(formatBurnAlert(sli({}), alert)).toBe(
+      "Fast alert: more than 7.2% of requests fail over 1 hour, and also over the last 5 minutes. That uses up the error budget 14.4 times too fast.",
+    );
+    expect(formatBurnAlert(latencySLI(), { ...alert, name: "slow", long_window: "6h0m0s", short_window: "30m0s", burn_rate: 6, bad_ratio_threshold: 0.06 })).toBe(
+      "Slow alert: more than 6% of requests take longer than 250 ms over 6 hours, and also over the last 30 minutes. That uses up the error budget 6 times too fast.",
     );
   });
-  it("trims a whole burn rate", () => {
-    expect(
-      formatBurnAlert({
-        ...alert,
-        name: "slow",
-        long_window: "6h0m0s",
-        burn_rate: 6,
-        bad_ratio_threshold: 0.03,
-      }),
-    ).toBe("Slow: >6× burn over 6h (bad ratio > 3%)");
-  });
-  it("puts the short window and budget slice in the detail", () => {
-    expect(formatBurnAlertDetail(alert)).toBe(
-      "Confirmed over a 5m short window · burns 2% of the budget per window",
-    );
-    expect(
-      formatBurnAlertDetail({ ...alert, short_window: "30m0s" }),
-    ).toContain("a 30m short window");
+  it("says so when no failure rate can set it off", () => {
+    expect(formatBurnAlert(sli({}), { ...alert, bad_ratio_threshold: 1.44 })).toBe("Fast alert: never goes off, because this target allows too many requests to fail.");
   });
 });
 
 describe("formatNotAdoptable", () => {
-  it("prefers the server's plain-language reason", () => {
-    expect(
-      formatNotAdoptable(
-        sli({
-          adoptable: false,
-          not_adoptable_reason:
-            "latency SLIs need a histogram the platform has not discovered yet",
-        }),
-      ),
-    ).toBe("latency SLIs need a histogram the platform has not discovered yet");
-  });
-  it("falls back to the generic note when the server sent none", () => {
-    expect(formatNotAdoptable(sli({ adoptable: false }))).toBe(
-      MANUAL_ADOPTION_NOTE,
-    );
-    expect(
-      formatNotAdoptable(sli({ adoptable: false, not_adoptable_reason: "  " })),
-    ).toBe(MANUAL_ADOPTION_NOTE);
+  it.each([
+    [sli({ type: "error_rate", query: "sum(x)" }), "Versus tracks only availability and latency targets. To follow this target, copy the query into your own alerting tool."],
+    [sli({}), "Versus found no metric that counts this service's failed requests, so it can't track this target. To follow this target, set it up in your own alerting tool."],
+    [latencySLI(), "Versus found no histogram of request durations in this service's metrics, so it can't track this target. To follow this target, set it up in your own alerting tool."],
+  ])("says why and what to do, without the server's words", (s, text) => {
+    const shown = formatNotAdoptable({ ...s, adoptable: false, not_adoptable_reason: "this error_rate objective cannot be enforced" });
+    expect(shown).toBe(text);
+    expect(machineWords(shown)).toEqual([]);
   });
 });
 
@@ -620,7 +603,7 @@ describe("formatEvidence", () => {
         window_days: 14,
         score: 0.82,
       }),
-    ).toBe("142 observations · confident · 3 incidents/14d");
+    ).toBe("Based on 142 readings. 3 incidents in the last 14 days.");
   });
   it("says so when the signal is still thin", () => {
     expect(
@@ -631,7 +614,7 @@ describe("formatEvidence", () => {
         window_days: 7,
         score: 0.2,
       }),
-    ).toBe("9 observations · still learning · 1 incident/7d");
+    ).toBe("Based on 9 readings. The agent is still learning this service, so the target can change. 1 incident in the last 7 days.");
   });
   it("is null when absent", () => {
     expect(formatEvidence(undefined)).toBeNull();
@@ -700,7 +683,7 @@ describe("priorityBand / priorityLabel", () => {
     const top = priorityLabel(0.92, true);
     expect(top?.text).toBe("Adopt first");
     expect(top?.tone).toBe("accent");
-    expect(top?.title).toContain("adopt first");
+    expect(top?.title).toContain("Start with the ones at the top.");
   });
   it("labels the rest by band, never by raw score", () => {
     expect(priorityLabel(0.92, false)?.text).toBe("High priority");
@@ -727,35 +710,45 @@ describe("burnAlertFraming", () => {
     const f = burnAlertFraming(
       sli({ burn_alerts: [alert], adoptable: true, adopted: true }),
       false,
+      true,
     );
     expect(f.mode).toBe("enforced");
-    expect(f.label).toBe("Will page you");
-    expect(f.note).toContain("raise an incident");
+    expect(f.note).toBe("Versus raises an incident when one of these is true:");
   });
   it("reads the adoption off the recommendation-level object too", () => {
     expect(
-      burnAlertFraming(sli({ burn_alerts: [alert], adoptable: true }), true).mode,
+      burnAlertFraming(sli({ burn_alerts: [alert], adoptable: true }), true, true).mode,
     ).toBe("enforced");
   });
   it("conditions the page on adoption when the SLI is only adoptable", () => {
     const f = burnAlertFraming(
       sli({ burn_alerts: [alert], adoptable: true }),
       false,
+      true,
     );
     expect(f.mode).toBe("on-adopt");
-    expect(f.note).toContain("once you adopt");
+    expect(f.note).toBe("Versus already alerts on its automatic target, worked out from the last 24 hours. Once this target is adopted, it raises an incident when one of these is true:");
+    const current = { sli_type: "availability", objective: 0.995, window_days: 30 };
+    expect(burnAlertFraming(sli({ burn_alerts: [alert], adoptable: true }), false, true, current).note).toContain("Versus already alerts on the target adopted before, 99.5% over 30 days. Once this target is adopted,");
+    const limit = { sli_type: "latency", objective: 0.95, window_days: 7, threshold_ms: 500 };
+    expect(burnAlertFraming(latencySLI({ burn_alerts: [alert], adoptable: true }), false, true, limit).note).toContain("the target adopted before, 95% of requests under 500 ms over 7 days.");
+  });
+  it("claims no incident when the agent sends none, or its mode isn't known", () => {
+    const note = (adopted: boolean) => burnAlertFraming(sli({ burn_alerts: [alert], adoptable: true, adopted }), adopted, false).note;
+    expect(note(true)).toBe("The error budget goes too fast when one of these is true:");
+    expect(note(false)).toBe("Versus now uses its automatic target, worked out from the last 24 hours. For this target, the error budget goes too fast when one of these is true:");
   });
   it("never claims a page for an SLI the platform cannot enforce", () => {
     const f = burnAlertFraming(
       sli({ burn_alerts: [alert], adoptable: false }),
       false,
+      true,
     );
     expect(f.mode).toBe("manual");
-    expect(f.label).toBe("Alert thresholds");
-    expect(f.note).toContain("your own alerting");
-    expect(f.note).not.toContain("raise an incident");
+    expect(f.note).toBe("Versus doesn't measure this target. Set these alerts in your own alerting tool:");
+    expect(f.note).not.toContain("raises an incident");
   });
-  it("honours an explicit enforced flag over the adoption state", () => {
+  it("reads the enforced flag as what Versus can do, not what it does before adoption", () => {
     expect(
       burnAlertFraming(
         sli({
@@ -764,17 +757,19 @@ describe("burnAlertFraming", () => {
           adopted: true,
         }),
         true,
+        true,
       ).mode,
     ).toBe("manual");
     expect(
       burnAlertFraming(
-        sli({ burn_alerts: [{ ...alert, enforced: true }], adoptable: false }),
+        sli({ burn_alerts: [{ ...alert, enforced: true }], adoptable: true }),
         false,
+        true,
       ).mode,
-    ).toBe("enforced");
+    ).toBe("on-adopt");
   });
   it("stays manual against an older server that says nothing at all", () => {
-    expect(burnAlertFraming(sli({ burn_alerts: [alert] }), false).mode).toBe(
+    expect(burnAlertFraming(sli({ burn_alerts: [alert] }), false, true).mode).toBe(
       "manual",
     );
   });

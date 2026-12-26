@@ -240,6 +240,10 @@ func (controller *KubernetesAdminController) saveAgentSettings(ctx *fiber.Ctx) e
 	return controller.agentSettings(ctx)
 }
 
+func linkTestAnswer(code, message string) fiber.Map {
+	return fiber.Map{"error": code, "code": code, "message": message}
+}
+
 func (controller *KubernetesAdminController) testLogLink(ctx *fiber.Ctx) error {
 	var request kubernetes.TestLinkRequest
 	if err := decodeKubernetesSettings(ctx, &request); err != nil {
@@ -247,15 +251,16 @@ func (controller *KubernetesAdminController) testLogLink(ctx *fiber.Ctx) error {
 	}
 	value, err := requestKubernetesService(ctx).TestLogLink(ctx.UserContext(), request)
 	if err != nil {
-		switch err.Error() {
+		// error stays a bare code: the settings page of the UI decides on it.
+		switch code := err.Error(); code {
 		case "unauthorized":
-			return ctx.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": "unauthorized"})
+			return ctx.Status(fiber.StatusBadGateway).JSON(linkTestAnswer(code, "The log source refused the read. Check the permissions of its credentials."))
 		case "not_found":
-			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not_found"})
+			return ctx.Status(fiber.StatusNotFound).JSON(linkTestAnswer(code, "The log source or the workload was not found. Check the source and the cluster."))
 		case "timeout":
-			return ctx.Status(fiber.StatusGatewayTimeout).JSON(fiber.Map{"error": "timeout"})
+			return ctx.Status(fiber.StatusGatewayTimeout).JSON(linkTestAnswer(code, "The log source took too long to answer. Try again."))
 		case "invalid_mapping":
-			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_mapping"})
+			return ctx.Status(fiber.StatusBadRequest).JSON(linkTestAnswer(code, "The field names are not valid. Check them, then test again."))
 		}
 	}
 	return writeKubernetes(ctx, value, err)

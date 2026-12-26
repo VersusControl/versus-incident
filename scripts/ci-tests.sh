@@ -58,6 +58,8 @@ shard_of() {
     pkg/kubernetes | pkg/kubernetes/*) echo kubernetes ;;
     pkg/storage | pkg/storage/* | pkg/controllers | pkg/controllers/*) echo storage-controllers ;;
     pkg/aws | pkg/aws/* | pkg/awsauth | pkg/awsauth/* | pkg/finops | pkg/finops/*) echo aws ;;
+    pkg/common | pkg/common/*) echo alert-channels ;;
+    pkg/httpserver | pkg/httpserver/* | pkg/services | pkg/services/*) echo alert-delivery ;;
     *) echo rest ;;
   esac
 }
@@ -83,11 +85,12 @@ plan() {
   else
     skip aws "pkg/aws, pkg/awsauth, pkg/finops"
   fi
-  # pkg/routes runs under -race in the rest shard.
+  # pkg/routes runs under -race in the rest shard. alert-channels and
+  # alert-delivery hold the slowest packages of the rest, and run with it.
   if on go-agent || on go-controllers || on go-shared; then
-    shards+=(rest); running+="rest "
+    shards+=(alert-channels alert-delivery rest); running+="alert-channels alert-delivery rest "
   else
-    skip rest "pkg/agent, pkg/core, pkg/services, pkg/controllers, pkg/routes or the shared Go code"
+    skip "alert-channels, alert-delivery and rest" "pkg/agent, pkg/core, pkg/services, pkg/controllers, pkg/routes or the shared Go code"
   fi
 
   local json="" s
@@ -380,6 +383,8 @@ run_shard() {
   case "$shard" in
     storage-controllers) dirs="pkg/storage pkg/controllers" ;;
     aws) dirs="pkg/aws pkg/awsauth pkg/finops" ;;
+    alert-channels) dirs="pkg/common" ;;
+    alert-delivery) dirs="pkg/httpserver pkg/services" ;;
     rest) ;;
     *)
       echo "::error::Unknown race shard: $shard"

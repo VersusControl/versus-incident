@@ -219,7 +219,7 @@ export function bundleEdges(edges: KubernetesTopologyEdge[]): LineBundle[] {
       key,
       from: group[0].from,
       to: group[0].to,
-      label: count > 1 ? `${base} · ${count}` : base,
+      label: count > 1 ? `${base} (${count})` : base,
       title: words.join(", "),
       kind: strongestFamily(group.map((e) => lineFamily(e.type, e.not_read))),
       count,

@@ -62,8 +62,7 @@ func (c *TeamsAdminController) Register(router fiber.Router) {
 
 func (c *TeamsAdminController) requireStore(ctx *fiber.Ctx) error {
 	if c.store == nil {
-		return ctx.Status(fiber.StatusServiceUnavailable).
-			JSON(fiber.Map{"error": "teams store not configured"})
+		return refusal{fiber.StatusServiceUnavailable, "teams_unavailable", "Members and teams could not be loaded when Versus started. Check the server log and the storage settings, then restart Versus."}.send(ctx)
 	}
 	return ctx.Next()
 }
@@ -87,7 +86,7 @@ func (c *TeamsAdminController) listMembers(ctx *fiber.Ctx) error {
 func (c *TeamsAdminController) createMember(ctx *fiber.Ctx) error {
 	var p memberPayload
 	if err := ctx.BodyParser(&p); err != nil {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid json"})
+		return answerBadBody.send(ctx)
 	}
 	in := teams.Member{Name: p.Name, Alias: p.Alias}
 	if p.Meta != nil {
@@ -111,7 +110,7 @@ func (c *TeamsAdminController) getMember(ctx *fiber.Ctx) error {
 func (c *TeamsAdminController) updateMember(ctx *fiber.Ctx) error {
 	var p memberPayload
 	if err := ctx.BodyParser(&p); err != nil {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid json"})
+		return answerBadBody.send(ctx)
 	}
 	patch := teams.Member{Name: p.Name, Alias: p.Alias}
 	replaceMeta := p.Meta != nil
@@ -150,7 +149,7 @@ func (c *TeamsAdminController) listTeams(ctx *fiber.Ctx) error {
 func (c *TeamsAdminController) createTeam(ctx *fiber.Ctx) error {
 	var p teamPayload
 	if err := ctx.BodyParser(&p); err != nil {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid json"})
+		return answerBadBody.send(ctx)
 	}
 	in := teams.Team{Name: p.Name, Alias: p.Alias, Description: p.Description}
 	if p.MemberIDs != nil {
@@ -174,7 +173,7 @@ func (c *TeamsAdminController) getTeam(ctx *fiber.Ctx) error {
 func (c *TeamsAdminController) updateTeam(ctx *fiber.Ctx) error {
 	var p teamPayload
 	if err := ctx.BodyParser(&p); err != nil {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid json"})
+		return answerBadBody.send(ctx)
 	}
 	patch := teams.Team{Name: p.Name, Alias: p.Alias, Description: p.Description}
 	replaceMembers := p.MemberIDs != nil
@@ -207,33 +206,31 @@ type assignPayload struct {
 func (c *TeamsAdminController) assignIncident(ctx *fiber.Ctx) error {
 	store := services.Storage()
 	if store == nil {
-		return ctx.Status(fiber.StatusServiceUnavailable).
-			JSON(fiber.Map{"error": "incident storage not configured"})
+		return answerNoStorage.send(ctx)
 	}
 
 	var p assignPayload
 	if err := ctx.BodyParser(&p); err != nil {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid json"})
+		return answerBadBody.send(ctx)
 	}
 
 	// Validate references against the teams store before we mutate the
 	// incident record. Empty / nil clears the field.
 	if p.TeamID != nil && *p.TeamID != "" && !c.store.TeamExists(*p.TeamID) {
-		return ctx.Status(fiber.StatusBadRequest).
-			JSON(fiber.Map{"error": "unknown team_id"})
+		return refusal{fiber.StatusBadRequest, "team_not_found", "This team was not found. It may have been deleted. Choose another one."}.send(ctx)
 	}
 	if p.MemberIDs != nil {
 		if err := c.store.ValidateMemberIDs(*p.MemberIDs); err != nil {
-			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+			return answerMemberNotFound.send(ctx)
 		}
 	}
 
 	rec, err := store.GetIncident(ctx.Params("id"))
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
-			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "incident not found"})
+			return answerIncidentNotFound.send(ctx)
 		}
-		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		return incidentStorageError(ctx, "get incident for assignment", err)
 	}
 
 	if p.TeamID != nil {
@@ -248,11 +245,16 @@ func (c *TeamsAdminController) assignIncident(ctx *fiber.Ctx) error {
 		}
 	}
 
-	if err := store.SaveIncident(rec); err != nil {
+	save := func() error { return store.SaveIncident(rec) }
+	if assigner, ok := store.(storage.IncidentAssigner); ok {
+		// Only the assignment: the alert may be on its way at the same time.
+		save = func() error { return assigner.AssignIncident(rec.ID, rec.AssignedTeamID, rec.AssignedMemberIDs) }
+	}
+	if err := save(); err != nil {
 		if errors.Is(err, storage.ErrReadOnlyIncident) {
-			return ctx.Status(fiber.StatusConflict).JSON(fiber.Map{"error": err.Error()})
+			return answerReadOnlyIncident.send(ctx)
 		}
-		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		return incidentStorageError(ctx, "assign incident", err)
 	}
 	return ctx.JSON(fiber.Map{
 		"id":                  rec.ID,
@@ -264,13 +266,17 @@ func (c *TeamsAdminController) assignIncident(ctx *fiber.Ctx) error {
 
 // --- helpers ---------------------------------------------------------------
 
+var answerMemberNotFound = refusal{fiber.StatusBadRequest, "member_not_found", "One of the chosen members was not found. It may have been deleted. Reload the page and choose again."}
+
 func mapStoreErr(ctx *fiber.Ctx, err error) error {
 	switch {
 	case errors.Is(err, teams.ErrNotFound):
-		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not found"})
+		return refusal{fiber.StatusNotFound, "not_found", "This member or team was not found. It may have been deleted. Reload the page."}.send(ctx)
+	case errors.Is(err, teams.ErrUnknownMember):
+		return answerMemberNotFound.send(ctx)
 	case errors.Is(err, teams.ErrInvalid):
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+		return answerNoName.send(ctx)
 	default:
-		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		return answerInternal.sendFailure(ctx, "change the members and teams", err)
 	}
 }

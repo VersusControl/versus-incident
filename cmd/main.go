@@ -7,6 +7,7 @@ import (
 	"fmt"
 	_ "github.com/VersusControl/versus-incident/pkg/storage/sqlitedriver"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"strconv"
@@ -20,12 +21,16 @@ import (
 	c "github.com/VersusControl/versus-incident/pkg/config"
 	"github.com/VersusControl/versus-incident/pkg/controllers"
 	"github.com/VersusControl/versus-incident/pkg/core"
+	"github.com/VersusControl/versus-incident/pkg/httpserver"
 	"github.com/VersusControl/versus-incident/pkg/kubernetes"
 	"github.com/VersusControl/versus-incident/pkg/logging"
 	"github.com/VersusControl/versus-incident/pkg/middleware"
+	"github.com/VersusControl/versus-incident/pkg/oncallstart"
+	"github.com/VersusControl/versus-incident/pkg/redisconn"
 	"github.com/VersusControl/versus-incident/pkg/report"
 	"github.com/VersusControl/versus-incident/pkg/role"
 	"github.com/VersusControl/versus-incident/pkg/routes"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/VersusControl/versus-incident/pkg/scheduler"
 	"github.com/VersusControl/versus-incident/pkg/servicehealth"
 	"github.com/VersusControl/versus-incident/pkg/services"
@@ -34,14 +39,12 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/storage"
 	"github.com/VersusControl/versus-incident/pkg/teams"
 	"github.com/VersusControl/versus-incident/pkg/tenancy"
-	"github.com/aws/aws-sdk-go-v2/config"
-	"github.com/aws/aws-sdk-go-v2/service/ssmincidents"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/VersusControl/versus-incident/pkg/common"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 
 	"github.com/gofiber/fiber/v2"
-	"github.com/gofiber/fiber/v2/middleware/recover"
 )
 
 // configureLogging applies LOG_LEVEL to the leveled logger and writes the
@@ -69,7 +72,7 @@ func runMain() {
 
 	err := c.LoadConfig("config/config.yaml")
 	if err != nil {
-		log.Fatalf("Failed to load config: %v", err)
+		log.Fatalf("Failed to load config: %v", utils.SafeErrorText(err))
 	}
 
 	cfg := c.GetConfig()
@@ -81,7 +84,8 @@ func runMain() {
 	store, err := storage.New(storage.Config{
 		Type: cfg.Storage.Type,
 		File: storage.FileOptions{
-			MaxIncidents: cfg.Storage.File.MaxIncidents,
+			MaxIncidents:    cfg.Storage.File.MaxIncidents,
+			MaxHistoryBytes: cfg.Storage.File.MaxHistoryBytes,
 		},
 		Redis: storage.RedisOptions{
 			Host:               cfg.Storage.Redis.Host,
@@ -106,9 +110,8 @@ func runMain() {
 		},
 	})
 	if err != nil {
-		log.Fatalf("Failed to initialize storage: %v", err)
+		log.Fatalf("Failed to initialize storage: %v", utils.SafeErrorText(err))
 	}
-	defer func() { _ = store.Close() }()
 
 	// Make storage available to the incident service (used to persist every
 	// alert + record acks).
@@ -116,8 +119,7 @@ func runMain() {
 
 	// Resolve the HMAC key used to sign and verify acknowledgment-link tokens.
 	// Generated once and persisted via storage so every replica signs the same
-	// key and links survive restarts; falls back to gateway_secret, then an
-	// ephemeral in-memory key. Never logged.
+	// key and links survive restarts. Never logged.
 	services.InitAckSigningKey(store, cfg)
 
 	// Wire the incident-report feature (OSS default). The renderer is the
@@ -126,7 +128,7 @@ func runMain() {
 	// seam. Installed unconditionally so report works for webhook incidents
 	// even when the AI agent is disabled.
 	if renderer, rerr := report.NewRenderer(); rerr != nil {
-		log.Printf("report: renderer unavailable: %v", rerr)
+		log.Printf("report: renderer unavailable: %v", utils.SafeErrorText(rerr))
 	} else {
 		services.SetReportRenderer(renderer)
 	}
@@ -135,7 +137,7 @@ func runMain() {
 	// attacker-influenced). Built here independent of agent.enable.
 	reportRedactor, redErrs := agent.NewRedactor(cfg.Agent.Redaction.Enable && cfg.Agent.Redaction.RedactIPs, cfg.Agent.Redaction.ExtraPatterns)
 	for _, e := range redErrs {
-		log.Printf("report: redactor warning: %v", e)
+		log.Printf("report: redactor warning: %v", utils.SafeErrorText(e))
 	}
 	services.SetReportRedactor(reportRedactor)
 
@@ -144,28 +146,25 @@ func runMain() {
 	// 503 if construction failed, but a healthy boot wires it in.
 	teamsStore, err := teams.NewStore(store)
 	if err != nil {
-		log.Printf("warn: teams store unavailable: %v", err)
+		log.Printf("warn: teams store unavailable: %v", utils.SafeErrorText(err))
 		teamsStore = nil
 	}
 	healthManager := servicehealth.NewManager(store)
 	topologyManager := servicetopology.NewManager(agent.BuildDependencyGraph(cfg.Agent.Tools.DescribeDependencies.Services), nil)
 
-	app := fiber.New(fiber.Config{
-		DisableStartupMessage: true, // Disable the default Fiber banner
-		// Golden rule #11: Fiber request strings (c.Get/Params/Query/…) are
-		// backed by a pooled, reused request buffer. Several handlers persist
-		// c.Params("id") (teams/members CRUD). Immutable copies those strings
-		// off the buffer so they can safely outlive the request.
-		Immutable: true,
+	snsPath := ""
+	if cfg.Queue.Enable && cfg.Queue.SNS.Enable {
+		snsPath = cfg.Queue.SNS.EndpointPath
+	}
+	// The app comes with panic recovery, the security headers and the request
+	// limits mounted. Everything below runs after them.
+	app := httpserver.New(httpserver.Options{
+		MaxAlertBytes: cfg.Alert.MaxRequestBytes,
+		MaxAlerts:     cfg.Alert.MaxAlertsPerRequest,
+		AlertTokens:   cfg.Alert.Tokens,
+		SNSPath:       snsPath,
+		SignedIn:      controllers.SignedIn,
 	})
-
-	// Defense-in-depth: a panic in any handler is recovered and turned into a
-	// 500 instead of crashing the process.
-	app.Use(recover.New())
-	app.Use(middleware.SecurityHeaders())
-	// Ahead of everything that reads a body: Fiber unpacks a compressed body
-	// without a limit.
-	app.Use(middleware.UnpackBody())
 
 	app.Use(middleware.Logger())
 
@@ -182,7 +181,7 @@ func runMain() {
 		listenerFactory := common.NewListenerFactory(cfg)
 		listeners, err := listenerFactory.CreateListeners()
 		if err != nil {
-			log.Fatalf("Failed to create queue listeners: %v", err)
+			log.Fatalf("Failed to create queue listeners: %v", utils.SafeErrorText(err))
 		}
 
 		if cfg.Queue.SNS.Enable {
@@ -197,41 +196,23 @@ func runMain() {
 		}
 
 		for _, listener := range listeners {
-			go func(l core.QueueListener) {
-				if err := l.StartListening(handleQueueMessage); err != nil {
-					log.Printf("Listener error: %v", err)
+			go safego.Loop(context.Background(), "queue listener", func() {
+				if err := listener.StartListening(controllers.QueueMessage("sqs")); err != nil {
+					log.Printf("Listener error: %v", utils.SafeErrorText(err))
 				}
-			}(listener)
+			})
 		}
 	}
 
-	// Shared Redis client used by both on-call and the agent worker. We open
-	// it once here so both subsystems share connections.
-	var sharedRedis redis.UniversalClient
-
-	if cfg.OnCall.Enable || cfg.OnCall.InitializedOnly {
-		// Initialize Redis client (cluster-aware when redis.cluster is set)
-		redisClient := newRedisClient(cfg.Redis)
-
-		// Test Redis connection
-		if err := redisClient.Ping(context.Background()).Err(); err != nil {
-			log.Fatal("Redis connection failed:", err)
-		}
-		sharedRedis = redisClient
-
-		awsCfg, err := config.LoadDefaultConfig(context.Background())
-		if err != nil {
-			log.Fatal("Failed to load AWS config:", err)
-		}
-
-		awsClient := ssmincidents.NewFromConfig(awsCfg)
-		core.InitOnCallWorkflow(awsClient, redisClient)
-	}
-
-	// Start the AI agent worker if enabled. Backwards compatible: when
-	// agent.enable=false (the default) nothing changes.
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	defer rootCancel()
+
+	sharedRedis := openRedis(rootCtx, cfg)
+	if cfg.OnCall.Enable || cfg.OnCall.InitializedOnly {
+		oncallstart.Start(rootCtx, cfg.OnCall, sharedRedis)
+	}
+	// Alerts and pages that an earlier run or another replica left.
+	services.ResumeSends(store)
 
 	// Start the recurring daily incident-report scheduler. It is independent
 	// of agent.enable (the report covers webhook incidents too) and is inert
@@ -250,7 +231,7 @@ func runMain() {
 		log.Fatalf("kubernetes: invalid observation heartbeat")
 	}
 	for _, kubernetesErr := range kubernetesErrors {
-		log.Printf("kubernetes: connector unavailable: %v", kubernetesErr)
+		log.Printf("kubernetes: connector unavailable: %v", utils.SafeErrorText(kubernetesErr))
 	}
 	constructed := 0
 	redactor, _ := agent.NewRedactor(cfg.Agent.Redaction.Enable && cfg.Agent.Redaction.RedactIPs, cfg.Agent.Redaction.ExtraPatterns)
@@ -263,7 +244,6 @@ func runMain() {
 	agent.ConfigureKubernetesBreakLogs(kubernetesService, cfg.Agent.Sources, redactor, tenancy.DefaultOrgScope().Write)
 	services.ConfigureKubernetesIssueAlerts(kubernetesService)
 	kubernetesService.StartCapture(rootCtx)
-	defer kubernetesService.Close()
 	constructionHealth := ""
 	if constructed > 0 && constructed < len(kubernetesService.Clusters()) {
 		constructionHealth = "partial"
@@ -271,32 +251,21 @@ func runMain() {
 	toolAvailability.BindIntegrationConstruction("kubernetes", constructed > 0, constructionHealth)
 	registerToolAvailabilityController(app, toolAvailability, kubernetesService)
 	if err := registerActionHistoryService(store); err != nil {
-		log.Fatalf("action history: failed to start: %v", err)
+		log.Fatalf("action history: failed to start: %v", utils.SafeErrorText(err))
 	}
 	if cfg.Agent.Enable {
-		// Try to attach to the existing Redis client; if on-call wasn't
-		// enabled but agent is, open one now (best effort — fall back to
-		// in-memory cursors when Redis isn't reachable).
-		rdb := sharedRedis
-		if rdb == nil && cfg.Redis.Host != "" {
-			rdb = newRedisClient(cfg.Redis)
-			if err := rdb.Ping(context.Background()).Err(); err != nil {
-				log.Printf("agent: Redis unavailable (%v); cursors will be in-memory only", err)
-				rdb = nil
-			}
-		}
-
-		cat, done, err := startAgent(rootCtx, app, cfg.Agent, cfg.Connectors, cfg.GatewaySecret, store, rdb, toolAvailability, kubernetesService, healthManager)
+		// Without Redis the agent keeps its reading positions in memory.
+		cat, done, err := startAgent(rootCtx, app, cfg.Agent, cfg.Connectors, cfg.GatewaySecret, store, sharedRedis, toolAvailability, kubernetesService, healthManager)
 		if err != nil {
-			log.Fatalf("agent: failed to start: %v", err)
+			log.Fatalf("agent: failed to start: %v", utils.SafeErrorText(err))
 		}
 		agentDone = done
 		_ = cat // catalog handle held by goroutine + admin controller
 	} else {
 		if err := startServiceHealth(healthManager, store, nil, cfg.Agent, nil); err != nil {
-			log.Fatalf("service health: failed to start: %v", err)
+			log.Fatalf("service health: failed to start: %v", utils.SafeErrorText(err))
 		}
-		go scheduler.NewFromRegistry().Run(rootCtx)
+		go safego.Loop(rootCtx, "scheduler", func() { scheduler.NewFromRegistry().Run(rootCtx) })
 	}
 
 	// Mount the embedded UI LAST so it sits behind every API route. The
@@ -307,34 +276,48 @@ func runMain() {
 	// Trap SIGINT/SIGTERM so the HTTP server stops accepting connections
 	// and any background workers (currently just the agent) get a chance to
 	// flush state via rootCtx cancellation.
+	served := make(chan struct{})
+	stopServing := requestStopper(app, requestGrace, served)
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	go func() {
+	safego.Go("shutdown", func() {
 		sig := <-sigCh
 		log.Printf("received signal %s, shutting down…", sig)
 		rootCancel()
-		if err := app.Shutdown(); err != nil {
-			log.Printf("shutdown error: %v", err)
-		}
-	}()
+		// Senders that wait for a channel get their answer now, so their
+		// requests end in time.
+		services.AnswerWaitingSenders()
+		stopServing()
+	})
 
 	addr := cfg.Host + ":" + strconv.Itoa(cfg.Port)
 
 	printCustomBanner()
-	if err := app.Listen(addr); err != nil {
-		log.Fatalf("Failed to start server: %v", err)
+	listenErr := httpserver.Listen(app, addr)
+	if listenErr != nil {
+		log.Printf("the server stopped: %v; check that nothing else uses %s", utils.SafeErrorText(listenErr), addr)
 	}
+	close(served)
 
 	rootCancel()
-	if !agent.WaitForShutdownFlush(agentDone, agentFlushGrace) {
-		log.Printf("agent: shutdown flush did not finish within %s; learned state may be incomplete", agentFlushGrace)
+	finishWork(stopServing, services.DrainSends, []func(){
+		func() {
+			if !agent.WaitForShutdownFlush(agentDone, drainGrace) {
+				log.Printf("agent: shutdown flush did not finish within %s; learned state may be incomplete", drainGrace)
+			}
+		},
+		func() {
+			ctx, cancel := context.WithTimeout(context.Background(), drainGrace)
+			defer cancel()
+			if err := kubernetesService.CloseContext(ctx); err != nil {
+				log.Printf("kubernetes: the connectors did not stop within %s; the latest changes may be missing", drainGrace)
+			}
+		},
+	}, store.Close)
+	if listenErr != nil {
+		os.Exit(1)
 	}
 }
-
-// agentFlushGrace bounds how long the process waits for the agent worker to
-// finish its shutdown flush. Long enough for a catalog write plus the commit
-// that follows it, short enough to stay inside a container stop's grace period.
-const agentFlushGrace = 15 * time.Second
 
 func registerActionHistoryService(store storage.Provider) error {
 	scope := tenancy.DefaultOrgScope()
@@ -388,7 +371,7 @@ func startAgent(ctx context.Context, app *fiber.App, cfg c.AgentConfig, connecto
 
 	catalog, err := agent.LoadCatalog(store)
 	if err != nil {
-		log.Printf("agent: catalog load warning: %v (starting fresh)", err)
+		log.Printf("agent: catalog load warning: %v (starting fresh)", utils.SafeErrorText(err))
 	}
 	log.Printf("agent: catalog loaded patterns=%d", catalog.Len())
 
@@ -397,7 +380,7 @@ func startAgent(ctx context.Context, app *fiber.App, cfg c.AgentConfig, connecto
 	// runtime) doesn't lose history.
 	shadowLog, err := agent.LoadShadowLog(store, 0)
 	if err != nil {
-		log.Printf("agent: shadow log load warning: %v (starting fresh)", err)
+		log.Printf("agent: shadow log load warning: %v (starting fresh)", utils.SafeErrorText(err))
 	}
 	if cfg.Mode == "shadow" {
 		log.Printf("agent: shadow log loaded events=%d", shadowLog.Len())
@@ -407,7 +390,7 @@ func startAgent(ctx context.Context, app *fiber.App, cfg c.AgentConfig, connecto
 	// + finding) for the UI. Always loaded so a mode switch keeps history.
 	detectLog, err := agent.LoadDetectLog(store, 0)
 	if err != nil {
-		log.Printf("agent: detect log load warning: %v (starting fresh)", err)
+		log.Printf("agent: detect log load warning: %v (starting fresh)", utils.SafeErrorText(err))
 	}
 	if cfg.Mode == "detect" {
 		log.Printf("agent: detect log loaded events=%d", detectLog.Len())
@@ -420,7 +403,7 @@ func startAgent(ctx context.Context, app *fiber.App, cfg c.AgentConfig, connecto
 
 	redactor, redactErrs := agent.NewRedactor(cfg.Redaction.Enable && cfg.Redaction.RedactIPs, cfg.Redaction.ExtraPatterns)
 	for _, e := range redactErrs {
-		log.Printf("agent: redactor warning: %v", e)
+		log.Printf("agent: redactor warning: %v", utils.SafeErrorText(e))
 	}
 
 	// Thread the pipeline redactor onto the typed catalog store so the
@@ -433,12 +416,12 @@ func startAgent(ctx context.Context, app *fiber.App, cfg c.AgentConfig, connecto
 
 	matcher, regexErrs := agent.NewRegexMatcher(cfg.Regex)
 	for _, e := range regexErrs {
-		log.Printf("agent: regex warning: %v", e)
+		log.Printf("agent: regex warning: %v", utils.SafeErrorText(e))
 	}
 
 	serviceMatcher, svcErrs := agent.NewServiceMatcher(cfg.ServicePatterns)
 	for _, e := range svcErrs {
-		log.Printf("agent: service_patterns warning: %v", e)
+		log.Printf("agent: service_patterns warning: %v", utils.SafeErrorText(e))
 	}
 
 	// Manual-attribution override store (Service-Override seam). It backs the
@@ -448,13 +431,13 @@ func startAgent(ctx context.Context, app *fiber.App, cfg c.AgentConfig, connecto
 	// ships this working store so logs override needs no enterprise module.
 	overrideStore, err := agent.LoadServiceOverrideStore(store)
 	if err != nil {
-		log.Printf("agent: service-override load warning: %v (starting fresh)", err)
+		log.Printf("agent: service-override load warning: %v (starting fresh)", utils.SafeErrorText(err))
 	}
 	agent.SetServiceOverride(overrideStore)
 
 	sources, sourceErrs := agent.BuildSources(cfg)
 	for _, e := range sourceErrs {
-		log.Printf("agent: source warning: %v", e)
+		log.Printf("agent: source warning: %v", utils.SafeErrorText(e))
 	}
 	if len(sources) == 0 {
 		log.Printf("agent: no enabled sources configured; starting idle (admin endpoints active, no log polling)")
@@ -600,12 +583,21 @@ Health check   -> %s/healthz
 		base, base)
 }
 
-func handleQueueMessage(content *map[string]interface{}) error {
-	// Stamp the ingress transport so persisted incidents say "sqs"
-	// instead of the default "http". Agent-originated incidents carry
-	// their own Source and ignore this hint.
-	overwrite := map[string]string{"incident_source": "sqs"}
-	return services.CreateIncident("", content, &overwrite) // teamID as empty string
+// redisIOTimeout limits one Redis read or write. A call retries three times, so
+// a Redis that accepts connections but never answers holds an alert for about
+// four times this long. The library's own default is longer.
+const redisIOTimeout = 3 * time.Second
+
+// openRedis opens the Redis client that on-call and the agent share, or returns
+// nil when neither needs one or none is configured. A Redis that is down does
+// not stop the start: the client connects by itself when Redis answers.
+func openRedis(ctx context.Context, cfg *c.Config) redis.UniversalClient {
+	if !cfg.OnCall.Enable && !cfg.OnCall.InitializedOnly && !cfg.Agent.Enable || cfg.Redis.Host == "" {
+		return nil
+	}
+	client := newRedisClient(cfg.Redis)
+	redisconn.Watch(ctx, client, net.JoinHostPort(cfg.Redis.Host, strconv.Itoa(cfg.Redis.Port)))
+	return client
 }
 
 // newRedisClient builds the Redis client both subsystems share. It reuses
@@ -618,9 +610,11 @@ func newRedisClient(rc c.RedisConfig) redis.UniversalClient {
 	opts := handlerRedisOptions(rc)
 	if rc.ClusterEnabled() {
 		return redis.NewClusterClient(&redis.ClusterOptions{
-			Addrs:     []string{opts.Addr},
-			Password:  opts.Password,
-			TLSConfig: opts.TLSConfig,
+			Addrs:        []string{opts.Addr},
+			Password:     opts.Password,
+			TLSConfig:    opts.TLSConfig,
+			ReadTimeout:  opts.ReadTimeout,
+			WriteTimeout: opts.WriteTimeout,
 		})
 	}
 	return redis.NewClient(opts)
@@ -628,9 +622,11 @@ func newRedisClient(rc c.RedisConfig) redis.UniversalClient {
 
 func handlerRedisOptions(rc c.RedisConfig) *redis.Options {
 	redisOptions := &redis.Options{
-		Addr:     rc.Host + ":" + strconv.Itoa(rc.Port),
-		Password: rc.Password,
-		DB:       rc.DB,
+		Addr:         rc.Host + ":" + strconv.Itoa(rc.Port),
+		Password:     rc.Password,
+		DB:           rc.DB,
+		ReadTimeout:  redisIOTimeout,
+		WriteTimeout: redisIOTimeout,
 	}
 
 	if !rc.TLSEnabled() {
@@ -656,7 +652,7 @@ func handlerRedisOptions(rc c.RedisConfig) *redis.Options {
 		if caCertPath := os.Getenv("REDIS_CA_CERT"); caCertPath != "" {
 			caCert, err := os.ReadFile(caCertPath)
 			if err != nil {
-				log.Fatal("Failed to read CA cert:", err)
+				log.Fatal("Failed to read CA cert:", utils.SafeErrorText(err))
 			}
 			if ok := rootCAs.AppendCertsFromPEM(caCert); !ok {
 				log.Fatal("Failed to append CA cert")

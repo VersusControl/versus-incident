@@ -25,7 +25,7 @@ describe("AgentRequiredRoute", () => {
   it("shows actionable guidance instead of mounting a disabled page", async () => {
     vi.mocked(api.getAgentConfig).mockResolvedValue({ enable: false });
     show();
-    expect(await screen.findByRole("heading", { name: "AI Agent is disabled" })).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "AI Agent is off" })).toBeTruthy();
     expect(screen.getByText(/AGENT_ENABLE=true/)).toBeTruthy();
     expect(screen.queryByText("protected page")).toBeNull();
   });
@@ -65,6 +65,6 @@ describe("AgentRequiredRoute", () => {
     vi.mocked(api.getAgentConfig).mockRejectedValueOnce(new Error("config unavailable"));
     show();
     await waitFor(() => expect(screen.getByText("protected page")).toBeTruthy());
-    expect(screen.queryByRole("heading", { name: "AI Agent is disabled" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: "AI Agent is off" })).toBeNull();
   });
 });

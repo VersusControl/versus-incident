@@ -455,9 +455,10 @@ type AgentSignozSourceConfig struct {
 // and prompt builder land alongside detect-mode emission.
 type AgentAIConfig struct {
 	// Enable gates whether the AI SRE is called at all. When false
-	// (the default) detect mode still classifies patterns but never calls
-	// the LLM — it only logs what it would have sent. This allows operators
-	// to run detect mode in a "dry-run" fashion without an API key.
+	// (the default) detect mode still opens an incident for each detection
+	// and alerts the channels, with a fixed text built from the detection
+	// instead of one the model wrote. No model is called, and no API key is
+	// needed.
 	Enable bool `mapstructure:"enable"`
 	// Provider selects the model backend the eino layer constructs
 	// (e.g. "openai", "deepseek", "qwen", "ollama", "claude"). Empty

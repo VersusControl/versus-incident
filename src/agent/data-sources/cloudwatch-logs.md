@@ -20,7 +20,7 @@ sources:
       log_group_name: /aws/lambda/my-function
 ```
 
-There are no keys in the file. Versus uses the standard AWS credential chain,
+Versus uses the standard AWS credential chain,
 in this order:
 
 1. `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`.
@@ -96,7 +96,6 @@ log group, set `filter_pattern` or `log_stream_prefix`, and keep
 
 ## Run it against your AWS account
 
-There is no local CloudWatch, so this source has no Docker Compose example.
 Run Versus anywhere that can reach AWS, with the source above in
 `config/agent_sources.yaml` and credentials in the environment:
 

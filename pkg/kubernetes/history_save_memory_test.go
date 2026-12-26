@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"runtime/metrics"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,12 +20,17 @@ import (
 )
 
 // Memory budget for one capture at the history save limits: the published
-// inventory blob may grow by at most this much because of the capture's
-// history records, and saving it may need at most this much heap on top of
-// what the published generation already holds.
+// inventory blob may grow by at most captureHistoryBlobBudget because of the
+// capture's history records. captureHeldBudget is the most the change records
+// may hold at once while the capture is prepared, and the others are the most
+// that validating, publishing and saving it may hold on top of the prepared
+// capture. Garbage that waits for a collection is not counted.
 const (
 	captureHistoryBlobBudget = 16 << 20
-	captureTransientBudget   = 128 << 20
+	captureHeldBudget        = 80 << 20
+	captureValidateBudget    = 16 << 20
+	capturePublishBudget     = 40 << 20
+	captureSaveBudget        = 40 << 20
 )
 
 // memoryPod is a Pod as the inventory holds it, with the labels, owner,
@@ -83,7 +88,7 @@ type captureMemory struct {
 	records, payloadBytes    int
 	blob, blobWithoutHistory int
 	retained                 int64
-	// Transient heap above what the generation holds, per step of a capture
+	// The most held above what the generation holds, per step of a capture
 	// and for publishing the same generation without its history.
 	validate, publish, publishWithoutHistory, save uint64
 	// saveDatabase is the save into Postgres, measured when a database is
@@ -97,39 +102,94 @@ func heapInUse() uint64 {
 	return sample[0].Value.Uint64()
 }
 
-// transientPeak runs step and reports the most heap it held above the heap in
-// use when it started, garbage not yet collected included, at the default
-// collection pace: the memory a process actually needs for the step. The heap
-// is read continuously without stopping the world.
-func transientPeak(step func()) uint64 {
-	runtime.GC()
-	start := heapInUse()
-	var peak atomic.Uint64
-	peak.Store(start)
-	stop := make(chan struct{})
-	var sampler sync.WaitGroup
-	sampler.Add(1)
-	go func() {
-		defer sampler.Done()
-		for {
-			if current := heapInUse(); current > peak.Load() {
-				peak.Store(current)
-			}
-			select {
-			case <-stop:
-				return
-			default:
-				runtime.Gosched()
-			}
-		}
-	}()
-	step()
-	if current := heapInUse(); current > peak.Load() {
-		peak.Store(current)
+// liveSampler notes the bytes that survived each garbage collection while it
+// runs. An object that becomes garbage is found by the next collection, so its
+// finalizer is a call after each one.
+type liveSampler struct {
+	mu      sync.Mutex
+	stopped bool
+	samples []liveSample
+}
+
+type liveSample struct {
+	allocated uint64 // by the process so far
+	live      uint64
+}
+
+type collectionMark struct{ _ *byte }
+
+func (s *liveSampler) markNext() {
+	runtime.SetFinalizer(&collectionMark{}, func(*collectionMark) { s.collected() })
+}
+
+func (s *liveSampler) collected() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped {
+		return
 	}
-	close(stop)
-	sampler.Wait()
-	return peak.Load() - start
+	s.samples = append(s.samples, liveSample{allocated: runtimeBytes("/gc/heap/allocs:bytes"), live: runtimeBytes("/gc/heap/live:bytes")})
+	s.markNext()
+}
+
+func runtimeBytes(name string) uint64 {
+	sample := []metrics.Sample{{Name: name}}
+	metrics.Read(sample)
+	return sample[0].Value.Uint64()
+}
+
+// allocatedBy reports the bytes step allocates, freed ones included. It hardly
+// differs between runs.
+func allocatedBy(step func()) uint64 {
+	before := runtimeBytes("/gc/heap/allocs:bytes")
+	step()
+	return runtimeBytes("/gc/heap/allocs:bytes") - before
+}
+
+// retainedBy reports the bytes that build adds to the live heap.
+func retainedBy(build func() any) uint64 {
+	runtime.GC()
+	before := heapInUse()
+	built := build()
+	runtime.GC()
+	after := heapInUse()
+	runtime.KeepAlive(built)
+	return after - min(before, after)
+}
+
+// livePeakAfter runs step and reports the most memory it held at once after it
+// allocated its first skip bytes, above what was live before it. Garbage that
+// waits for a collection is not counted: how much of it there is depends on
+// how busy the machine is, not on step. The heap is collected each time it
+// grows by a twentieth, so little that step holds goes unseen. A step holds at
+// most what it allocates, which is the answer when that is less or when hardly
+// any collection ran.
+func livePeakAfter(skip uint64, step func()) uint64 {
+	runtime.GC()
+	defer debug.SetGCPercent(debug.SetGCPercent(5))
+	runtime.GC()
+	before, start := heapInUse(), runtimeBytes("/gc/heap/allocs:bytes")
+	sampler := &liveSampler{}
+	sampler.markNext()
+	step()
+	total := runtimeBytes("/gc/heap/allocs:bytes") - start
+	allocated := total - min(skip, total)
+	sampler.mu.Lock()
+	defer sampler.mu.Unlock()
+	sampler.stopped = true
+	var peak uint64
+	seen := 0
+	for _, sample := range sampler.samples {
+		if sample.allocated-start >= skip {
+			seen++
+			peak = max(peak, sample.live)
+		}
+	}
+	held := peak - min(before, peak)
+	if seen < 3 || held > allocated {
+		return allocated
+	}
+	return held
 }
 
 // measureCapture reports a capture's published blob size, the heap its
@@ -148,12 +208,12 @@ func measureCapture(t *testing.T, build func() inventoryGeneration) captureMemor
 	for _, record := range generation.EvidenceBatch.Records {
 		result.payloadBytes += len(record.Payload)
 	}
-	result.validate = transientPeak(func() {
+	result.validate = livePeakAfter(0, func() {
 		if err := generation.EvidenceBatch.Validate(); err != nil {
 			t.Fatalf("a capture at the limits does not validate: %v", err)
 		}
 	})
-	result.publish = transientPeak(func() {
+	result.publish = livePeakAfter(0, func() {
 		payload, err := json.Marshal(generation)
 		if err != nil {
 			t.Fatal(err)
@@ -162,11 +222,11 @@ func measureCapture(t *testing.T, build func() inventoryGeneration) captureMemor
 	})
 	withoutHistory := generation
 	withoutHistory.EvidenceBatch = nil
-	result.publishWithoutHistory = transientPeak(func() {
+	result.publishWithoutHistory = livePeakAfter(0, func() {
 		payload, _ := json.Marshal(withoutHistory)
 		result.blobWithoutHistory = len(payload)
 	})
-	result.save = transientPeak(func() {
+	result.save = livePeakAfter(0, func() {
 		provider := storage.NewMemory()
 		defer provider.Close()
 		batch := *generation.EvidenceBatch
@@ -183,7 +243,7 @@ func measureCapture(t *testing.T, build func() inventoryGeneration) captureMemor
 		defer database.Close()
 		scope := generation.EvidenceScope
 		scope.ClusterID = fmt.Sprintf("memory-%d", time.Now().UnixNano())
-		result.saveDatabase = transientPeak(func() {
+		result.saveDatabase = livePeakAfter(0, func() {
 			batch := *generation.EvidenceBatch
 			batch.Records = append([]storage.EvidenceRecord(nil), batch.Records...)
 			if err := database.(storage.EvidenceStore).CommitEvidence(context.Background(), scope, batch); err != nil {
@@ -198,7 +258,7 @@ func measureCapture(t *testing.T, build func() inventoryGeneration) captureMemor
 // TestCaptureMemoryAtTheHistorySaveLimits measures one capture at each history
 // save limit: the most records (Pods replaced in bulk, the realistic way to
 // reach it) and the most payload bytes. The capture's history share of the
-// published inventory blob and the transient heap of validating, publishing
+// published inventory blob and the memory held while validating, publishing
 // and saving it must stay within budget.
 func TestCaptureMemoryAtTheHistorySaveLimits(t *testing.T) {
 	if testing.Short() {
@@ -220,7 +280,7 @@ func TestCaptureMemoryAtTheHistorySaveLimits(t *testing.T) {
 		measured := measureCapture(t, shape.build)
 		history := measured.blob - measured.blobWithoutHistory
 		publishHistory := int64(measured.publish) - int64(measured.publishWithoutHistory)
-		t.Logf("%s: %d records, %.1f MiB payload; published blob %.1f MiB, of which history %.1f MiB; generation retains %.1f MiB; transient: validate %.1f MiB, publish %.1f MiB (%.1f MiB without history), save to Postgres %.1f MiB, save to the in-process store %.1f MiB",
+		t.Logf("%s: %d records, %.1f MiB payload; published blob %.1f MiB, of which history %.1f MiB; generation retains %.1f MiB; held: validate %.1f MiB, publish %.1f MiB (%.1f MiB without history), save to Postgres %.1f MiB, save to the in-process store %.1f MiB",
 			shape.name, measured.records, float64(measured.payloadBytes)/(1<<20), float64(measured.blob)/(1<<20), float64(history)/(1<<20),
 			float64(measured.retained)/(1<<20), float64(measured.validate)/(1<<20), float64(measured.publish)/(1<<20), float64(measured.publishWithoutHistory)/(1<<20),
 			float64(measured.saveDatabase)/(1<<20), float64(measured.save)/(1<<20))
@@ -232,9 +292,16 @@ func TestCaptureMemoryAtTheHistorySaveLimits(t *testing.T) {
 		// save into Postgres, the store a cluster of this size runs on. The
 		// in-process store keeps its whole history in one document and is
 		// reported, not budgeted.
-		for step, used := range map[string]int64{"validating": int64(measured.validate), "publishing": publishHistory, "saving to Postgres": int64(measured.saveDatabase)} {
-			if used > captureTransientBudget {
-				t.Errorf("%s: %s the capture's history needed %.1f MiB of transient heap, over the %d MiB budget", shape.name, step, float64(used)/(1<<20), captureTransientBudget>>20)
+		for _, step := range []struct {
+			name         string
+			used, budget int64
+		}{
+			{"validating", int64(measured.validate), captureValidateBudget},
+			{"publishing", publishHistory, capturePublishBudget},
+			{"saving to Postgres", int64(measured.saveDatabase), captureSaveBudget},
+		} {
+			if step.used > step.budget {
+				t.Errorf("%s: %s the capture's history held %.1f MiB, over the %d MiB budget", shape.name, step.name, float64(step.used)/(1<<20), step.budget>>20)
 			}
 		}
 	}

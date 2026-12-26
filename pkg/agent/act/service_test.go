@@ -744,3 +744,42 @@ func TestLedgerFailureBlocksActionExecution(t *testing.T) {
 		t.Fatalf("adapter executed %d times after ledger failure", adapter.executions)
 	}
 }
+
+type panickingStore struct {
+	storage.Provider
+	broken bool
+}
+
+func (store *panickingStore) WriteBlob(name string, data []byte) error {
+	if store.broken {
+		panic("broken store")
+	}
+	return store.Provider.WriteBlob(name, data)
+}
+
+func (store *panickingStore) CompareAndSwapBlob(name string, expected, replacement []byte) (bool, error) {
+	if store.broken {
+		panic("broken store")
+	}
+	return store.Provider.(storage.BlobCAS).CompareAndSwapBlob(name, expected, replacement)
+}
+
+// A store that panics while a proposal is saved doesn't block the next one.
+func TestProposalAfterASavePanics(t *testing.T) {
+	service, provider := newTestService(t, &fakeAdapter{}, nil)
+	store := &panickingStore{Provider: provider, broken: true}
+	service.provider = store
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("the save did not reach the store")
+			}
+		}()
+		_ = service.saveProposal(proposalRecord{Approval: Approval{ID: "a"}})
+	}()
+	store.broken = false
+	if !service.mu.TryLock() {
+		t.Fatal("the service stays locked after a save panicked")
+	}
+	service.mu.Unlock()
+}

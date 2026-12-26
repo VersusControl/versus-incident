@@ -16,7 +16,7 @@ summary, sample lines with secrets masked, and suggested next steps.
 | | Without an AI key | With an AI key |
 |---|---|---|
 | Is the incident raised? | Yes | Yes |
-| Summary | A templated summary marked `Heuristic detection — AI enrichment not configured or unavailable.` | Written by the AI from the pattern, its history and the sample lines. |
+| Summary | What was detected and up to three sample lines, with the note `This text was written without AI.` | Written by the AI from the pattern, its history and the sample lines. |
 | Severity | Medium for a new pattern. A large spike, or a severity field on the log lines that reads high or critical, can raise it. | Set by the AI. |
 | Next steps | Generic checks. | Specific suggestions from the AI. |
 
@@ -38,8 +38,8 @@ checkout error: payment processor acme-pay did not answer within 30s
 
 The agent has never seen this pattern. Within one poll it raises one incident:
 
-- **Title:** `Anomaly: checkout-api — …`
-- **Summary:** the unknown pattern, how often it fired, three sample lines.
+- **Title:** `New log message in checkout-api: …`
+- **Summary:** the new pattern, how often it fired, three sample lines.
 - **With an AI key:** a summary such as "checkout-api cannot reach the acme-pay
   payment processor; payments are timing out", plus next steps such as
   "check acme-pay status and recent network changes".
@@ -54,20 +54,34 @@ occurrence also opens a new incident, even when the old one is still open.
 
 The incident is on the **Incidents** page, on the **AI Detected** tab.
 
-![The incident page for Anomaly: checkout-api: WARN and open badges, via loki:quickstart-loki, a summary with the heuristic detection note and three sample payment processor error lines, and suggested next steps](../docs/images/quickstart-sre-incident-dark.png)
+![The incident page for New log message in checkout-api: WARN and open badges, via loki:quickstart-loki, a summary with the note that it was written without AI and three sample payment processor error lines, and suggested next steps](../docs/images/quickstart-sre-incident-dark.png)
 
 Every decision the agent made is listed in **AI → Decisions**, on the
-**Detect** tab: when it fired, the service, the verdict (`unknown` or `spike`),
-the severity, the pattern and its frequency. The **Outcome** column tells you
-whether the incident was sent, reused a recent AI finding, fell back to the
-templated summary, or failed to send. Open a row to see the full finding and,
-with an AI key, the prompt and the model's response.
+**Detect** tab, with its service, severity, pattern and how often it was seen,
+for example "60 times". The verdict is New for a pattern the agent has not seen
+often enough to call normal, or Spike for one far above its usual rate.
 
-![AI → Decisions, Detect tab: decision rows for jobrunner and checkout-api, with the checkout-api row open in the side panel: title Anomaly: checkout-api ×60, pills for the emitted_basic outcome, unknown verdict and WARN severity, service, pattern, frequency 60/s, baseline 0.0/s and a sample acme-pay timeout line](../docs/images/sre-detect-ui-dark.png)
+The Outcome column shows what happened:
+
+| Outcome | What it means |
+|---|---|
+| Alert sent | An alert was sent, with text written by the AI. |
+| Alert sent, answer reused | The same problem was explained a short time ago, so that AI answer was used again. |
+| Alert sent, AI off or not set up | An alert was sent, with text written without AI. |
+| Alert sent, AI limit reached | AI reached its limit of requests for the hour, so the text was written without it. |
+| Alert sent, AI failed | The AI request failed, so the text was written without it. |
+| Alert not sent | Sending failed. Open the row to see the error. |
+| Added to an open incident | A repeat of a problem that already has an open incident. No new alert was sent. |
+
+Use the filters to see one group, such as "Sent without AI" or "Alert not sent".
+Open a row for a short view, then click **Open full page** for the full finding
+and, when AI was used, the prompt and the model's response.
+
+![AI → Decisions, Detect tab: three checkout-api decisions, one Added to an open incident and two Alert sent, AI off or not set up. The side panel shows the acme-pay timeout alert: New, WARN, seen 60 times, usual rate 0.0/s, and a sample log line](../docs/images/sre-detect-ui-dark.png)
 
 In Slack the incident looks like this:
 
-![A Slack message from the Versus Agent: Anomaly: checkout-api with the payment processor error marked ×N, the heuristic detection summary with frequency N, three sample lines, the learned pattern and template, and suggestions](../docs/images/quickstart-sre-slack.svg)
+![A Slack message from the Versus Agent: New log message in checkout-api, with the payment processor error, a summary saying the log message appeared N times and was written without AI, three sample lines, the learned pattern and template, and suggestions](../docs/images/quickstart-sre-slack.svg)
 
 *An illustration of the Slack message.* Set up channels in
 [Notification Channels](./channels.md).
@@ -83,7 +97,7 @@ agent:
 ```
 
 Or set `AGENT_MODE=detect`. _Enterprise_ admins can also switch from
-**Admin → Runtime mode** in the UI.
+**Admin → Agent mode** in the UI.
 
 To add AI summaries, set a key:
 

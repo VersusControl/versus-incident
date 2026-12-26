@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/VersusControl/versus-incident/pkg/logging"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 const (
@@ -111,7 +112,7 @@ func (p *postgresProvider) noteCompactionSkipped(ctx context.Context) {
 	}
 	oldest, err := p.oldestEvidenceMonth(ctx)
 	if err != nil {
-		logging.Debugf("storage: evidence compaction could not read the oldest stored month: %v", err)
+		logging.Debugf("storage: evidence compaction could not read the oldest stored month: %v", utils.SafeErrorText(err))
 		return
 	}
 	p.noteRetentionLag(evidenceRetentionLag(oldest, p.compactionNow().UTC().Add(-p.evidenceRetention)))

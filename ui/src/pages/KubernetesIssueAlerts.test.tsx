@@ -84,7 +84,7 @@ describe("Kubernetes issue alerts", () => {
     fireEvent.click(screen.getByRole("switch"));
     expect(api.kubernetesSaveIssueAlerts).not.toHaveBeenCalled();
     expect(screen.getByText("No alert channel is on")).toBeTruthy();
-    expect(screen.getByText("Set public_host to add Timeline and DevOps Agent links on Alerts")).toBeTruthy();
+    expect(screen.getByText("To add links to alerts, set this server's public address in the Versus config")).toBeTruthy();
     expect(screen.getAllByRole("link", { name: "Channel settings" })).toHaveLength(1);
   });
 

@@ -24,19 +24,28 @@
 // credential is the shared agent.ai.api_key. The embedding backend is
 // selected by agent.ai.provider (openai / ollama / gemini), so pointing
 // provider at a local Ollama keeps embeddings inside the operator's own
-// network.
+// network. agent.ai.base_url points it at another server, as it does for the
+// running server.
+//
+// With agent.ai.enable false the command sends nothing and ends with an error.
+// It reads the config file only: it doesn't know the AI settings that an
+// Enterprise admin saved in the UI.
 package main
 
 import (
 	"context"
+	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"path/filepath"
 
 	einowrap "github.com/VersusControl/versus-incident/pkg/agent/ai/eino"
 	c "github.com/VersusControl/versus-incident/pkg/config"
+	"github.com/VersusControl/versus-incident/pkg/core"
 	"github.com/VersusControl/versus-incident/pkg/runbook"
 	"github.com/VersusControl/versus-incident/pkg/storage"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 func main() {
@@ -45,13 +54,18 @@ func main() {
 	flag.Parse()
 
 	if err := c.LoadConfig(*configPath); err != nil {
-		log.Fatalf("runbook-ingest: load config: %v", err)
+		log.Fatalf("runbook-ingest: load config: %v", utils.SafeErrorText(err))
 	}
 	cfg := c.GetConfig()
 
 	fr := cfg.Agent.Tools.FindRunbook
 	if fr.EmbeddingModel == "" {
 		log.Fatalf("runbook-ingest: tools.find_runbook.embedding_model is not configured")
+	}
+
+	embedder, err := newEmbedder(cfg.Agent)
+	if err != nil {
+		log.Fatalf("runbook-ingest: %v", utils.SafeErrorText(err))
 	}
 
 	// Runbooks are read from the data folder under runbooks/ (e.g.
@@ -61,7 +75,8 @@ func main() {
 	store, err := storage.New(storage.Config{
 		Type: cfg.Storage.Type,
 		File: storage.FileOptions{
-			MaxIncidents: cfg.Storage.File.MaxIncidents,
+			MaxIncidents:    cfg.Storage.File.MaxIncidents,
+			MaxHistoryBytes: cfg.Storage.File.MaxHistoryBytes,
 		},
 		Redis: storage.RedisOptions{
 			Host:               cfg.Storage.Redis.Host,
@@ -81,28 +96,35 @@ func main() {
 		},
 	})
 	if err != nil {
-		log.Fatalf("runbook-ingest: init storage: %v", err)
+		log.Fatalf("runbook-ingest: init storage: %v", utils.SafeErrorText(err))
 	}
 	defer func() { _ = store.Close() }()
 
-	ctx := context.Background()
-	embedder, err := einowrap.NewEmbedder(ctx, c.AgentAIConfig{
-		Provider: cfg.Agent.AI.Provider,
-		Model:    fr.EmbeddingModel,
-		APIKey:   cfg.Agent.AI.APIKey,
-	}, einowrap.Options{})
-	if err != nil {
-		log.Fatalf("runbook-ingest: build embedder: %v", err)
-	}
-
 	rbStore, err := runbook.LoadStore(store)
 	if err != nil {
-		log.Fatalf("runbook-ingest: load corpus: %v", err)
+		log.Fatalf("runbook-ingest: load corpus: %v", utils.SafeErrorText(err))
 	}
 
-	n, err := runbook.IngestDir(ctx, rbStore, embedder, dir, *orgFlag)
+	n, err := runbook.IngestDir(context.Background(), rbStore, embedder, dir, *orgFlag)
 	if err != nil {
-		log.Fatalf("runbook-ingest: ingest %q: %v", dir, err)
+		log.Fatalf("runbook-ingest: ingest %q: %v", dir, utils.SafeErrorText(err))
 	}
 	log.Printf("runbook-ingest: ingested %d runbook(s) from %q into corpus (%d total)", n, dir, rbStore.Len())
+}
+
+// newEmbedder builds the client the server embeds with for the same config.
+func newEmbedder(cfg c.AgentConfig) (core.Embedder, error) {
+	if !cfg.AI.Enable {
+		return nil, errors.New("AI is off, so no runbook was sent to an embedding model; set agent.ai.enable to true (or AGENT_AI_ENABLE=true) and run the command again")
+	}
+	embedder, err := einowrap.NewEmbedder(context.Background(), c.AgentAIConfig{
+		Provider: cfg.AI.Provider,
+		BaseURL:  cfg.AI.BaseURL,
+		Model:    cfg.Tools.FindRunbook.EmbeddingModel,
+		APIKey:   cfg.AI.APIKey,
+	}, einowrap.Options{})
+	if err != nil {
+		return nil, fmt.Errorf("build embedder: %w", err)
+	}
+	return embedder, nil
 }

@@ -4,19 +4,14 @@ package utils
 import (
 	"bytes"
 	"fmt"
-	"html"
 	"html/template"
-	"net/url"
+	"maps"
 	"os"
 	"reflect"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
-
-	"golang.org/x/text/cases"
-	"golang.org/x/text/language"
 )
 
 // TemplateIncludeStore provides a mechanism for template includes to work
@@ -61,20 +56,29 @@ func GetIncludeFunc(tmplName string) func(string, interface{}) (string, error) {
 	}
 }
 
-// GetTemplateFuncMaps returns a map of template functions that can be used in templates
-func GetTemplateFuncMaps() template.FuncMap {
+// maxTimeText is the longest text of a time or of its layout.
+const maxTimeText = 1000
+
+// GetTemplateFuncMaps returns the template functions for one render of a chat
+// message. They share a budget, so each render needs its own.
+func GetTemplateFuncMaps() template.FuncMap { return TemplateFuncs(maxFieldText) }
+
+// TemplateFuncs returns the template functions for one render that uses at most
+// maxText bytes of one value.
+func TemplateFuncs(maxText int) template.FuncMap { return templateFuncs(newRenderBounds(maxText)) }
+
+// TemplateFuncsUntil is TemplateFuncs for a render that ends at end, so that
+// several renders can share the time of one.
+func TemplateFuncsUntil(maxText int, end time.Time) template.FuncMap {
+	bounds := newRenderBounds(maxText)
+	bounds.end = end
+	return templateFuncs(bounds)
+}
+
+func templateFuncs(bounds *renderBounds) template.FuncMap {
+	maxText := bounds.text
 	funcMaps := template.FuncMap{
 		// String manipulation functions
-		"replaceAll": strings.ReplaceAll,
-		"contains":   strings.Contains,
-		"upper":      strings.ToUpper,
-		"lower":      strings.ToLower,
-		"title": func(s string) string {
-			return cases.Title(language.English).String(s)
-		},
-		"toString": func(v interface{}) string {
-			return fmt.Sprintf("%v", v)
-		},
 		"default": func(val, def interface{}) interface{} {
 			// If val is nil or empty string, return def
 			switch v := val.(type) {
@@ -94,22 +98,20 @@ func GetTemplateFuncMaps() template.FuncMap {
 				if start < 0 || end > len(v) || start > end {
 					return v // Return original if indices are invalid
 				}
+				// Both ends move back to the start of a letter, so a
+				// letter is in one part or in the next, and whole.
+				for end < len(v) && end > 0 && !utf8.RuneStart(v[end]) {
+					end--
+				}
+				for start < len(v) && start > 0 && !utf8.RuneStart(v[start]) {
+					start--
+				}
 				return v[start:end]
 			}
 			return "" // Return empty string for unsupported types
 		},
-		"replace":    strings.ReplaceAll,
 		"trimPrefix": strings.TrimPrefix,
 		"trimSuffix": strings.TrimSuffix,
-		"split":      strings.Split,
-		"join":       strings.Join,
-		"stringSlice": func(interfaces []interface{}) []string {
-			result := make([]string, len(interfaces))
-			for i, v := range interfaces {
-				result[i] = fmt.Sprint(v)
-			}
-			return result
-		},
 		"len": func(s interface{}) int {
 			// Return length of string or slice
 			switch v := s.(type) {
@@ -123,18 +125,10 @@ func GetTemplateFuncMaps() template.FuncMap {
 				return len(v)
 			case TemplateDict:
 				return len(v)
+			case []AlertDescription:
+				return len(v)
 			}
 			return 0
-		},
-		"urlquery": url.QueryEscape,
-		// escapeHTML escapes <, >, &, and quotes so a dynamic value is safe
-		// to interpolate into an HTML parse_mode body. The agent channel
-		// templates are rendered by text/template (no auto-escaping), so a
-		// miner placeholder like `<*>` in .PatternTemplate would otherwise
-		// reach Telegram as an unsupported start tag and 400 the send.
-		// Accepts any value (templates pipe `or`-defaulted interfaces here).
-		"escapeHTML": func(v interface{}) string {
-			return html.EscapeString(fmt.Sprint(v))
 		},
 		"truncate": func(s string, n int) string {
 			if len(s) <= n {
@@ -148,6 +142,9 @@ func GetTemplateFuncMaps() template.FuncMap {
 			return s[:n]
 		},
 		"formatTime": func(s string) string {
+			if len(s) > maxTimeText {
+				return "Invalid time"
+			}
 			t, err := time.Parse(time.RFC3339, s)
 			if err != nil {
 				return "Invalid time"
@@ -178,9 +175,6 @@ func GetTemplateFuncMaps() template.FuncMap {
 		"list": func(items ...interface{}) []interface{} {
 			return items
 		},
-		"append": func(slice []interface{}, items ...interface{}) []interface{} {
-			return append(slice, items...)
-		},
 
 		// Map operations
 		"index": func(obj interface{}, key interface{}) interface{} {
@@ -199,7 +193,7 @@ func GetTemplateFuncMaps() template.FuncMap {
 					// If key type doesn't match, try to convert common types
 					if v.Type().Key().Kind() == reflect.String && keyValue.Type().Kind() != reflect.String {
 						// Try to convert key to string
-						keyStr := fmt.Sprintf("%v", key)
+						keyStr := textOf(key, maxText)
 						keyValue = reflect.ValueOf(keyStr)
 					}
 				}
@@ -249,10 +243,16 @@ func GetTemplateFuncMaps() template.FuncMap {
 			return time.Now()
 		},
 		"format": func(layout string, t interface{}) string {
+			layout = FirstBytes(layout, maxTimeText)
 			switch v := t.(type) {
+			case nil:
+				return ""
 			case time.Time:
 				return v.Format(layout)
 			case string:
+				if len(v) > maxTimeText {
+					return "Invalid time format"
+				}
 				// Try to parse the string as a time
 				parsedTime, err := time.Parse(time.RFC3339, v)
 				if err != nil {
@@ -289,16 +289,7 @@ func GetTemplateFuncMaps() template.FuncMap {
 			}
 		},
 
-		// String formatting
-		"printf": fmt.Sprintf,
-
 		// Comparison operators
-		"eq": func(a, b interface{}) bool {
-			return reflect.DeepEqual(a, b)
-		},
-		"ne": func(a, b interface{}) bool {
-			return !reflect.DeepEqual(a, b)
-		},
 		"lt": func(a, b interface{}) bool {
 			switch a := a.(type) {
 			case int:
@@ -348,39 +339,39 @@ func GetTemplateFuncMaps() template.FuncMap {
 		},
 
 		// Math functions
-		"add": func(a, b interface{}) interface{} {
+		"add": func(a, b interface{}) (interface{}, error) {
 			// Handle different numeric types
 			switch a := a.(type) {
 			case int:
 				switch b := b.(type) {
 				case int:
-					return a + b
+					return a + b, nil
 				case int64:
-					return int64(a) + b
+					return int64(a) + b, nil
 				case float64:
-					return float64(a) + b
+					return float64(a) + b, nil
 				}
 			case int64:
 				switch b := b.(type) {
 				case int:
-					return a + int64(b)
+					return a + int64(b), nil
 				case int64:
-					return a + b
+					return a + b, nil
 				case float64:
-					return float64(a) + b
+					return float64(a) + b, nil
 				}
 			case float64:
 				switch b := b.(type) {
 				case int:
-					return a + float64(b)
+					return a + float64(b), nil
 				case int64:
-					return a + float64(b)
+					return a + float64(b), nil
 				case float64:
-					return a + b
+					return a + b, nil
 				}
 			}
 			// If we can't add numerically, fall back to string concatenation
-			return fmt.Sprintf("%v%v", a, b)
+			return bounds.give(textOf(a, maxText) + textOf(b, maxText))
 		},
 
 		// Template inclusion function that works with defined templates
@@ -394,13 +385,8 @@ func GetTemplateFuncMaps() template.FuncMap {
 			// is just for template parsing.
 			return "", nil
 		},
-
-		// Regex match function
-		"regexMatch": func(pattern, s string) bool {
-			match, _ := regexp.MatchString(pattern, s)
-			return match
-		},
 	}
+	maps.Copy(funcMaps, bounds.functions())
 
 	return funcMaps
 }

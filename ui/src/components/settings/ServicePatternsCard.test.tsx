@@ -46,11 +46,11 @@ describe("ServicePatternsCard", () => {
     expect(within(rows()[0]).getByText("No match")).toBeTruthy();
   });
 
-  it("shows the _unknown wording when no pattern names a service", () => {
+  it("says that no service was found when no pattern names a service", () => {
     render(<ServicePatternsCard patterns={PATTERNS} />);
     fireEvent.change(input(), { target: { value: "WARN [1210] nothing here" } });
     press();
-    expect(screen.getByText("Service: _unknown")).toBeTruthy();
+    expect(screen.getByText("No service found")).toBeTruthy();
     expect(within(rows()[5]).getByText("skipped, a number")).toBeTruthy();
   });
 
@@ -74,7 +74,7 @@ describe("ServicePatternsCard", () => {
     fireEvent.change(input(), { target: { value: "[".repeat(3000) + "a ]".repeat(2000) } });
     expect(input().value).toHaveLength(MAX_TEST_LINE);
     press();
-    expect(screen.getByRole("status").textContent).toContain("Service:");
+    expect(screen.getByRole("status").textContent).toContain("No service found");
   });
 
   it("marks a pattern with no capture group and one the browser cannot run", () => {

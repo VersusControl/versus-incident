@@ -176,18 +176,18 @@ func (controller *KubernetesAdminController) learningWorkload(ctx *fiber.Ctx) er
 // error's own text can carry storage or driver detail, so it never reaches
 // the body.
 func writeLearningError(ctx *fiber.Ctx, err error) error {
-	status, code, message := fiber.StatusServiceUnavailable, "unavailable", "learning status is unavailable; try again"
+	status, code, message := fiber.StatusServiceUnavailable, "unavailable", "Learning is not answering right now. Try again in a moment."
 	switch {
 	case errors.Is(err, kubernetes.ErrInvalidArguments):
-		status, code, message = fiber.StatusBadRequest, "invalid_argument", "invalid learning query"
+		status, code, message = fiber.StatusBadRequest, "invalid_argument", "This request has a value Versus cannot use. Check the cluster, state and limit."
 	case errors.Is(err, kubernetes.ErrLearningInvalidCursor):
-		status, code, message = fiber.StatusBadRequest, "invalid_cursor", "invalid findings cursor; start from the first page"
+		status, code, message = fiber.StatusBadRequest, "invalid_cursor", "This page of findings has expired. Start again from the first page."
 	case errors.Is(err, kubernetes.ErrClusterNotFound):
-		status, code, message = fiber.StatusNotFound, "cluster_not_found", "cluster not found"
+		status, code, message = fiber.StatusNotFound, "cluster_not_found", "This cluster was not found, or you do not have access to it."
 	case errors.Is(err, kubernetes.ErrLearningStorageUnavailable):
-		code, message = "storage_unavailable", "learning storage is unavailable; check the main storage"
+		code, message = "storage_unavailable", "The Versus database is not answering, so learning cannot be shown. Check the database."
 	case errors.Is(err, context.DeadlineExceeded):
-		status, code, message = fiber.StatusGatewayTimeout, "timeout", "learning status read timed out; try again"
+		status, code, message = fiber.StatusGatewayTimeout, "timeout", "Reading the learning status took too long. Try again."
 	}
 	// Per request, so debug: the worker reports a lasting fault itself.
 	logging.Debugf("kubernetes learning read failed: code=%s", code)

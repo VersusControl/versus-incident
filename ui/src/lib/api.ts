@@ -4,6 +4,7 @@
 // session cookie. The secret is never retained after the exchange.
 
 import type { LearnExclusions } from "@/lib/learnExclude";
+import { serverError, statusSentence } from "@/lib/plainText";
 import { ANALYSIS_SSE_LIMITS, readEventStream, type ServerSentEvent } from "@/lib/sse";
 
 // LearnExclusionsWire is the raw enterprise learn-exclusion policy shape ON THE
@@ -135,6 +136,10 @@ export class ApiError extends Error {
   }
 }
 
+/** What a live answer in an unexpected shape means to the reader; its details are for the network log. */
+const unreadableStream = "The live answer could not be read. Try again.";
+const unreadableLogs = "The log data could not be read. Reload logs to try again.";
+
 async function logStreamError(response: Response, label: string): Promise<ApiError> {
   const text = await response.text().catch(() => "");
   let body: unknown = null;
@@ -144,7 +149,7 @@ async function logStreamError(response: Response, label: string): Promise<ApiErr
     : payload && typeof payload === "object" && "message" in payload && typeof payload.message === "string" ? payload.message
     : "";
   if (response.status === 401) notifyAuthExpired();
-  const failure = new ApiError(response.status, message || `${label} log stream failed (HTTP ${response.status}).`, body);
+  const failure = new ApiError(response.status, serverError(message, `${label} logs could not be opened. ${statusSentence(response.status)}`), body);
   const retryAfter = response.headers.get("Retry-After");
   // Accept only short delta-second hints; admission retries also have a session budget.
   if (retryAfter && /^\d+$/.test(retryAfter)) failure.retryAfterMs = Math.min(Number(retryAfter) * 1000, 2000);
@@ -170,7 +175,7 @@ export async function signIn(value: string): Promise<void> {
     credentials: "same-origin",
   });
   if (!res.ok) {
-    throw new ApiError(res.status, res.status === 401 ? "unauthorized" : `HTTP ${res.status}`);
+    throw new ApiError(res.status, res.status === 401 ? "unauthorized" : statusSentence(res.status));
   }
 }
 
@@ -194,6 +199,19 @@ export const AUTH_EXPIRED_EVENT = "versus:auth-expired";
 
 function notifyAuthExpired() {
   window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT));
+}
+
+// errorText is the message shown for a failed request: the server's own words,
+// except for a missing permission, where the user needs to know what to do.
+function errorText(body: unknown, fallback: string): string {
+  if (!body || typeof body !== "object") return fallback;
+  if ("code" in body && body.code === "permission_required") {
+    return "Your role doesn't allow this. Ask an admin for access.";
+  }
+  const sent = "error" in body ? body.error : undefined;
+  // Some endpoints nest the message: {"error": {"code", "message"}}.
+  const message = sent && typeof sent === "object" ? "message" in sent ? sent.message : undefined : sent;
+  return serverError(message, "code" in body && typeof body.code === "string" ? serverError(body.code, fallback) : fallback);
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -233,10 +251,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
   if (!res.ok) {
     if (res.status === 401) notifyAuthExpired();
-    const msg =
-      (body && typeof body === "object" && "error" in body
-        ? String((body as { error: unknown }).error)
-        : null) || `HTTP ${res.status}`;
+    const msg = errorText(body, statusSentence(res.status));
     const failure = new ApiError(res.status, msg, body);
     const retryAfter = retryAfterMilliseconds(res.headers?.get("Retry-After") ?? null);
     if (retryAfter !== undefined) failure.retryAfterMs = retryAfter;
@@ -302,12 +317,15 @@ export interface Pattern {
   // seasonal is the 24 hour-of-day EWMA buckets backing the time-of-day spike
   // mode (index === hour). Empty/unwarmed hours carry count 0.
   seasonal?: SeasonalBucket[];
+  // spike_baseline_mode is set only when this pattern has its own choice of
+  // rate to compare a surge with; it wins over the spike settings.
+  spike_baseline_mode?: string;
   verdict: string; // "" | "known" | operator-set
   rule_name: string;
   source: string;
   service?: string;
   tags?: string[];
-  readiness: Readiness; // learning-readiness / time-to-known (always present)
+  readiness?: Readiness; // learning progress; the list read carries it, the detail read does not
   // samples is the bounded ring of the most recent POST-REDACTION example log
   // lines this pattern was learned from (oldest→newest, latest last). Present
   // only on the pattern detail read (getPattern) — the list rows strip it.
@@ -673,7 +691,7 @@ export interface DetectEvent {
   baseline: number;
   baseline_std?: number; // learned σ the spike z-score was measured against
   score?: number; // spike z-score (σ above the learned baseline)
-  explanation?: string; // deterministic spike math, e.g. "47.3/s = 4.2σ above 38.4/s ± 3.1"
+  explanation?: string; // the detector's own sentence, e.g. "Seen 6 times a second, usually 0.4 times a second (15 times as often), in 3 checks in a row."
   samples?: string[];
   model?: string;
   user_prompt?: string;
@@ -687,7 +705,7 @@ export interface DetectEvent {
   episode_action?: "opened" | "coalesced" | "escalated" | "reopened" | "episode_error" | string;
   notification_outcome?: "sent" | "partial" | "failed" | "none" | "suppressed" | "grouped" | "diverted" | "not_applicable" | string;
   episode_error?: string;
-  outcome: string; // emitted | cached | dry | quota | ai_error | send_error
+  outcome: string; // see detectOutcomes in decisionLabels.ts
   error?: string;
 }
 
@@ -731,6 +749,8 @@ export interface IncidentSummary {
     | string;
   // notify_error joins one "<channel>: <reason>" line per failed channel.
   notify_error?: string;
+  // notify_notes says, per channel that got the alert, how the message differs from its template. Not a failure.
+  notify_notes?: Record<string, string>;
   // severity is the raw alert severity the server read from the alert body
   // (top level, then label maps, then the first alert's labels); "" when the
   // body carries none. List rows carry it because they omit the content.
@@ -1176,10 +1196,7 @@ async function uploadMultipart<T>(path: string, form: FormData): Promise<T> {
   }
   if (!res.ok) {
     if (res.status === 401) notifyAuthExpired();
-    const msg =
-      (body && typeof body === "object" && "error" in body
-        ? String((body as { error: unknown }).error)
-        : null) || `HTTP ${res.status}`;
+    const msg = errorText(body, statusSentence(res.status));
     throw new ApiError(res.status, msg, body);
   }
   return body as T;
@@ -1222,10 +1239,7 @@ async function sessionRequest<T>(
     }
   }
   if (!res.ok) {
-    const msg =
-      (body && typeof body === "object" && "error" in body
-        ? String((body as { error: unknown }).error)
-        : null) || `HTTP ${res.status}`;
+    const msg = errorText(body, statusSentence(res.status));
     throw new ApiError(res.status, msg, body);
   }
   return body as T;
@@ -1248,6 +1262,7 @@ export interface AgentModeView {
   yaml: AgentMode;
   override: AgentMode | ""; // "" when no override is set
   source: "override" | "yaml";
+  unreadable?: boolean; // the saved mode can't be read; effective is still the one in use
 }
 
 // ---------- Runtime AI settings (Enterprise, RBAC runtime:manage) ----------
@@ -1274,7 +1289,16 @@ export interface AISettingsView {
   key_set: boolean;
   last4: string;
   yaml_enabled: boolean;
+  // Where the config file's AI sends its requests. It goes with yaml_base_url.
+  yaml_provider: string;
+  // The config file's AI works without a key entered in the form.
+  yaml_usable: boolean;
   source: "override" | "yaml";
+  // Why AI is off although it was turned on: "damaged" when the saved settings
+  // can't be read back, else a problem with the key. A newer server may send
+  // others, so show problem_text and never the code.
+  problem?: string;
+  problem_text?: string;
 }
 
 // AIProvider is the closed set of model backends the runtime override accepts.
@@ -1537,7 +1561,7 @@ export function knownCommunityDeploymentStatus(): number | null {
 async function fetchSSODeployment(): Promise<SSODeployment> {
   const res = await fetch(`${API_BASE}/enterprise/api/sso/deployment`);
   if (!res.ok) {
-    throw new ApiError(res.status, `HTTP ${res.status}`, null);
+    throw new ApiError(res.status, statusSentence(res.status), null);
   }
   return (await res.json()) as SSODeployment;
 }
@@ -1609,10 +1633,7 @@ export async function localLogin(
     }
   }
   if (!res.ok) {
-    const msg =
-      (body && typeof body === "object" && "error" in body
-        ? String((body as { error: unknown }).error)
-        : null) || `HTTP ${res.status}`;
+    const msg = errorText(body, statusSentence(res.status));
     throw new ApiError(res.status, msg, body);
   }
   return body as LocalLoginResult;
@@ -1651,6 +1672,8 @@ export interface SSOSession {
   // admin/owner may manage; everyone else is read-only. "" / absent when the
   // server could not resolve a role (treated as least-privileged).
   role?: string;
+  // permissions lists what that role may do. Absent on an older server.
+  permissions?: string[];
   issued_at: string;
   expires_at: string;
 }
@@ -1666,7 +1689,7 @@ export async function getSsoSession(org: string): Promise<SSOSession> {
     { credentials: "same-origin" },
   );
   if (!res.ok) {
-    throw new ApiError(res.status, `HTTP ${res.status}`, null);
+    throw new ApiError(res.status, statusSentence(res.status), null);
   }
   return (await res.json()) as SSOSession;
 }
@@ -1920,8 +1943,9 @@ export interface ReportSendResult {
 // AlertFatigueConfig is the per-org alert-fatigue configuration exchanged with
 // GET/PUT /enterprise/api/alert-fatigue/config. `enabled` is the master on/off
 // (default OFF); `pending_review` holds newly-fatigued fingerprints for an
-// operator OK instead of auto-suppressing (default OFF = auto-fatigue). The PUT
-// is write-through — it takes effect immediately.
+// operator OK instead of auto-suppressing (default OFF = auto-fatigue). A PUT
+// changes only the fields it has, and answers with all of them. The same goes
+// for the correlation and dependency settings.
 export interface AlertFatigueConfig {
   enabled: boolean;
   pending_review: boolean;
@@ -2114,6 +2138,8 @@ export interface AlertFatigueFinding {
   status: string;
   decision_by?: string;
   decision_at?: string;
+  // The mark Versus gave by itself is over, so the alert is sent when it comes again. A person's mark never ends.
+  mark_ended?: boolean;
   routed_channel: string;
   // priority_score / priority_reason are the deterministic (no-LLM) priority
   // scorecard persisted on the row. Optional — absent until the scorer runs or
@@ -3206,11 +3232,13 @@ export interface KubernetesAgentSettings extends KubernetesAgentSettingsInput {
  * unknown; an empty list, map or string means known to be empty. Unknown is
  * never shown as zero or none.
  */
-export type KubernetesLearningState = "running" | "not_running" | "needs_enterprise" | "needs_postgres";
+export type KubernetesLearningState = "running" | "not_learning" | "not_running" | "needs_enterprise" | "needs_postgres";
 export interface KubernetesLearningLane {
   lane: string;
   state: string;
   reason: string;
+  /** The worker's own words for support and scripts; never shown. */
+  detail?: string;
   learned: number | null;
   target: number | null;
   paused: boolean;
@@ -3233,7 +3261,12 @@ export interface KubernetesLearningFindingsCount { total: number; shadow: number
 export interface KubernetesLearningSetting { value: string; source: string }
 /** The learning lanes a warning can belong to; "" is a warning of no lane. */
 export type KubernetesLearningWarningLane = "metrics" | "events" | "logs" | "traces" | "";
-export interface KubernetesLearningWarning { lane: KubernetesLearningWarningLane | string; text: string }
+export interface KubernetesLearningWarning {
+  lane: KubernetesLearningWarningLane | string;
+  text: string;
+  /** The worker's own words for support and scripts; never shown. */
+  detail?: string;
+}
 export interface KubernetesLearningStatus {
   state: KubernetesLearningState;
   reason: string;
@@ -3254,15 +3287,19 @@ export interface KubernetesLearningFinding {
   /** The workload the subject belongs to, "namespace/name"; empty when not known. */
   workload: string;
   verdict: string;
+  /** The stored text behind the verdict, for scripts; never shown. */
+  verdict_code?: string;
   delivery: string;
   end_reason: string;
+  /** The stored text behind the end reason, for scripts; never shown. */
+  end_reason_code?: string;
   incident_id: string;
   first_seen: string | null;
   last_seen: string | null;
   repeats: number | null;
   /** The numbers on both sides, already rounded; empty when none were read. */
   values: KubernetesLearningFindingValue[] | null;
-  /** The cluster churn the finding was made under ("node churn"); empty when none. */
+  /** What else changed when the finding was made, as it reads after "During" ("node changes"); empty when nothing did. */
   churn: string;
   /** The first delivery check a shadow finding failed; empty when notified. */
   shadow_reason: KubernetesLearningShadowReason | "";
@@ -3271,6 +3308,8 @@ export type KubernetesLearningShadowReason = "agent_mode" | "layer_in_shadow" | 
 /** One measured value and what it was compared with. Against and ratio are null when there is no other side. */
 export interface KubernetesLearningFindingValue {
   name: string;
+  /** The signal's stable name, for scripts; never shown. */
+  code?: string;
   unit: string;
   value: number;
   against: number | null;
@@ -3289,9 +3328,9 @@ export interface KubernetesLearningWorkload {
   open_findings: number | null;
   updated_at: string | null;
 }
-export type KubernetesLearningLayer = "baseline" | "sibling" | "version";
+export type KubernetesLearningLayer = "baseline" | "sibling" | "version" | "trend";
 export type KubernetesLearningLayerStateName = "learning" | "learned" | "too_few_replicas" | "not_comparable" | "watching_rollout" | "no_rollout" | "unknown";
-export interface KubernetesLearningLayerState { layer: KubernetesLearningLayer | string; state: KubernetesLearningLayerStateName | string; reason: string }
+export interface KubernetesLearningLayerState { layer: KubernetesLearningLayer | string; state: KubernetesLearningLayerStateName | string; reason: string; /** The worker's own words; never shown. */ detail?: string }
 /** The findings list asks for this many rows a page; the server caps at 100. */
 export const kubernetesLearningFindingsLimit = 50;
 export interface KubernetesTestLinkResult { lines: number; namespace: string; workload: string; duration_ms: number; preview: string; truncated: boolean }
@@ -3382,7 +3421,7 @@ export function createKubernetesApi(cluster?: string) {
       if (firstPage && result !== firstPage) result = retainKubernetesHistoryCounts(firstPage, result);
       gaps.push(...(result.gaps ?? []));
       if (result.items?.length || !result.next || page >= 15) return gaps.length ? { ...result, gaps } : result;
-      if (seen.has(result.next) || result.next === query.get("cursor")) throw new ApiError(502, "History continuation did not advance.");
+      if (seen.has(result.next) || result.next === query.get("cursor")) throw new ApiError(502, "The next page of history could not be read. Try again.");
       seen.add(result.next);
       query.set("cursor", result.next);
     }
@@ -3527,22 +3566,22 @@ export function createKubernetesApi(cluster?: string) {
     }
     if (!response.headers.get("Content-Type")?.toLowerCase().startsWith("text/event-stream")) {
       await response.body.cancel();
-      throw new ApiError(502, "Pod log stream returned an invalid content type.");
+      throw new ApiError(502, unreadableLogs);
     }
     await readEventStream(response.body, ({ event, data }) => {
       if (!["line", "heartbeat", "limit", "error", "end"].includes(event)) return;
       let value: unknown;
-      try { value = JSON.parse(data); } catch { throw new ApiError(502, "Invalid Pod log stream event."); }
-      if (!value || typeof value !== "object") throw new Error("Invalid Pod log stream event.");
+      try { value = JSON.parse(data); } catch { throw new ApiError(502, unreadableLogs); }
+      if (!value || typeof value !== "object") throw new Error(unreadableLogs);
       const payload = value as Record<string, unknown>;
-      if (event === "line" && (typeof payload.text !== "string" || new TextEncoder().encode(payload.text).byteLength > 16 << 10 || typeof payload.container !== "string")) throw new ApiError(502, "Invalid Pod log line.");
+      if (event === "line" && (typeof payload.text !== "string" || new TextEncoder().encode(payload.text).byteLength > 16 << 10 || typeof payload.container !== "string")) throw new ApiError(502, unreadableLogs);
       for (const field of ["text", "container", "timestamp", "cursor", "reason", "code", "message", "action"]) {
-        if (payload[field] !== undefined && typeof payload[field] !== "string") throw new ApiError(502, "Invalid Pod log stream event.");
+        if (payload[field] !== undefined && typeof payload[field] !== "string") throw new ApiError(502, unreadableLogs);
       }
       for (const field of ["sequence", "ordinal"]) {
-        if (payload[field] !== undefined && (typeof payload[field] !== "number" || !Number.isSafeInteger(payload[field]) || Number(payload[field]) < 1)) throw new ApiError(502, "Invalid Pod log ordering.");
+        if (payload[field] !== undefined && (typeof payload[field] !== "number" || !Number.isSafeInteger(payload[field]) || Number(payload[field]) < 1)) throw new ApiError(502, unreadableLogs);
       }
-      if (typeof payload.cursor === "string" && payload.cursor.length > 16 << 10 || typeof payload.timestamp === "string" && payload.timestamp.length > 64 || ["retryable", "replay_uncertain", "cursor_lagging"].some((field) => payload[field] !== undefined && typeof payload[field] !== "boolean")) throw new ApiError(502, "Invalid Pod log stream event.");
+      if (typeof payload.cursor === "string" && payload.cursor.length > 16 << 10 || typeof payload.timestamp === "string" && payload.timestamp.length > 64 || ["retryable", "replay_uncertain", "cursor_lagging"].some((field) => payload[field] !== undefined && typeof payload[field] !== "boolean")) throw new ApiError(502, unreadableLogs);
       onEvent({ event, text: payload.text ?? "", container: payload.container ?? "", timestamp: payload.timestamp, sequence: payload.sequence, ordinal: payload.ordinal, cursor: payload.cursor, reason: payload.reason, code: payload.code, message: payload.message, action: payload.action, retryable: payload.retryable, replay_uncertain: payload.replay_uncertain ?? false, cursor_lagging: payload.cursor_lagging ?? false } as KubernetesPodLogEvent);
     }, { maxLineBytes: 128 << 10, maxFrameBytes: 132 << 10, maxTotalBytes: 128 << 20, maxEvents: 1_000_000, maxDurationMs: 31 * 60 * 1000 });
   },
@@ -3562,38 +3601,38 @@ export function createKubernetesApi(cluster?: string) {
     }
     if (!response.headers.get("Content-Type")?.toLowerCase().startsWith("text/event-stream")) {
       await response.body.cancel();
-      throw new ApiError(502, "Workload log stream returned an invalid content type.");
+      throw new ApiError(502, unreadableLogs);
     }
     await readEventStream(response.body, ({ event, data }) => {
       if (!["line", "sources", "source_status", "heartbeat", "limit", "error", "end"].includes(event)) return;
       let value: unknown;
-      try { value = JSON.parse(data); } catch { throw new ApiError(502, "Invalid workload log stream event."); }
-      if (!value || typeof value !== "object") throw new ApiError(502, "Invalid workload log stream event.");
+      try { value = JSON.parse(data); } catch { throw new ApiError(502, unreadableLogs); }
+      if (!value || typeof value !== "object") throw new ApiError(502, unreadableLogs);
       const payload = value as Record<string, unknown>;
       for (const field of ["text", "container", "timestamp", "reason", "code", "message", "action", "workload_uid", "pod_uid", "pod", "namespace", "incarnation", "source_id"]) {
-        if (payload[field] !== undefined && (typeof payload[field] !== "string" || String(payload[field]).length > (field === "text" ? 16384 : 4096))) throw new ApiError(502, "Invalid workload log stream field.");
+        if (payload[field] !== undefined && (typeof payload[field] !== "string" || String(payload[field]).length > (field === "text" ? 16384 : 4096))) throw new ApiError(502, unreadableLogs);
       }
-      if (event === "line" && (typeof payload.text !== "string" || new TextEncoder().encode(payload.text).byteLength > 16 << 10 || typeof payload.container !== "string" || typeof payload.pod !== "string" || typeof payload.pod_uid !== "string" || typeof payload.source_id !== "string")) throw new ApiError(502, "Invalid workload log line.");
+      if (event === "line" && (typeof payload.text !== "string" || new TextEncoder().encode(payload.text).byteLength > 16 << 10 || typeof payload.container !== "string" || typeof payload.pod !== "string" || typeof payload.pod_uid !== "string" || typeof payload.source_id !== "string")) throw new ApiError(502, unreadableLogs);
       for (const field of ["sequence", "ordinal"]) {
-        if (payload[field] !== undefined && (typeof payload[field] !== "number" || !Number.isSafeInteger(payload[field]) || Number(payload[field]) < 1)) throw new ApiError(502, "Invalid workload log ordering.");
+        if (payload[field] !== undefined && (typeof payload[field] !== "number" || !Number.isSafeInteger(payload[field]) || Number(payload[field]) < 1)) throw new ApiError(502, unreadableLogs);
       }
       for (const field of ["retryable", "replay_uncertain", "truncated", "cursor_lagging"]) {
-        if (payload[field] !== undefined && typeof payload[field] !== "boolean") throw new ApiError(502, "Invalid workload log flag.");
+        if (payload[field] !== undefined && typeof payload[field] !== "boolean") throw new ApiError(502, unreadableLogs);
       }
       if (event === "sources") {
         for (const field of ["sources", "pods"]) {
           payload[field] ??= [];
-          if (!Array.isArray(payload[field]) || payload[field].length > (field === "pods" ? 200 : 40)) throw new ApiError(502, "Invalid workload source list.");
+          if (!Array.isArray(payload[field]) || payload[field].length > (field === "pods" ? 200 : 40)) throw new ApiError(502, unreadableLogs);
           for (const raw of payload[field] as unknown[]) {
-            if (!raw || typeof raw !== "object") throw new ApiError(502, "Invalid workload source.");
+            if (!raw || typeof raw !== "object") throw new ApiError(502, unreadableLogs);
             const item = raw as Record<string, unknown>;
             const keys = field === "pods" ? ["uid", "name"] : ["source_id", "pod_uid", "pod", "namespace", "container", "incarnation"];
-            if (keys.some((key) => typeof item[key] !== "string" || String(item[key]).length > 512) || typeof item.admitted !== "boolean") throw new ApiError(502, "Invalid workload source identity.");
+            if (keys.some((key) => typeof item[key] !== "string" || String(item[key]).length > 512) || typeof item.admitted !== "boolean") throw new ApiError(502, unreadableLogs);
             if (field === "pods" && ["containers", "init_containers"].some((key) => {
               const names = item[key];
               return !Array.isArray(names) || names.length > 128 || names.some((name: unknown) => typeof name !== "string" || name.length > 63);
-            })) throw new ApiError(502, "Invalid workload containers.");
-            if (field === "pods" && (item.all_pods_admitted !== undefined && typeof item.all_pods_admitted !== "boolean" || item.all_pods_reason !== undefined && (typeof item.all_pods_reason !== "string" || item.all_pods_reason.length > 256))) throw new ApiError(502, "Invalid workload capacity metadata.");
+            })) throw new ApiError(502, unreadableLogs);
+            if (field === "pods" && (item.all_pods_admitted !== undefined && typeof item.all_pods_admitted !== "boolean" || item.all_pods_reason !== undefined && (typeof item.all_pods_reason !== "string" || item.all_pods_reason.length > 256))) throw new ApiError(502, unreadableLogs);
           }
         }
       }
@@ -3631,11 +3670,11 @@ export function createKubernetesApi(cluster?: string) {
     if (!response.ok || !response.body) {
       if (response.status === 401) notifyAuthExpired();
       const body: unknown = await response.json().catch(() => undefined);
-      throw new ApiError(response.status, "Kubernetes commit stream unavailable.", body);
+      throw new ApiError(response.status, statusSentence(response.status), body);
     }
     if (!response.headers.get("Content-Type")?.toLowerCase().startsWith("text/event-stream")) {
       await response.body.cancel();
-      throw new ApiError(502, "Kubernetes commit stream returned an invalid content type.");
+      throw new ApiError(502, unreadableStream);
     }
     await readEventStream(response.body, onEvent, { ...ANALYSIS_SSE_LIMITS, maxTotalBytes: 16 << 20, maxEvents: 10000, maxIdleMs: 60000 });
   },
@@ -3652,13 +3691,12 @@ export function createKubernetesApi(cluster?: string) {
       signal,
     });
     if (!response.ok || !response.body) {
-      const text = await response.text().catch(() => "");
       if (response.status === 401) notifyAuthExpired();
-      throw new ApiError(response.status, text || `stream failed (${response.status})`);
+      throw new ApiError(response.status, statusSentence(response.status));
     }
     if (!response.headers.get("Content-Type")?.toLowerCase().startsWith("text/event-stream")) {
       await response.body.cancel();
-      throw new ApiError(502, "stream returned an invalid content type");
+      throw new ApiError(502, unreadableStream);
     }
     await readEventStream(response.body, onEvent, { ...ANALYSIS_SSE_LIMITS, maxLineBytes: 66 << 10, maxFrameBytes: 66 << 10, maxTotalBytes: 16 << 20, maxEvents: 10_000 });
   },
@@ -3834,7 +3872,7 @@ export const api = {
   // sibling field.
   getAlertFatigueConfig: () =>
     sessionRequest<AlertFatigueConfig>("/enterprise/api/alert-fatigue/config"),
-  setAlertFatigueConfig: (cfg: AlertFatigueConfig) =>
+  setAlertFatigueConfig: (cfg: Partial<AlertFatigueConfig>) =>
     sessionRequest<AlertFatigueConfig>("/enterprise/api/alert-fatigue/config", {
       method: "PUT",
       body: JSON.stringify(cfg),
@@ -3922,8 +3960,8 @@ export const api = {
       "/enterprise/api/alert-fatigue/correlation",
     ),
   setAlertFatigueCorrelation: (body: {
-    correlation_enabled: boolean;
-    correlation_window_seconds: number;
+    correlation_enabled?: boolean;
+    correlation_window_seconds?: number;
   }) =>
     sessionRequest<AlertFatigueCorrelationConfig>(
       "/enterprise/api/alert-fatigue/correlation",
@@ -3955,8 +3993,8 @@ export const api = {
       "/enterprise/api/alert-fatigue/dependencies",
     ),
   setAlertFatigueDependency: (body: {
-    dependency_suppress_enabled: boolean;
-    dependency_lookback_seconds: number;
+    dependency_suppress_enabled?: boolean;
+    dependency_lookback_seconds?: number;
   }) =>
     sessionRequest<AlertFatigueDependencyConfig>(
       "/enterprise/api/alert-fatigue/dependencies",
@@ -4361,11 +4399,20 @@ export const api = {
       (r) => r.system_prompt,
     ),
 
-  listIncidents: (limit?: number) => {
-    const qs = limit ? `?limit=${limit}` : "";
-    return request<{ incidents: IncidentSummary[] }>(
-      `/api/admin/incidents${qs}`,
-    ).then((r) => r.incidents ?? []);
+  // listIncidents returns the newest incidents of both origins, up to `limit`.
+  // The server sends them in pages, so this follows next_offset. An incident
+  // that arrives in between moves the others, so a row can come twice.
+  listIncidents: async (limit = 1000) => {
+    const rows = new Map<string, IncidentSummary>();
+    let offset: number | null | undefined = 0;
+    do {
+      const page: IncidentIndex = await request<IncidentIndex>(
+        `/api/admin/incidents${offset ? `?offset=${offset}` : ""}`,
+      );
+      for (const row of page.incidents ?? []) rows.set(row.id, row);
+      offset = page.next_offset;
+    } while (offset && offset < limit);
+    return [...rows.values()].slice(0, limit);
   },
   // incidentCounts fetches the whole-set per-origin × per-status tally WITHOUT
   // loading a single row — the cheap COUNT/FILTER endpoint. The header badge
@@ -4379,7 +4426,7 @@ export const api = {
   // counts (so the top-bar shows both feeds separately and the true total) in
   // a single request. Pass `offset` to load the next chunk on demand; the
   // response's `next_offset` is where to resume (null at the end). `pageSize`
-  // overrides the server default page (1000).
+  // asks for a smaller page than the server's own, which is also the largest.
   listIncidentsIndex: (opts?: {
     origin?: string;
     offset?: number;
@@ -4476,11 +4523,17 @@ export const api = {
     if (!res.ok || !res.body) {
       const text = await res.text().catch(() => "");
       if (res.status === 401) notifyAuthExpired();
-      throw new ApiError(res.status, text || `stream failed (${res.status})`);
+      let body: unknown = null;
+      try {
+        body = JSON.parse(text);
+      } catch {
+        // A proxy's plain-text answer is shown as it is.
+      }
+      throw new ApiError(res.status, errorText(body, statusSentence(res.status)), body);
     }
     if (!res.headers.get("Content-Type")?.toLowerCase().startsWith("text/event-stream")) {
       await res.body.cancel();
-      throw new ApiError(502, "stream returned an invalid content type");
+      throw new ApiError(502, unreadableStream);
     }
 
     let last: AnalyzeEvent | null = null;
@@ -4540,15 +4593,11 @@ export const api = {
         // Keep the safe plain-text response.
       }
       if (response.status === 401) notifyAuthExpired();
-      const errorMessage =
-        body && typeof body === "object" && "error" in body
-          ? String((body as { error: unknown }).error)
-          : `stream failed (${response.status})`;
-      throw new ApiError(response.status, errorMessage, body);
+      throw new ApiError(response.status, errorText(body, statusSentence(response.status)), body);
     }
     if (!response.headers.get("Content-Type")?.toLowerCase().startsWith("text/event-stream")) {
       await response.body.cancel();
-      throw new ApiError(502, "stream returned an invalid content type");
+      throw new ApiError(502, unreadableStream);
     }
 
     let last: ChatEvent | null = null;
@@ -4570,12 +4619,12 @@ export const api = {
     }
     return terminal;
   },
-  listAnalyses: (incidentID: string, limit?: number) => {
-    const qs = limit ? `?limit=${limit}` : "";
-    return request<{ analyses: AnalysisRecord[] }>(
-      `/api/admin/incidents/${incidentID}/analyses${qs}`,
-    ).then((r) => r.analyses ?? []);
-  },
+  // listAnalyses returns the newest analyses of one incident. `more` says that
+  // the server left older ones out.
+  listAnalyses: (incidentID: string) =>
+    request<{ analyses: AnalysisRecord[]; more?: boolean }>(
+      `/api/admin/incidents/${incidentID}/analyses`,
+    ).then((r) => ({ analyses: r.analyses ?? [], more: r.more === true })),
   listAllAnalyses: (limit?: number) => {
     const qs = limit ? `?limit=${limit}` : "";
     return request<{ analyses: AnalysisRecord[] }>(
@@ -4710,11 +4759,11 @@ export const api = {
     );
     if (!res.ok) {
       if (res.status === 401) notifyAuthExpired();
-      let msg = `HTTP ${res.status}`;
+      let msg = statusSentence(res.status);
       try {
         const b = await res.json();
         if (b && typeof b === "object" && "error" in b) {
-          msg = String((b as { error: unknown }).error);
+          msg = serverError((b as { error: unknown }).error, msg);
         }
       } catch {
         /* non-JSON error body */
@@ -4893,6 +4942,10 @@ export interface AgentConfigView {
   };
   ai: {
     enable: boolean;
+    // Why AI is off and how to turn it on, for whoever runs the server. Empty while AI is on.
+    how_to_turn_on?: string;
+    // An admin turned AI off before the license ended, and can turn it on again here.
+    can_turn_on?: boolean;
     provider?: string;
     model: string;
     temperature: number;

@@ -279,7 +279,7 @@ export function ServiceHealthSection() {
         <h2 id="service-health-title" className="inline-flex items-center gap-2 text-base font-semibold text-ink-50"><Radio size={17} className="text-ink-300" aria-hidden />Service Heatmap</h2>
         {accessDenied ? (
           <div role="alert" className="mt-3 rounded-card border border-sev-critical/40 bg-sev-critical/10 p-3 text-xs font-medium text-ink-50">
-            {unauthorized ? "Your session is no longer authorized." : "Service Health is unavailable for this session."}
+            {unauthorized ? "Your session is no longer authorized." : "Your role does not allow service health. Ask an admin for access."}
           </div>
         ) : (
           <div className="mt-3">
@@ -330,10 +330,9 @@ export function ServiceHealthSection() {
       </div>
 
       <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-ink-300" data-testid="service-health-coverage-summary">
-        <span>{snapshot.coverage.total_services} services</span>
-        <span className={affected ? "font-medium text-sev-warning-text" : ""}>{realEvidence ? `${affected} need attention` : "Not yet assessed"}</span>
+        <span>{snapshot.coverage.total_services} {snapshot.coverage.total_services === 1 ? "service" : "services"}</span>
+        <span className={affected ? "font-medium text-sev-warning-text" : ""}>{realEvidence ? `${affected} ${affected === 1 ? "needs" : "need"} attention` : "Not yet assessed"}</span>
         <span>{snapshot.coverage.observed_services} with data</span>
-        {(snapshot.coverage.partial || snapshot.coverage.observed_services < snapshot.coverage.total_services) && <span className="text-sev-warning-text">Incomplete data</span>}
       </div>
       {query.isError && <p className="mt-3 text-xs text-sev-warning-text" role="status">Refresh failed. Showing the last assessment.</p>}
       {snapshot.pending_settings && <p className="mt-2 text-xs text-ink-400">New timing applies on the next collection</p>}

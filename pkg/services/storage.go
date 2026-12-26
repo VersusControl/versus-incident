@@ -27,9 +27,7 @@ var (
 func SetStorage(p storage.Provider) {
 	store = p
 	resetCountSettings()
-	incidentCountsMu.Lock()
-	incidentCounts = incidentcounts.New(incidentcounts.Options{})
-	incidentCountsMu.Unlock()
+	SetIncidentCounts(incidentcounts.New(incidentcounts.Options{}))
 }
 
 // Storage returns the currently installed storage provider, or nil when

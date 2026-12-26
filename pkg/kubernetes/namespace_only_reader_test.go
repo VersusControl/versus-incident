@@ -338,7 +338,7 @@ users:
 		t.Fatalf("a build failure no longer reads as an unavailable cluster: %v", err)
 	}
 	detail := DiagnoseError(err)
-	if detail.Code != "connector_configuration_invalid" || !strings.Contains(detail.Message, "exec") || !strings.Contains(detail.Action, "eks, aks or gke") || strings.Contains(detail.Message, path) {
+	if detail.Code != "connector_configuration_invalid" || !strings.Contains(detail.Message, "signs in with a command") || !strings.Contains(detail.Action, "EKS, AKS or GKE") || strings.Contains(detail.Message, path) {
 		t.Fatalf("an exec kubeconfig answered %+v", detail)
 	}
 	summaries := registry.Summaries(t.Context(), "default", nil)
@@ -353,18 +353,18 @@ users:
 }
 
 // A refused API-server address is named, with the setting that allows it.
-func TestRefusedEndpointNamesAddressAndSetting(t *testing.T) {
+func TestRefusedEndpointNamesAddressAndWhatToAllow(t *testing.T) {
 	t.Parallel()
-	for _, test := range []struct{ endpoint, address, setting string }{
-		{"https://10.1.2.3", "10.1.2.3", "allow_private_networks"},
-		{"https://127.0.0.1:6443", "127.0.0.1", "allow_loopback"},
+	for _, test := range []struct{ endpoint, address, allow string }{
+		{"https://10.1.2.3", "10.1.2.3", "allow private networks"},
+		{"https://127.0.0.1:6443", "127.0.0.1", "allow loopback addresses"},
 	} {
 		_, err := NewClient(Config{Endpoint: test.endpoint, Credentials: staticCredential(t, "refused-endpoint")})
 		if !errors.Is(err, ErrInvalidEndpoint) {
 			t.Fatalf("%s was not refused: %v", test.endpoint, err)
 		}
 		detail := DiagnoseError(err)
-		if detail.Code != "connector_endpoint_refused" || !strings.Contains(detail.Message, test.address) || !strings.Contains(detail.Action, test.setting) {
+		if detail.Code != "connector_endpoint_refused" || !strings.Contains(detail.Message, test.address) || !strings.Contains(detail.Action, test.allow) {
 			t.Fatalf("%s answered %+v", test.endpoint, detail)
 		}
 	}

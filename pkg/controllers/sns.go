@@ -4,13 +4,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"log/slog"
 
 	"github.com/VersusControl/versus-incident/pkg/config"
-	"github.com/VersusControl/versus-incident/pkg/services"
+	"github.com/VersusControl/versus-incident/pkg/httpserver"
+	"github.com/VersusControl/versus-incident/pkg/logging"
 	"github.com/VersusControl/versus-incident/pkg/utils"
 
 	"github.com/gofiber/fiber/v2"
 )
+
+var snsWarnings logging.Throttle
 
 type SNSMessage struct {
 	Type             string `json:"Type"`
@@ -37,7 +41,7 @@ func SNS(c *fiber.Ctx) error {
 		// Quoted: the body is third-party content, so an embedded newline would
 		// forge a log line. Only the reason is recorded — never a URL, a
 		// signature, or a payload read out of the body.
-		log.Printf("SNS message rejected: reason=%q", err.Error())
+		log.Printf("SNS message rejected: reason=%q", utils.SafeErrorText(err))
 		return c.Status(fiber.StatusBadRequest).SendString("SNS message rejected")
 	}
 
@@ -58,15 +62,17 @@ func SNS(c *fiber.Ctx) error {
 	// Amazon-served certificate. Fail closed: an unverified body is neither
 	// confirmed nor turned into an incident.
 	if err := verifySNSMessage(rawBody, &msg); err != nil {
-		log.Printf("SNS message rejected: type=%q reason=%q", msg.Type, err.Error())
+		log.Printf("SNS message rejected: type=%q reason=%q", msg.Type, utils.SafeErrorText(err))
 		return c.Status(fiber.StatusBadRequest).SendString("SNS message rejected")
 	}
+
+	httpserver.ReleaseBody(c)
 
 	switch msg.Type {
 	case "SubscriptionConfirmation":
 		{
 			if err := confirmSNSSubscription(c.UserContext(), msg.SubscribeURL); err != nil {
-				log.Printf("SNS subscription confirmation refused: reason=%q", err.Error())
+				log.Printf("SNS subscription confirmation refused: reason=%q", utils.SafeErrorText(err))
 				return c.Status(fiber.StatusBadRequest).SendString("SNS subscription confirmation refused")
 			}
 
@@ -82,27 +88,34 @@ func SNS(c *fiber.Ctx) error {
 				fmt.Printf("Queue Message: %q\n", msg.Message)
 			}
 
-			content := &map[string]interface{}{}
+			if err := httpserver.CheckAlert([]byte(msg.Message)); err != nil {
+				// SNS sends a refused message again, so name the reason.
+				snsWarnings.Fail(slog.LevelWarn, "alert", err.Error(), "sns: an alert was refused (%v); send smaller messages to the topic", utils.SafeErrorText(err))
+				return c.Status(fiber.StatusRequestEntityTooLarge).SendString("SNS message rejected: " + utils.SafeErrorText(err))
+			}
+			var content map[string]interface{}
 
-			if err := json.Unmarshal([]byte(msg.Message), content); err != nil {
+			if err := json.Unmarshal([]byte(msg.Message), &content); err != nil || content == nil {
 				return c.Status(400).SendString("Invalid message content")
 			}
 
 			// If query parameters exist, get the value to overwrite the default configuration
 			overwriteVaule := map[string]string{}
-			if len(c.Queries()) > 0 {
-				overwriteVaule = c.Queries()
+			if overrides := intakeOverrides(c); overrides != nil {
+				overwriteVaule = *overrides
 			}
 			overwriteVaule["incident_source"] = "sns"
 
 			// A stored incident answers 201 even when delivery failed, so SNS
 			// does not redeliver it as a new incident.
-			outcome := services.IngestIncident("", content, &overwriteVaule)
+			outcome := ingest(c, "sns", []map[string]interface{}{content}, &overwriteVaule)[0]
 			if outcome.Err != nil {
-				return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": utils.SafeErrorText(outcome.Err)})
+				return refuseAlert(c, outcome.Err)
 			}
 
 			response := intakeOutcomeBody(outcome)
+			// This endpoint takes no alert token.
+			delete(response, "routing_notice")
 			response["status"] = "Incident created"
 			return c.Status(fiber.StatusCreated).JSON(response)
 		}

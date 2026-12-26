@@ -39,7 +39,7 @@ function mountPage(options: { frozen?: () => boolean; stamp?: () => Record<strin
   const frozen = options.frozen ?? (() => false);
   const connections: Connection[] = [];
   vi.spyOn(api, "kubernetesCommitStream").mockImplementation(async (emit) => {
-    if (frozen()) throw new ApiError(503, "Kubernetes commit stream unavailable.", { code: "history_store_unavailable", retryable: true });
+    if (frozen()) throw new ApiError(503, "Versus is not available right now. Try again in a moment.", { code: "history_store_unavailable", retryable: true });
     await new Promise<void>((resolve) => { connections.push({ emit, close: resolve }); });
   });
   const counts = Object.fromEntries(pageFamilies.map((family) => [family, 0])) as Record<Family, number>;

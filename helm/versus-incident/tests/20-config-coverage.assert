@@ -6,6 +6,12 @@ username: \$\{PROXY_USERNAME\}
 password: \$\{PROXY_PASSWORD\}
 use_proxy: true
 debug_body: true
+send_timeout: "12s"
+max_request_bytes: 2097152$
+max_alerts_per_request: 250$
+max_waiting_alerts: 20000$
+max_waiting_alerts_per_source: 5000$
+max_history_bytes: 33554432$
 public_host: https://versus.example.com
 disable_button: true
 other_power_urls:
@@ -38,3 +44,13 @@ analyze:
 !xoxb-test
 !smtp-pass
 !snow-pass
+tokens: \$\{ALERT_TOKENS\}
+alert_tokens: "Y3VycmVudC10b2tlbi0wMTIzNDU2Nzg5LG5leHQtdG9rZW4tMDEyMzQ1Njc4OQ=="
+key: alert_tokens
+- name: ALERT_TOKENS_REQUIRED
+!current-token-0123456789
+other_channel_ids: \["C456","C789"\]
+other_chat_ids: \[-1001234567890\]
+other_user_ids: \["viber-user-2"\]
+other_channel_ids: \["viber-channel-2"\]
+other_recipients: \["db@example.com","web@example.com"\]

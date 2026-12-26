@@ -1,11 +1,12 @@
 import { useId, useState } from "react";
 import { Link } from "react-router-dom";
 import { AlertTriangle, ChevronRight, RefreshCw } from "lucide-react";
+import { connectorAction, sentenceFor, serverError } from "@/lib/plainText";
 import { type KubernetesClusterSummary, type KubernetesSyncHealthReport, type KubernetesSyncProgress } from "@/lib/api";
 import { firstSyncProgress, firstSyncProgressText } from "@/lib/kubernetesFirstSync";
-import { isZeroTime, reportSyncHealth, type KubernetesSyncHealthState } from "@/lib/kubernetesSyncHealth";
+import { isZeroTime, reportSyncHealth, syncHealthStateLabel, type KubernetesSyncHealthState } from "@/lib/kubernetesSyncHealth";
 import { TopBar } from "@/components/TopBar";
-import { clockLabel } from "@/lib/kubernetesClock";
+import { clockLabel, fullClock } from "@/lib/kubernetesClock";
 import { busyButtonProps } from "@/lib/busyButton";
 
 // One classification drives the row pill, the row order and the header counts.
@@ -20,7 +21,7 @@ type FleetState = KubernetesSyncHealthState | "not-ready" | "syncing";
 type HeaderTone = "neutral" | "warn" | "ok";
 const fleetStates: ReadonlyArray<{ state: FleetState; label: string; count: string; pill: string; headerTone: HeaderTone }> = [
   { state: "failed", label: "Failed", count: "failed", pill: "pill pill-bad", headerTone: "warn" },
-  { state: "degraded", label: "Degraded", count: "degraded", pill: "pill pill-warn", headerTone: "warn" },
+  { state: "degraded", label: syncHealthStateLabel("degraded"), count: "incomplete", pill: "pill pill-warn", headerTone: "warn" },
   { state: "not-ready", label: "Not ready", count: "not ready", pill: "pill", headerTone: "neutral" },
   { state: "preparing", label: "Preparing", count: "preparing", pill: "pill", headerTone: "neutral" },
   { state: "syncing", label: "Syncing", count: "syncing", pill: "pill", headerTone: "neutral" },
@@ -37,6 +38,9 @@ const headerChipTone: Record<HeaderTone, string> = {
 const headerChip = "inline-flex items-center rounded border px-2 py-0.5 text-2xs tabular-nums";
 // A cluster whose complete sync report has not arrived cannot be called ready.
 const notReadyLabel = "Not ready";
+
+/** The managed Kubernetes services, as users know them. Any other provider value says how Versus signs in, which is not shown. */
+const providerNames: Partial<Record<string, string>> = { eks: "Amazon EKS", aks: "Azure AKS", gke: "Google GKE" };
 // The same classifier the explorer uses, so an unreadable or failing kind can
 // never put a fleet row and the cluster view into different states.
 const rowSync = (cluster: KubernetesClusterSummary, reports: Record<string, KubernetesSyncHealthReport | undefined>) => {
@@ -57,6 +61,11 @@ const namedFault = (cluster: KubernetesClusterSummary) => cluster.health === "un
 const retryable = (cluster: KubernetesClusterSummary, state: FleetState) => namedFault(cluster) || state === "failed";
 const credentialRejectedMessage = "Credential rejected: check the cluster's access settings";
 const failedMessage = "Can't read this cluster right now";
+// Why a sync failed: the cause of the whole read, or the one its failing resource types share. Mixed causes are listed in the cluster itself.
+const failedDetail = (report: KubernetesSyncHealthReport | undefined, sync: ReturnType<typeof rowSync>) => {
+  const causes = new Set(report?.class ? [report.class] : sync?.problems.map((problem) => problem.error));
+  return causes.size === 1 ? sentenceFor("clusterRead", [...causes][0], failedMessage) : failedMessage;
+};
 const fleetStateInfo = (state: FleetState) => fleetStates.find((entry) => entry.state === state)!;
 const stateRank = (state: FleetState) => fleetStates.findIndex((entry) => entry.state === state);
 const compareClusters = (reports: Record<string, KubernetesSyncHealthReport | undefined>) => (left: KubernetesClusterSummary, right: KubernetesClusterSummary) => {
@@ -115,15 +124,15 @@ export function KubernetesFleet({ clusters, reports = {}, notice, retry, retryin
                 <div className="pointer-events-none relative col-span-2 min-w-0 space-y-1 lg:col-span-1">
                   <h2 className="break-words text-sm font-semibold text-ink-50">{cluster.display_name || cluster.id}</h2>
                   <p className="break-all font-mono text-2xs text-ink-300">{cluster.id}</p>
-                  <p className="break-words text-2xs text-ink-300">{cluster.provider} · {cluster.version || "Version unavailable"}</p>
+                  <p className="break-words text-2xs text-ink-300">{providerNames[cluster.provider] && <span className="mr-2">{providerNames[cluster.provider]}</span>}{cluster.version || "Version unknown"}</p>
                 </div>
                 <div data-health-cell className="pointer-events-none relative col-span-2 min-w-0 space-y-2 lg:col-span-1">
                   <span data-sync-state-label className={stateInfo.pill}>{stateInfo.label}</span>
                   {cluster.health === "unreachable" && (connectorExplained(cluster.error)
-                    ? <div data-connector-detail={cluster.error.code} className="space-y-0.5 text-2xs"><p className="text-sev-warning">{cluster.error.message}</p>{cluster.error.action && <p className="text-ink-300">{cluster.error.action}</p>}</div>
+                    ? <div data-connector-detail={cluster.error.code} className="space-y-0.5 text-2xs"><p className="text-sev-warning">{serverError(cluster.error.message, "The connector settings of this cluster have a mistake.")}</p>{cluster.error.action && <p className="text-ink-300">{connectorAction(cluster.error.code, cluster.error.action)}</p>}</div>
                     : <p className="text-2xs text-sev-warning">The cluster did not respond.</p>)}
                   {cluster.health === "credential_rejected" && <p data-credential-rejected className="break-words text-2xs text-sev-warning">{credentialRejectedMessage}</p>}
-                  {state === "failed" && !namedFault(cluster) && <p data-failed-detail className="break-words text-2xs text-sev-warning">{failedMessage}</p>}
+                  {state === "failed" && !namedFault(cluster) && <p data-failed-detail className="break-words text-2xs text-sev-warning">{failedDetail(report, sync)}</p>}
                 </div>
                 <div className="pointer-events-none relative"><FleetRatio label="Ready nodes" part={cluster.ready_nodes} total={cluster.nodes} state={ratioState} /></div>
                 <div className="pointer-events-none relative"><FleetRatio label="Running pods" part={cluster.running_pods} total={cluster.pods} state={ratioState} /></div>
@@ -131,7 +140,7 @@ export function KubernetesFleet({ clusters, reports = {}, notice, retry, retryin
                   {cluster.health === "unreachable" && !report ? <span>Unavailable</span> : preparing ? <span>Waiting for first data</span> : ready ? <><p className={cluster.warnings > 0 ? "text-sev-warning" : undefined}>{cluster.warnings} warnings</p>{typeof cluster.broken === "number" && cluster.broken > 0 && <p className="text-sev-critical">{cluster.broken} broken</p>}{cluster.last_change_at && Number.isFinite(Date.parse(cluster.last_change_at)) && <p>Last change {Math.max(0, Math.floor((Date.now() - Date.parse(cluster.last_change_at)) / 60_000))} min ago</p>}</> : cluster.health === "credential_rejected" ? null : <span>{notReadyLabel}</span>}
                 </div>
                 <div className="pointer-events-none relative min-w-0 space-y-1 text-2xs text-ink-300">
-                  {preparing ? <p>Preparing first data</p> : <p>{isZeroTime(cluster.observed_at) ? "Snapshot unavailable" : clockLabel(cluster.observed_at, {})}</p>}
+                  {preparing ? <p>Preparing first data</p> : <p>{isZeroTime(cluster.observed_at) ? "No data yet" : clockLabel(cluster.observed_at, fullClock)}</p>}
                 </div>
                 <div data-actions-cell className="pointer-events-none relative col-span-2 flex items-center justify-end gap-2 lg:col-span-1">
                   {retryable(cluster, state) ? <button type="button" className="btn pointer-events-auto" {...busyButtonProps(retrying, retry)}><RefreshCw size={12} aria-hidden="true" />Retry</button> : <Link className="btn pointer-events-auto whitespace-nowrap" to={`?cluster=${encodeURIComponent(cluster.id)}&view=issues`}><AlertTriangle size={12} aria-hidden="true" />Review issues</Link>}

@@ -3,7 +3,6 @@ import {
   type SLOAdoptedSLO,
   type SLOAdoptResponse,
   type SLOBurnAlert,
-  type SLOErrorBudget,
   type SLOEvidence,
   type SLORecommendation,
   type SLORecommendationSLI,
@@ -138,38 +137,56 @@ export function formatObjectiveHuman(s: SLORecommendationSLI): string {
   return `${formatObjective(s)} ${window}`;
 }
 
-// formatObserved renders current attainment as the percentage it is — for
-// latency that is the measured COMPLIANCE ratio, not a millisecond figure. A
-// value above 1 on a latency SLI can only be an older server's observed
-// milliseconds, so it is still rendered in its own units rather than as a
-// four-digit percentage. Null when the server sent no observation.
+// eventsFor names what an objective counts and what it means for one to miss.
+function eventsFor(s: SLORecommendationSLI): { noun: string; pass: string; miss: string } {
+  if (s.type === SLI_TYPE_LATENCY) {
+    const ms = latencyThresholdMs(s);
+    return ms === null
+      ? { noun: "requests", pass: "are fast enough", miss: "take too long" }
+      : { noun: "requests", pass: `finish within ${formatMs(ms)}`, miss: `take longer than ${formatMs(ms)}` };
+  }
+  if (s.type === "availability" || s.type === "error_rate") {
+    return { noun: "requests", pass: "succeed", miss: "fail" };
+  }
+  return { noun: "readings", pass: "meet the target", miss: "miss the target" };
+}
+
+// formatObserved says how the service does right now. A value above 1 on a
+// latency SLI can only be an older server's observed milliseconds, so it keeps
+// its own unit. Null when the server sent no observation.
 export function formatObserved(s: SLORecommendationSLI): string | null {
   if (typeof s.observed !== "number" || !Number.isFinite(s.observed)) {
     return null;
   }
   if (s.type === SLI_TYPE_LATENCY && s.observed > 1) {
-    return formatMs(s.observed);
+    return `Requests take ${formatMs(s.observed)}.`;
   }
-  return formatRatioPct(s.observed);
+  const { noun, pass } = eventsFor(s);
+  return `${formatRatioPct(s.observed)} of ${noun} ${pass}.`;
 }
 
 // formatObservedP99 renders the measured p99 as the supporting evidence it is:
-// "observed p99 312 ms". It never stands in for the objective — the objective
+// "P99 latency: 312 ms.". It never stands in for the objective — the objective
 // is the compliance ratio. Null when the server sent no p99.
 export function formatObservedP99(s: SLORecommendationSLI): string | null {
   const v = s.observed_p99_ms;
   if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return null;
-  return `observed p99 ${formatMs(v)}`;
+  return `P99 latency: ${formatMs(v)}.`;
 }
 
-// formatHeadroom renders the distance between observed and target in
-// percentage points: "+0.37pp headroom", "0.3pp below target", "at target".
-export function formatHeadroom(pp: number | undefined): string | null {
+// formatHeadroom says whether the target is met, by how much, and where to
+// look when it is not.
+export function formatHeadroom(s: SLORecommendationSLI): string | null {
+  const pp = s.headroom_pp;
   if (typeof pp !== "number" || !Number.isFinite(pp)) return null;
-  const mag = trimNum(Math.abs(pp));
-  if (pp > 0) return `+${mag}pp headroom`;
-  if (pp < 0) return `${mag}pp below target`;
-  return "at target";
+  if (pp === 0) return "The target is just met, with nothing to spare.";
+  const size = Math.abs(pp) < 0.01 ? "less than 0.01" : trimNum(Math.abs(pp));
+  const points = `${size} percentage ${size === "1" ? "point" : "points"}`;
+  if (pp > 0) return `The target is met, with ${points} to spare.`;
+  const look = s.type === SLI_TYPE_LATENCY
+    ? "Check what slows this service down."
+    : "Check this service's errors and recent incidents.";
+  return `The target is missed by ${points}. ${look}`;
 }
 
 // formatBudgetMinutes turns an error-budget allowance in minutes into human
@@ -186,23 +203,27 @@ export function formatBudgetMinutes(minutes: number | undefined): string | null 
   return `${mins}m`;
 }
 
-// formatErrorBudget renders the whole budget line: "3h 39m per 30 days".
-export function formatErrorBudget(
-  budget: SLOErrorBudget | undefined,
-  windowDays: number,
-): string | null {
-  const time = formatBudgetMinutes(budget?.minutes);
-  if (time === null) return null;
-  return `${time} per ${formatWindowDays(windowDays)}`;
+// formatErrorBudget says how much may go wrong before the target is missed. The
+// time is what the same share would be as a full outage, so only an objective
+// that counts failed requests carries it.
+export function formatErrorBudget(s: SLORecommendationSLI): string | null {
+  const ratio = s.error_budget?.ratio;
+  if (typeof ratio !== "number" || !Number.isFinite(ratio)) return null;
+  const { noun, miss } = eventsFor(s);
+  const time = miss === "fail" ? formatBudgetMinutes(s.error_budget?.minutes) : null;
+  const outage = time === null ? "" : `, the same as a full outage of ${time}`;
+  return `Up to ${formatRatioPct(ratio)} of ${noun} may ${miss} in ${formatWindowDays(s.window_days)}${outage}.`;
 }
 
-// formatConsumed renders how much of the budget is already spent. Sub-1% but
-// non-zero reads "<1% consumed" so a live-but-tiny burn is never shown as 0%.
-export function formatConsumed(ratio: number | undefined): string | null {
+// formatConsumed says how much of that allowance the current rate uses. A
+// small use never reads as none, and an overspent one says it runs out.
+export function formatConsumed(s: SLORecommendationSLI): string | null {
+  const ratio = s.error_budget?.consumed_ratio;
   if (typeof ratio !== "number" || !Number.isFinite(ratio)) return null;
-  const pct = ratio * 100;
-  if (pct > 0 && pct < 1) return "<1% consumed";
-  return `${Math.round(pct)}% consumed`;
+  if (ratio > 1) return `At the current rate, it runs out before the ${formatWindowDays(s.window_days)} end.`;
+  const pct = Math.round(ratio * 100);
+  const used = ratio === 0 ? "none" : pct < 1 ? "less than 1%" : `${pct}%`;
+  return `At the current rate, ${used} of it gets used.`;
 }
 
 // budgetTone maps budget consumption to a severity tone for the meter: fine
@@ -236,31 +257,40 @@ export function formatGoDuration(d: string): string {
   return parts.length > 0 ? parts.join(" ") : "0s";
 }
 
-// formatBurnAlert renders one multiwindow burn-rate alert as the sentence an
-// on-call reads: "Fast: >14.4× burn over 1h (bad ratio > 7.2%)".
-export function formatBurnAlert(a: SLOBurnAlert): string {
-  const label = a.name
-    ? a.name.charAt(0).toUpperCase() + a.name.slice(1)
-    : "Burn";
-  return `${label}: >${trimNum(a.burn_rate)}× burn over ${formatGoDuration(a.long_window)} (bad ratio > ${formatRatioPct(a.bad_ratio_threshold)})`;
+// durationWords spells out a window of whole hours or minutes: "1h0m0s" -> "1 hour".
+function durationWords(d: string): string {
+  const short = formatGoDuration(d);
+  const match = /^(\d+)([hm])$/.exec(short);
+  if (!match) return short;
+  const unit = match[2] === "h" ? "hour" : "minute";
+  return `${match[1]} ${unit}${match[1] === "1" ? "" : "s"}`;
 }
 
-// formatBurnAlertDetail is the hover/secondary detail for a burn alert: the
-// short confirmation window and the slice of budget the window spends.
-export function formatBurnAlertDetail(a: SLOBurnAlert): string {
-  return `Confirmed over a ${formatGoDuration(a.short_window)} short window · burns ${trimNum(a.budget_pct_per_window)}% of the budget per window`;
+// formatBurnAlert says what has to happen for one alert to go off. A loose
+// target can put the limit at or above 100%, which no failure rate can pass.
+export function formatBurnAlert(s: SLORecommendationSLI, a: SLOBurnAlert): string {
+  const name = a.name ? `${a.name.charAt(0).toUpperCase()}${a.name.slice(1)} alert: ` : "";
+  const { noun, miss } = eventsFor(s);
+  if (a.bad_ratio_threshold >= 1) {
+    return `${name}never goes off, because this target allows too many ${noun} to ${miss}.`;
+  }
+  return `${name}more than ${formatRatioPct(a.bad_ratio_threshold)} of ${noun} ${miss} over ${durationWords(a.long_window)}, and also over the last ${durationWords(a.short_window)}. That uses up the error budget ${trimNum(a.burn_rate)} times too fast.`;
 }
 
-// MANUAL_ADOPTION_NOTE is the fallback copy for a refused adoption when the
-// server sent no reason (an older build with no not_adoptable_reason).
-export const MANUAL_ADOPTION_NOTE =
-  "the platform can't track this one for you yet. Copy the query into your own SLO tooling.";
-
-// formatNotAdoptable says why the platform won't enforce an SLI, preferring the
-// server's plain-language reason over the generic fallback.
+// formatNotAdoptable says why Versus doesn't track an SLI and what to do instead.
 export function formatNotAdoptable(s: SLORecommendationSLI): string {
-  const reason = s.not_adoptable_reason?.trim();
-  return reason ? reason : MANUAL_ADOPTION_NOTE;
+  const own = s.query
+    ? "To follow this target, copy the query into your own alerting tool."
+    : "To follow this target, set it up in your own alerting tool.";
+  if (s.type !== "availability" && s.type !== SLI_TYPE_LATENCY) {
+    return `Versus tracks only availability and latency targets. ${own}`;
+  }
+  if (!s.query) {
+    return s.type === SLI_TYPE_LATENCY
+      ? `Versus found no histogram of request durations in this service's metrics, so it can't track this target. ${own}`
+      : `Versus found no metric that counts this service's failed requests, so it can't track this target. ${own}`;
+  }
+  return `Versus can't track this target. ${own}`;
 }
 
 // AdoptionType names which of a service's two INDEPENDENT objectives an SLI
@@ -272,6 +302,15 @@ export function adoptionTypeOf(s: SLORecommendationSLI): AdoptionType {
   return s.type === SLI_TYPE_LATENCY ? "latency" : "availability";
 }
 
+// adoptedObjectiveFor is the objective adopted for this SLI's indicator, whether
+// or not it is this SLI.
+export function adoptedObjectiveFor(
+  s: SLORecommendationSLI,
+  rec: Pick<SLORecommendation, "adopted" | "latency_adopted"> | undefined,
+): SLOAdoptedSLO | undefined {
+  return adoptionTypeOf(s) === "latency" ? rec?.latency_adopted : rec?.adopted;
+}
+
 // adoptedDetailFor picks the recommendation-level adoption record belonging to
 // this SLI: `latency_adopted` for a latency indicator, `adopted` for every
 // other one. Undefined when that slot is empty or names a different indicator
@@ -280,8 +319,7 @@ export function adoptedDetailFor(
   s: SLORecommendationSLI,
   rec: Pick<SLORecommendation, "adopted" | "latency_adopted"> | undefined,
 ): SLOAdoptedSLO | undefined {
-  const slot =
-    adoptionTypeOf(s) === "latency" ? rec?.latency_adopted : rec?.adopted;
+  const slot = adoptedObjectiveFor(s, rec);
   return slot && slot.sli === s.name ? slot : undefined;
 }
 
@@ -295,7 +333,7 @@ export function formatAdoptAdjustment(
 ): string | null {
   const to = res?.adjusted?.threshold_ms?.to;
   if (typeof to !== "number" || !Number.isFinite(to) || to <= 0) return null;
-  return `Adopted at the discovered threshold ${formatMs(to)}.`;
+  return `The limit is ${formatMs(to)}, a value the metric can measure.`;
 }
 
 // formatThresholdResync reports that the platform moved an adopted latency
@@ -311,8 +349,8 @@ export function formatThresholdResync(
   if (typeof to !== "number" || !Number.isFinite(to) || to <= 0) return null;
   const from = resync.from_ms;
   return typeof from === "number" && Number.isFinite(from) && from > 0
-    ? `threshold re-synced ${formatMs(from)} → ${formatMs(to)}`
-    : `threshold re-synced to ${formatMs(to)}`;
+    ? `Versus moved the limit from ${formatMs(from)} to ${formatMs(to)} to match the metric.`
+    : `Versus moved the limit to ${formatMs(to)} to match the metric.`;
 }
 
 // pickConfidence prefers the platform's deterministic evidence score over the
@@ -324,12 +362,19 @@ export function pickConfidence(s: SLORecommendationSLI): number {
     : s.confidence;
 }
 
-// formatEvidence renders what the score is built on:
-// "142 observations · confident · 3 incidents/14d".
+// formatEvidence says what data the proposal is built on.
 export function formatEvidence(e: SLOEvidence | undefined): string | null {
   if (!e) return null;
-  const incidents = `${e.incident_count} ${e.incident_count === 1 ? "incident" : "incidents"}/${e.window_days}d`;
-  return `${e.observations} observations · ${e.confident ? "confident" : "still learning"} · ${incidents}`;
+  const parts: string[] = [];
+  if (e.observations > 0) {
+    parts.push(`Based on ${e.observations.toLocaleString("en-US")} ${e.observations === 1 ? "reading" : "readings"}.`);
+  }
+  if (!e.confident) parts.push("The agent is still learning this service, so the target can change.");
+  if (e.window_days > 0) {
+    const count = e.incident_count === 0 ? "No" : e.incident_count.toLocaleString("en-US");
+    parts.push(`${count} ${e.incident_count === 1 ? "incident" : "incidents"} in the last ${formatWindowDays(e.window_days)}.`);
+  }
+  return parts.join(" ") || null;
 }
 
 // sortByPriority orders services so "adopt these first" floats to the top.
@@ -360,7 +405,7 @@ export function sortByPriority(
 // PRIORITY_TITLE explains what the ranking is built on and which end of it is
 // urgent, so nobody has to guess the direction of a raw score.
 export const PRIORITY_TITLE =
-  "Ranked on recent incidents, breaching objectives and traffic. The highest-ranked services are the ones to adopt first.";
+  "Services with recent incidents, missed targets and more traffic come first. Start with the ones at the top.";
 
 // PriorityBand buckets the raw 0–1 priority score into the three levels an SRE
 // actually acts on.
@@ -408,14 +453,15 @@ export function priorityLabel(
 
 // BurnEnforcement says who acts on an SLI's burn-rate alerts:
 //   enforced — the platform is tracking this objective and will page.
-//   on-adopt — the platform can enforce it, but only once it is adopted.
-//   manual   — the platform cannot enforce it; the thresholds are advice.
+//   on-adopt — the platform can enforce it once it is adopted. Until then it
+//              alerts on another target for the same indicator: the one adopted
+//              before, or else the one it derives from the last 24 hours.
+//   manual   — the platform never measures it; the thresholds are advice.
 export type BurnEnforcement = "enforced" | "on-adopt" | "manual";
 
-// burnEnforcement resolves which of the three the SLI is in. It honours an
-// explicit `enforced` flag on the burn alerts when the server sends one, and
-// otherwise falls back to the adoption state: an SLI the platform refuses to
-// adopt is never claimed to page.
+// burnEnforcement resolves which of the three the SLI is in. The
+// server's `enforced` flag says only that the platform can enforce the alert,
+// so the adoption state decides whether it does now.
 export function burnEnforcement(
   sli: SLORecommendationSLI,
   isAdopted: boolean,
@@ -423,44 +469,38 @@ export function burnEnforcement(
   const flags = (sli.burn_alerts ?? [])
     .map((a) => a.enforced)
     .filter((v): v is boolean => typeof v === "boolean");
-  if (flags.length > 0) return flags.some(Boolean) ? "enforced" : "manual";
+  if (flags.length > 0 && !flags.some(Boolean)) return "manual";
   if (isAdopted || sli.adopted) return "enforced";
-  return sli.adoptable === true ? "on-adopt" : "manual";
+  return sli.adoptable === true || flags.length > 0 ? "on-adopt" : "manual";
 }
 
-// BurnFraming is the label + note wrapped around the burn-alert numbers.
+// BurnFraming is the text that introduces the burn alerts.
 export interface BurnFraming {
   mode: BurnEnforcement;
-  label: string;
   note: string;
 }
 
-// burnAlertFraming words the burn-alert block for what will ACTUALLY happen —
-// only an objective the platform enforces may claim it raises an incident.
+// burnAlertFraming words the burn-alert block for what happens now. `current`
+// is the objective adopted for the same indicator, if there is one. Alerts go
+// out in Detect mode only, so without `alertsOn` the text claims none.
 export function burnAlertFraming(
   sli: SLORecommendationSLI,
   isAdopted: boolean,
+  alertsOn: boolean,
+  current?: SLOAdoptedSLO,
 ): BurnFraming {
   const mode = burnEnforcement(sli, isAdopted);
-  if (mode === "enforced") {
-    return {
-      mode,
-      label: "Will page you",
-      note: "Burn-rate alerts — these are what raise an incident when the budget is going too fast.",
-    };
-  }
-  if (mode === "on-adopt") {
-    return {
-      mode,
-      label: "Will page you",
-      note: "Burn-rate alerts — these raise an incident once you adopt this objective.",
-    };
-  }
-  return {
-    mode,
-    label: "Alert thresholds",
-    note: "Recommended alert thresholds — the platform can't enforce this one, so configure these in your own alerting.",
-  };
+  const now = current
+    ? `the target adopted before, ${formatObjectiveHuman({ ...sli, objective: current.objective, objective_ratio: current.objective, threshold_ms: current.threshold_ms, window_days: current.window_days })}`
+    : "its automatic target, worked out from the last 24 hours";
+  const note = {
+    enforced: alertsOn ? "Versus raises an incident when one of these is true:" : "The error budget goes too fast when one of these is true:",
+    "on-adopt": alertsOn
+      ? `Versus already alerts on ${now}. Once this target is adopted, it raises an incident when one of these is true:`
+      : `Versus now uses ${now}. For this target, the error budget goes too fast when one of these is true:`,
+    manual: "Versus doesn't measure this target. Set these alerts in your own alerting tool:",
+  }[mode];
+  return { mode, note };
 }
 
 // normalizeCadence turns an edited cadence back into a valid Go duration:
@@ -485,7 +525,7 @@ export function cadenceDirty(draft: string, current: string): boolean {
 // DEFAULT_OFF_REASON is the fallback shown when the AI gate is closed but the
 // server supplied no reason (kept in sync with the Go offReasonAI).
 export const DEFAULT_OFF_REASON =
-  "SLI/SLO auto-define is OFF: enable AI and configure an API key to use it.";
+  "To define SLOs automatically, turn on AI and add an API key.";
 
 // EnableToggleState is the resolved state of the "Enable SLI/SLO auto-define"
 // toggle. `checked` reflects the persisted per-org feature flag; `disabled` is

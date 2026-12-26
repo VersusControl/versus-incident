@@ -27,10 +27,10 @@ metadata:
   name: versus-incident
   namespace: versus
   labels:
-    helm.sh/chart: versus-incident-1.4.38
+    helm.sh/chart: versus-incident-1.4.39
     app.kubernetes.io/name: versus-incident
     app.kubernetes.io/instance: versus-incident
-    app.kubernetes.io/version: "1.4.38"
+    app.kubernetes.io/version: "1.4.39"
     app.kubernetes.io/managed-by: Helm
 ---
 # Source: versus-incident/templates/configmap.yaml
@@ -40,10 +40,10 @@ metadata:
   name: versus-incident-config
   namespace: versus
   labels:
-    helm.sh/chart: versus-incident-1.4.38
+    helm.sh/chart: versus-incident-1.4.39
     app.kubernetes.io/name: versus-incident
     app.kubernetes.io/instance: versus-incident
-    app.kubernetes.io/version: "1.4.38"
+    app.kubernetes.io/version: "1.4.39"
     app.kubernetes.io/managed-by: Helm
 data:
   config.yaml: |
@@ -62,6 +62,7 @@ data:
       type: file
       file:
         max_incidents: 1000
+        max_history_bytes: 50331648
 
     kubernetes:
       evidence:
@@ -71,11 +72,18 @@ data:
 
     alert:
       debug_body: false
+      send_timeout: "10s"
+      max_request_bytes: 1048576
+      max_alerts_per_request: 500
+      max_waiting_alerts: 100000
+      max_waiting_alerts_per_source: 10000
+      tokens: ${ALERT_TOKENS}
 
       slack:
         enable: true
         token: ${SLACK_TOKEN}
         channel_id: ${SLACK_CHANNEL_ID}
+        other_channel_ids: []
         template_path: "/app/config/slack_message.tmpl"
         kubernetes_issue_template_path: ""
         message_properties:
@@ -129,9 +137,14 @@ data:
   connectors.yaml: |
     # The Kubernetes connector is off (connectors.kubernetes.enabled=false).
   slack_message.tmpl: |
-    {{- range .alerts }}
-    *{{ .status | upper }}: {{ .labels.alertname }}* ({{ or .labels.severity "none" }})
-    {{ or .annotations.summary .annotations.description "No description." }}
+    {{- range describeAlerts . }}
+    *{{ .Status | upper }}: {{ escapeSlack (or .Title "Alert") }}* ({{ escapeSlack (or .Severity "none") }})
+    {{ escapeSlack (or .Text .Logs "No description.") }}
+    {{- end }}
+    {{- if slackURL .AckURL }}
+    <{{ slackURL .AckURL }}|Acknowledge>
+    {{- else if .AckURL }}
+    Acknowledge: {{ escapeSlack .AckURL }}
     {{- end }}
 ---
 # Source: versus-incident/templates/service.yaml
@@ -141,10 +154,10 @@ metadata:
   name: versus-incident
   namespace: versus
   labels:
-    helm.sh/chart: versus-incident-1.4.38
+    helm.sh/chart: versus-incident-1.4.39
     app.kubernetes.io/name: versus-incident
     app.kubernetes.io/instance: versus-incident
-    app.kubernetes.io/version: "1.4.38"
+    app.kubernetes.io/version: "1.4.39"
     app.kubernetes.io/managed-by: Helm
 spec:
   type: ClusterIP
@@ -164,10 +177,10 @@ metadata:
   name: versus-incident
   namespace: versus
   labels:
-    helm.sh/chart: versus-incident-1.4.38
+    helm.sh/chart: versus-incident-1.4.39
     app.kubernetes.io/name: versus-incident
     app.kubernetes.io/instance: versus-incident
-    app.kubernetes.io/version: "1.4.38"
+    app.kubernetes.io/version: "1.4.39"
     app.kubernetes.io/managed-by: Helm
 spec:
   replicas: 1
@@ -181,8 +194,8 @@ spec:
         app.kubernetes.io/name: versus-incident
         app.kubernetes.io/instance: versus-incident
       annotations:
-        checksum/config: f2866f2ba117e8307583cea5b7cc873d9c169facc4e0241fb2abe5b0e36635db
-        checksum/secret: bac4a73920b031d9e340c6e2f81394fbd2fa266da79cc93ad29a3a8fcddec8f6
+        checksum/config: 052c591ff60120824d7b7a3dffadbcea94eacc6727e7823a6b097faf617ebc8b
+        checksum/secret: 5621527aa0d9bd4b974340549958fb007ec5a82c95b94b9f6d73bfaa104a6e23
     spec:
       serviceAccountName: versus-incident
       terminationGracePeriodSeconds: 30

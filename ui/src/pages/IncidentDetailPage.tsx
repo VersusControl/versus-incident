@@ -6,26 +6,41 @@ import {
   CheckCircle2,
   ChevronRight,
   Clock,
+  Info,
   PhoneCall,
   Sparkles,
   UserPlus,
   XCircle,
 } from "lucide-react";
 import clsx from "clsx";
-import { api } from "@/lib/api";
-import { fmtAbs, fmtRel, incidentTitle } from "@/lib/format";
+import { ApiError, api } from "@/lib/api";
+import { alertService, alertServiceWords, confidenceLabel, fmtAbs, fmtRel, incidentTitle } from "@/lib/format";
+import { usePermission } from "@/lib/usePermission";
 import { incidentSeverity } from "@/lib/severity";
 import {
+  channelName,
   deliveryErrorLabel,
+  deliveryErrorText,
+  deliveryReason,
+  deliveryStatusLabel,
   hasDeliveryError,
+  incidentSourceLabel,
+  isLearningFinding,
+  isMadeByVersus,
+  isSloIncident,
+  learningFindingHref,
   notifiedCardView,
   notifyStatusDisplay,
-  safeIncidentHref,
+  onCallView,
+  isKubernetesIssueIncident,
+  kubernetesIssueLinks,
 } from "@/lib/incidentPresentation";
 import { TopBar } from "@/components/TopBar";
 import { PageHeader } from "@/components/PageHeader";
 import { SeverityBadge } from "@/components/SeverityBadge";
-import { Pill, SourceBadge } from "@/components/Pill";
+import { Pill, SourceBadge, VerdictPill } from "@/components/Pill";
+import { PatternLink } from "@/components/PatternLink";
+import { patternPlace } from "@/lib/decisionLabels";
 import { ChannelIcon } from "@/components/ChannelIcon";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { AssignDialog } from "@/components/AssignDialog";
@@ -34,6 +49,7 @@ import { SkCard } from "@/components/Skeleton";
 import { RetryableError } from "@/components/RetryableError";
 import { useToast } from "@/components/toastContext";
 import { RunAnalysisButton } from "@/components/RunAnalysisButton";
+import { categoryLabel, errorSentence } from "@/lib/plainText";
 
 // Stable keys written into Incident.content by the backend. Agent-emitted
 // incidents (services.CreateIncidentFromFinding) set most of these; manual
@@ -79,6 +95,7 @@ export function IncidentDetailPage() {
   // fall back to a link to the analyses list instead of re-rendering the
   // full result inline.
   const [justRan, setJustRan] = useState(false);
+  const canAct = usePermission("incidents:act");
   const [assignOpen, setAssignOpen] = useState(false);
   const { data, isLoading, isError, error, refetch, isFetching } = useQuery({
     queryKey: ["incident", id],
@@ -96,25 +113,34 @@ export function IncidentDetailPage() {
     data?.highest_notified_severity,
     data?.severity,
   );
-  const category = pickString(content, "Category", "category");
-  const confidence = pickNumber(content, "Confidence", "confidence");
-  const suggestions = pickList(content, "Suggestions", "suggestions");
+  // A sender can use these field names too. Its values show only in the alert as received.
+  const made = isMadeByVersus(data);
+  const agentContent: Content = made ? content : {};
+  const category = pickString(agentContent, "Category", "category");
+  const confidence = confidenceLabel(pickNumber(agentContent, "Confidence", "confidence"));
+  const suggestions = pickList(agentContent, "Suggestions", "suggestions");
   const logs = pickString(content, "Logs", "logs", "message");
   const contentStatus = pickString(content, "Status", "status");
 
-  const patternID = pickString(content, "PatternID", "pattern_id");
-  const isKubernetesIssue = pickString(content, "AlertKind", "alert_kind") === "kubernetes_issue";
+  const patternID = pickString(agentContent, "PatternID", "pattern_id");
+  const isKubernetesIssue = isKubernetesIssueIncident(data, pickString(content, "AlertKind"));
+  const issueLinks = isKubernetesIssue ? kubernetesIssueLinks(data?.source ?? "", pickString(content, "TimelineURL"), pickString(content, "AgentURL")) : [];
   const isKubernetesRule = isKubernetesIssue || patternID.startsWith("kubernetes:");
-  const patternTemplate = pickString(content, "PatternTemplate", "pattern_template");
-  const frequency = pickNumber(content, "Frequency", "frequency");
+  const patternTemplate = pickString(agentContent, "PatternTemplate", "pattern_template");
+  const frequency = pickNumber(agentContent, "Frequency", "frequency");
   const occurrenceCount = data?.occurrence_count ?? frequency;
-  const baseline = pickNumber(content, "Baseline", "baseline");
-  const verdict = pickString(content, "Verdict", "verdict");
+  const baseline = pickNumber(agentContent, "Baseline", "baseline");
+  const verdict = pickString(agentContent, "Verdict", "verdict");
   const serviceName = pickString(content, "ServiceName", "Service", "service");
 
+  const findingSource = made && isLearningFinding(data?.source) ? data?.source : undefined;
+  const isSlo = made && isSloIncident(data?.source);
   const isAgent = !!patternID || (data?.source ?? "").startsWith("agent:");
 
+  const sloMetric = isSlo && patternID ? patternPlace(patternID) : null;
+
   const notified = notifiedCardView(data ?? {});
+  const onCall = onCallView(data ?? {});
 
   const statusPill = data ? (
     data.resolved ? (
@@ -169,7 +195,7 @@ export function IncidentDetailPage() {
         <main className="flex-1 overflow-auto p-4 lg:p-6">
           <RetryableError
             context="Couldn't load incident"
-            error={error}
+            error={error instanceof ApiError && error.status === 404 ? new Error(notFoundText) : error}
             onRetry={() => refetch()}
             retrying={isFetching}
           />
@@ -188,28 +214,28 @@ export function IncidentDetailPage() {
               </>
             }
             subtitle={
-              <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                <span>{data.service || "—"}</span>
-                <span aria-hidden>·</span>
-                <span>via {data.source || "unknown"}</span>
-                <span aria-hidden>·</span>
+              <span className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                {data.service && <span>{alertService(data.service)}</span>}
+                <span>via {data.source ? incidentSourceLabel(data.source) : "unknown"}</span>
                 <span title={fmtAbs(data.created_at)}>
                   {fmtRel(data.created_at)}
                 </span>
               </span>
             }
             actions={
-              <>
-                <button className="btn" onClick={() => setAssignOpen(true)}>
-                  <UserPlus size={12} />
-                  Assign
-                </button>
-                <RunAnalysisButton
-                  incidentID={id}
-                  onRan={() => setJustRan(true)}
-                />
-                {!data.resolved && <ResolveButton incidentID={data.id} />}
-              </>
+              canAct && (
+                <>
+                  <button className="btn" onClick={() => setAssignOpen(true)}>
+                    <UserPlus size={12} />
+                    Assign
+                  </button>
+                  <RunAnalysisButton
+                    incidentID={id}
+                    onRan={() => setJustRan(true)}
+                  />
+                  {!data.resolved && <ResolveButton incidentID={data.id} />}
+                </>
+              )
             }
           />
 
@@ -226,7 +252,7 @@ export function IncidentDetailPage() {
                   <div className="card-header gap-2">
                     <span className="card-title">Summary</span>
                     <div className="flex flex-wrap items-center justify-end gap-1.5">
-                      {category && <Pill tone="accent">{category}</Pill>}
+                      {category && <Pill tone="accent">{categoryLabel(category)}</Pill>}
                       {contentStatus && <Pill>{contentStatus}</Pill>}
                     </div>
                   </div>
@@ -238,6 +264,16 @@ export function IncidentDetailPage() {
                     ) : !isKubernetesIssue ? (
                       <p className="text-ink-400">No summary provided.</p>
                     ) : null}
+                    {findingSource && (
+                      <Link to={learningFindingHref(findingSource)} className="inline-block text-link hover:underline">
+                        See this cluster's findings
+                      </Link>
+                    )}
+                    {isSlo && (
+                      <Link to={sloMetric && !sloMetric.isLog ? sloMetric.to : "/agent/slo"} className="inline-block text-link hover:underline">
+                        {sloMetric && !sloMetric.isLog ? "See this service's metrics" : "See the targets"}
+                      </Link>
+                    )}
                     {isKubernetesIssue && (
                       <div className="space-y-3 break-words">
                         <dl className="grid grid-cols-2 gap-3">
@@ -256,10 +292,7 @@ export function IncidentDetailPage() {
                         ))}
                         {content.HistoryIncomplete === true && <p className="text-sev-warn">Change history is incomplete.</p>}
                         <nav aria-label="Kubernetes issue links" className="flex flex-wrap gap-3">
-                          {(["Timeline", "Agent"] as const).map((label) => {
-                            const href = safeIncidentHref(pickString(content, `${label}URL`));
-                            return href ? <a key={label} href={href} className="text-link hover:underline" target="_blank" rel="noopener noreferrer">{label}</a> : null;
-                          })}
+                          {issueLinks.map(({ label, to }) => <Link key={label} to={to} className="text-link hover:underline">{label}</Link>)}
                         </nav>
                       </div>
                     )}
@@ -277,10 +310,7 @@ export function IncidentDetailPage() {
                           <span>
                             Confidence{" "}
                             <span className="font-mono text-ink-100">
-                              {(
-                                confidence * (confidence <= 1 ? 100 : 1)
-                              ).toFixed(0)}
-                              %
+                              {confidence}
                             </span>
                           </span>
                         )}
@@ -342,7 +372,7 @@ export function IncidentDetailPage() {
                         <>
                           created
                           {data.source ? (
-                            <span className="text-ink-300"> ({data.source})</span>
+                            <span className="text-ink-300"> ({incidentSourceLabel(data.source)})</span>
                           ) : null}
                         </>
                       }
@@ -353,14 +383,14 @@ export function IncidentDetailPage() {
                         <TimelineRow
                           key={row.channel}
                           icon={<CheckCircle2 size={12} className="text-sev-ok" />}
-                          label={`notified ${row.channel}`}
+                          label={`notified ${channelName(row.channel)}`}
                         />
                       ))}
                     {hasDeliveryError(data) && (
                       <TimelineRow
                         icon={<XCircle size={12} className="text-sev-critical" />}
                         label={deliveryErrorLabel(data.notify_status)}
-                        detail={data.notify_error}
+                        detail={data.notify_error ? deliveryErrorText(data.notify_error) : undefined}
                       />
                     )}
                     <TimelineRow
@@ -369,7 +399,7 @@ export function IncidentDetailPage() {
                         data.acked_at ? (
                           <CheckCircle2 size={12} className="text-sev-info" />
                         ) : (
-                          <Clock size={12} className="text-ink-500" />
+                          <Clock size={12} className="text-ink-400" />
                         )
                       }
                       label={
@@ -384,7 +414,7 @@ export function IncidentDetailPage() {
                         data.resolved ? (
                           <CheckCircle2 size={12} className="text-sev-ok" />
                         ) : (
-                          <Clock size={12} className="text-ink-500" />
+                          <Clock size={12} className="text-ink-400" />
                         )
                       }
                       label={
@@ -398,7 +428,7 @@ export function IncidentDetailPage() {
                 </div>
 
                 {/* SAMPLE LOG — collapsed, 0px until asked */}
-                <details className="card group order-7">
+                {(logs || !(findingSource || isSlo)) && <details className="card group order-7">
                   <summary className="flex cursor-pointer select-none list-none items-center gap-1.5 px-4 py-3 text-sm font-semibold text-ink-50 [&::-webkit-details-marker]:hidden">
                     <ChevronRight
                       size={14}
@@ -414,11 +444,11 @@ export function IncidentDetailPage() {
                       </pre>
                     ) : (
                       <p className="text-xs text-ink-400">
-                        No log sample in payload.
+                        This alert came without a log line.
                       </p>
                     )}
                   </div>
-                </details>
+                </details>}
 
                 {/* RAW PAYLOAD — collapsed, always last */}
                 <details className="card group order-8">
@@ -428,7 +458,7 @@ export function IncidentDetailPage() {
                       className="text-ink-400 transition-transform group-open:rotate-90"
                       aria-hidden
                     />
-                    Raw payload
+                    Alert as received
                   </summary>
                   <div className="border-t border-ink-600 p-4">
                     <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-md bg-surface-sunken p-3 font-mono text-xs leading-snug text-ink-100">
@@ -487,7 +517,7 @@ export function IncidentDetailPage() {
                             <XCircle size={11} aria-hidden /> failed
                           </span>
                         ) : data.notify_status ? (
-                          <Pill>{data.notify_status}</Pill>
+                          <Pill>{deliveryStatusLabel(data.notify_status)}</Pill>
                         ) : (
                           "—"
                         )}
@@ -531,7 +561,7 @@ export function IncidentDetailPage() {
                         <li key={row.channel} className="text-xs text-ink-100">
                           <div className="flex items-center gap-2">
                             <ChannelIcon id={row.channel} size={13} />
-                            <span className="min-w-0 flex-1 truncate">{row.channel}</span>
+                            <span className="min-w-0 flex-1 truncate">{channelName(row.channel)}</span>
                             {row.outcome === "failed" ? (
                               <span className="inline-flex items-center gap-1 text-sev-critical">
                                 <XCircle size={12} aria-hidden /> failed
@@ -541,20 +571,31 @@ export function IncidentDetailPage() {
                                 <CheckCircle2 size={12} aria-hidden /> sent
                               </span>
                             ) : (
-                              <Pill>pending</Pill>
+                              <Pill>waiting</Pill>
                             )}
                           </div>
                           {row.reason && (
-                            <p className="mt-1 break-all rounded-md bg-sev-critical/10 p-2 font-mono text-2xs leading-snug text-sev-critical">
-                              {row.reason}
+                            <p className="mt-1 break-words rounded-md bg-sev-critical/10 p-2 text-2xs leading-snug text-sev-critical">
+                              {deliveryReason(row.reason)}
+                            </p>
+                          )}
+                          {row.note && (
+                            <p className="mt-1 flex items-start gap-1.5 rounded-md bg-surface-sunken p-2 text-2xs leading-snug text-ink-300">
+                              <Info size={12} className="mt-px shrink-0" aria-hidden />
+                              <span className="min-w-0 break-words">{row.note}</span>
                             </p>
                           )}
                         </li>
                       ))}
                     </ul>
                     {notified.unattributedError && (
-                      <p className="mt-2 break-all rounded-md bg-sev-critical/10 p-2 font-mono text-2xs leading-snug text-sev-critical">
-                        {notified.unattributedError}
+                      <p className="mt-2 whitespace-pre-line break-words rounded-md bg-sev-critical/10 p-2 text-2xs leading-snug text-sev-critical">
+                        {deliveryErrorText(notified.unattributedError)}
+                      </p>
+                    )}
+                    {notified.waiting && (
+                      <p className="mt-2 whitespace-pre-line break-words rounded-md bg-sev-warn/10 p-2 text-2xs leading-snug text-ink-200">
+                        {deliveryErrorText(notified.waiting)}
                       </p>
                     )}
                   </div>
@@ -566,24 +607,17 @@ export function IncidentDetailPage() {
                     <span className="card-title">On-call</span>
                   </div>
                   <div className="card-body text-xs">
-                    {data.oncall_error ? (
-                      <>
-                        <span className="inline-flex items-center gap-1.5 text-sev-critical">
-                          <XCircle size={12} aria-hidden />
-                          escalation failed
-                        </span>
-                        <p className="mt-2 break-all rounded-md bg-sev-critical/10 p-2 font-mono text-2xs leading-snug text-sev-critical">
-                          {data.oncall_error}
-                        </p>
-                      </>
-                    ) : data.oncall_triggered ? (
-                      <span className="inline-flex items-center gap-1.5 text-sev-warn">
-                        <PhoneCall size={12} aria-hidden />
-                        escalation triggered
+                    {onCall.label && (
+                      <span className={clsx("mb-2 flex items-center gap-1.5", onCall.outcome === "failed" ? "text-sev-critical" : "text-sev-warn")}>
+                        {onCall.outcome === "failed" ? <XCircle size={12} aria-hidden /> : <PhoneCall size={12} aria-hidden />}
+                        {onCall.label}
                       </span>
-                    ) : (
-                      <p className="text-ink-400">Not triggered.</p>
                     )}
+                    <p className={clsx("break-words",
+                      onCall.outcome === "failed" ? "rounded-md bg-sev-critical/10 p-2 text-2xs leading-snug text-sev-critical"
+                        : onCall.outcome === "unsure" ? "rounded-md bg-sev-warn/10 p-2 text-2xs leading-snug text-ink-200" : "text-ink-400")}>
+                      {onCall.text}
+                    </p>
                   </div>
                 </div>
 
@@ -592,7 +626,7 @@ export function IncidentDetailPage() {
                   className="order-10"
                   teamID={data.assigned_team_id}
                   memberIDs={data.assigned_member_ids}
-                  onEdit={() => setAssignOpen(true)}
+                  onEdit={canAct ? () => setAssignOpen(true) : undefined}
                 />
 
                 {/* FACTS */}
@@ -605,7 +639,7 @@ export function IncidentDetailPage() {
                       k="ID"
                       v={<span className="break-all font-mono">{data.id}</span>}
                     />
-                    <Fact k="Service" v={data.service || "—"} />
+                    <Fact k="Service" v={alertServiceWords(data.service)} />
                     <Fact
                       k="Source"
                       v={data.source ? <SourceBadge source={data.source} /> : "—"}
@@ -614,10 +648,9 @@ export function IncidentDetailPage() {
                   </div>
                 </div>
 
-                {/* Agent context — populated for agent-emitted incidents;
-                    shows empty rows for everything else (kept from the old
-                    page for layout consistency). */}
-                <div className="card order-12">
+                {/* Agent context — for incidents Versus made. A Kubernetes
+                    learning finding and a missed target have none of these. */}
+                {made && !findingSource && !isSlo && <div className="card order-12">
                   <div className="card-header">
                     <span className="card-title">Agent context</span>
                     {isAgent && <Pill tone="accent">agent</Pill>}
@@ -629,12 +662,7 @@ export function IncidentDetailPage() {
                         patternID && isKubernetesRule ? (
                           <span className="break-all font-mono">{patternID}</span>
                         ) : patternID ? (
-                          <Link
-                            to={`/agent/logs/${encodeURIComponent(patternID)}`}
-                            className="font-mono text-link hover:underline"
-                          >
-                            {patternID.slice(0, 12)}
-                          </Link>
+                          <PatternLink id={patternID} max={13} />
                         ) : (
                           "—"
                         )
@@ -642,7 +670,7 @@ export function IncidentDetailPage() {
                     />
                     <Fact
                       k="Verdict"
-                      v={verdict ? <Pill tone="accent">{verdict}</Pill> : "—"}
+                      v={verdict ? <VerdictPill verdict={verdict} /> : "—"}
                     />
                     <Fact
                       k="Frequency"
@@ -677,33 +705,35 @@ export function IncidentDetailPage() {
                       )}
                     </div>
                   </div>
-                </div>
+                </div>}
               </div>
             </div>
           </main>
 
           {/* Mobile bottom action bar — 44px+ targets, safe-area padded;
               same flows as the header actions. */}
-          <div className="flex shrink-0 items-center gap-2 border-t border-ink-600 bg-surface-sunken px-4 pb-[max(8px,env(safe-area-inset-bottom))] pt-2 lg:hidden">
-            <button
-              className="btn min-h-11 flex-1 justify-center"
-              onClick={() => setAssignOpen(true)}
-            >
-              <UserPlus size={12} />
-              Assign
-            </button>
-            <RunAnalysisButton
-              incidentID={id}
-              onRan={() => setJustRan(true)}
-              className="min-h-11 flex-1 justify-center"
-            />
-            {!data.resolved && (
-              <ResolveButton
-                incidentID={data.id}
+          {canAct && (
+            <div className="flex shrink-0 items-center gap-2 border-t border-ink-600 bg-surface-sunken px-4 pb-[max(8px,env(safe-area-inset-bottom))] pt-2 lg:hidden">
+              <button
+                className="btn min-h-11 flex-1 justify-center"
+                onClick={() => setAssignOpen(true)}
+              >
+                <UserPlus size={12} />
+                Assign
+              </button>
+              <RunAnalysisButton
+                incidentID={id}
+                onRan={() => setJustRan(true)}
                 className="min-h-11 flex-1 justify-center"
               />
-            )}
-          </div>
+              {!data.resolved && (
+                <ResolveButton
+                  incidentID={data.id}
+                  className="min-h-11 flex-1 justify-center"
+                />
+              )}
+            </div>
+          )}
 
           {assignOpen && (
             <AssignDialog
@@ -718,6 +748,9 @@ export function IncidentDetailPage() {
     </>
   );
 }
+
+// An alert can arrive in a channel before its incident is saved.
+const notFoundText = "This incident was deleted, or it still waits to be saved. If you just got its alert, try again in a moment.";
 
 function Fact({ k, v }: { k: string; v: React.ReactNode }) {
   return (
@@ -779,7 +812,7 @@ function TimelineRow({
       <span className="min-w-0 flex-1 text-ink-100">
         {label}
         {detail && (
-          <span className="mt-0.5 block break-all font-mono text-2xs leading-snug text-sev-critical">
+          <span className="mt-0.5 block whitespace-pre-line break-words text-2xs leading-snug text-sev-critical">
             {detail}
           </span>
         )}
@@ -831,7 +864,8 @@ function AnalysisPanel({
     );
   }
 
-  const list = analyses ?? [];
+  const list = analyses?.analyses ?? [];
+  const more = analyses?.more === true;
   if (list.length === 0) return null;
 
   // Backend returns newest first.
@@ -851,9 +885,11 @@ function AnalysisPanel({
         <span className="flex items-center gap-2">
           <Brain size={14} className="text-link" />
           <span className="text-ink-100">
-            {list.length === 1
-              ? "1 analysis available"
-              : `${list.length} analyses available`}
+            {more
+              ? `More than ${list.length} analyses available`
+              : list.length === 1
+                ? "1 analysis available"
+                : `${list.length} analyses available`}
           </span>
           <span className="text-2xs text-ink-400" title={fmtAbs(latest.requested_at)}>
             latest {fmtRel(latest.requested_at)}
@@ -876,7 +912,7 @@ function AnalysisPanel({
         to={`/analyses?incident=${incidentID}`}
         className="inline-flex items-center gap-1.5 text-xs text-link hover:underline"
       >
-        View all analyses ({list.length})
+        View all analyses ({more ? `more than ${list.length}` : list.length})
         <ChevronRight size={12} />
       </Link>
     </div>
@@ -908,7 +944,7 @@ function ResolveButton({
       toast.push({
         tone: "error",
         title: "Resolve failed",
-        description: err instanceof Error ? err.message : String(err),
+        description: errorSentence(err),
       });
     },
   });
@@ -959,7 +995,8 @@ function AssignedCard({
 }: {
   teamID?: string;
   memberIDs?: string[];
-  onEdit: () => void;
+  // onEdit is absent for a user who may not change the assignment.
+  onEdit?: () => void;
   className?: string;
 }) {
   const teamsQ = useQuery({ queryKey: ["teams"], queryFn: api.listTeams });
@@ -983,10 +1020,12 @@ function AssignedCard({
     <div className={clsx("card", className)}>
       <div className="card-header">
         <span className="card-title">Assigned</span>
-        <button className="btn" onClick={onEdit}>
-          <UserPlus size={11} />
-          {hasAssignment ? "Change" : "Assign"}
-        </button>
+        {onEdit && (
+          <button className="btn" onClick={onEdit}>
+            <UserPlus size={11} />
+            {hasAssignment ? "Change" : "Assign"}
+          </button>
+        )}
       </div>
       <div className="card-body space-y-2 text-xs">
         {loading ? (

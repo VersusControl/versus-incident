@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -55,23 +56,24 @@ func TestPostgresHistoryPagesAnswerWhileIncidentInsertsHoldTheSharedPool(t *test
 	pool := store.(storage.SQLAccessor).DB()
 	sharedConnections := pool.Stats().MaxOpenConnections
 	writes := storage.IncidentWriteConnections(sharedConnections)
-	released := false
+	released := make(chan struct{})
 	var pinned []*sql.Conn
+	var once sync.Once
 	release := func() {
-		if !released {
-			released = true
+		once.Do(func() {
+			close(released)
 			for _, conn := range pinned {
 				_ = conn.Close()
 			}
 			_ = lock.Rollback(context.Background())
-		}
+		})
 	}
 	t.Cleanup(release)
 	inserts := 2 * sharedConnections
 	inserted := make(chan error, inserts)
 	for i := range inserts {
 		go func() {
-			inserted <- store.SaveIncident(&storage.IncidentRecord{ID: fmt.Sprintf("stall-%02d", i), CreatedAt: time.Now().UTC(), Title: "stalled intake"})
+			inserted <- saveOnceReleased(store, released, &storage.IncidentRecord{ID: fmt.Sprintf("stall-%02d", i), CreatedAt: time.Now().UTC(), Title: "stalled intake"})
 		}()
 	}
 	watcher, err := pgx.Connect(t.Context(), dsn)
@@ -193,13 +195,15 @@ func TestPostgresHistoryPagesAnswerWhileIncidentInsertsHoldTheSharedPool(t *test
 			}
 		}
 	}
-	var waiting int
-	if err = watcher.QueryRow(t.Context(), `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query ILIKE '%vs_incidents%'`).Scan(&waiting); err != nil {
-		t.Fatal(err)
-	}
-	if waiting < writes {
-		t.Fatalf("only %d inserts still wait after the pages answered; the stall ended before the check", waiting)
-	}
+	// An insert that ran out of time is tried again, so there may be a moment
+	// with fewer of them.
+	eventually(t, "the inserts still waiting after the pages answered", func() bool {
+		var waiting int
+		if err := watcher.QueryRow(t.Context(), `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query ILIKE '%vs_incidents%'`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		return waiting >= writes
+	})
 	release()
 	for range inserts {
 		if err := waitFor(t, inserted, "an incident insert after the stall"); err != nil {

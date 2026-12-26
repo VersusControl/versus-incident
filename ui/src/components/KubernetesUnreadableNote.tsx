@@ -17,14 +17,14 @@ export function KubernetesReadCoverage({ unreadable, notCollected, namespaceScop
   if (!refused.length && !notCollected.length && !scoped.length) return null;
   return <div data-read-coverage className={`space-y-2 text-xs text-ink-300 ${className}`}>
     {refused.length > 0 && <div data-unreadable-note>
-      <p className="font-medium text-ink-200">Not readable with this connector identity:</p>
-      <ul aria-label="Kinds not readable" className="mt-1 space-y-0.5">
+      <p className="font-medium text-ink-200">The connector may not read:</p>
+      <ul aria-label="Resource types not readable" className="mt-1 space-y-0.5">
         {refused.map((kind) => <li key={kind.kind} data-unreadable-kind={kind.kind}><span className="text-ink-100">{kind.kind}</span><span className="text-ink-400"> — {kind.reason}</span></li>)}
       </ul>
       <p className="mt-1 text-ink-400">Everything else is shown.</p>
     </div>}
     {scoped.length > 0 && <p data-namespace-scoped className="text-ink-400">Readable only in some namespaces: <span className="text-ink-300">{scoped.map((kind) => kind.kind).join(", ")}</span></p>}
-    {notCollected.length > 0 && <p data-not-collected className="text-ink-400">Not collected by configuration: <span className="text-ink-300">{notCollected.join(", ")}</span></p>}
-    <a className="text-link inline-flex items-center gap-1" href={namespaceAccessDocsUrl} target="_blank" rel="noopener noreferrer">Reader permissions and exclusions <ExternalLink size={12} aria-hidden="true" /></a>
+    {notCollected.length > 0 && <p data-not-collected className="text-ink-400">Turned off in the connector settings: <span className="text-ink-300">{notCollected.join(", ")}</span></p>}
+    <a className="text-link inline-flex items-center gap-1" href={namespaceAccessDocsUrl} target="_blank" rel="noopener noreferrer">How to change what the connector reads <ExternalLink size={12} aria-hidden="true" /></a>
   </div>;
 }

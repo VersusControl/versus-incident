@@ -160,3 +160,31 @@ func TestNewRedisClientClusterType(t *testing.T) {
 		var _ redis.UniversalClient = client
 	})
 }
+
+// TestRedisClientTimeouts checks the clients as built, so a cluster client that
+// does not carry the timeouts over fails too.
+func TestRedisClientTimeouts(t *testing.T) {
+	yes, no := true, false
+	for name, rc := range map[string]c.RedisConfig{
+		"single node":     {Host: "localhost", Port: 6379, TLS: &no},
+		"single node TLS": {Host: "localhost", Port: 6379, TLS: &yes},
+		"cluster":         {Host: "localhost", Port: 6379, TLS: &no, Cluster: &yes},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := newRedisClient(rc)
+			defer client.Close()
+			var read, write time.Duration
+			switch client := client.(type) {
+			case *redis.Client:
+				read, write = client.Options().ReadTimeout, client.Options().WriteTimeout
+			case *redis.ClusterClient:
+				read, write = client.Options().ReadTimeout, client.Options().WriteTimeout
+			default:
+				t.Fatalf("unexpected client %T", client)
+			}
+			if read != 3*time.Second || write != 3*time.Second {
+				t.Errorf("read timeout %s, write timeout %s, want 3s each", read, write)
+			}
+		})
+	}
+}

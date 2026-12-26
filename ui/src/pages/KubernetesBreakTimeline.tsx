@@ -4,13 +4,14 @@ import { useNavigate } from "react-router-dom";
 import { Activity, ArrowRight, ChevronDown, ChevronRight, Clock, History, TriangleAlert, X } from "lucide-react";
 import { CoverageMarker } from "@/components/CoverageMarker";
 import { ApiError, type KubernetesChange, type KubernetesChangesPage, type KubernetesCrashEvent, type KubernetesIssue, type KubernetesResource } from "@/lib/api";
-import { changePageCount, counted, crashDetail, criticalPillText, primaryRowButton, evidencePills, overviewCount, pillToneText, terminationKey, warningPillText, warningSummary } from "@/lib/kubernetesEvidence";
+import { changePageCount, counted, crashDetail, criticalPillText, primaryRowButton, evidencePills, overviewCount, pillToneText, terminationKey, warningPillText, warningSummary, changeText, restartsText, ruleDetail, ruleText } from "@/lib/kubernetesEvidence";
 import { kubernetesCheckingAccess, useBrokenIssues, useKubernetesCluster, useKubernetesCrashes, useKubernetesQuery } from "@/lib/useKubernetesCluster";
 import { KubernetesWarnings } from "./KubernetesWarnings";
 import { breakHistoryUnavailable, changesNotLoaded, issueWarnings, timelineWarnings } from "./kubernetesWarningItems";
 import "./KubernetesResourceTimeline.css";
 import { BreakLogRateStrip, LogWindowBracket } from "./KubernetesBreakLogs";
 import { useBreakLogs } from "@/lib/useKubernetesBreakLogs";
+import { logWindowCaptionSize, logWindowText } from "@/lib/kubernetesLogWindowText";
 import { evidenceLoading, settledSync } from "@/lib/kubernetesPending";
 import { KubernetesPendingNote } from "@/components/KubernetesPendingNote";
 import { KubernetesHistorySaveNotice } from "@/components/KubernetesHistorySaveNotice";
@@ -18,19 +19,14 @@ import { KubernetesHistoryOffNotice } from "@/components/KubernetesAccessNotices
 import { countsKnown, useKubernetesNamespaceAccess } from "@/lib/kubernetesNamespaceAccess";
 import { ResourceLogsButton } from "@/components/ResourceLogsButton";
 import { useQueryClient } from "@tanstack/react-query";
-import { datedClock, fullClock } from "@/lib/kubernetesClock";
+import { datedClock, dateTimeLabel, fullClock } from "@/lib/kubernetesClock";
 import { refreshFailureLabel } from "@/lib/kubernetesLiveFailure";
-
-function breakRule(issue: KubernetesIssue) {
-  const names: Record<string, string> = { "pod.crash_loop": "CrashLoopBackOff", "pod.image_pull": "ImagePullBackOff", "pod.config_error": "Container config error", "pod.evicted": "Evicted", "pod.unschedulable": "Unschedulable", "pod.failed": "Pod failed", "workload.rollout_stalled": "Rollout stalled (ProgressDeadlineExceeded)", "workload.unavailable": "Pods unavailable", "job.failed": "Job failed", "node.not_ready": "NotReady" };
-  return names[issue.rule] ?? issue.rule.replaceAll(".", " ").replaceAll("_", " ");
-}
 
 function clock(value?: string) {
   return datedClock(value && Number.isFinite(Date.parse(value)) ? value : undefined, fullClock) ?? "Time unavailable";
 }
 
-const savedHistoryUnavailable = "Saved break history is temporarily unavailable; the break time is retried on the next refresh.";
+const savedHistoryUnavailable = "Saved break history could not be read. Versus tries again on the next refresh.";
 
 /**
  * When the row's issue broke (or was first seen). A row without a usable time
@@ -42,12 +38,13 @@ const savedHistoryUnavailable = "Saved break history is temporarily unavailable;
 /**
  * "2 of 3 pods affected". A total below the count (a rollout's surge Pod
  * counted against the desired replicas) is left out, so the line never reads
- * as more affected than there are.
+ * as more affected than there are. An issue that is not a break counts what
+ * its rule counts: warning events, the stuck workload, nodes or pods.
  */
-function affectedText(issue: Pick<KubernetesIssue, "count" | "of" | "broken" | "root">): string {
+function affectedText(issue: Pick<KubernetesIssue, "count" | "of" | "broken" | "root" | "rule">): string {
   const of = issue.of && issue.of >= issue.count ? issue.of : undefined;
-  if (!issue.broken) return `${issue.count}${of ? ` of ${of}` : ""} affected`;
-  const noun = issue.root.kind === "Node" ? "node" : "pod";
+  if (!issue.broken && issue.rule === "event.warning") return counted(issue.count, "event");
+  const noun = issue.root.kind === "Node" ? "node" : !issue.broken && issue.rule === "workload.rollout_stalled" ? "workload" : "pod";
   return `${issue.count}${of ? ` of ${of}` : ""} ${noun}${(of ?? issue.count) === 1 ? "" : "s"} affected`;
 }
 
@@ -63,12 +60,12 @@ function IssueRowTime({ issue, historyUnavailable }: { issue: KubernetesIssue; h
 }
 
 function range(from?: string, to?: string) {
-  return from && to ? `${clock(from)} – ${clock(to)}` : "Window unavailable";
+  return from && to ? `${clock(from)} – ${clock(to)}` : "Time range unknown";
 }
 
 function changeDescription(change: KubernetesChange) {
   if (change.kind === "ConfigMap" || change.kind === "Secret") return "changed, content not shown";
-  return change.fields?.map((field) => `${field.from || "∅"} → ${field.to || "∅"}`).join(", ") || change.type.replaceAll("_", " ");
+  return change.fields?.map((field) => `${field.from || "∅"} → ${field.to || "∅"}`).join(", ") || changeText(change.type);
 }
 
 export function BreakTimelineLane({ issue, changes, crashes, since, until, onSelectChange, warningsOwned = false, scope }: { issue: KubernetesIssue; changes: KubernetesChange[]; crashes?: KubernetesCrashEvent[]; since: string; until: string; onSelectChange: (change: KubernetesChange) => void; warningsOwned?: boolean; scope?: string }) {
@@ -83,7 +80,7 @@ export function BreakTimelineLane({ issue, changes, crashes, since, until, onSel
 type TimelineMarker = { id: string; at: string; label: string; detail: string; type: "change" | "crash"; change?: KubernetesChange; crash?: KubernetesCrashEvent };
 type TimelineResource = KubernetesIssue["root"];
 const timelineIdentity = (resource: TimelineResource) => JSON.stringify([resource.kind, resource.namespace ?? "", resource.uid || resource.name]);
-const axisClock = (timestamp: number) => new Date(timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+const axisClock = (timestamp: number) => new Date(timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 
 export function ResourceTimelineChart({ issue, issues = [], changes, crashes, since, until, onSelectChange, now = Date.now(), scope }: { issue?: KubernetesIssue; issues?: KubernetesIssue[]; changes: KubernetesChange[]; crashes?: KubernetesCrashEvent[]; since: string; until: string; onSelectChange: (change: KubernetesChange) => void; now?: number; scope?: string }) {
   const logs = useBreakLogs();
@@ -135,6 +132,14 @@ export function ResourceTimelineChart({ issue, issues = [], changes, crashes, si
   const selected = selectedIDs?.flatMap((id) => markersByID.has(id) ? [markersByID.get(id)!] : []) ?? null;
   const crashPopover = logs?.validIssue && selected?.some((marker) => marker.crash);
   const anchor = openerRef.current?.getBoundingClientRect();
+  const popoverRef = useRef<HTMLElement>(null);
+  const [popoverHeight, setPopoverHeight] = useState(0);
+  // The crash popover is as tall as its crashes and moves up to stay on
+  // screen; it scrolls only when the screen itself is too short for them.
+  useLayoutEffect(() => {
+    const element = popoverRef.current;
+    if (element) setPopoverHeight(element.scrollHeight + element.offsetHeight - element.clientHeight);
+  }, [crashPopover, selectedIDs, selected?.length, viewport.width]);
   const resetScope = scope ?? JSON.stringify([issue && timelineIdentity(issue.root), end - start]);
   const previousScope = useRef(resetScope);
   const framedScope = useRef<string | null>(null);
@@ -184,18 +189,23 @@ export function ResourceTimelineChart({ issue, issues = [], changes, crashes, si
   }, [resetScope, broke, start, end]);
   const mobilePlotWidth = viewport.width - 132;
   const visibleBreak = !viewport.mobile || !viewport.width || position(broke) / 100 * 620 >= viewport.left && position(broke) / 100 * 620 <= viewport.left + mobilePlotWidth;
+  // On a phone the popover also stays above the fixed action bar.
+  const popoverBottom = window.innerHeight - (viewport.mobile ? 56 : 12);
+  const popoverTop = Math.max(12, Math.min((anchor?.bottom ?? 0) + 8, popoverBottom - popoverHeight));
+  const captionViewport = viewport.mobile && viewport.width ? { left: viewport.left, width: Math.min(mobilePlotWidth, Math.max(0, viewport.plotWidth - viewport.left)) } : undefined;
+  const captionSpace = !logs?.window ? 0 : !viewport.mobile ? 24 : Math.max(56, logWindowCaptionSize(logWindowText(Date.parse(logs.window.from), Date.parse(logs.window.to), Date.parse(logs.issue!.broke_at!)), mobilePlotWidth).height + 4);
   const closeCaptions = breakVisible && inWindow(now) && Math.abs(position(now) - position(broke)) * 6.2 < 74;
   return <div className="resource-timeline" onFocusCapture={(event) => { focusRef.current = event.target; }} onBlurCapture={(event) => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) focusRef.current = null; }} onKeyDown={(event) => { if (event.key === "Escape" && selectedIDs) { event.preventDefault(); closeDetails(); } }}>
-    {!valid ? <p role="status" className="p-4 text-xs text-ink-300">Window unavailable.</p> : <>
+    {!valid ? <p role="status" className="p-4 text-xs text-ink-300">Time range unknown.</p> : <>
       <div ref={plotRef} className="resource-timeline-scroll" tabIndex={0} role="region" aria-label="Resource timeline chart" data-since={since} data-until={until} data-now={now} onScroll={(event) => { const left = event.currentTarget.scrollLeft; setViewport((current) => ({ ...current, left })); }}>
         <div className="resource-timeline-grid">
-          <div className="resource-timeline-head" style={{ height: (closeCaptions ? 44 : 34) + (logs?.window ? viewport.mobile ? 56 : 24 : 0) }}><div className="resource-timeline-plot">
-            {breakVisible && <span className="resource-timeline-break-pill" style={{ left: viewport.mobile && viewport.width ? `clamp(${viewport.left + 44}px, ${position(broke)}%, ${viewport.left + Math.max(44, mobilePlotWidth - 44)}px)` : `clamp(44px, ${position(broke)}%, calc(100% - 44px))` }} title={`Break: ${breakRule(issue!)} ${clock(issue?.broke_at)}`}>{visibleBreak ? `break ${axisClock(broke)}` : position(broke) / 100 * 620 < viewport.left ? "← break" : "break →"}</span>}
+          <div className="resource-timeline-head" style={{ height: (closeCaptions ? 44 : 34) + captionSpace }}><div className="resource-timeline-plot">
+            {breakVisible && <span className="resource-timeline-break-pill" style={{ left: viewport.mobile && viewport.width ? `clamp(${viewport.left + 44}px, ${position(broke)}%, ${viewport.left + Math.max(44, mobilePlotWidth - 44)}px)` : `clamp(44px, ${position(broke)}%, calc(100% - 44px))` }} title={`Break: ${ruleText(issue!.rule)} ${clock(issue?.broke_at)}`}>{visibleBreak ? `break ${axisClock(broke)}` : position(broke) / 100 * 620 < viewport.left ? "← break" : "break →"}</span>}
             {inWindow(now) && <span className="resource-timeline-now-label" style={{ left: `clamp(14px, ${position(now)}%, calc(100% - 14px))`, top: closeCaptions ? 18 : 0 }}>now</span>}
           </div></div>
           <div className="resource-timeline-body">
             <div className="resource-timeline-overlay" aria-hidden="true">
-              {Number.isFinite(broke) && windowRight > windowLeft && <div className="resource-timeline-window" style={{ left: `${position(windowLeft)}%`, width: `${position(windowRight) - position(windowLeft)}%` }}><span>suspect window (break − 30 m … + 2 m)</span></div>}
+              {Number.isFinite(broke) && windowRight > windowLeft && <div className="resource-timeline-window" style={{ left: `${position(windowLeft)}%`, width: `${position(windowRight) - position(windowLeft)}%` }}><span>Look here for the cause</span></div>}
               {ticks.map((tick) => <span className="resource-timeline-gridline" key={tick} style={{ left: `${position(tick)}%` }} />)}
               {breakRoots.filter((root) => inWindow(Date.parse(root.broke_at ?? ""))).map((root) => <span key={JSON.stringify([timelineIdentity(root.root), root.broke_at])} className="resource-timeline-break-line" data-at={root.broke_at} data-x={position(Date.parse(root.broke_at!))} style={{ left: `${position(Date.parse(root.broke_at!))}%` }} title={`${root.root.name}: break ${clock(root.broke_at)}`} />)}
               {inWindow(now) && <span className="resource-timeline-now-line" style={{ left: `${position(now)}%` }} />}
@@ -230,30 +240,30 @@ export function ResourceTimelineChart({ issue, issues = [], changes, crashes, si
                 </div>
               </div>;
             })}
-            {rows.size === 0 && <p className="p-4 text-xs text-ink-400">No recorded markers in this window.</p>}
+            {rows.size === 0 && <p className="p-4 text-xs text-ink-400">No changes, breaks or crashes in this time range.</p>}
             <BreakLogRateStrip since={since} until={until} />
-            <LogWindowBracket since={since} until={until} captionViewport={viewport.mobile && viewport.width ? { left: viewport.left, width: Math.min(mobilePlotWidth, Math.max(0, viewport.plotWidth - viewport.left)) } : undefined} />
+            <LogWindowBracket since={since} until={until} captionViewport={captionViewport} />
           </div>
           <div className="resource-timeline-axis"><div className="resource-timeline-plot">{ticks.map((tick) => <time key={tick} dateTime={new Date(tick).toISOString()} style={{ left: `${position(tick)}%` }}>{axisClock(tick)}</time>)}</div></div>
         </div>
       </div>
-      <div className="resource-timeline-legend" aria-label="Timeline legend"><span><i className="resource-timeline-dot" />change</span><span><i className="resource-timeline-break-key" />break</span><span><i className="resource-timeline-crash-key">×</i>crash (termination)</span><span><i className="resource-timeline-now-key" />now</span><span><i className="resource-timeline-window-key" />suspect window</span></div>
-      {crashes === undefined && roots.some((root) => root.evidence?.partial) && <p role="status" className="flex items-center gap-1 px-3 text-xs text-sev-warning"><TriangleAlert size={12} aria-hidden="true" />Partial crash evidence</p>}
-      {breakRoots.map((root) => <span key={JSON.stringify([timelineIdentity(root.root), root.broke_at])} className="sr-only">Break: {breakRule(root)}{root.broke_at && <time dateTime={root.broke_at}>{clock(root.broke_at)}</time>}</span>)}
+      <div className="resource-timeline-legend" aria-label="Timeline legend"><span><i className="resource-timeline-dot" />change</span><span><i className="resource-timeline-break-key" />break</span><span><i className="resource-timeline-crash-key">×</i>crash (termination)</span><span><i className="resource-timeline-now-key" />now</span><span><i className="resource-timeline-window-key" />30 minutes before to 2 minutes after the break</span></div>
+      {crashes === undefined && roots.some((root) => root.evidence?.partial) && <p role="status" className="flex items-center gap-1 px-3 text-xs text-sev-warning"><TriangleAlert size={12} aria-hidden="true" />Some crash details are missing</p>}
+      {breakRoots.map((root) => <span key={JSON.stringify([timelineIdentity(root.root), root.broke_at])} className="sr-only">Break: {ruleText(root.rule)}{root.broke_at && <time dateTime={root.broke_at}>{clock(root.broke_at)}</time>}</span>)}
       {!!selected?.length && !crashPopover && <section id={detailID} aria-label="Timeline event details" className="resource-timeline-detail"><button type="button" className="btn-icon float-right" aria-label="Close event details" title="Close event details" onClick={closeDetails}><X size={14} aria-hidden="true" /></button><h3 ref={headingRef} tabIndex={-1} className="sr-only">Timeline event details</h3>{selected.map((marker) => <div key={marker.id} className="mb-2 break-words"><p>{marker.detail}</p><time dateTime={marker.at} className="font-mono text-ink-400">{clock(marker.at)}</time>{marker.change && <button type="button" className="ml-3 text-link" onClick={() => marker.change && onSelectChange(marker.change)}>Open resource</button>}</div>)}</section>}
-      {crashPopover && createPortal(<section id={detailID} aria-label="Timeline event details" className="resource-timeline-detail fixed z-overlay !mt-0 w-80 max-w-[calc(100vw-1.5rem)] shadow-overlay" style={{ left: Math.max(12, Math.min(anchor?.left ?? 12, window.innerWidth - 332)), top: Math.max(12, Math.min((anchor?.bottom ?? 0) + 8, window.innerHeight - 260)) }}><button type="button" className="btn-icon float-right" aria-label="Close event details" title="Close event details" onClick={closeDetails}><X size={14} /></button><h3 ref={headingRef} tabIndex={-1} className="sr-only">Timeline event details</h3>{selected?.map((marker) => marker.crash && <section aria-label="Crash log actions" key={marker.id} className="mb-3 space-y-2 text-xs"><p className="font-semibold text-ink-50">{marker.crash.container} {marker.crash.reason || "Terminated"}, exit {marker.crash.exit_code}</p><span className="pill max-w-full break-all whitespace-normal font-mono">{marker.crash.pod}</span><time dateTime={marker.at} className="block font-mono text-ink-300">{clock(marker.at)}</time><p className="text-ink-300">Previous container logs end at this crash</p><div className="flex flex-wrap gap-3"><button type="button" className="btn btn-primary" onClick={() => { logs.beforeCrash(marker.crash!); closeDetails(); }}>Logs before crash</button><button type="button" className="text-link" onClick={() => logs.openPod(marker.crash!.pod, marker.crash!.pod_uid, undefined, marker.crash!.namespace)}>Open pod</button></div></section>)}</section>, document.body)}
+      {crashPopover && createPortal(<section ref={popoverRef} id={detailID} aria-label="Timeline event details" className="resource-timeline-detail fixed z-overlay !mt-0 w-80 max-w-[calc(100vw-1.5rem)] shadow-overlay" style={{ left: Math.max(12, Math.min(anchor?.left ?? 12, window.innerWidth - 332)), top: popoverTop, maxHeight: Math.max(0, popoverBottom - popoverTop) }}><button type="button" className="btn-icon float-right" aria-label="Close event details" title="Close event details" onClick={closeDetails}><X size={14} /></button><h3 ref={headingRef} tabIndex={-1} className="sr-only">Timeline event details</h3>{selected?.map((marker) => marker.crash && <section aria-label="Crash log actions" key={marker.id} className="mb-3 space-y-2 text-xs"><p className="font-semibold text-ink-50">{marker.crash.container} {marker.crash.reason || "Terminated"}, exit {marker.crash.exit_code}</p><span className="pill max-w-full break-all whitespace-normal font-mono">{marker.crash.pod}</span><time dateTime={marker.at} className="block font-mono text-ink-300">{clock(marker.at)}</time><p className="text-ink-300">Previous container logs end at this crash</p><div className="flex flex-wrap gap-3"><button type="button" className="btn btn-primary" onClick={() => { logs.beforeCrash(marker.crash!); closeDetails(); }}>Logs before crash</button><button type="button" className="text-link" onClick={() => logs.openPod(marker.crash!.pod, marker.crash!.pod_uid, undefined, marker.crash!.namespace)}>Open pod</button></div></section>)}</section>, document.body)}
     </>}
   </div>;
 }
 
 function crashStatus(event: KubernetesCrashEvent) {
   return event.type === "termination"
-    ? `${event.reason || "Terminated"}, exit ${event.exit_code}${event.signal ? `, signal ${event.signal}` : ""}${event.exit_code === 137 ? ", exit hint: 137 conventionally means 128 + 9; not proof of SIGKILL" : ""}, ${event.termination_slot || "unknown"} termination`
-    : event.waiting_reason || "Container status observed";
+    ? `${event.reason || "Terminated"}, exit ${event.exit_code}${event.signal ? `, signal ${event.signal}` : ""}${event.exit_code === 137 ? ", which often means it ran out of memory" : ""}`
+    : event.waiting_reason || "Container status changed";
 }
 
 function crashObservationDetail(event: KubernetesCrashEvent) {
-  return `${event.cluster} / ${event.namespace} / ${event.root_kind} ${event.root_name} / Pod ${event.pod} / ${event.init ? "Init " : ""}container ${event.container}: ${crashStatus(event)}; ${counted(event.restart_count, "lifetime restart")}`;
+  return `${event.cluster} / ${event.namespace} / ${event.root_kind} ${event.root_name} / Pod ${event.pod} / ${event.init ? "Init " : ""}container ${event.container}: ${crashStatus(event)}; ${restartsText(event.restart_count)}`;
 }
 
 /** One label/value row of a crash observation. Names and IDs are mono, cut to one line, with the full value in the tooltip. */
@@ -267,7 +277,7 @@ function CrashFact({ label, value, mono = false, children }: { label: string; va
 function CrashFacts({ event }: { event: KubernetesCrashEvent }) {
   // Starts under the summary's reason column (chevron 0.75rem + 0.75rem gap), so labels sit under reasons and values under pods.
   return <div className="pb-2 pl-6">
-    {event.ancestry_partial && <p className="py-1 text-sev-warning">Capture-time ancestry is incomplete.</p>}
+    {event.ancestry_partial && <p className="py-1 text-sev-warning">The workload that owns this Pod is not fully known.</p>}
     <dl className="m-0">
       <CrashFact label="Cluster" value={event.cluster} mono />
       <CrashFact label="Namespace" value={event.namespace} mono />
@@ -275,17 +285,17 @@ function CrashFacts({ event }: { event: KubernetesCrashEvent }) {
       <CrashFact label="Pod" value={event.pod} mono />
       <CrashFact label={event.init ? "Init container" : "Container"} value={event.container} mono />
       <CrashFact label="Reason" value={crashStatus(event)} />
-      <CrashFact label="Lifetime restarts"><span className="tabular-nums">{event.restart_count.toLocaleString()}</span></CrashFact>
-      <CrashFact label="Event time"><time dateTime={event.at}>{journalTime(event.at)}</time> <span className="text-ink-400">{event.time_source === "finished_at" ? "reported finish time" : "observation time; finish time unknown"}</span></CrashFact>
-      <CrashFact label="Observed"><time dateTime={event.observed_at}>{journalTime(event.observed_at)}</time></CrashFact>
-      <CrashFact label="Root UID" value={event.root_uid} mono />
+      <CrashFact label="Restarts since the Pod was created"><span className="tabular-nums">{event.restart_count.toLocaleString()}</span></CrashFact>
+      <CrashFact label="Event time"><time dateTime={event.at}>{journalTime(event.at)}</time> <span className="text-ink-400">{event.time_source === "finished_at" ? "when it stopped" : "when Versus saw it"}</span></CrashFact>
+      <CrashFact label="Seen by Versus"><time dateTime={event.observed_at}>{journalTime(event.observed_at)}</time></CrashFact>
+      <CrashFact label="Workload UID" value={event.root_uid} mono />
       <CrashFact label="Pod UID" value={event.pod_uid} mono />
-      <CrashFact label="Observation ID" value={event.id} mono />
+      <CrashFact label="Record ID" value={event.id} mono />
     </dl>
   </div>;
 }
 
-const journalTime = (value: string) => Number.isFinite(Date.parse(value)) && !value.startsWith("0001-") ? new Date(value).toLocaleString() : "unavailable";
+const journalTime = (value: string) => Number.isFinite(Date.parse(value)) && !value.startsWith("0001-") ? dateTimeLabel(value) : "unavailable";
 
 export function CrashJournal({ journal, reasons = [] }: { journal: ReturnType<typeof useKubernetesCrashes>; reasons?: ReactNode[] }) {
   const page = journal.data;
@@ -298,21 +308,20 @@ export function CrashJournal({ journal, reasons = [] }: { journal: ReturnType<ty
     event.ancestry_partial || event.type === "termination" && event.time_source !== "finished_at",
   );
   const incomplete = page && (!podCoverage || !Number.isFinite(Date.parse(podCoverage.from)) || !Number.isFinite(Date.parse(podCoverage.to)) || Date.parse(podCoverage.from) > Date.parse(page.since) || Date.parse(podCoverage.to) < Date.parse(page.until) || page.sync.state !== "ready" || page.sync.partial || page.capture.mode !== "continuous" || page.capture.behind || page.gaps?.length || page.capture_gaps?.length || windowLimited || ambiguousEvidence);
-  return <section aria-label="Captured crash evidence" className="min-w-0 border-t border-ink-700 text-xs">
-    <header className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3"><h3 className="font-semibold text-ink-100">Captured crash evidence</h3>{page && <span className="text-ink-300">{page.count_unknown ? "Count unknown" : counted(page.crash_count ?? page.items.filter((event) => event.type === "termination").length, "crash", page.count_capped)}</span>}<CoverageMarker reasons={[...reasons, ...(incomplete ? ["Crash capture does not cover the whole range"] : [])]} /></header>
-    {page?.count_capped && <p className="px-4 pb-2 text-ink-300">Counts are lower bounds from a bounded sample.</p>}
-    {page && ("incomplete_range" in page && page.incomplete_range || page.next) && <p role="status" className="px-4 pb-3 text-sev-warning">Crash evidence is incomplete for this range. Narrow the timeline window to inspect more evidence.</p>}
-    {journal.isPending && <p role="status" className="px-4 pb-3">Loading captured crash evidence...</p>}
-    {journal.isError && <p role="alert" className="px-4 pb-3 text-sev-warning">Crash journal unavailable.<button type="button" className="ml-2 text-link underline" onClick={() => void journal.refetch()}>Retry crash journal</button></p>}
+  return <section aria-label="Crashes" className="min-w-0 border-t border-ink-700 text-xs">
+    <header className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3"><h3 className="font-semibold text-ink-100">Crashes</h3>{page && <span className="text-ink-300">{page.count_unknown ? "Count unknown" : counted(page.crash_count ?? page.items.filter((event) => event.type === "termination").length, "crash", page.count_capped)}</span>}<CoverageMarker reasons={[...reasons, ...(incomplete ? ["Crashes are missing for part of this time range"] : [])]} /></header>
+    {page && ("incomplete_range" in page && page.incomplete_range || page.next) && <p role="status" className="px-4 pb-3 text-sev-warning">Not every crash in this range is shown. Choose a shorter range to see the rest.</p>}
+    {journal.isPending && <p role="status" className="px-4 pb-3">Loading crashes...</p>}
+    {journal.isError && <p role="alert" className="px-4 pb-3 text-sev-warning">Could not load the crashes.<button type="button" className="ml-2 text-link underline" onClick={() => void journal.refetch()}>Retry</button></p>}
     {page && <>
-      <details className="px-4 pb-3 text-ink-400 [overflow-wrap:anywhere]"><summary className="cursor-pointer text-link">Capture details</summary>
-      <div className="space-y-1 pt-2" aria-label="Crash capture coverage">
+      <details className="px-4 pb-3 text-ink-400 [overflow-wrap:anywhere]"><summary className="cursor-pointer text-link">Time range</summary>
+      <div className="space-y-1 pt-2" aria-label="Crash time range">
         <p>Window: {journalTime(page.since)} – {journalTime(page.until)}</p>
-        <p>Capture started: {journalTime(page.started_at)}</p>
+        <p>Recording since: {journalTime(page.started_at)}</p>
       </div></details>
-      {!page.items.length && <p role="status" className="px-4 pb-3 text-ink-300">No captured observations in the loaded range.</p>}
-      <ul className="max-h-96 divide-y divide-ink-700 overflow-y-auto" aria-label="Crash observations">{page.items.map((event) => {
-        const reason = event.type === "termination" ? event.reason || "Terminated" : event.waiting_reason || "Status observation";
+      {!page.items.length && <p role="status" className="px-4 pb-3 text-ink-300">No crashes in this range.</p>}
+      <ul className="max-h-96 divide-y divide-ink-700 overflow-y-auto" aria-label="Crash list">{page.items.map((event) => {
+        const reason = event.type === "termination" ? event.reason || "Terminated" : event.waiting_reason || "Status change";
         const container = `${event.init ? "Init " : ""}${event.container}`;
         return <li key={event.id} className="min-w-0 px-4 py-1.5">
         {/* The summary is a plain block holding its own grid row: a truncating span directly inside a grid or flex <summary> paints no "…" in Chromium.
@@ -325,8 +334,8 @@ export function CrashJournal({ journal, reasons = [] }: { journal: ReturnType<ty
           {/* One text run in a block box inside a clipping grid cell, so the browser paints "…" where it cuts the path. */}
           <span className="col-span-2 col-start-2 row-start-2 min-w-0 max-w-full overflow-hidden select-text sm:col-span-1 sm:col-start-3 sm:row-start-1" data-crash-pod-clip data-crash-cell="pod"><span className="block min-w-0 truncate font-mono" title={`${event.namespace}/${event.pod}`} data-crash-pod>{`${event.namespace}/${event.pod}`}</span></span>
           <span className="col-span-2 col-start-2 row-start-3 min-w-0 truncate font-mono text-ink-300 sm:col-span-1 sm:col-start-4 sm:row-start-1" title={event.init ? `Init container ${event.container}` : event.container} data-crash-cell="container">{container}</span>
-          <span className="col-start-3 row-start-1 min-w-0 truncate whitespace-nowrap text-right tabular-nums text-ink-400 sm:col-start-5" title={`Observed ${journalTime(event.observed_at)}`} data-crash-cell="observed">Observed <time dateTime={event.observed_at} className="text-ink-200">{journalTime(event.observed_at)}</time></span>
-          {event.time_source === "finished_at" && (Date.parse(event.at) < Date.parse(page.since) || Date.parse(event.at) > Date.parse(page.until)) && <span className="col-span-2 col-start-2 row-start-4 min-w-0 text-sev-warning sm:col-span-3 sm:col-start-3 sm:row-start-2">Reported finish outside observed window</span>}
+          <span className="col-start-3 row-start-1 min-w-0 truncate whitespace-nowrap text-right tabular-nums text-ink-400 sm:col-start-5" title={`Seen ${journalTime(event.observed_at)}`} data-crash-cell="observed">Seen <time dateTime={event.observed_at} className="text-ink-200">{journalTime(event.observed_at)}</time></span>
+          {event.time_source === "finished_at" && (Date.parse(event.at) < Date.parse(page.since) || Date.parse(event.at) > Date.parse(page.until)) && <span className="col-span-2 col-start-2 row-start-4 min-w-0 text-sev-warning sm:col-span-3 sm:col-start-3 sm:row-start-2">It stopped outside this time range</span>}
           </span>
         </summary>
           <CrashFacts event={event} />
@@ -388,8 +397,8 @@ export function BreakRow({ issue, resource, onSelectResource, collapsed = false,
   const pills = evidence ? evidencePills(evidence) : [];
   const allEvidence = expanded && evidenceScope === scope;
   const warnings = issueWarnings(denied ? issue : detail ?? issue);
-  if (evidence?.partial) warnings.push({ id: "crash-capture", content: "Some crash evidence could not be captured" });
-  if (denied) warnings.push({ id: "root-history-unavailable", content: "Root history unavailable" });
+  if (evidence?.partial) warnings.push({ id: "crash-capture", content: "Some crash details could not be saved" });
+  if (denied) warnings.push({ id: "root-history-unavailable", content: "Break history unavailable" });
   // The row's own coverage caveats come from the list page itself, so they
   // travel with the collapsed row without touching enrichment. Crash and
   // root-read caveats stay in the expanded body, where their source is shown.
@@ -418,7 +427,7 @@ export function BreakRow({ issue, resource, onSelectResource, collapsed = false,
         <span className="pill shrink-0 text-2xs text-ink-200">{issue.root.kind}</span>
         <button type="button" data-issue-subject disabled={!resource} onClick={() => resource && onSelectResource(resource)} className="min-w-0 max-w-full truncate text-left text-xs font-semibold text-link" title={`${issue.root.namespace ? `${issue.root.namespace}/` : ""}${issue.root.name}`} aria-label={`Open resource ${issue.root.namespace ? `${issue.root.namespace}/` : ""}${issue.root.name}`}>{issue.root.namespace ? `${issue.root.namespace}/` : ""}{issue.root.name}</button>
       </div>
-      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-ink-300"><span title={breakRule(issue)} aria-label={breakRule(issue)}>{issue.rule === "workload.rollout_stalled" ? <><span className="sm:hidden">Rollout stalled</span><span className="hidden sm:inline">{breakRule(issue)}</span></> : breakRule(issue)}</span><span>{affectedText(issue)}</span><IssueRowTime issue={issue} historyUnavailable={breakHistoryUnavailable(sourceFailures)} />{!warningsOwned && <KubernetesWarnings warnings={rowWarnings} scope={JSON.stringify([cluster ?? clusterId, issue.root.uid, issue.root.kind, issue.root.namespace, issue.root.name, issue.rule, warningScope, denied])} />}</div>
+      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-ink-300"><span title={ruleDetail(issue.rule)}>{ruleText(issue.rule)}</span><span>{affectedText(issue)}</span><IssueRowTime issue={issue} historyUnavailable={breakHistoryUnavailable(sourceFailures)} />{!warningsOwned && <KubernetesWarnings warnings={rowWarnings} scope={JSON.stringify([cluster ?? clusterId, issue.root.uid, issue.root.kind, issue.root.namespace, issue.root.name, issue.rule, warningScope, denied])} />}</div>
       <div className="ml-auto flex shrink-0 items-center gap-1">
         {resource && <ResourceLogsButton resource={resource} onSelect={onSelectResource} label={issue.root.name} />}
         <button type="button" data-row-action className={rowButton} aria-label={`Timeline for ${issue.root.name}`} title="Timeline" onClick={timeline}><History size={14} aria-hidden="true" /><span className="hidden sm:inline">Timeline</span></button>
@@ -428,27 +437,27 @@ export function BreakRow({ issue, resource, onSelectResource, collapsed = false,
     <div id={id} hidden={!expanded} className="mt-1 space-y-1 text-xs sm:mt-2 sm:pl-[4.5rem]">
       {expanded && <>
       {collapsed && issue.root.uid && enrichment.isPending && <p role="status" className="text-ink-300">Loading root history…</p>}
-      {collapsed && enrichment.isError && <p role="status" className="text-sev-warning">Root history unavailable.<button type="button" className="ml-2 text-link underline" onClick={() => void enrichment.refetch()}>Retry</button></p>}
-      {collapsed && !issue.root.uid && <p className="text-ink-300">Root history unavailable.</p>}
+      {collapsed && enrichment.isError && <p role="status" className="text-sev-warning">Break history unavailable.<button type="button" className="ml-2 text-link underline" onClick={() => void enrichment.refetch()}>Retry</button></p>}
+      {collapsed && !issue.root.uid && <p className="text-ink-300">Break history unavailable.</p>}
       {/* The lines share their columns, and the time column always has room
           for a date, so today's and earlier changes line up across issues. */}
       {changes.length > 0 && <div data-change-lines className="gap-x-3 gap-y-1 sm:grid sm:grid-cols-[minmax(0,1fr)_6rem_minmax(7.5rem,max-content)]">
         {changes.map((item, index) => <div key={item.change.id} className={`grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 sm:col-span-3 sm:grid-cols-subgrid ${index > 0 ? "hidden sm:grid" : ""}`}><span className="min-w-0 break-words text-ink-200"><span className="text-ink-300">{item.change.kind} </span>{item.change.name} <span className="font-mono">{changeDescription(item.change)}</span></span><span className="col-span-2 col-start-1 row-start-2 flex flex-wrap items-center gap-x-3 text-ink-300 sm:col-span-1 sm:col-start-2 sm:row-start-1">{lead(item.lead_seconds)}{index === 0 && more > 0 && <button type="button" className="min-h-6 text-link sm:hidden" onClick={timeline}>+{more} more changes</button>}</span><time className="col-start-2 row-start-1 whitespace-nowrap text-right font-mono text-ink-300 sm:col-start-3" dateTime={item.change.at}>{clock(item.change.at)}</time></div>)}
       </div>}
       {(detail?.more_changes ?? 0) > 0 && <button type="button" onClick={timeline} className={`${changes.length ? "hidden sm:block" : ""} text-link`}>+{detail?.more_changes} more changes</button>}
-      {loadingEvidence && <KubernetesPendingNote label="Evidence loading" />}
+      {loadingEvidence && <KubernetesPendingNote label="Loading" />}
       {/* Rows the server listed with only part of their changes keep every
           change it did read, and say the rest is missing. */}
       {changesPartial && changes.length > 0 && <p data-changes-partial className="text-ink-300">{changesNotLoaded}</p>}
-      {detail && changes.length === 0 && !loadingEvidence && <p data-changes-partial={changesPartial || undefined} className="text-ink-300">{detail.history_truncated || changesPartial ? changesNotLoaded : complete && detail.history === "complete" && !detail.gaps?.length && !detail.partial ? detail.untracked?.length ? "No recorded change in tracked resources." : "No change on it, its config or its nodes" : "No recorded change in available evidence"}</p>}
+      {detail && changes.length === 0 && !loadingEvidence && <p data-changes-partial={changesPartial || undefined} className="text-ink-300">{detail.history_truncated || changesPartial ? changesNotLoaded : complete && detail.history === "complete" && !detail.gaps?.length && !detail.partial ? detail.untracked?.length ? "No recorded change in tracked resources." : "No change on it, its config or its nodes" : "No recorded change"}</p>}
       {collapsed && issue.examples?.length ? <p className="text-ink-300">Examples: {issue.examples.map((item) => item.name).join(", ")}</p> : null}
       </>}
     </div>
-    {evidence && <div className={`mt-1 flex min-w-0 flex-wrap items-center gap-1.5 text-xs ${collapsed ? "pl-7" : "sm:pl-[4.5rem]"} ${expanded ? "" : "sm:hidden"}`} aria-label="Crash evidence">
+    {evidence && <div className={`mt-1 flex min-w-0 flex-wrap items-center gap-1.5 text-xs ${collapsed ? "pl-7" : "sm:pl-[4.5rem]"} ${expanded ? "" : "sm:hidden"}`} aria-label="Crashes">
       {pills.slice(0, 3).map((pill) => <span className={`pill pill-${pill.tone} ${pillToneText(pill.tone)} min-w-0 max-w-full whitespace-normal [overflow-wrap:anywhere]`} key={pill.key}>{pill.text}</span>)}
       <div id={evidenceID} className={allEvidence ? "contents" : "hidden sm:contents"}>{pills.slice(3).map((pill) => <span className={`pill pill-${pill.tone} ${pillToneText(pill.tone)} min-w-0 max-w-full whitespace-normal [overflow-wrap:anywhere]`} key={pill.key}>{pill.text}</span>)}</div>
-      {pills.length > 3 && <button type="button" className="inline-flex min-h-8 items-center gap-1 text-link sm:hidden" aria-expanded={allEvidence} aria-controls={evidenceID} aria-label={allEvidence ? `Show less evidence for ${issue.root.name}` : `+${pills.length - 3} more evidence for ${issue.root.name}`} onClick={() => { setExpanded(true); setEvidenceScope(allEvidence ? null : scope); }}><ChevronDown size={14} aria-hidden="true" className={allEvidence ? "rotate-180" : ""} />{allEvidence ? "Show less" : `+${pills.length - 3} more`}</button>}
-      {evidence.restarts !== undefined && <span className="text-ink-300">{counted(evidence.restarts, "lifetime restart")}</span>}
+      {pills.length > 3 && <button type="button" className="inline-flex min-h-8 items-center gap-1 text-link sm:hidden" aria-expanded={allEvidence} aria-controls={evidenceID} aria-label={allEvidence ? `Show fewer details for ${issue.root.name}` : `+${pills.length - 3} more details for ${issue.root.name}`} onClick={() => { setExpanded(true); setEvidenceScope(allEvidence ? null : scope); }}><ChevronDown size={14} aria-hidden="true" className={allEvidence ? "rotate-180" : ""} />{allEvidence ? "Show less" : `+${pills.length - 3} more`}</button>}
+      {evidence.restarts !== undefined && <span className="text-ink-300">{restartsText(evidence.restarts, 2)}</span>}
       <span className="min-w-0 [overflow-wrap:anywhere] text-ink-300">{warningSummary(evidence)}</span>
       {expanded && <span className="ml-auto hidden whitespace-nowrap text-right font-mono text-ink-300 sm:inline">{range(evidence.from, evidence.to)}</span>}
     </div>}
@@ -525,7 +534,7 @@ export function TimelineCard({ onOpenChanges, changes, changesLoading = false, c
     : changesLoading ? undefined : "Unknown";
   const asOf = changesAsOf || (issuesFailed && data ? issues.dataUpdatedAt : undefined);
   const warnings = timelineWarnings(data, changes);
-  if (data && (issuesFailed || data.sync.state === "stale")) warnings.push({ id: "break-stale", content: "Break evidence is stale." });
+  if (data && (issuesFailed || data.sync.state === "stale")) warnings.push({ id: "break-stale", content: "Break details may be out of date." });
   // The server counts each five-minute interval itself; null marks one it did
   // not count in full. An older server sends no counts, and the bars are then
   // drawn from the page's own rows.
@@ -566,7 +575,7 @@ export function TimelineCard({ onOpenChanges, changes, changesLoading = false, c
     {historyOff && <KubernetesHistoryOffNotice className="border-b border-ink-700 px-4 py-2 !text-xs" />}
     {(data || issuesLoading) && <div className="grid grid-cols-2 gap-2 border-b border-ink-700 px-2 py-1 sm:p-3 [&>button]:py-1.5 sm:[&>button]:py-2 [&_strong]:leading-none sm:[&_strong]:leading-7 [&_button>span:nth-child(2)]:mt-0 sm:[&_button>span:nth-child(2)]:mt-1">
       <p role="status" aria-atomic="true" data-overview-counts className="sr-only">{spoken}</p>
-      <button type="button" data-broken-count={brokenText === undefined ? "loading" : brokenText === "Unknown" ? "unknown" : "known"} className="min-w-0 rounded-control border border-ink-500/50 bg-surface-raised/60 px-3 py-2 text-left" onClick={() => onSelectView("issues")}><span className="flex items-center justify-between text-2xs text-ink-200 sm:block">Broken<strong className="text-xl tabular-nums text-ink-50 sm:hidden">{count(brokenText)}</strong></span><span className="mt-1 flex flex-wrap items-center gap-1 sm:gap-2"><strong className="hidden text-xl tabular-nums text-ink-50 sm:inline">{count(brokenText)}</strong>{Object.entries(data?.broken?.by_severity ?? {}).filter(([, value]) => value > 0).map(([severity, value]) => <span key={severity} className={`pill ${severity === "critical" ? `pill-bad ${criticalPillText}` : `pill-warn ${warningPillText}`}`}>{overviewCount(value, data?.count_capped)} {severity}</span>)}</span>{data && brokenTotal === 0 && !data.count_capped && <span className="text-xs text-ink-400">{data.sync.state === "stale" || data.sync.partial || data.truncated || data.partial_failures?.length || issuesFailed ? "No broken workloads in available evidence" : "No broken workloads"}</span>}</button>
+      <button type="button" data-broken-count={brokenText === undefined ? "loading" : brokenText === "Unknown" ? "unknown" : "known"} className="min-w-0 rounded-control border border-ink-500/50 bg-surface-raised/60 px-3 py-2 text-left" onClick={() => onSelectView("issues")}><span className="flex items-center justify-between text-2xs text-ink-200 sm:block">Broken<strong className="text-xl tabular-nums text-ink-50 sm:hidden">{count(brokenText)}</strong></span><span className="mt-1 flex flex-wrap items-center gap-1 sm:gap-2"><strong className="hidden text-xl tabular-nums text-ink-50 sm:inline">{count(brokenText)}</strong>{Object.entries(data?.broken?.by_severity ?? {}).filter(([, value]) => value > 0).map(([severity, value]) => <span key={severity} className={`pill ${severity === "critical" ? `pill-bad ${criticalPillText}` : `pill-warn ${warningPillText}`}`}>{overviewCount(value, data?.count_capped)} {severity}</span>)}</span>{data && brokenTotal === 0 && !data.count_capped && <span className="text-xs text-ink-400">{data.sync.state === "stale" || data.sync.partial || data.truncated || data.partial_failures?.length || issuesFailed ? "No broken workloads" : "No broken workloads"}</span>}</button>
       <button type="button" data-change-count={changeText === undefined ? "loading" : changeText === "Unknown" ? "unknown" : "known"} className="min-w-0 rounded-control border border-ink-500/50 bg-surface-raised/60 px-3 py-2 text-left" onClick={() => onOpenChanges ? onOpenChanges() : onSelectView("timeline")}><span className="block text-2xs text-ink-200">Changes in 60 min</span><span className="mt-1 flex items-end justify-between gap-2"><strong className="text-xl tabular-nums text-ink-50">{count(changeText)}</strong>{changeText === undefined
         ? <span aria-hidden="true" className="flex h-7 w-1/2 items-end gap-1">{buckets.map((_, index) => <span key={index} className="sk h-full min-w-0 flex-1 rounded-t-sm" />)}</span>
         : <span role="img" aria-label={activityLabel} className="flex h-7 w-1/2 items-end gap-1">{buckets.map((value, index) => value === null
@@ -585,8 +594,8 @@ export function TimelineCard({ onOpenChanges, changes, changesLoading = false, c
     </div>}
     {data && (data.broken?.total ?? 0) > data.items.length ? <button type="button" className="flex w-full items-center gap-2 border-t border-ink-700 px-4 py-2 text-xs text-link" onClick={() => onSelectView("issues")}>{data.broken!.total - data.items.length} more<ArrowRight size={12} aria-hidden="true" />Issues</button>
       : !data && issuesLoading && reserveMore && <div aria-hidden="true" data-more-reserved className="h-[33px] border-t border-ink-700" />}
-    {!data && !issuesLoading && !issues.isError && <p role="status" className="p-4 text-xs text-ink-300">Break timeline unavailable.</p>}
-    {issuesFailed && <p role="status" className="p-4 text-xs text-ink-300">Break timeline unavailable.{data && " Showing earlier evidence."}{/* A by-design limit of this access is not retried. */}{!historyOff && <button type="button" className="ml-2 text-link underline" onClick={() => void issues.refetch()}>Retry</button>}</p>}
+    {!data && !issuesLoading && !issues.isError && <p role="status" className="p-4 text-xs text-ink-300">Could not load the breaks.</p>}
+    {issuesFailed && <p role="status" className="p-4 text-xs text-ink-300">Could not load the breaks.{data && " Showing the last data."}{/* A by-design limit of this access is not retried. */}{!historyOff && <button type="button" className="ml-2 text-link underline" onClick={() => void issues.refetch()}>Retry</button>}</p>}
     {data && !warningsOwned && <div className="px-2"><KubernetesWarnings warnings={warnings} scope={JSON.stringify([clusterId, blocked])} /></div>}
   </section>;
 }

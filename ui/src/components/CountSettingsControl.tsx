@@ -11,8 +11,11 @@ import {
   SettingsSkeleton,
 } from "@/components/settings/SettingsCard";
 import { FormRow, SETTINGS_INPUT } from "@/components/settings/FormControls";
+import { ReadOnlyPill, ValueList, ValueRow } from "@/components/settings/ReadOnlyValues";
+import { usePermission } from "@/lib/usePermission";
 import { useSettingsForm } from "@/lib/useSettingsForm";
 import { useToast } from "@/components/toastContext";
+import { errorSentence } from "@/lib/plainText";
 
 // COUNT_WINDOWS are the lookbacks every incident-count surface can be bounded
 // to, in the order they are offered. "All time" keeps the historical behaviour
@@ -40,6 +43,7 @@ const CARD = {
 export function CountSettingsControl() {
   const qc = useQueryClient();
   const toast = useToast();
+  const canChange = usePermission("incidents:act");
 
   const settings = useQuery({
     queryKey: ["count-settings"],
@@ -63,7 +67,7 @@ export function CountSettingsControl() {
       toast.push({
         tone: "error",
         title: "Couldn't save the count window",
-        description: err instanceof Error ? err.message : String(err),
+        description: errorSentence(err),
       });
     },
   });
@@ -84,6 +88,19 @@ export function CountSettingsControl() {
   }
   if (settings.isLoading || !form) {
     return <SettingsSkeleton label="Loading incident counts" rows={1} />;
+  }
+
+  if (!canChange) {
+    const saved = settings.data ?? form;
+    return (
+      <SettingsCard {...CARD} meta={<ReadOnlyPill />}>
+        <ValueList>
+          <ValueRow k="Count incidents from">
+            {COUNT_WINDOW_LABELS[saved.window]?.long ?? saved.window}
+          </ValueRow>
+        </ValueList>
+      </SettingsCard>
+    );
   }
 
   const active = COUNT_WINDOWS.find((o) => o.value === form.window);

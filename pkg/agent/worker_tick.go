@@ -9,8 +9,10 @@ import (
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/core"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/VersusControl/versus-incident/pkg/scheduler"
 	"github.com/VersusControl/versus-incident/pkg/signalsources"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 // tick runs one poll across every source. Errors from one source never
@@ -23,10 +25,10 @@ func (w *Worker) tick(ctx context.Context) {
 	var wg sync.WaitGroup
 	for _, src := range w.sources {
 		wg.Add(1)
-		go func(s core.SignalSource) {
+		safego.Go("agent source "+src.Name(), func() {
 			defer wg.Done()
-			w.tickSource(ctx, s, mode)
-		}(src)
+			w.tickSource(ctx, src, mode)
+		})
 	}
 	wg.Wait()
 }
@@ -35,19 +37,21 @@ func (w *Worker) tickSource(ctx context.Context, src core.SignalSource, mode str
 	since := w.loadCursor(ctx, src.Name())
 
 	signals, newCursor, err := src.Pull(ctx, since)
-	if w.healthRecorder != nil && scheduler.Owns("service-health") && w.sourceKind(src.Name()) == signalsources.KindLogs {
-		if recordErr := w.healthRecorder.RecordSourceHealth(ctx, core.SourceHealthObservation{
-			OrgID: w.orgID, SourceID: src.Name(), AttemptedAt: time.Now().UTC(),
-			Succeeded: err == nil, ErrorClass: sourceHealthErrorClass(err),
-		}); recordErr != nil {
-			log.Printf("agent: recording source health for %s failed: %v", src.Name(), recordErr)
-		}
+	if kind := w.sourceKind(src.Name()); w.healthRecorder != nil && kind != signalsources.KindUnknown && scheduler.Owns("service-health") {
+		safego.Do("agent: recording source health for "+src.Name(), func() {
+			if recordErr := w.healthRecorder.RecordSourceHealth(ctx, core.SourceHealthObservation{
+				OrgID: w.orgID, SourceID: src.Name(), Family: string(kind), AttemptedAt: time.Now().UTC(),
+				Succeeded: err == nil, ErrorClass: sourceHealthErrorClass(err),
+			}); recordErr != nil {
+				log.Printf("agent: recording source health for %s failed: %v", src.Name(), utils.SafeErrorText(recordErr))
+			}
+		})
 	}
 	if w.ai.ObserveSourceHealth != nil {
 		w.ai.ObserveSourceHealth(src.Name(), err, time.Now())
 	}
 	if err != nil {
-		log.Printf("agent: pull from %s failed: %v", src.Name(), err)
+		log.Printf("agent: pull from %s failed: %v", src.Name(), utils.SafeErrorText(err))
 		return
 	}
 	if len(signals) == 0 {
@@ -72,11 +76,55 @@ func (w *Worker) tickSource(ctx context.Context, src core.SignalSource, mode str
 	}
 	for start := 0; start < len(signals); start += batchSize {
 		end := min(start+batchSize, len(signals))
-		if !w.processSourceBatch(ctx, src, mode, signals[start:end], since, newCursor) {
+		read := true
+		if err := safego.Call("agent source "+src.Name(), func() error {
+			read = w.processSourceBatch(ctx, src, mode, signals[start:end], since, newCursor)
+			return nil
+		}); err != nil {
+			// Reading these signals again would stop on the same one every
+			// tick and hold the source here, so the rest of them is skipped.
+			log.Printf("agent: %d signals from %s were not fully processed after an internal error; the source continues with the next ones", end-start, src.Name())
+			continue
+		}
+		if !read {
 			return
 		}
 	}
 	w.saveCursor(ctx, src.Name(), newCursor)
+}
+
+// notRedacted replaces the text of a signal that could not be redacted.
+const notRedacted = "The text of this signal is left out, because an internal error stopped the check for secrets in it."
+
+// redactSignal hides the secrets in one signal. What can't be checked is
+// replaced or removed, so it goes on without its content and never as it was.
+func redactSignal(redactor signalRedactor, signal *core.Signal) {
+	message, fields := signal.Message, signal.Fields
+	signal.Message, signal.Fields = notRedacted, nil
+	safego.Do("agent redaction of a signal's text", func() { signal.Message = redactor.Scrub(message) })
+	safego.Do("agent redaction of a signal's fields", func() { signal.Fields = redactor.ScrubFields(fields) })
+}
+
+type signalRedactor interface {
+	core.Scrubber
+	ScrubFields(map[string]interface{}) map[string]interface{}
+}
+
+// isTrue asks a question that drops a signal when the answer is yes. A panic is
+// a no, so it loses no alert.
+func isTrue(what string, question func() bool) (yes bool) {
+	defer safego.Recover(what)
+	return question()
+}
+
+// serviceOf returns the service a message names, or "_unknown".
+func serviceOf(services *ServiceMatcher, message string) string {
+	service := ""
+	safego.Do("agent service detection", func() { service = services.Extract(message) })
+	if service == "" {
+		return "_unknown"
+	}
+	return service
 }
 
 func (w *Worker) processSourceBatch(ctx context.Context, src core.SignalSource, mode string, signals []core.Signal, since, newCursor time.Time) bool {
@@ -84,8 +132,7 @@ func (w *Worker) processSourceBatch(ctx context.Context, src core.SignalSource, 
 	// Redact every payload before doing anything else with it.
 	for i := range signals {
 		if w.redactor != nil {
-			signals[i].Message = w.redactor.Scrub(signals[i].Message)
-			signals[i].Fields = w.redactor.ScrubFields(signals[i].Fields)
+			redactSignal(w.redactor, &signals[i])
 			// Raw is intentionally left alone — operators never see it
 			// outside admin debug; redacting it would hide useful structure.
 		}
@@ -103,13 +150,10 @@ func (w *Worker) processSourceBatch(ctx context.Context, src core.SignalSource, 
 		for _, sig := range signals {
 			svc, _ := sig.Fields[core.FieldService].(string)
 			if svc == "" {
-				svc = w.services.Extract(sig.Message)
-				if svc == "" {
-					svc = "_unknown"
-				}
+				svc = serviceOf(w.services, sig.Message)
 			}
 			signalName, _ := sig.Fields[core.FieldSignal].(string)
-			if x.ExcludeFromLearning(ctx, svc, signalName) {
+			if isTrue("agent learn exclusion", func() bool { return x.ExcludeFromLearning(ctx, svc, signalName) }) {
 				excluded++
 				continue
 			}
@@ -130,7 +174,7 @@ func (w *Worker) processSourceBatch(ctx context.Context, src core.SignalSource, 
 	if pf := w.preBrainMatcher(src.Name()); pf != nil {
 		kept := signals[:0]
 		for _, sig := range signals {
-			if pf.Match(sig.Message).Matched() {
+			if !isTrue("agent signal filter", func() bool { return !pf.Match(sig.Message).Matched() }) {
 				kept = append(kept, sig)
 			}
 		}
@@ -151,7 +195,7 @@ func (w *Worker) processSourceBatch(ctx context.Context, src core.SignalSource, 
 	// source time, so a catch-up read folds at the real rate (see readSpan).
 	observations, err := learner.Group(withReadRange(ctx, since, newCursor), signals)
 	if err != nil {
-		log.Printf("agent: grouping signals from %s failed: %v", src.Name(), err)
+		log.Printf("agent: grouping signals from %s failed: %v", src.Name(), utils.SafeErrorText(err))
 		return false
 	}
 
@@ -172,7 +216,7 @@ func (w *Worker) processSourceBatch(ctx context.Context, src core.SignalSource, 
 	if x := learnExclusion(); x != nil && learner.Kind() == "logs" {
 		kept := observations[:0]
 		for _, o := range observations {
-			if x.ExcludeLogPattern(ctx, o.Service, o.Key) {
+			if isTrue("agent pattern exclusion", func() bool { return x.ExcludeLogPattern(ctx, o.Service, o.Key) }) {
 				excludedPatternFreq += o.Frequency
 				continue
 			}
@@ -184,66 +228,82 @@ func (w *Worker) processSourceBatch(ctx context.Context, src core.SignalSource, 
 	// Update the model and produce verdicts, one observation at a time.
 	verdicts := make(map[string]int) // verdict-name → count, for stats
 	matched := 0                     // signals that landed in an observation
+	failed := 0
 	for _, o := range observations {
 		matched += o.Frequency
-
-		// Track the service so the grace window starts even in training mode.
-		if o.Service != "" && o.Service != "_unknown" {
-			if w.catalog.RegisterService(o.Service) {
-				log.Printf("agent: new service discovered: %q", o.Service)
-			}
+		// A panic on one observation costs that one only, not the alerts of the
+		// others.
+		if err := safego.Call("agent source "+src.Name(), func() error {
+			w.processObservation(ctx, src, mode, o, learner, detector, verdicts)
+			return nil
+		}); err != nil {
+			failed++
 		}
-
-		// Snapshot the learned expectation BEFORE folding this tick so a
-		// deviation is judged against the prior baseline rather than the
-		// freshly-smoothed value (otherwise a spike would smear into the EWMA
-		// before we ever classify it). Then fold the tick into the model.
-		mean, std, confident := learner.Expected(ctx, o.Key, o.Timestamp)
-		if err := learner.Learn(ctx, []core.Observation{o}); err != nil {
-			log.Printf("agent: learning key=%q from %s failed: %v", o.Key, src.Name(), err)
-			continue
-		}
-
-		// Mode-specific tail: training logs discovery only; shadow/detect
-		// classify against the pre-fold snapshot and sink. Split into its own
-		// method (with early-returns for grace/known/suppressed) so the
-		// promotion step below always runs, on every path, in every mode.
-		verdict, classified, inGrace := w.handleObservation(ctx, mode, src, o, mean, std, confident, detector, verdicts)
-		if w.healthRecorder != nil && scheduler.Owns("service-health") && learner.Kind() == "logs" {
-			projection := core.LogHealthObservation{
-				OrgID: w.orgID, SourceID: src.Name(), Service: o.Service,
-				PatternID: o.Key, ObservedAt: o.Timestamp, Frequency: o.Frequency,
-				StrongestSeverity: o.StrongestSeverity, NewPattern: o.IsNew, InGrace: inGrace,
-				ExpectedRate: mean, ExpectedSpread: std, LifecycleClassified: classified,
-			}
-			if classified {
-				projection.LifecycleClass = verdict.Class.String()
-			}
-			if err := w.healthRecorder.RecordLogHealth(ctx, projection); err != nil {
-				log.Printf("agent: recording log health fold from %s failed: %v", src.Name(), err)
-				if statusErr := w.healthRecorder.RecordSourceHealth(ctx, core.SourceHealthObservation{
-					OrgID: w.orgID, SourceID: src.Name(), AttemptedAt: time.Now().UTC(),
-					Succeeded: false, ErrorClass: "unavailable",
-				}); statusErr != nil {
-					log.Printf("agent: recording degraded health projection for %s failed: %v", src.Name(), statusErr)
-				}
-			}
-		}
-
-		// Auto-promotion runs on the LEARN path, once per folded observation, in
-		// EVERY mode — including training, which never calls Classify. It is
-		// sequenced AFTER handleObservation so any Classify has already consumed
-		// the pre-fold verdict this tick; a pattern that just crossed
-		// auto_promote_after now has its stored Verdict persisted to "known", so
-		// the Verdict column and the readiness "To known" column agree in every
-		// mode. Brains that own their own promotion (the enterprise metric/trace
-		// brains) do not implement the seam and are a no-op here.
-		promoteByCount(learner, o.Key)
+	}
+	if failed > 0 {
+		log.Printf("agent: %d of %d patterns from %s were not fully processed after an internal error, so an alert for them may be missing; please report the error logged with it", failed, len(observations), src.Name())
 	}
 
 	log.Printf("agent: tick %s signals=%d matched=%d patterns=%d skipped_no_match=%d skipped_excluded=%d verdicts=%v cursor=%s",
 		src.Name(), pulled, matched, len(observations), pulled-matched-excludedPatternFreq, excluded+excludedPatternFreq, verdicts, newCursor.Format(time.RFC3339))
 	return true
+}
+
+// processObservation learns one observation and, by mode, judges it and sends its
+// alert.
+func (w *Worker) processObservation(ctx context.Context, src core.SignalSource, mode string, o core.Observation, learner core.SignalLearner, detector core.SignalDetector, verdicts map[string]int) {
+	// Track the service so the grace window starts even in training mode.
+	if o.Service != "" && o.Service != "_unknown" {
+		if w.catalog.RegisterService(o.Service) {
+			log.Printf("agent: new service discovered: %q", o.Service)
+		}
+	}
+
+	// Snapshot the learned expectation BEFORE folding this tick so a
+	// deviation is judged against the prior baseline rather than the
+	// freshly-smoothed value (otherwise a spike would smear into the EWMA
+	// before we ever classify it). Then fold the tick into the model.
+	mean, std, confident := learner.Expected(ctx, o.Key, o.Timestamp)
+	if err := learner.Learn(ctx, []core.Observation{o}); err != nil {
+		log.Printf("agent: learning key=%q from %s failed: %v", o.Key, src.Name(), utils.SafeErrorText(err))
+		return
+	}
+
+	// Mode-specific tail: training logs discovery only; shadow/detect
+	// classify against the pre-fold snapshot and sink. Split into its own
+	// method (with early-returns for grace/known/suppressed) so the
+	// promotion step below always runs, on every path, in every mode.
+	verdict, classified, inGrace := w.handleObservation(ctx, mode, src, o, mean, std, confident, detector, verdicts)
+	if w.healthRecorder != nil && scheduler.Owns("service-health") && learner.Kind() == "logs" {
+		projection := core.LogHealthObservation{
+			OrgID: w.orgID, SourceID: src.Name(), Service: o.Service,
+			PatternID: o.Key, ObservedAt: o.Timestamp, Frequency: o.Frequency,
+			StrongestSeverity: o.StrongestSeverity, NewPattern: o.IsNew, InGrace: inGrace,
+			ExpectedRate: mean, ExpectedSpread: std, LifecycleClassified: classified,
+		}
+		if classified {
+			projection.LifecycleClass = verdict.Class.String()
+		}
+		if err := w.healthRecorder.RecordLogHealth(ctx, projection); err != nil {
+			log.Printf("agent: recording log health fold from %s failed: %v", src.Name(), utils.SafeErrorText(err))
+			if statusErr := w.healthRecorder.RecordSourceHealth(ctx, core.SourceHealthObservation{
+				OrgID: w.orgID, SourceID: src.Name(), AttemptedAt: time.Now().UTC(),
+				Succeeded: false, ErrorClass: "unavailable",
+			}); statusErr != nil {
+				log.Printf("agent: recording degraded health projection for %s failed: %v", src.Name(), utils.SafeErrorText(statusErr))
+			}
+		}
+	}
+
+	// Auto-promotion runs on the LEARN path, once per folded observation, in
+	// EVERY mode — including training, which never calls Classify. It is
+	// sequenced AFTER handleObservation so any Classify has already consumed
+	// the pre-fold verdict this tick; a pattern that just crossed
+	// auto_promote_after now has its stored Verdict persisted to "known", so
+	// the Verdict column and the readiness "To known" column agree in every
+	// mode. Brains that own their own promotion (the enterprise metric/trace
+	// brains) do not implement the seam and are a no-op here.
+	promoteByCount(learner, o.Key)
 }
 
 func (w *Worker) sourceKind(name string) signalsources.Kind {

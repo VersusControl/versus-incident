@@ -670,7 +670,6 @@ func waitRecovery(ctx context.Context, r *clusterRecovery) error {
 }
 
 func (registry *ServiceRegistry) superviseCluster(ctx context.Context, clusterID string, recovery *clusterRecovery) {
-	defer close(recovery.done)
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for ctx.Err() == nil {

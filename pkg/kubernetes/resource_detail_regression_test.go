@@ -303,9 +303,23 @@ func TestIdlePodRotationReturnsBoundedQuietResumeCursor(t *testing.T) {
 	service := newTestService(t, server.URL, Scope{OrgID: "default", ClusterID: "cluster"})
 	service.SetScrubber(replacingScrubber{})
 	options := PodLogStreamOptions{Namespace: "shop", Pod: "api", Container: "app", SinceSeconds: 60, TailLines: 123}
+	// The stream's time runs out at its first heartbeat, so once it is open.
+	var expire context.CancelFunc
+	service.logWindow = func(parent context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+		ctx, cancel := context.WithCancel(parent)
+		expire = cancel
+		return ctx, cancel
+	}
 	var events []PodLogStreamEvent
-	collect := func(event PodLogStreamEvent) error { events = append(events, event); return nil }
-	if err := service.streamPodLogs(context.Background(), options, collect, 30*time.Millisecond, time.Hour, time.Hour, 8192); err != nil {
+	collect := func(event PodLogStreamEvent) error {
+		if event.Event == "heartbeat" {
+			expire()
+			return nil
+		}
+		events = append(events, event)
+		return nil
+	}
+	if err := service.streamPodLogs(context.Background(), options, collect, time.Hour, time.Hour, time.Millisecond, 8192); err != nil {
 		t.Fatal(err)
 	}
 	<-queries
@@ -318,7 +332,7 @@ func TestIdlePodRotationReturnsBoundedQuietResumeCursor(t *testing.T) {
 		t.Fatalf("quiet bounds lost: %+v %v", cursor, err)
 	}
 	events = nil
-	if err := service.streamPodLogs(context.Background(), options, collect, 30*time.Millisecond, time.Hour, time.Hour, 8192); err != nil {
+	if err := service.streamPodLogs(context.Background(), options, collect, time.Hour, time.Hour, time.Millisecond, 8192); err != nil {
 		t.Fatal(err)
 	}
 	query := <-queries

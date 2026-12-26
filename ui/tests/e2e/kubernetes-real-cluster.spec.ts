@@ -114,7 +114,7 @@ test.describe("Live bad-rollout break timeline", () => {
             const rect = marker.getBoundingClientRect();
             return { id: marker.dataset.eventId, at: marker.dataset.at!, x: Number(marker.dataset.x), actual: marker.classList.contains("resource-timeline-marker") ? rect.left + rect.width / 2 - bounds.left : rect.left - bounds.left, type: marker.dataset.marker ?? "break", display: getComputedStyle(marker).display };
           });
-          return { since: element.getAttribute("data-since"), until: element.getAttribute("data-until"), asOf: Number(element.getAttribute("data-now")), width: bounds.width, font: getComputedStyle(element.querySelector(".resource-timeline-label")!).fontSize, rows: [...element.querySelectorAll<HTMLElement>("[data-resource]")].map((row) => row.dataset.resource), points, ticks: [...element.querySelectorAll<HTMLTimeElement>(".resource-timeline-axis time")].map((tick) => ({ at: tick.dateTime, x: parseFloat(tick.style.left), text: tick.textContent, expected: new Date(tick.dateTime).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }) })), gridlines: element.querySelectorAll(".resource-timeline-gridline").length, now: element.querySelector(".resource-timeline-now-line") ? getComputedStyle(element.querySelector(".resource-timeline-now-line")!).borderLeftStyle : null, window: element.querySelector<HTMLElement>(".resource-timeline-window")?.style.cssText };
+          return { since: element.getAttribute("data-since"), until: element.getAttribute("data-until"), asOf: Number(element.getAttribute("data-now")), width: bounds.width, font: getComputedStyle(element.querySelector(".resource-timeline-label")!).fontSize, rows: [...element.querySelectorAll<HTMLElement>("[data-resource]")].map((row) => row.dataset.resource), points, ticks: [...element.querySelectorAll<HTMLTimeElement>(".resource-timeline-axis time")].map((tick) => ({ at: tick.dateTime, x: parseFloat(tick.style.left), text: tick.textContent, expected: new Date(tick.dateTime).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }) })), gridlines: element.querySelectorAll(".resource-timeline-gridline").length, now: element.querySelector(".resource-timeline-now-line") ? getComputedStyle(element.querySelector(".resource-timeline-now-line")!).borderLeftStyle : null, window: element.querySelector<HTMLElement>(".resource-timeline-window")?.style.cssText };
         });
         let geometry = await snapshot();
         let responseIDs = new Set<string>();
@@ -629,7 +629,7 @@ test.describe("Live partial Kubernetes warnings", () => {
     expect(result.broken.total).toBe(0);
     expect(result.sync.partial || Boolean(result.partial_failures?.length)).toBe(true);
     const timeline = page.getByRole("region", { name: "Break timeline", exact: true });
-    await expect(timeline.getByText("No broken workloads in available evidence", { exact: true })).toBeVisible();
+    await expect(timeline.getByText("No broken workloads", { exact: true })).toBeVisible();
     await expect(timeline.getByText("No broken workloads", { exact: true })).toHaveCount(0);
   });
   for (const viewport of [{ name: "desktop", width: 1440, height: 900 }, { name: "mobile", width: 390, height: 844 }]) {
@@ -690,7 +690,7 @@ test.describe("Live untracked Kubernetes warnings", () => {
       // first read is not retried by the page, so the view is opened only now.
       await page.goto("/agent/kubernetes?view=overview");
       const row = page.getByRole("region", { name: "Break timeline", exact: true }).getByRole("article", { name: "Deployment checkout-api", exact: true });
-      await expect(row.getByText("No recorded change in available evidence", { exact: true })).toBeVisible({ timeout: 30_000 });
+      await expect(row.getByText("No recorded change", { exact: true })).toBeVisible({ timeout: 30_000 });
       await expect(row).not.toContainText("No change on it, its config or its nodes");
       const marker = page.locator("button[data-coverage-marker]");
       await expect(marker).toHaveText("Incomplete data");
@@ -1218,7 +1218,7 @@ test.describe("Kubernetes on the harness kind cluster", () => {
               lineCount >= 3 &&
               !txt.includes("Connecting to logs...") &&
               !txt.includes("HTTP 502") &&
-              !txt.includes("Admission retry attempts exhausted");
+              !txt.includes("Reload logs to try again");
             return succeededPrev && settledDom;
           },
           { timeout: 20_000, intervals: [200, 500] },
@@ -1253,7 +1253,7 @@ test.describe("Kubernetes on the harness kind cluster", () => {
                 lineCount >= 3 &&
                 !txt.includes("Connecting to logs...") &&
                 !txt.includes("HTTP 502") &&
-                !txt.includes("Admission retry attempts exhausted")
+                !txt.includes("Reload logs to try again")
               );
             },
             { timeout: 20_000, intervals: [200, 500] },
@@ -1374,7 +1374,7 @@ test.describe("Kubernetes on the harness kind cluster", () => {
               async () => (await output.textContent()) ?? "",
               { timeout: 20_000, intervals: [250, 500] },
             )
-            .toContain("The concurrent Pod log stream limit has been reached. Admission retry attempts exhausted. Reload logs to retry.");
+            .toContain("The concurrent Pod log stream limit has been reached. Reload logs to try again.");
 
           saturationAttempts = streamObservations.slice(saturationStartIdx).length;
           expect(saturationAttempts, "1 initial attempt + 3 bounded retries = 4 total attempts").toBe(4);
@@ -1392,7 +1392,7 @@ test.describe("Kubernetes on the harness kind cluster", () => {
           saturationCountAfterPauseResume = streamObservations.slice(saturationStartIdx).length;
           expect(saturationCountAfterPauseResume).toBe(4);
           await expect(output).toContainText(
-            "The concurrent Pod log stream limit has been reached. Admission retry attempts exhausted. Reload logs to retry.",
+            "The concurrent Pod log stream limit has been reached. Reload logs to try again.",
           );
 
           await recordCapture(workload.surface, 1440, 1000, "admission-exhausted");
@@ -1678,7 +1678,7 @@ test.describe("Kubernetes on the harness kind cluster", () => {
 
     await expect(output).toContainText("msg=pre-rotation-live-line seq=1", { timeout: 20_000 });
     await expect(output).toContainText("msg=post-rotation-recovered-line seq=2", { timeout: 25_000 });
-    await expect(output).not.toContainText("Admission retry attempts exhausted");
+    await expect(output).not.toContainText("Reload logs to try again");
 
     expect(attemptLog).toHaveLength(6);
     expect(attemptLog[4].outcome).toBe("429-post-live-rotation-busy");
@@ -1924,7 +1924,7 @@ async function waitForExternalOverview(page: Page) {
   await expect.poll(() => timeline.evaluate((element) => {
     const text = element.textContent ?? "";
     return !element.querySelector('[aria-label="Loading break timeline"], .sk')
-      && !text.includes("Break timeline unavailable.")
+      && !text.includes("Could not load the breaks.")
       && (element.querySelectorAll("[data-issue-row]").length > 0 || text.includes("No broken workloads"));
   }), { timeout: 45_000 }).toBe(true);
   await expect(timeline.getByRole("status", { name: "Loading break timeline", exact: true })).toHaveCount(0);
@@ -2090,7 +2090,7 @@ async function captureExternalRedacted(page: Page, capturedImages: Array<{ name:
           }
 
           // Scrub YAML values
-          for (const code of document.querySelectorAll<HTMLElement>('section[aria-label="Projected YAML"] code')) {
+          for (const code of document.querySelectorAll<HTMLElement>('section[aria-label="YAML"] code')) {
             const spans = code.querySelectorAll<HTMLElement>("span");
             if (spans.length >= 2) {
               const valSpan = spans[1];
@@ -2705,7 +2705,7 @@ test.describe("Read-only external cluster acceptance", () => {
           const text = dialogEl.textContent ?? "";
           const cpuTile = Boolean(dialogEl.querySelector(`[aria-label="CPU metric tile"]`));
           const memTile = Boolean(dialogEl.querySelector(`[aria-label="Memory metric tile"]`));
-          const crashTicks = Boolean(dialogEl.querySelector(`[aria-label="24 hour crash ticks"]`));
+          const crashTicks = Boolean(dialogEl.querySelector(`[aria-label="Crashes in the last 24 hours"]`));
           const detailsHeading = Array.from(dialogEl.querySelectorAll("h3")).some((h) => h.textContent?.trim() === "Details");
           const conditionsHeading = Array.from(dialogEl.querySelectorAll("h3")).some((h) => h.textContent?.trim() === "Conditions");
           const compactLogs = Boolean(
@@ -3033,9 +3033,9 @@ test.describe("Read-only external cluster acceptance", () => {
 
         // Tab 3: Events
         await drawerTablist.getByRole("tab", { name: "Events", exact: true }).click();
-        const eventsSection = detail.getByRole("region", { name: "Object-scoped events", exact: true });
+        const eventsSection = detail.getByRole("region", { name: "Events of this resource", exact: true });
         await expect(eventsSection).toBeVisible();
-        await expect(eventsSection.getByRole("img", { name: "Event histogram: warnings red, normal green", exact: true })).toBeVisible();
+        await expect(eventsSection.getByRole("img", { name: "Events over time: warnings red, normal green", exact: true })).toBeVisible();
         const eventsSummary = await eventsSection.evaluate((el) => {
           const articles = el.querySelectorAll("article").length;
           const buttons = Array.from(el.querySelectorAll("button")).map((b) => (b.textContent ?? "").trim());
@@ -3050,9 +3050,9 @@ test.describe("Read-only external cluster acceptance", () => {
 
         // Tab 4: YAML
         await drawerTablist.getByRole("tab", { name: "YAML", exact: true }).click();
-        const yamlSection = detail.getByRole("region", { name: "Projected YAML", exact: true });
+        const yamlSection = detail.getByRole("region", { name: "YAML", exact: true });
         await expect(yamlSection).toBeVisible();
-        await expect(yamlSection.getByText("Projected, read-only", { exact: true })).toBeVisible();
+        await expect(yamlSection.getByText("Read only, shortened", { exact: true })).toBeVisible();
         await expect(yamlSection.getByRole("navigation", { name: "YAML outline", exact: true })).toBeVisible();
         await yamlSection.getByRole("button", { name: "Fold all", exact: true }).click();
         const foldedCount = await yamlSection.evaluate((el) => {
@@ -3362,12 +3362,12 @@ test.describe("Read-only external cluster acceptance", () => {
       if (breakLogsMounted) {
         // Wait for break logs query to finish loading
         await expect(breakLogsSection.getByRole("status", { name: "Loading logs at break..." })).toHaveCount(0, { timeout: 25_000 });
-        const tipBtn = breakLogsSection.getByRole("button", { name: "Log coverage tip", exact: true });
+        const tipBtn = breakLogsSection.getByRole("button", { name: "Why some logs are missing", exact: true });
         const tipVisible = await tipBtn.isVisible();
         let coverageTipDetails: Record<string, unknown> | null = null;
         if (tipVisible) {
           await tipBtn.click();
-          const tipPopover = breakLogsSection.getByRole("region", { name: "Log coverage tip", exact: true });
+          const tipPopover = breakLogsSection.getByRole("region", { name: "Why some logs are missing", exact: true });
           await expect(tipPopover).toBeVisible();
           coverageTipDetails = await tipPopover.evaluate((el) => ({
             heading: el.querySelector("h4")?.textContent?.trim() ?? null,
@@ -3392,7 +3392,6 @@ test.describe("Read-only external cluster acceptance", () => {
             emptyStatus,
             footerText,
             coverageState: coverageMatch ? coverageMatch[1] : null,
-            hasNoLinkedSourceNote: asideText.includes("No linked-source lines in this window."),
           };
         });
         const bracketVisible = await timelineRegion.getByLabel("Log window", { exact: true }).isVisible();
@@ -3438,9 +3437,9 @@ test.describe("Read-only external cluster acceptance", () => {
         }
       }
 
-      // Check Captured crash evidence journal on Timeline
+      // Check Crashes journal on Timeline
       const crashJournalCheck = await timelineRegion.evaluate((el) => {
-        const crashSection = el.querySelector(`section[aria-label="Captured crash evidence"]`);
+        const crashSection = el.querySelector(`section[aria-label="Crashes"]`);
         const headerSpan = crashSection?.querySelector("header span")?.textContent?.trim() ?? null;
         const rowsCount = crashSection ? crashSection.querySelectorAll("tbody tr, ul li, article").length : 0;
         const chartCrashMarkers = el.querySelectorAll(`[data-marker="crash"]`).length;
@@ -3546,7 +3545,7 @@ test.describe("Read-only external cluster acceptance", () => {
               logRowsRendered: logRows,
               footerText,
               patternItemsCount: patternItems,
-              hasCapturedSource: pills.includes("Captured at break") || asideText.includes("Captured at break"),
+              hasCapturedSource: pills.includes("Saved at the break") || asideText.includes("Saved at the break"),
               hasKubernetesSource: pills.includes("Kubernetes container logs") || asideText.includes("Kubernetes container logs"),
             };
           },
@@ -3570,7 +3569,7 @@ test.describe("Read-only external cluster acceptance", () => {
       await expect(agentSection).toBeVisible();
       const learningSection = agentSection.getByRole("region", { name: "Agent learning", exact: true });
       await expect(learningSection).toBeVisible();
-      await expect(learningSection.getByRole("table", { name: "Learning lanes", exact: true })).toBeVisible();
+      await expect(learningSection.getByRole("table", { name: "What Versus learns from", exact: true })).toBeVisible();
       await expect(agentSection.getByRole("region", { name: "Findings", exact: true })).toBeVisible();
 
       // Log capture lives in the cluster settings, behind the gear.
@@ -3583,7 +3582,7 @@ test.describe("Read-only external cluster acceptance", () => {
           disabled: s.disabled,
         }));
         const text = el.textContent ?? "";
-        const hasNoSourceEmptyState = text.includes("No log data source is configured");
+        const hasNoSourceEmptyState = text.includes("Add a log data source");
         // The save bar shows only with unsaved changes.
         const saveBar = el.querySelector('[role="region"][aria-label="Unsaved changes"]');
         return {
@@ -3651,7 +3650,7 @@ test.describe("Read-only external cluster acceptance", () => {
         await moreActions.click();
         await expect(actionMenu).toHaveAttribute("open", "");
         await expect(actionMenu.getByRole("button", { name: "Reload logs", exact: true })).toBeVisible();
-        await expect(actionMenu.getByRole("button", { name: "Copy scrubbed logs", exact: true })).toBeVisible();
+        await expect(actionMenu.getByRole("button", { name: "Copy logs", exact: true })).toBeVisible();
         await moreActions.click();
         await expect(actionMenu).not.toHaveAttribute("open", "");
         await expect(actionMenu.getByRole("button", { name: "Reload logs", exact: true })).toBeHidden();
@@ -3775,10 +3774,10 @@ test.describe("Read-only external cluster acceptance", () => {
     });
     const settled = async () => {
       await expect(page.getByRole("region", { name: "Kubernetes change timeline", exact: true })).toBeVisible();
-      await expect(page.getByRole("status", { name: /Loading projected change history|Loading related root change history|Loading captured crash evidence/ })).toHaveCount(0, { timeout: 45_000 });
-      await expect(page.getByText("Root history unavailable.", { exact: true })).toHaveCount(0);
-      await expect(page.getByText("Crash journal unavailable.", { exact: true })).toHaveCount(0);
-      await expect(page.getByText("Timeline unavailable.", { exact: true })).toHaveCount(0);
+      await expect(page.getByRole("status", { name: /Loading change history|Loading related changes|Loading crashes/ })).toHaveCount(0, { timeout: 45_000 });
+      await expect(page.getByText("Break history unavailable.", { exact: true })).toHaveCount(0);
+      await expect(page.getByText("Could not load the crashes.", { exact: true })).toHaveCount(0);
+      await expect(page.getByText("Could not load the timeline.", { exact: true })).toHaveCount(0);
     };
     const capture = async (state: string, width: number) => {
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -3951,11 +3950,11 @@ test.describe("Read-only external cluster acceptance", () => {
           const crashes = (await crashResponse.json()).items?.length ?? 0;
           const changes = changeResponse ? (await changeResponse.json()).items?.length ?? 0 : 0;
           await settled();
-          const journal = timeline.getByRole("region", { name: "Captured crash evidence", exact: true });
+          const journal = timeline.getByRole("region", { name: "Crashes", exact: true });
           await expect(journal).toBeVisible();
-          await expect(journal.getByText("Loading captured crash evidence...", { exact: true })).toHaveCount(0, { timeout: 45_000 });
+          await expect(journal.getByText("Loading crashes...", { exact: true })).toHaveCount(0, { timeout: 45_000 });
           const changeMarkers = timeline.locator('[data-marker="change"]');
-          const crashRows = journal.getByRole("list", { name: "Crash observations", exact: true }).locator(":scope > li");
+          const crashRows = journal.getByRole("list", { name: "Crash list", exact: true }).locator(":scope > li");
           if (windowShape === "valid") {
             expect(issues).toBeGreaterThan(0);
             expect(changes).toBeGreaterThan(0);
@@ -3967,7 +3966,7 @@ test.describe("Read-only external cluster acceptance", () => {
             expect(issues).toBe(0);
             expect(crashes).toBe(0);
             await expect(timeline.getByText("Root not found in this namespace.", { exact: true })).toBeVisible();
-            await expect(journal.getByText("No captured observations in the loaded range.", { exact: true })).toBeVisible();
+            await expect(journal.getByText("No crashes in this range.", { exact: true })).toBeVisible();
           }
           rootWindows.push({ width, shape: windowShape, statuses, issues, changes, crashes, renderedChanges: await changeMarkers.count(), renderedCrashes: await crashRows.count() });
           await capture(`root-${windowShape}`, width);
@@ -4041,7 +4040,7 @@ test.describe("Kubernetes Overview watched over time on the harness kind cluster
   const expectedUnreadable = (process.env.E2E_KUBERNETES_WATCH_UNREADABLE ?? "").split(",").map((kind) => kind.trim()).filter(Boolean).sort();
   // Unset means the not-readable set is recorded but not judged.
   const judgeUnreadable = process.env.E2E_KUBERNETES_WATCH_UNREADABLE !== undefined;
-  // Kinds the configuration excludes, named on the muted "Not collected by configuration" line.
+  // Kinds the configuration excludes, named on the muted "Turned off in the connector settings" line.
   const expectedNotCollected = process.env.E2E_KUBERNETES_WATCH_NOT_COLLECTED;
   // The steady top-bar status a namespace-only identity must show, e.g. "Namespace access — showing payments, shop".
   const expectedStatus = process.env.E2E_KUBERNETES_WATCH_STATUS;
@@ -4092,9 +4091,9 @@ test.describe("Kubernetes Overview watched over time on the harness kind cluster
           clusterHealth: Boolean(document.querySelector('[aria-label="Cluster health"]')),
           loading: [...document.querySelectorAll('[aria-label^="Loading"],[aria-label^="Checking"]')].map((element) => element.getAttribute("aria-label") ?? ""),
           alerts: [...document.querySelectorAll('[role="alert"]')].map((element) => norm(element.textContent).slice(0, 200)).filter(Boolean),
-          failureText: [...new Set(text.match(/Cluster sync failed|Sync failed|Sync degraded|cannot be read right now|cluster read failed|Couldn't load[^\n]{0,60}|Something went wrong|is not configured|no longer available|Updates disconnected|permission denied|[A-Z][a-z ]{2,40} (?:is |are )?unavailable\./gi) ?? [])],
+          failureText: [...new Set(text.match(/Cluster sync failed|Sync failed|Sync incomplete|cannot be read right now|cluster read failed|Couldn't load[^\n]{0,60}|Something went wrong|is not configured|no longer available|Updates disconnected|permission denied|[A-Z][a-z ]{2,40} (?:is |are )?unavailable\./gi) ?? [])],
           notCollected: norm(document.querySelector("[data-not-collected-note]")?.textContent) || null,
-          historyOff: text.includes("History is off for namespace-only access."),
+          historyOff: text.includes("History needs read access to the whole cluster."),
           retry: [...document.querySelectorAll("button, a")].map((element) => norm(element.textContent)).filter((label) => /^Retry\b/.test(label)),
           brokenUnknown: /Broken unknown/.test(text),
           // The not-readable note and the not-collected line in the page body (not in a popover).

@@ -35,7 +35,7 @@ func TestKubernetesIssueFactoryPreservesAllTemplateOverrides(t *testing.T) {
 				t.Fatal(p)
 			}
 		case *EmailProvider:
-			if p.kubernetesIssueTemplatePath != "email" || p.context == nil {
+			if p.kubernetesIssueTemplatePath != "email" || p.parent == nil {
 				t.Fatal(p)
 			}
 		case *MSTeamsProvider:

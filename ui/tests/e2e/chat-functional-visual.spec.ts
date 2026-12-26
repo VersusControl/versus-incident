@@ -109,7 +109,7 @@ async function installApi(page: Page, options: MockOptions = {}) {
         return json(route, { error: "unauthorized" }, 401);
       }
       state.authenticatedConfigProbes += 1;
-      return json(route, {});
+      return json(route, { enable: true, ai: { enable: true } });
     }
     if (path === "/api/enterprise/deployment" || path.endsWith("/deployment")) return json(route, { error: "community" }, 403);
 
@@ -297,7 +297,7 @@ test("stream conflict is actionable", async ({ page }) => {
   await composer.press("Enter");
   await expect.poll(() => state.calls.filter((call) => call === "get").length).toBeGreaterThanOrEqual(2);
   await expect(page.getByText("conflicting run", { exact: true })).toBeVisible();
-  await expect(page.getByRole("alert")).toContainText("stream error 409");
+  await expect(page.getByRole("alert")).toContainText("Stream error 409");
   await expect(page.getByRole("alert").getByRole("button", { name: "Retry" })).toBeVisible();
   await expect(page.getByRole("alert").getByRole("button", { name: "Dismiss" })).toBeVisible();
 });
@@ -310,7 +310,7 @@ test("delete failures are actionable without a live run and successful retry cle
     const history = page.getByRole("dialog", { name: "Thread history" });
     await history.getByRole("button", { name: "Delete thread" }).click();
     const alert = history.getByRole("alert");
-    await expect(alert).toContainText(new RegExp(`delete error ${status}|Session expired`));
+    await expect(alert).toContainText(new RegExp(`Delete error ${status}|Session expired`));
     if (status === 401) {
       await page.getByRole("dialog", { name: "Session expired" }).getByRole("button", { name: "Close dialog" }).click();
     }
@@ -326,7 +326,7 @@ test("delete failures are actionable without a live run and successful retry cle
 test("HTTP failure states are actionable for unauthorized, missing, unavailable, and server errors", async ({ page }) => {
   const cases = [
     { options: { sessions: [populatedSession()], getStatus: 404 }, query: "?session=session-1", text: "get error 404" },
-    { options: { listStatus: 503 }, query: "", text: "Chat is not enabled" },
+    { options: { listStatus: 503 }, query: "", text: "Turn on chat" },
     { options: { listStatus: 500 }, query: "", text: "list error 500" },
   ];
 
@@ -381,7 +381,7 @@ test("tool output, evidence, summaries, sticky bottom, markdown policy, and copy
 
   await expect(page.getByText("Earlier investigation summarized for context.")).toBeVisible();
   await expect(page.getByText(/^History line 0:/).first()).toBeVisible();
-  await page.getByRole("button", { name: /finished query metrics/ }).click();
+  await page.getByRole("button", { name: /finished checking latency series/ }).click();
   await expect(page.getByText(/"p99": 820/)).toBeVisible();
   await page.getByRole("button", { name: /Latency series/ }).click();
   await expect(page.getByRole("complementary", { name: "Evidence details" })).toContainText("checkout/p99");
@@ -455,7 +455,7 @@ for (const theme of ["dark", "light"] as const) {
           await expect(page.getByRole("dialog", { name: "Thread history" }).getByLabel("Loading history")).toBeVisible();
           await page.waitForTimeout(100);
         } else if (visualState === "error") {
-          await expect(page.getByRole("heading", { name: "Chat is not enabled" })).toBeVisible();
+          await expect(page.getByRole("heading", { name: "Turn on chat" })).toBeVisible();
         } else {
           await expect(page.getByLabel("Message")).toBeVisible();
         }

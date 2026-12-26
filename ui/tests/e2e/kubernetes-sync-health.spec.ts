@@ -377,7 +377,7 @@ test.describe("faults", () => {
         await waitSurface(page, "failed", 120_000);
         await expectTopState(page, /Failed/);
         const pod = await problemRow(page, "Pod");
-        await expect(pod).toContainText("the cluster read failed");
+        await expect(pod).toContainText("The cluster could not be read.");
         await expectSince(pod);
 
         for (const view of views) {
@@ -416,10 +416,10 @@ test.describe("faults", () => {
         const page = await newPage(browser, viewport, theme);
         await openCluster(page, clusters.degraded);
         await waitSurface(page, "degraded", 120_000);
-        await expectTopState(page, /Degraded/);
-        await expect(page.getByRole("heading", { name: "Cluster sync degraded" })).toBeVisible();
+        await expectTopState(page, /Sync incomplete/);
+        await expect(page.getByRole("heading", { name: /^Cannot (show this cluster right now|finish syncing this cluster)$/ })).toBeVisible();
         const pod = await problemRow(page, "Pod");
-        await expect(pod).toContainText("some objects could not be indexed");
+        await expect(pod).toContainText("Some objects could not be read");
         await expect(pod).toContainText("1 object skipped");
         await expectSince(pod);
         await expectNoClusterData(page, "overview");
@@ -446,7 +446,7 @@ test.describe("faults", () => {
         await expectTopState(page, /Failed/);
         await expect(page.getByRole("heading", { name: "Cluster sync failed" })).toBeVisible();
         const cm = await problemRow(page, "ConfigMap");
-        await expect(cm).toContainText("the cluster read failed");
+        await expect(cm).toContainText("The cluster could not be read.");
         await expectSince(cm);
         await expectNoClusterData(page, "overview");
         await expectNoLoadingCopy(page);
@@ -480,7 +480,7 @@ test.describe("faults", () => {
     await expect(secretPage.locator("[data-sync-health]")).toHaveCount(0);
     const unreadableNote = secretPage.locator("[data-unreadable-note]");
     await expect(unreadableNote).toBeVisible();
-    await expect(unreadableNote).toContainText("Not readable with this connector identity: Secret (permission denied). Everything else is shown.");
+    await expect(unreadableNote).toContainText("The connector may not read: Secret (permission denied). Everything else is shown.");
     await saveCapture(secretPage, "kubernetes-sync-health-secret-probe", viewports[0], "dark", "overview");
     await selectView(secretPage, "releases", "Helm");
     await expect(unreadableNote).toBeVisible();
@@ -609,10 +609,10 @@ test.describe("faults", () => {
       await expect(noncoreRow.getByText(/\d+\s*\/\s*2/)).toHaveCount(0);
       await expect(noncoreRow.getByText(/\d+\s*\/\s*32/)).toHaveCount(0);
 
-      // Also verify gate (Failed) and degraded (Degraded) show authoritative states and no counts.
+      // Also verify gate (Failed) and degraded (Incomplete) show authoritative states and no counts.
       for (const [id, expectedLabel] of [
         [clusters.gate, "Failed"],
-        [clusters.degraded, "Degraded"],
+        [clusters.degraded, "Incomplete"],
       ] as const) {
         const row = page.locator(`article[aria-label="Cluster ${id}"]`);
         await expect(row.locator("[data-sync-state-label]")).toHaveText(expectedLabel);
@@ -849,7 +849,7 @@ test.describe("sync", () => {
       expect(elapsedAfterBackendFail, "view must re-block within the 15s /sync polling window").toBeLessThanOrEqual(18_000);
       await expectTopState(entry.page, /Failed/);
       const row = await problemRow(entry.page, "ControllerRevision");
-      await expect(row).toContainText("the cluster is slow or rate-limiting reads");
+      await expect(row).toContainText("The cluster is slow to answer or is limiting reads.");
       await expectSince(row);
       await expectNoClusterData(entry.page, "overview");
       await expectNoLoadingCopy(entry.page);

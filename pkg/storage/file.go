@@ -11,16 +11,17 @@ import (
 	"hash/fnv"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
-
-	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 // MaxIncidentsDefault is the default rolling cap for the file backend.
@@ -32,6 +33,9 @@ const MaxIncidentsDefault = 1000
 type FileOptions struct {
 	DataDir      string // default DefaultDataDir
 	MaxIncidents int    // default MaxIncidentsDefault
+	// MaxHistoryBytes is the memory the kept incidents may use together;
+	// default MaxHistoryBytesDefault.
+	MaxHistoryBytes int64
 }
 
 // fileProvider stores blobs as <DataDir>/<name>.json and incidents as
@@ -44,10 +48,29 @@ type fileProvider struct {
 	dir           string
 	root          *os.Root
 	maxIncidents  int
+	// maxHistoryBytes bounds the memory of incidents; see trimIncidentsLocked.
+	maxHistoryBytes int64
 
-	mu        sync.RWMutex
-	incidents []*IncidentRecord // newest last; persisted as is
+	mu sync.RWMutex
+	// incidents holds the newest last. A record in it is never changed, only
+	// replaced, so a write can read the records without holding mu.
+	incidents []*IncidentRecord
 	loaded    bool
+	// incidentWrites writes incidents to disk, one write for all the saves
+	// that wait together.
+	incidentWrites groupWriter
+	// deliveries is what is still to be done for the incidents. It is guarded
+	// by mu and written in the same file.
+	deliveries localDeliveries
+	// finished is when an incident got its last result. It leaves the history in
+	// that order, so one that failed long after it came is still seen.
+	finished map[string]time.Time
+	// added are the new incidents and deliveries that are not on disk yet, and
+	// unwritten is set when a write failed and none has worked since.
+	added     []*newIncidents
+	unwritten bool
+	// historyFullWarned is set once the byte limit has been reported.
+	historyFullWarned bool
 
 	analysesMu     sync.RWMutex
 	analyses       []*AnalysisRecord // newest last
@@ -123,7 +146,12 @@ func NewFile(opts FileOptions) (Provider, error) {
 	if max <= 0 {
 		max = MaxIncidentsDefault
 	}
-	p := &fileProvider{dir: dir, root: root, maxIncidents: max}
+	maxBytes := opts.MaxHistoryBytes
+	if maxBytes <= 0 {
+		maxBytes = MaxHistoryBytesDefault
+	}
+	p := &fileProvider{dir: dir, root: root, maxIncidents: max, maxHistoryBytes: maxBytes, deliveries: newLocalDeliveries(), finished: map[string]time.Time{}}
+	p.removeLeftovers()
 	if err := p.loadIncidents(); err != nil {
 		return nil, err
 	}
@@ -259,7 +287,11 @@ func (p *fileProvider) writeBlobRel(rel string, data []byte, mode os.FileMode) e
 		_ = p.root.Remove(tmp)
 		return err
 	}
-	return nil
+	dir, err := p.root.Open(filepath.Dir(rel))
+	if err != nil {
+		return err
+	}
+	return syncDir(dir)
 }
 
 // Blob names are bounded before any path work, so a crafted name costs
@@ -646,6 +678,15 @@ var (
 // (The rename itself is journaled by ext4/xfs; the tmp file's *data*
 // isn't unless we sync.)
 func writeFileAtomicSync(target string, data []byte, mode os.FileMode) error {
+	return writeFileAtomicSyncFunc(target, mode, func(w io.Writer) error {
+		_, err := w.Write(data)
+		return err
+	})
+}
+
+// writeFileAtomicSyncFunc is writeFileAtomicSync for content that write
+// produces piece by piece. An error from write leaves the target unchanged.
+func writeFileAtomicSyncFunc(target string, mode os.FileMode, write func(io.Writer) error) error {
 	// The temp file is new, under a fresh random name next to the target and
 	// created exclusively, so nothing already there (a link of any kind) is
 	// opened or truncated.
@@ -664,7 +705,7 @@ func writeFileAtomicSync(target string, data []byte, mode os.FileMode) error {
 		_ = f.Close()
 		_ = os.Remove(tmp)
 	}
-	if _, err := f.Write(data); err != nil {
+	if err := write(f); err != nil {
 		cleanup()
 		return err
 	}
@@ -680,7 +721,48 @@ func writeFileAtomicSync(target string, data []byte, mode os.FileMode) error {
 		_ = os.Remove(tmp)
 		return err
 	}
+	dir, err := os.Open(filepath.Dir(target))
+	if err != nil {
+		return err
+	}
+	return syncDir(dir)
+}
+
+// syncDir makes a rename in dir last through a power loss, and closes dir. Some
+// filesystems can't do it for a directory; the file itself is synced already.
+var syncDir = func(dir *os.File) error {
+	defer dir.Close()
+	if err := dir.Sync(); err != nil && !errors.Is(err, errors.ErrUnsupported) && !errors.Is(err, syscall.EINVAL) && !errors.Is(err, fs.ErrPermission) {
+		return err
+	}
 	return nil
+}
+
+// leftoverAge is how old a temporary file is when nobody can be writing it any
+// more.
+const leftoverAge = time.Minute
+
+// leftoverName is how both writers name a temporary file.
+var leftoverName = regexp.MustCompile(`^\..+\.[0-9a-f]+\.tmp$`)
+
+// removeLeftovers removes the temporary files of writes that a kill cut short.
+// Each can be as large as the history. A failure leaves them for the next start.
+func (p *fileProvider) removeLeftovers() {
+	_ = fs.WalkDir(p.root.FS(), ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if d != nil && d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() || !leftoverName.MatchString(d.Name()) {
+			return nil
+		}
+		if info, err := d.Info(); err == nil && time.Since(info.ModTime()) > leftoverAge {
+			_ = p.root.Remove(filepath.FromSlash(path))
+		}
+		return nil
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -731,7 +813,7 @@ func (p *fileProvider) persistDetectionEpisodesLocked(path string, state *memory
 		episodes = append(episodes, episode)
 	}
 	file := detectionEpisodesFileSchema{Version: 1, Episodes: episodes, Active: state.activeEpisodes}
-	data, err := json.MarshalIndent(file, "", "  ")
+	data, err := json.Marshal(file)
 	if err != nil {
 		return fmt.Errorf("storage: marshal detection episodes: %w", err)
 	}
@@ -907,13 +989,18 @@ func (p *fileProvider) CloseDetectionEpisodeByIncident(incidentID string, closed
 	return p.persistDetectionEpisodesLocked(path, state)
 }
 
-type incidentsFileSchema struct {
-	Version   int               `json:"version"`
-	UpdatedAt time.Time         `json:"updated_at"`
-	Incidents []*IncidentRecord `json:"incidents"`
-}
+const (
+	incidentsFileVersion = 1
+	incidentsListKey     = "incidents"
+	deliveriesListKey    = "deliveries"
+	finishedListKey      = "finished"
+)
 
-const incidentsFileVersion = 1
+// finishedIncident is an entry of the list of when incidents were finished.
+type finishedIncident struct {
+	ID string    `json:"id"`
+	At time.Time `json:"at"`
+}
 
 func (p *fileProvider) loadIncidents() error {
 	p.mu.Lock()
@@ -923,100 +1010,254 @@ func (p *fileProvider) loadIncidents() error {
 	}
 	p.loaded = true
 
-	path := filepath.Join(p.dir, incidentsFile)
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+	kept := newestKeeper[IncidentRecord]{
+		maxBytes: p.maxHistoryBytes,
+		size:     incidentBytes,
+		at:       p.finishedLocked,
+		pinned:   func(rec *IncidentRecord) bool { return p.deliveries.waits(rec.ID) },
 	}
+	written, err := readRecords(filepath.Join(p.dir, incidentsFile), map[string]recordList{
+		incidentsListKey:  listOf(kept.add),
+		deliveriesListKey: listOf(p.loadDelivery),
+		finishedListKey: listOf(func(done *finishedIncident) {
+			p.finished[done.ID] = done.At
+			if now := time.Now().UTC(); done.At.After(now) {
+				p.finished[done.ID] = now // the clock was ahead; it is not newer than all to come
+			}
+		}),
+	})
 	if err != nil {
 		return fmt.Errorf("storage: read incidents: %w", err)
 	}
-	var f incidentsFileSchema
-	if err := json.Unmarshal(data, &f); err != nil {
-		return fmt.Errorf("storage: parse incidents: %w", err)
-	}
-	p.incidents = f.Incidents
+	p.incidents = kept.records
 	// Defensive: sort by CreatedAt ascending so newest is last.
 	sort.SliceStable(p.incidents, func(i, j int) bool {
 		return p.incidents[i].CreatedAt.Before(p.incidents[j].CreatedAt)
 	})
+	for _, rec := range p.incidents {
+		if d := p.deliveries.byID[rec.ID]; d != nil {
+			d.bytes = incidentBytes(rec)
+		}
+	}
+	// The last write is the last sign of the process that had them.
+	p.deliveries.watch.seenAt = written
+	for _, d := range p.deliveries.byID {
+		if d.expires.Before(written) {
+			d.expires = written
+		}
+	}
+	if kept.dropped > 0 {
+		p.warnHistoryFullLocked()
+	}
 	return nil
 }
 
-func (p *fileProvider) persistIncidentsLocked() error {
-	f := incidentsFileSchema{
-		Version:   incidentsFileVersion,
-		UpdatedAt: time.Now().UTC(),
-		Incidents: p.incidents,
+// loadDelivery keeps a delivery of an earlier process. Nobody holds it, so it
+// is claimed at once, or when its page is due.
+func (p *fileProvider) loadDelivery(d *localDelivery) {
+	if d.ID == "" || d.IncidentID == "" {
+		return
 	}
-	data, err := json.MarshalIndent(f, "", "  ")
-	if err != nil {
-		return fmt.Errorf("storage: marshal incidents: %w", err)
+	now := time.Now().UTC()
+	if ahead := d.AcceptedAt.Sub(now); ahead > 0 {
+		// The clock was ahead when it came. Its page waits for as long as it was
+		// to, and not until the time that clock had.
+		d.AcceptedAt = now
+		if d.PageAt != nil {
+			at := d.PageAt.Add(-ahead)
+			d.PageAt = &at
+		}
 	}
-	target := filepath.Join(p.dir, incidentsFile)
-	if err := writeFileAtomicSync(target, data, 0o644); err != nil {
-		return fmt.Errorf("storage: write incidents: %w", err)
+	held := d.Held
+	d.move(d.Step, DeliveryHold{}, time.Time{})
+	d.Held = held
+	p.deliveries.put(d)
+}
+
+// locked runs work with the lock of the incidents, and gives it back also when
+// work panics.
+func (p *fileProvider) locked(work func() error) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return work()
+}
+
+// newIncidents are the incidents and deliveries of one save. The first write
+// that starts after they were added decides about them, whoever asked for it.
+type newIncidents struct {
+	incidents, deliveries []string
+	decided               bool
+	err                   error
+}
+
+// persistAdded is persistIncidents for new incidents. They are on disk when it
+// returns nil, and forgotten when it returns an error.
+func (p *fileProvider) persistAdded(added *newIncidents) error {
+	err := p.persistIncidents()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if added.decided {
+		return added.err
 	}
-	return nil
+	return err
+}
+
+// persistUnwritten writes what an earlier write could not.
+func (p *fileProvider) persistUnwritten() error {
+	p.mu.RLock()
+	unwritten := p.unwritten
+	p.mu.RUnlock()
+	if !unwritten {
+		return nil
+	}
+	return p.persistIncidents()
+}
+
+// persistIncidents returns once the incidents as they are now, or later, are on
+// disk. The caller must not hold p.mu. When the write fails, the new incidents
+// it was for are dropped before the next write can start.
+func (p *fileProvider) persistIncidents() error {
+	return p.incidentWrites.commit(func() (err error) {
+		var added []*newIncidents
+		failed := errWriteStopped
+		defer func() {
+			_ = p.locked(func() error {
+				p.unwritten = failed != nil
+				p.decideLocked(added, failed)
+				return nil
+			})
+		}()
+		var incidents []*IncidentRecord
+		var deliveries []*localDelivery
+		var finished []*finishedIncident
+		if err := p.locked(func() error {
+			added, p.added = p.added, nil
+			incidents, _ = p.keptIncidentsLocked()
+			for _, rec := range incidents {
+				if at, ok := p.finished[rec.ID]; ok {
+					finished = append(finished, &finishedIncident{rec.ID, at})
+				}
+			}
+			deliveries = slices.Collect(maps.Values(p.deliveries.byID))
+			return nil
+		}); err != nil {
+			return err
+		}
+		// The other lists come first, so reading the file knows which incidents
+		// must stay, and which of the others are the newest.
+		if err := writeRecords(filepath.Join(p.dir, incidentsFile), incidentsFileVersion,
+			listed(deliveriesListKey, deliveries), listed(finishedListKey, finished), listed(incidentsListKey, incidents)); err != nil {
+			failed = fmt.Errorf("storage: write incidents: %w", err)
+			return failed
+		}
+		failed = nil
+		return p.locked(func() error { p.trimIncidentsLocked(); return nil })
+	})
+}
+
+// decideLocked settles what one write covered. New incidents that did not reach
+// the disk are dropped, so no later write brings them back.
+func (p *fileProvider) decideLocked(added []*newIncidents, failed error) {
+	dropped := map[string]bool{}
+	for _, save := range added {
+		save.decided, save.err = true, failed
+		if failed == nil {
+			continue
+		}
+		for _, id := range save.incidents {
+			dropped[id] = true
+		}
+		for _, id := range save.deliveries {
+			p.deliveries.remove(id)
+		}
+	}
+	if len(dropped) > 0 {
+		p.incidents = slices.DeleteFunc(slices.Clone(p.incidents), func(rec *IncidentRecord) bool { return dropped[rec.ID] })
+	}
+}
+
+var errMissingIncidentID = errors.New("storage: SaveIncident: missing id")
+
+// storedCopies returns the private copies of recs that the store keeps.
+func storedCopies(recs []*IncidentRecord) ([]*IncidentRecord, error) {
+	stored := make([]*IncidentRecord, len(recs))
+	for i, rec := range recs {
+		if rec == nil || rec.ID == "" {
+			return nil, errMissingIncidentID
+		}
+		rec.OrgID = NormalizeOrgID(rec.OrgID)
+		stored[i] = CloneIncidentRecord(rec)
+		limitDepth(stored[i].Content, maxContentDepth)
+	}
+	return stored, nil
 }
 
 func (p *fileProvider) SaveIncident(rec *IncidentRecord) error {
-	if rec == nil || rec.ID == "" {
-		return fmt.Errorf("storage: SaveIncident: missing id")
-	}
-	rec.OrgID = NormalizeOrgID(rec.OrgID)
-	stored := CloneIncidentRecord(rec)
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	// Update in place if the id already exists (e.g. ack flow).
-	for i, existing := range p.incidents {
-		if existing.ID == rec.ID {
-			mergeDetectionIncident(existing, stored)
-			p.incidents[i] = stored
-			return p.persistIncidentsLocked()
-		}
-	}
-
-	// Append + trim.
-	p.incidents = append(p.incidents, stored)
-	if over := len(p.incidents) - p.maxIncidents; over > 0 {
-		p.incidents = append([]*IncidentRecord(nil), p.incidents[over:]...)
-	}
-	return p.persistIncidentsLocked()
+	return p.saveIncident(rec, func(existing, incoming *IncidentRecord) *IncidentRecord {
+		mergeDetectionIncident(existing, incoming)
+		return incoming
+	})
 }
 
 func (p *fileProvider) SaveDetectionIncident(rec *IncidentRecord) error {
-	if rec == nil || rec.ID == "" {
-		return fmt.Errorf("storage: SaveDetectionIncident: missing id")
+	return p.saveIncident(rec, detectionIncidentUpdate)
+}
+
+// saveIncident adds rec, or replaces the record with the same ID by what update
+// makes of both.
+func (p *fileProvider) saveIncident(rec *IncidentRecord, update func(existing, incoming *IncidentRecord) *IncidentRecord) error {
+	stored, err := storedCopies([]*IncidentRecord{rec})
+	if err != nil {
+		return err
 	}
-	rec.OrgID = NormalizeOrgID(rec.OrgID)
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for index, existing := range p.incidents {
-		if existing.ID == rec.ID {
-			p.incidents[index] = detectionIncidentUpdate(existing, rec)
-			return p.persistIncidentsLocked()
+	added := &newIncidents{}
+	if err := p.locked(func() error {
+		if i := p.incidentIndexLocked(rec.ID); i >= 0 {
+			p.incidents[i] = update(p.incidents[i], stored[0])
+			if rec.NotifyStatus == "pending" {
+				// It is sent once more, and what is left to do for that is added
+				// next. Until then an old one must not leave the history.
+				p.finished[rec.ID] = time.Now().UTC()
+			}
+		} else {
+			p.incidents = append(p.incidents, stored[0])
+			p.finished[rec.ID] = time.Now().UTC()
+			added.incidents = []string{rec.ID}
+			p.added = append(p.added, added)
 		}
+		return nil
+	}); err != nil {
+		return err
 	}
-	p.incidents = append(p.incidents, CloneIncidentRecord(rec))
-	if over := len(p.incidents) - p.maxIncidents; over > 0 {
-		p.incidents = append([]*IncidentRecord(nil), p.incidents[over:]...)
+	return p.persistAdded(added)
+}
+
+func (p *fileProvider) incidentIndexLocked(id string) int {
+	return slices.IndexFunc(p.incidents, func(rec *IncidentRecord) bool { return rec.ID == id })
+}
+
+// updateIncident replaces one record with a copy that change has edited.
+// change must replace the content or a list, never edit it.
+func (p *fileProvider) updateIncident(id string, change func(*IncidentRecord)) error {
+	if err := p.locked(func() error { return p.updateLocked(id, change) }); err != nil {
+		return err
 	}
-	return p.persistIncidentsLocked()
+	return p.persistIncidents()
+}
+
+func (p *fileProvider) updateLocked(id string, change func(*IncidentRecord)) error {
+	i := p.incidentIndexLocked(id)
+	if i < 0 {
+		return ErrNotFound
+	}
+	updated := *p.incidents[i]
+	change(&updated)
+	p.incidents[i] = &updated
+	return nil
 }
 
 func (p *fileProvider) UpdateIncidentAck(id string, ackedAt time.Time) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for _, rec := range p.incidents {
-		if rec.ID == id {
-			t := ackedAt.UTC()
-			rec.AckedAt = &t
-			return p.persistIncidentsLocked()
-		}
-	}
-	return ErrNotFound
+	return p.updateIncident(id, func(rec *IncidentRecord) { ackIncident(rec, ackedAt) })
 }
 
 func (p *fileProvider) GetIncident(id string) (*IncidentRecord, error) {
@@ -1040,7 +1281,7 @@ func (p *fileProvider) ListIncidents(limit int) ([]*IncidentRecord, error) {
 	// Newest first.
 	out := make([]*IncidentRecord, 0, n)
 	for i := n - 1; i >= 0; i-- {
-		out = append(out, CloneIncidentRecord(p.incidents[i]))
+		out = append(out, ListedIncident(p.incidents[i]))
 		if limit > 0 && len(out) >= limit {
 			break
 		}
@@ -1100,7 +1341,7 @@ func (p *fileProvider) CountIncidentsByServiceSince(orgID, service string, since
 			continue
 		}
 		count++
-		severities[utils.ExtractSeverity(rec.Content)]++
+		severities[listedSeverity(rec)]++
 	}
 	return count, severities, nil
 }
@@ -1113,7 +1354,7 @@ func (p *fileProvider) ListIncidentsByServiceSince(orgID, service string, since 
 		if NormalizeOrgID(rec.OrgID) != NormalizeOrgID(orgID) || rec.ServiceLabel() != service || rec.CreatedAt.Before(since) {
 			continue
 		}
-		out = append(out, CloneIncidentRecord(rec))
+		out = append(out, ListedIncident(rec))
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
 	if limit > 0 && len(out) > limit {
@@ -1147,7 +1388,7 @@ func (p *fileProvider) ListIncidentsPage(origin string, offset, limit int) ([]*I
 			skipped++
 			continue
 		}
-		out = append(out, CloneIncidentRecord(rec))
+		out = append(out, ListedIncident(rec))
 		if len(out) >= limit {
 			break
 		}
@@ -1176,11 +1417,7 @@ const (
 	maxAnalysesDefault  = 500
 )
 
-type analysesFileSchema struct {
-	Version   int               `json:"version"`
-	UpdatedAt time.Time         `json:"updated_at"`
-	Analyses  []*AnalysisRecord `json:"analyses"`
-}
+const analysesListKey = "analyses"
 
 func (p *fileProvider) loadAnalyses() error {
 	p.analysesMu.Lock()
@@ -1190,19 +1427,15 @@ func (p *fileProvider) loadAnalyses() error {
 	}
 	p.analysesLoaded = true
 
-	path := filepath.Join(p.dir, analysesFile)
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+	kept := newestKeeper[AnalysisRecord]{
+		maxBytes: maxAnalysesBytes,
+		size:     analysisBytes,
+		at:       func(rec *AnalysisRecord) time.Time { return rec.RequestedAt },
 	}
-	if err != nil {
+	if _, err := readRecords(filepath.Join(p.dir, analysesFile), map[string]recordList{analysesListKey: listOf(kept.add)}); err != nil {
 		return fmt.Errorf("storage: read analyses: %w", err)
 	}
-	var f analysesFileSchema
-	if err := json.Unmarshal(data, &f); err != nil {
-		return fmt.Errorf("storage: parse analyses: %w", err)
-	}
-	p.analyses = f.Analyses
+	p.analyses = kept.records
 	sort.SliceStable(p.analyses, func(i, j int) bool {
 		return p.analyses[i].RequestedAt.Before(p.analyses[j].RequestedAt)
 	})
@@ -1210,17 +1443,10 @@ func (p *fileProvider) loadAnalyses() error {
 }
 
 func (p *fileProvider) persistAnalysesLocked() error {
-	f := analysesFileSchema{
-		Version:   analysesFileVersion,
-		UpdatedAt: time.Now().UTC(),
-		Analyses:  p.analyses,
+	if drop, _ := keepNewest(p.analyses, maxAnalysesDefault, maxAnalysesBytes, analysisBytes); drop > 0 {
+		p.analyses = append([]*AnalysisRecord(nil), p.analyses[drop:]...)
 	}
-	data, err := json.MarshalIndent(f, "", "  ")
-	if err != nil {
-		return fmt.Errorf("storage: marshal analyses: %w", err)
-	}
-	target := filepath.Join(p.dir, analysesFile)
-	if err := writeFileAtomicSync(target, data, 0o644); err != nil {
+	if err := writeRecords(filepath.Join(p.dir, analysesFile), analysesFileVersion, listed(analysesListKey, p.analyses)); err != nil {
 		return fmt.Errorf("storage: write analyses: %w", err)
 	}
 	return nil
@@ -1241,9 +1467,6 @@ func (p *fileProvider) SaveAnalysis(rec *AnalysisRecord) error {
 		}
 	}
 	p.analyses = append(p.analyses, stored)
-	if over := len(p.analyses) - maxAnalysesDefault; over > 0 {
-		p.analyses = append([]*AnalysisRecord(nil), p.analyses[over:]...)
-	}
 	return p.persistAnalysesLocked()
 }
 

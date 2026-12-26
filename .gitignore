@@ -1,18 +1,22 @@
-tmp
+# Patterns that name a folder start with /, so no rule can hide a source folder
+# such as pkg/data or ui/src/charts.
+/tmp
+/src/docs/tmp
 tmp.txt
-*.sh
-!scripts/*.sh
-!helm/**/*.sh
+# Local scripts at the root and local QA scripts
+/*.sh
+qa_e2e_*.sh
 .air.conf
-book
-local
-data
+/book
+/local
+/examples/docker-compose/file/local
+/data
 AGENTS.md
-reactflow
-charts
+/reactflow
+/charts
 __pycache__
 coverage.out
-plans
+/plans
 .github/copilot-instructions.md
 PROJECT_STRUCTURE.md
 EINO_PATTERNS.md

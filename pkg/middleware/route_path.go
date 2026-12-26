@@ -16,8 +16,12 @@ import (
 // because the router does not collapse them: /api//admin matches no /api/admin
 // route.
 func RoutePath(c *fiber.Ctx) string {
-	path := c.Path()
-	config := c.App().Config()
+	return NormalizePath(c.Path(), c.App().Config())
+}
+
+// NormalizePath is RoutePath for a path that is not in a request yet, under
+// the routing configuration of the app that will route it.
+func NormalizePath(path string, config fiber.Config) string {
 	if !config.CaseSensitive {
 		path = strings.ToLower(path)
 	}

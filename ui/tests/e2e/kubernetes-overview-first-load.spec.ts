@@ -104,7 +104,7 @@ function instrument() {
       rows: timeline ? timeline.querySelectorAll("article").length : 0,
       timelineLoading: Boolean(document.querySelector('[aria-label="Loading break timeline"]')),
       checking: Boolean(document.querySelector("[data-checking-access]")),
-      unavailable: /Break timeline unavailable/.test(text(timeline) ?? ""),
+      unavailable: /Could not load the breaks/.test(text(timeline) ?? ""),
       overviewSkeleton: Boolean(document.querySelector('[aria-label="Loading Kubernetes overview"], [aria-label="Loading cluster sync status"]')),
       spoken: text(document.querySelector("[data-overview-counts]")),
       unknown,
@@ -196,7 +196,7 @@ function violations(rec: Recording): string[] {
     if (s.url.includes("cluster=") && !s.healthPresent && !s.overviewSkeleton && !s.checking && !retrying) out.push(`t=${s.t}ms blank Overview: no card, skeleton or checking state (${s.panel.slice(0, 120)})`);
     if (/Narrow the namespace|Couldn't load Kubernetes overview/i.test(s.panel)) out.push(`t=${s.t}ms failure copy while retrying: ${s.panel.slice(0, 140)}`);
     if (s.healthPresent && !s.timelinePresent) out.push(`t=${s.t}ms Cluster health shown without the Timeline card`);
-    if (s.unavailable) out.push(`t=${s.t}ms "Break timeline unavailable"`);
+    if (s.unavailable) out.push(`t=${s.t}ms "Could not load the breaks"`);
     if (countShown && s.changeState !== "known") out.push(`t=${s.t}ms change count went back to ${s.changeState}`);
     if (brokenShown && s.brokenState !== "known") out.push(`t=${s.t}ms broken count went back to ${s.brokenState}`);
     if (rowsShown && s.rows < rowsShown) out.push(`t=${s.t}ms issue rows dropped from ${rowsShown} to ${s.rows}`);

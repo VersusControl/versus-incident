@@ -89,7 +89,7 @@ export function useBreakLogsState(issue: KubernetesIssue | undefined, onSelectRe
       const prior = queryClient.getQueryData<BreakLogData>(queryKey)?.pages[0];
       if (options.occurrence_id && page.occurrence_id !== options.occurrence_id
         || prior?.occurrence_id && page.occurrence_id !== prior.occurrence_id) {
-        throw new ApiError(502, "Break logs do not match the selected occurrence", { code: "break_log_selection_mismatch" });
+        throw new ApiError(502, "These logs are for another break. Reload logs.", { code: "break_log_selection_mismatch" });
       }
       return page;
     },

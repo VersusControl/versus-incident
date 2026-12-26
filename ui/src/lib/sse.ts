@@ -31,7 +31,7 @@ export const ANALYSIS_SSE_LIMITS: SSELimits = {
 
 export class SSELimitError extends Error {
   constructor(public readonly code: "line" | "frame" | "total" | "events" | "duration") {
-    super(`Live stream exceeded its ${code} safety limit. Refresh the conversation to resync.`);
+    super("The live answer is too long to keep showing. Reload the page to see it.");
     this.name = "SSELimitError";
   }
 }

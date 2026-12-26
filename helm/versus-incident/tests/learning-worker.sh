@@ -125,6 +125,19 @@ render on -f "$BASE" && {
     '{"limits":{"cpu":"500m","memory":"512Mi"},"requests":{"cpu":"50m","memory":"128Mi"}}' \
     "$(yq eval-all -o=json -I=0 "$worker_workload | .spec.template.spec.containers[0].resources" "$WORK_DIR/on.yaml")"
 }
+# The key that opens the settings saved in the UI (the AI key, the channels):
+# the worker reads the same Secret as the main pod, or can't use them.
+secret_key_ref='.spec.template.spec.containers[0].env[] | select(.name == "VERSUS_ENTERPRISE_SECRET_KEY") | .valueFrom.secretKeyRef | .name + "/" + .key'
+render on-secret-key -f "$BASE" --set enterprise.secretKey=dGVzdA== && {
+  pod_parity on-secret-key
+  expect "on-secret-key: the worker gets VERSUS_ENTERPRISE_SECRET_KEY" "$MAIN-secrets/versus_enterprise_secret_key" \
+    "$(query on-secret-key "$worker_workload | $secret_key_ref")"
+}
+render on-secret-key-existing -f "$BASE" --set enterprise.secretKeyExistingSecret=my-key --set enterprise.secretKeyExistingSecretKey=master && {
+  pod_parity on-secret-key-existing
+  expect "on-secret-key-existing: the worker gets VERSUS_ENTERPRISE_SECRET_KEY" "my-key/master" \
+    "$(query on-secret-key-existing "$worker_workload | $secret_key_ref")"
+}
 render on-ha -f "$BASE" -f "$SCRIPT_DIR/05-ha.yaml" --set learningWorker.enabled=true && pod_parity on-ha
 render on-channels -f "$BASE" \
   --set oncall.enable=true --set redis.enabled=true \

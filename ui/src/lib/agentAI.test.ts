@@ -1,9 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { ApiError, buildAISettingsInput } from "@/lib/api";
 import {
-  DETECT_AI_DISABLED_FALLBACK,
   NO_ENCRYPTION_KEY_FALLBACK,
-  detectAiDisabledRemedy,
   extractCode,
   extractRemedy,
   effectiveAITransportLabel,
@@ -15,21 +13,11 @@ import {
   buildAISettingsSave,
 } from "@/lib/agentAI";
 
-// These tests pin the pure decision logic the AI-settings control and the
-// mode control's detect cross-wire hang off, since the
-// UI has no DOM test harness. The contracts that matter to operators:
-//   1. a 422 with code "ai_disabled" surfaces the server remedy inline on the
-//      detect path — never a generic error.
-//   2. a 422 with code "no_encryption_key" surfaces the actionable
+// These tests pin the pure decision logic the AI-settings control hangs off.
+// The contracts that matter to operators:
+//   1. a 422 with code "no_encryption_key" surfaces the actionable
 //      server-not-configured message.
-//   3. the masked key status only ever renders last4 — never a full key.
-
-const aiDisabled = () =>
-  new ApiError(422, "AI must be enabled before entering detect mode", {
-    error: "AI must be enabled before entering detect mode",
-    code: "ai_disabled",
-    remedy: "Enable AI in Agent → AI settings, then arm detect.",
-  });
+//   2. the masked key status only ever renders last4 — never a full key.
 
 const noEncKey = () =>
   new ApiError(422, "cannot store API key: encryption key not configured", {
@@ -40,9 +28,9 @@ const noEncKey = () =>
 
 describe("extractCode / extractRemedy", () => {
   it("reads the structured code and remedy out of an ApiError body", () => {
-    const err = aiDisabled();
-    expect(extractCode(err)).toBe("ai_disabled");
-    expect(extractRemedy(err)).toMatch(/Enable AI/);
+    const err = noEncKey();
+    expect(extractCode(err)).toBe("no_encryption_key");
+    expect(extractRemedy(err)).toMatch(/SECRET_KEY/);
   });
 
   it("returns '' for non-ApiError or bodyless errors", () => {
@@ -59,28 +47,6 @@ describe("extractCode / extractRemedy", () => {
   });
 });
 
-describe("detectAiDisabledRemedy", () => {
-  it("returns the server remedy for a 422 ai_disabled", () => {
-    expect(detectAiDisabledRemedy(aiDisabled())).toBe(
-      "Enable AI in Agent → AI settings, then arm detect.",
-    );
-  });
-
-  it("falls back to canned copy when the remedy is missing", () => {
-    const err = new ApiError(422, "x", { code: "ai_disabled" });
-    expect(detectAiDisabledRemedy(err)).toBe(DETECT_AI_DISABLED_FALLBACK);
-  });
-
-  it("is null for any other status, code, or error", () => {
-    expect(detectAiDisabledRemedy(noEncKey())).toBeNull();
-    expect(
-      detectAiDisabledRemedy(new ApiError(403, "x", { code: "ai_disabled" })),
-    ).toBeNull();
-    expect(detectAiDisabledRemedy(new Error("x"))).toBeNull();
-    expect(detectAiDisabledRemedy(null)).toBeNull();
-  });
-});
-
 describe("noEncryptionKeyMessage", () => {
   it("returns the actionable server-config message for a 422 no_encryption_key", () => {
     expect(noEncryptionKeyMessage(noEncKey())).toMatch(/SECRET_KEY/);
@@ -91,8 +57,8 @@ describe("noEncryptionKeyMessage", () => {
     expect(noEncryptionKeyMessage(err)).toBe(NO_ENCRYPTION_KEY_FALLBACK);
   });
 
-  it("is null for the ai_disabled 422 and for other errors", () => {
-    expect(noEncryptionKeyMessage(aiDisabled())).toBeNull();
+  it("is null for a 422 with another code and for other errors", () => {
+    expect(noEncryptionKeyMessage(new ApiError(422, "x", { code: "other" }))).toBeNull();
     expect(noEncryptionKeyMessage(new ApiError(500, "x"))).toBeNull();
     expect(noEncryptionKeyMessage(new Error("x"))).toBeNull();
   });
@@ -157,8 +123,8 @@ describe("providerKeyNotice", () => {
     expect(n.show).toBe(true);
     expect(n.requireKey).toBe(false);
     expect(n.tone).toBe("info");
-    expect(n.message).toMatch(/Revert to YAML floor/);
-    expect(n.message).toMatch(/keep its current provider/);
+    expect(n.message).toMatch(/Use config file/);
+    expect(n.message).toMatch(/keeps the current provider/);
   });
 
   it("keeps a blank saved override valid when the selection remains blank", () => {
@@ -172,7 +138,7 @@ describe("providerKeyNotice", () => {
     expect(n.show).toBe(true);
     expect(n.requireKey).toBe(false);
     expect(n.tone).toBe("warn");
-    expect(n.message).toMatch(/clear the stored runtime API key/);
+    expect(n.message).toMatch(/delete the saved API key/);
   });
 
   it("requires a key when moving from legacy blank state to a keyed provider", () => {
@@ -203,12 +169,52 @@ describe("runtime AI endpoint settings", () => {
 
   it.each(["yaml", "override"] as const)("requires a fresh key for an unchanged inherited URL from %s without a runtime key", (source) => {
     const view = { ...savedCustom, source };
-    const blocked = buildAISettingsSave(view, false, "custom", "  ", view.base_url);
+    const blocked = buildAISettingsSave(view, true, "custom", "  ", view.base_url);
     expect(blocked.requireKey).toBe(true);
     expect(blocked.endpointNotice).toMatchObject({ show: true, requireKey: true });
     const result = buildAISettingsSave(view, false, "custom", " fresh-key ", view.base_url);
     expect(result.requireKey).toBe(false);
     expect(result.input).toEqual({ enabled: false, provider: "openai", apiKey: "fresh-key", baseURL: view.base_url });
+  });
+
+  it.each([
+    ["openai", ""], ["gemini", ""], ["custom", savedCustom.base_url], ["custom", "https://new.example/v1"], ["custom", ""],
+  ])("with AI off, saves without a key for %s %s and asks for none", (provider, url) => {
+    for (const view of [savedCustom, { ...savedCustom, provider: "", base_url: "" }, { ...savedCustom, provider: "deepseek", base_url: "", source: "override" as const, key_set: true }]) {
+      const result = buildAISettingsSave(view, false, provider, "", url);
+      expect(result.requireKey || result.customEndpointMissing).toBe(false);
+      expect(`${result.providerNotice.message} ${result.endpointNotice.message}`).not.toMatch(/enter|required/i);
+      expect(result.keepsRest).toBe(true);
+      expect(buildAISettingsInput(result.input.enabled, result.input.provider, result.input.apiKey, result.input.baseURL)).toEqual({ enabled: false });
+    }
+  });
+
+  describe("the config file's own AI", () => {
+    const file = { ...savedCustom, provider: "", base_url: "", yaml_base_url: "", yaml_provider: "deepseek", yaml_usable: true, source: "override" as const };
+
+    it.each([
+      ["a provider", file, "deepseek", ""],
+      ["an address", { ...file, base_url: "https://llm.example/v1", yaml_base_url: "https://llm.example/v1", yaml_provider: "openai" }, "custom", "https://llm.example/v1"],
+    ])("needs no key when nothing differs from %s in the file", (_, view, provider, url) => {
+      for (const enabled of [true, false]) {
+        const result = buildAISettingsSave(view, enabled, provider, "", url);
+        expect(result.requireKey || result.providerNotice.show || result.endpointNotice.show || result.keepsRest).toBe(false);
+        expect(result.input).toEqual({ enabled, provider: "", apiKey: "", baseURL: undefined });
+      }
+    });
+
+    it.each([
+      ["the file has no usable AI", { ...file, yaml_usable: false }, "deepseek"],
+      ["another provider is chosen", file, "gemini"],
+      ["another provider is saved", { ...file, provider: "ollama" }, "deepseek"],
+      ["a key for another provider is saved", { ...file, provider: "gemini", key_set: true }, "deepseek"],
+    ])("still needs a key when %s", (_, view, provider) => {
+      expect(buildAISettingsSave(view, true, provider, "", "").requireKey).toBe(true);
+    });
+
+    it("points back to the config file when its provider is chosen over a saved one", () => {
+      expect(buildAISettingsSave({ ...file, provider: "ollama" }, true, "deepseek", "", "").providerNotice.message).toMatch(/choose Use config file below/);
+    });
   });
 
   it.each([true, false])("preserves an unchanged custom override and usable runtime key with inherited=%s", (inherited) => {
@@ -251,7 +257,7 @@ describe("runtime AI endpoint settings", () => {
     const native = buildAISettingsSave(savedCustom, true, "ollama", "", savedCustom.base_url);
     expect(native.requireKey).toBe(false);
     expect(native.input).toEqual({ enabled: true, provider: "ollama", apiKey: "", baseURL: "" });
-    expect(native.endpointNotice.message).toMatch(/clear the stored runtime API key/);
+    expect(native.endpointNotice.message).toMatch(/delete the saved API key/);
     const changed = buildAISettingsSave(savedCustom, true, "custom", "", "https://new.example/v1");
     expect(changed.requireKey).toBe(true);
     expect(changed.input.provider).toBe("openai");
@@ -285,7 +291,7 @@ describe("runtime AI endpoint settings", () => {
     });
   });
 
-  it("trims custom endpoint and provider credentials from the PUT payload", () => {
+  it("trims custom endpoint and Check the API key from the PUT payload", () => {
     expect(
       buildAISettingsInput(true, " openai ", " secret ", " https://llm.example/v1 "),
     ).toEqual({

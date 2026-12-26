@@ -13,6 +13,7 @@ import (
 
 	kubechanges "github.com/VersusControl/versus-incident/pkg/kubernetes/changes"
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 )
 
@@ -194,7 +195,7 @@ func (service *Service) startInventory(parent context.Context) {
 	}
 	service.changes.inventories[scope] = cache
 	service.changes.mu.Unlock()
-	go service.runInventory(ctx, cache)
+	safego.Go("kubernetes inventory", func() { service.runInventory(ctx, cache) })
 }
 
 // inheritInventory hands a successor epoch the committed inventory of the
@@ -461,7 +462,7 @@ func inventoryCycleClass(class string) string {
 	switch class {
 	case "":
 		return "unavailable"
-	case "record_rejected", "record_limit", "incomplete_pages", "commit_conflict", "forbidden", "unauthorized", "timeout", "throttled", "unavailable", "budget_exhausted", "unsupported", "syncing", "namespace_scope", "proof_unreachable", "proof_unavailable", "proof_host_not_allowed", "token_endpoint_unreachable",
+	case "record_rejected", "record_limit", "incomplete_pages", "commit_conflict", "forbidden", "unauthorized", "timeout", "throttled", "unavailable", classInternalError, "budget_exhausted", "unsupported", "syncing", "namespace_scope", "proof_unreachable", "proof_unavailable", "proof_host_not_allowed", "token_endpoint_unreachable",
 		// A cycle that read the cluster but could not save or load its
 		// snapshot names the store, never a failed cluster read.
 		"storage_unavailable", "storage_rejected":

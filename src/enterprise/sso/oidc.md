@@ -21,7 +21,7 @@ screen shows **Sign in with Okta**. `maria@acme.com` signs in and lands as a
 |---|---|
 | An OIDC web app at your provider | Your provider's admin console |
 | The issuer URL | Your provider. `<issuer>/.well-known/openid-configuration` must open in a browser. |
-| The Versus redirect URL | **Admin → Identity providers → Add identity provider**, field **Redirect URL (callback)** |
+| The Versus redirect URL | **Admin → Identity providers**, click **Add**, field **Redirect URL (callback)** |
 | Your email domain | For example `acme.com` |
 
 ## 1. Create the app at your provider
@@ -41,7 +41,8 @@ screen shows **Sign in with Okta**. `maria@acme.com` signs in and lands as a
 
 ## 2. Add the provider in Versus
 
-In **Admin → Identity providers**, click **Add identity provider**:
+Open **Admin → Identity providers**. At the top right of the Identity providers
+card, click **Add** and fill in the form:
 
 | Field | Value |
 |---|---|

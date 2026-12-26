@@ -18,7 +18,7 @@ import { useKubernetesCluster, useKubernetesQuery } from "@/lib/useKubernetesClu
 import { FocusMap } from "./FocusMap";
 import { GroupsMap } from "./GroupsMap";
 import { NamespacesMap } from "./NamespacesMap";
-import { cardHealth, cardKind, cardName, cardResource, cardSubtitle, healthDot, replicaText } from "./cardText";
+import { cardHealth, cardKind, cardName, cardResource, cardSubtitle, healthDot, healthText, replicaText } from "./cardText";
 import { drawnResources, filterView, panelGroups, parseShown, resourceTotal, shownParam, unreadKinds, viewKindCounts, type ShownKinds } from "./kindFilter";
 import { KindFilterPanel } from "./KindFilterPanel";
 import { TopologySearch } from "./TopologySearch";
@@ -164,7 +164,7 @@ function FocusDetails({ card, onFocus, onOpen }: { card: KubernetesTopologyCard;
             {/* The word stays in the body text colour, which reads in both themes; the dot carries the colour. */}
             <dd className="flex items-center gap-1.5 text-ink-100" data-health={health}>
               {dot && <span aria-hidden="true" className={clsx("h-2 w-2 shrink-0 rounded-full", dot === "critical" ? "bg-sev-critical" : "bg-sev-warn")} data-health-dot={dot} />}
-              {health}
+              {healthText(health)}
             </dd>
           </>
         )}
@@ -414,7 +414,7 @@ export function KubernetesTopologyPage({ onSelectResource, onOpenWorkloads }: { 
             onClick: c.type === "group" ? () => openGroup(c.group || c.name) : c.type === "resource" && c.ref ? () => focusOn(c.ref as string) : undefined,
             // The map's rule: a row whose next level draws nothing under these kinds is greyed and opens nothing.
             disabled: filtered.disabled.has(c.id),
-            cells: [cardName(c), c.type === "group" ? cardKind(c) : cardSubtitle(c, view.edges), cardHealth(c) ?? ""],
+            cells: [cardName(c), c.type === "group" ? cardKind(c) : cardSubtitle(c, view.edges), healthText(cardHealth(c))],
           }),
         )}
       />
@@ -432,7 +432,7 @@ export function KubernetesTopologyPage({ onSelectResource, onOpenWorkloads }: { 
           key: c.id,
           dashed: c.type === "not_read" || c.external,
           onClick: c.type === "resource" || c.type === "shared_config" ? () => select(c.id) : c.type === "more" && openMore ? () => openMore(c) : undefined,
-          cells: [cardName(c), cardSubtitle(c, view.edges), cardHealth(c) ?? ""],
+          cells: [cardName(c), cardSubtitle(c, view.edges), healthText(cardHealth(c))],
         }))}
       />
     ) : (

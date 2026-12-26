@@ -214,11 +214,11 @@ function SecretForm({
           onSuccess();
         } catch (err) {
           if (err instanceof ApiError && err.status === 401) {
-            setError("Credential rejected by the agent.");
+            setError("That secret was not accepted. Check it and try again.");
           } else if (err instanceof Error) {
             setError(err.message);
           } else {
-            setError("Unable to reach the agent.");
+            setError("Could not reach Versus. Check your connection, then try again.");
           }
         } finally {
           setBusy(false);

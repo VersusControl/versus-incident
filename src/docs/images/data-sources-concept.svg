@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="430" viewBox="0 0 760 430" style="max-width:100%;height:auto" role="img" aria-label="On the left, your backends: log backends Loki, Elasticsearch, Graylog, Splunk, SigNoz, CloudWatch Logs and file, and with Enterprise, metrics from Prometheus and CloudWatch Metrics and traces from Tempo and SigNoz; in the middle, Versus reads them read only on a schedule, then learns what normal looks like, its patterns and normal rates; on the right, when something is new or unexpected, a new pattern or a lasting change in a normal rate, Versus raises one incident, WARN and open, Anomaly: checkout-api via loki:checkout-logs, sent to your channels Slack, Teams and Email">
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="430" viewBox="0 0 760 430" style="max-width:100%;height:auto" role="img" aria-label="On the left, your backends: log backends Loki, Elasticsearch, Graylog, Splunk, SigNoz, CloudWatch Logs and file, and with Enterprise, metrics from Prometheus and CloudWatch Metrics and traces from Tempo and SigNoz; in the middle, Versus reads them read only on a schedule, then learns what normal looks like, its patterns and normal rates; on the right, when something is new or unexpected, a new pattern or a lasting change in a normal rate, Versus raises one incident, WARN and open, Spike in checkout-api via loki:checkout-logs, sent to your channels Slack, Teams and Email">
   <title>Versus reads the backends you already have</title>
   <desc>Left: log backends, and Enterprise metric and trace backends; middle: Versus reads them read only on a schedule and learns normal patterns and rates; right: something new or unexpected becomes one incident for checkout-api, sent to Slack, Teams and Email</desc>
   <defs>
@@ -84,7 +84,7 @@
   <text x="560" y="244" class="f11 b amb mid">WARN</text>
   <rect x="592" y="231" width="44" height="18" rx="9" fill="#FFFFFF" stroke="#12222F"/>
   <text x="614" y="244" class="f11 nm mid">open</text>
-  <text x="536" y="270" class="f14 b nm">Anomaly: checkout-api</text>
+  <text x="536" y="270" class="f14 b nm">Spike in checkout-api</text>
   <text x="536" y="290" class="c f11">via loki:checkout-logs</text>
 
   <rect class="ch" x="522" y="337" width="62" height="36" rx="10"/>

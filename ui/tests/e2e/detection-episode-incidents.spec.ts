@@ -102,9 +102,9 @@ test("incident list and detail show cumulative occurrences and last seen", async
   await page.goto("/incidents");
   await signIn(page);
 
-  await expect(page.getByText(/500 occurrences · last seen/i)).toBeVisible();
-  const listLastSeen = page.getByText(/500 occurrences · last seen/i);
-  await expect(listLastSeen).toContainText("500 occurrences");
+  await expect(page.getByText(/^last seen /)).toBeVisible();
+  const listLastSeen = page.getByText("500 occurrences").locator("xpath=..");
+  await expect(listLastSeen).toContainText("last seen");
 
   await page.getByRole("link", { name: "Checkout failures" }).click();
   await expect(page).toHaveURL(new RegExp(`/incidents/${incidentID}$`));

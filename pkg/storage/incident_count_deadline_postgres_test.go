@@ -135,6 +135,46 @@ func TestPostgresIncidentCountsStopInTheDatabase(t *testing.T) {
 	}
 }
 
+// Analysis reads end inside the database too, so a page that waits for them
+// gives its connection and memory back.
+func TestPostgresAnalysisReadsStopInTheDatabase(t *testing.T) {
+	provider := newTestPostgres(t)
+	storage.SetIncidentListTimeout(provider, shortCountLimit)
+	db, err := sql.Open("pgx", os.Getenv("TEST_POSTGRES_DSN"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	pager := provider.(storage.AnalysisPager)
+	for what, read := range map[string]func() error{
+		"one analysis":             func() error { _, err := provider.GetAnalysis("an-1"); return err },
+		"analyses of one incident": func() error { _, err := provider.ListAnalysesByIncident("inc-1", 10); return err },
+		"page":                     func() error { _, err := pager.ListAnalysesPage(0, 10); return err },
+		"count":                    func() error { _, err := pager.CountAnalyses(); return err },
+	} {
+		t.Run(what, func(t *testing.T) {
+			lock, err := db.BeginTx(t.Context(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = lock.Rollback() }()
+			if _, err := lock.ExecContext(t.Context(), `LOCK TABLE vs_analyses IN ACCESS EXCLUSIVE MODE`); err != nil {
+				t.Fatal(err)
+			}
+			result := make(chan error, 1)
+			go func() { result <- read() }()
+			err = storage.WaitFor(t, result, "the read behind a table lock returns")
+			var pgErr *pgconn.PgError
+			if !errors.Is(err, storage.ErrListTimeout) || !errors.As(err, &pgErr) || pgErr.Code != "57014" {
+				t.Errorf("the read returned %v, want a timeout from the database (57014)", err)
+			}
+		})
+	}
+	if _, err := provider.GetAnalysis("an-1"); !errors.Is(err, storage.ErrNotFound) {
+		t.Errorf("a missing analysis gives %v, want not found", err)
+	}
+}
+
 // A count whose caller's context ends stops at once and is not reported as a
 // timeout.
 func TestPostgresWindowCountFollowsItsContext(t *testing.T) {

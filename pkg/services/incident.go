@@ -4,63 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/VersusControl/versus-incident/pkg/common"
 	"github.com/VersusControl/versus-incident/pkg/config"
 	"github.com/VersusControl/versus-incident/pkg/core"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 	"github.com/VersusControl/versus-incident/pkg/tenancy"
 	"github.com/VersusControl/versus-incident/pkg/utils"
+	"github.com/google/uuid"
 
 	m "github.com/VersusControl/versus-incident/pkg/models"
 )
-
-// CreateIncident ingests one inbound alert. It returns an error only when the
-// incident could not be recorded: once the record is stored, a channel or
-// on-call failure is written onto the incident instead of being returned, so a
-// sender that retries on error never turns one alert into many incidents.
-func CreateIncident(teamID string, content *map[string]interface{}, params ...*map[string]string) error {
-	return IngestIncident(teamID, content, params...).Err
-}
-
-// IntakeOutcome is what an inbound alert produced. Stored reports whether the
-// incident record was written. NotifyStatus and NotifyError carry the channel
-// fan-out result ("sent", "partial", "failed", "none"), and OnCallError the
-// escalation failure, all of which are also persisted on the incident.
-type IntakeOutcome struct {
-	IncidentID   string
-	Stored       bool
-	NotifyStatus string
-	NotifyError  string
-	OnCallError  string
-	// Err is set only when the incident was not stored; retrying is then
-	// safe because nothing was recorded.
-	Err error
-}
-
-// IngestIncident is CreateIncident with the full outcome, for intake
-// endpoints that report the delivery result to the sender.
-func IngestIncident(teamID string, content *map[string]interface{}, params ...*map[string]string) IntakeOutcome {
-	result := createIncident(teamID, content, incidentCreateOptions{}, params...)
-	outcome := IntakeOutcome{
-		IncidentID:   result.IncidentID,
-		Stored:       result.Stored,
-		NotifyStatus: result.NotifyStatus,
-		NotifyError:  result.NotifyError,
-		OnCallError:  result.OnCallError,
-		Err:          result.Err,
-	}
-	if result.Stored {
-		if result.Err != nil {
-			log.Printf("incident: %s stored; delivery error recorded on the incident: %s", result.IncidentID, utils.SafeErrorText(result.Err))
-		}
-		outcome.Err = nil
-	}
-	return outcome
-}
 
 type incidentCreateOptions struct {
 	Context    context.Context
@@ -77,12 +33,18 @@ type incidentCreateResult struct {
 	NotifyStatus string
 	NotifyError  string
 	OnCallError  string
+	// RoutingNotice says that a parameter asked for a target that
+	// can't be used.
+	RoutingNotice string
 	// OnCallTriggered reports that the on-call workflow accepted this
 	// incident for escalation.
 	OnCallTriggered bool
 	Err             error
 }
 
+// createIncident stores an incident Versus found itself and sends it the way
+// IngestIncidents sends inbound alerts. It returns with the result, or after
+// answerWithin with what is known by then.
 func createIncident(teamID string, content *map[string]interface{}, options incidentCreateOptions, params ...*map[string]string) incidentCreateResult {
 	result := incidentCreateResult{}
 	ctx := options.Context
@@ -96,15 +58,29 @@ func createIncident(teamID string, content *map[string]interface{}, options inci
 		result.Err = err
 		return result
 	}
-	// Emit interception — the alert-fatigue choke point. It runs FIRST so a
-	// held-back finding never touches config or provider building. A nil
+	// Where it goes is resolved for this incident with runtime override, YAML
+	// and default precedence, on a clone of the config.
+	var p *map[string]string
+	if len(params) > 0 {
+		p = params[0]
+	}
+	known := config.AlertSettingsKnown()
+	resolve := sync.OnceValues(func() (*config.Config, string) { return config.ResolveForAlert(ctx, p) })
+
+	// Emit interception — the alert-fatigue choke point. It runs before any
+	// provider is built, and only one that wants the targets needs the config. A nil
 	// interceptor (community mode) or a panic fails open to EmitProceed, so an
 	// untouched OSS binary pages exactly as before. EmitSuppress/Group/Delay
 	// mean "do not page the primary channels" — the wrapper has already
 	// recorded the finding in its own store; OSS records nothing extra and
 	// returns without error. EmitDivert restricts the fan-out to the named
 	// channels below.
-	decision := resolveEmitDecision(*content, teamID)
+	attempt := EmitAttempt{Content: *content, TeamID: teamID}
+	if wantsTargets(emitInterceptor()) {
+		cfg, _ := resolve()
+		attempt.Targets = emitTargets(cfg)
+	}
+	decision := resolveEmitDecision(attempt)
 	result.Decision = decision
 	switch decision.Action {
 	case EmitSuppress, EmitGroup:
@@ -124,255 +100,228 @@ func createIncident(teamID string, content *map[string]interface{}, options inci
 		}
 	}
 
-	var cfg *config.Config
+	cfg, notice := resolve()
+	result.RoutingNotice = notice
 
-	// Resolve the effective config for THIS incident with runtime-override →
-	// YAML → default precedence, on a per-request clone (never mutating global
-	// config). The runtime channel override (nil-inert in OSS) overlays a
-	// channel's credentials + enable; the existing per-incident routing params
-	// still apply on top. CreateIncident has no request ctx today, so the
-	// single-org resolver uses its boot-pinned org via context.Background — no
-	// signature change to the emission path. Providers are rebuilt from this
-	// clone every call (no sender cache), so a runtime channel change takes
-	// effect on the NEXT incident with no restart (read-through hot-reload).
-	var p *map[string]string
-	if len(params) > 0 {
-		p = params[0]
+	hint := sourceHint(params...)
+	draft := draftIncident(teamID, *content, cfg, notice, options.IncidentID, options.SkipOnCall)
+	result.IncidentID = draft.incident.ID
+	// EmitDivert restricts the channels to the interceptor's; every other
+	// verdict keeps all of them. The rest is the same for both.
+	d := alertSends.newDelivery(cfg, applyEmitRouting(decision, alertSends.channelsOf(context.Background(), cfg)), draft, !options.SkipOnCall)
+	d.saved, d.params, d.routing, d.notice, d.teamID = store, p, config.RoutingParams(ctx, p), notice, teamID
+	d.orgID, d.share, d.onResult, d.factBytes = storage.NormalizeOrgID(options.OrgID), findingShare, decision.OnResult, decision.factBytes
+	d.mayMissChannels(known, decision)
+	d.autoResolve = shouldAutoResolveWebhook(draft.resolved, resolveSource(*content, hint), alertSends.readIntakeSettings(store))
+	d.setCost(alertCost(draft.content, 1))
+	if options.Detection != nil {
+		d.deliveryID = options.Detection.DeliveryID()
 	}
-	cfg = config.GetConfigForAlert(ctx, p)
 
-	// Initialization of providers and alert
-	factory := common.NewAlertProviderFactory(cfg)
-	factory.SetContext(ctx)
-	providers, err := factory.CreateProviders()
-	if err != nil {
-		result.Err = fmt.Errorf("failed to create providers: %v", err)
+	rec, exists := buildIncidentRecord(draft.incident, cfg, draft.content, draft.resolved, hint), false
+	rec.OrgID = d.orgID
+	if options.Detection != nil {
+		if store != nil {
+			if existing, err := store.GetIncident(rec.ID); err == nil {
+				exists = true
+				rec = withNewContent(existing, draft.content, hint)
+			}
+		}
+		applyDetectionDecision(rec, *options.Detection)
+	}
+	if !options.SkipOnCall {
+		// On-call is recorded as started only once it is.
+		rec.OnCallTriggered = false
+	}
+	if rec.Resolved {
+		d.onCall = false
+	}
+	if rec.DetectionLastSeen != nil {
+		at := *rec.DetectionLastSeen
+		d.seenAt = &at
+	}
+	d.takePlaces(rec)
+	withDeliveryID(draft.incident, d.deliveryID)
+
+	err := errNoStorage
+	if store != nil {
+		err = saveFinding(d, rec, exists, options.Detection != nil)
+	}
+	if err != nil && store != nil && utils.IsKubernetesIssueIncident(draft.content) {
+		// Its claim is retried, and with it the incident.
+		alertSends.refuseAll([]*alertDelivery{d}, errNotAccepted)
+		result.Err = fmt.Errorf("persist detection incident: %w: %w", storage.ErrIncidentNotStored, err)
 		return result
 	}
-
-	// EmitDivert restricts the fan-out to the interceptor's channels; every
-	// other verdict keeps the full built set (fail-open). The incident is still
-	// persisted and still gets its AckURL / on-call per the normal rules — only
-	// the delivery channel set changes.
-	providers = applyEmitRouting(decision, providers)
-	attempted := make([]string, 0, len(providers))
-	for _, provider := range providers {
-		attempted = append(attempted, provider.Name())
+	d.stores(err)
+	d.failShelved()
+	if err == nil && d.waitsForAck() {
+		core.GetOnCallWorkflow().MarkWaiting([]string{d.id}, d.pageIn)
 	}
+	alertSends.start(d)
+	d.await(ctx)
 
-	alert := core.NewAlert(providers...)
-
-	// Skip AckURL and On-Call if resolved alert
-	resolved := isResolved(*content)
-
-	// Webhook auto-resolve: an incident that arrived via the PUBLIC webhook
-	// intake — and is NOT already resolved by its payload — runs the FULL
-	// normal unresolved webhook flow (AckURL injection when on-call is enabled,
-	// persist, fan out, start on-call escalation), and is THEN stamped resolved
-	// in backend storage as a follow-up write. The only delta versus a normal
-	// webhook incident is the persisted resolved / resolved_at: alerting,
-	// AckURL, and on-call are identical. It is default ON and operator-
-	// toggleable, and scoped STRICTLY to the webhook origin (durable source ==
-	// "webhook"), so SNS/SQS transports and agent-emitted incidents are never
-	// auto-resolved. The intake blob is read once per request, mirroring how
-	// effective config is resolved above.
-	hint := sourceHint(params...)
-	autoResolve := shouldAutoResolveWebhook(resolved, resolveSource(*content, hint), LoadIntakeSettings(store))
-
-	incident := m.NewIncident(teamID, content, resolved)
-	if options.IncidentID != "" {
-		incident.ID = options.IncidentID
+	outcome := d.outcome()
+	result.Stored = outcome.Stored
+	if store != nil {
+		result.NotifyStatus, result.NotifyError = outcome.NotifyStatus, outcome.NotifyError
 	}
-	result.IncidentID = incident.ID
+	result.OnCallError = outcome.OnCallError
+	result.OnCallTriggered, result.Err = d.findingResult()
+	return result
+}
 
-	// Dereference the Pointer and add AckURL if needed. Auto-resolve does NOT
-	// gate this: only a payload-resolved incident skips the AckURL, exactly as
-	// a normal incident would.
-	contentClone := make(map[string]interface{})
-	for k, v := range *content {
-		contentClone[k] = v
+// findingShare is the source of the incidents Versus found itself.
+const findingShare = "versus"
+
+// withNewContent merges a later notification into the incident that exists.
+func withNewContent(rec *storage.IncidentRecord, content map[string]interface{}, hint string) *storage.IncidentRecord {
+	merged := make(map[string]interface{}, len(rec.Content)+len(content))
+	for key, value := range rec.Content {
+		merged[key] = value
+	}
+	for key, value := range content {
+		merged[key] = value
+	}
+	rec.Title, rec.Service, rec.Source = ExtractTitle(content), ExtractService(content), resolveSource(content, hint)
+	rec.Content = merged
+	return rec
+}
+
+// saveFinding stores the incident with what is to be done for it.
+func saveFinding(d *alertDelivery, rec *storage.IncidentRecord, exists, detection bool) error {
+	_, resumable := store.(storage.PendingDeliveryStore)
+	if resumable && !exists {
+		if err := alertSends.saveDeliveries(store, storeLimit.get(), []*alertDelivery{d}); !errors.Is(err, storage.ErrIncidentExists) {
+			return err
+		}
+	}
+	saved := *rec
+	if err := alertSends.storage.doIn(workCalls, storeLimit.get(), func(context.Context) error { return saveIncidentRecord(&saved, detection) }); err != nil {
+		return err
+	}
+	if !resumable {
+		return nil
+	}
+	// The first notification may not be finished, so this one has its own name.
+	d.key = d.id + "/" + uuid.NewString()
+	pending := store.(storage.PendingDeliveryStore)
+	add := func() error {
+		left := d.leftToSave()
+		if left == nil {
+			return nil
+		}
+		err := alertSends.storage.doIn(workCalls, storeLimit.get(), func(ctx context.Context) error {
+			return pending.AddIncidents(ctx, nil, []*storage.PendingDelivery{left}, alertSends.hold())
+		})
+		if err == nil {
+			d.pending = pending
+		}
+		return err
+	}
+	err := add()
+	if errors.Is(err, storage.ErrDeliveryExists) {
+		// An earlier notification still waits to page, and one page is enough.
+		d.onCall = false
+		err = add()
+	}
+	if errors.Is(err, storage.ErrUnsupported) {
+		return nil
+	}
+	return err
+}
+
+// await returns when the delivery has its result. When the storage has the
+// delivery it returns earlier too: with ctx, when Versus stops, and after
+// answerWithin. The rest then goes on without the caller.
+func (d *alertDelivery) await(ctx context.Context) {
+	if d.pendingStore() == nil {
+		select {
+		case <-d.finished:
+		case <-alertSends.stopping:
+		}
+		return
+	}
+	limit := time.NewTimer(answerWithin)
+	defer limit.Stop()
+	select {
+	case <-d.finished:
+	case <-limit.C:
+	case <-ctx.Done():
+	case <-alertSends.stopping:
+	}
+}
+
+// findingResult is what the agent learns: whether on-call was started, and what
+// failed so far.
+func (d *alertDelivery) findingResult() (onCallStarted bool, err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var failed []error
+	for i, channel := range d.channels {
+		if d.states[i].err != nil {
+			failed = append(failed, fmt.Errorf("%s: %w", channel, d.states[i].err))
+		}
+	}
+	if d.refused != nil {
+		failed = append(failed, d.refused)
+	}
+	if d.page.err != nil {
+		failed = append(failed, fmt.Errorf("oncall: %w", d.page.err))
+	}
+	return d.onCall && !d.acked && d.page.err == nil && (d.waits || d.page.done), errors.Join(failed...)
+}
+
+// incidentDraft is an alert turned into an incident that is not stored yet.
+type incidentDraft struct {
+	incident *m.Incident
+	// content is what is stored: the alert, its AckURL, and a notice when it
+	// asked for a target that can't be used.
+	content  map[string]interface{}
+	resolved bool
+}
+
+// draftIncident gives an alert its incident ID and, when on-call will wait for
+// an acknowledgement, the link for it. id names an incident that exists
+// already; empty makes a new one.
+//
+// A webhook incident that is resolved on intake gets the same treatment as any
+// other: it runs the FULL normal unresolved flow (AckURL, persist, fan out,
+// start on-call escalation) and is stamped resolved after that. That is
+// default ON and operator-toggleable, and scoped STRICTLY to the webhook
+// origin (durable source == "webhook"), so SNS/SQS transports and agent-emitted
+// incidents are never auto-resolved.
+func draftIncident(teamID string, content map[string]interface{}, cfg *config.Config, routingNotice, id string, skipOnCall bool) incidentDraft {
+	draft := incidentDraft{resolved: isResolved(content), content: make(map[string]interface{}, len(content)+1)}
+	for key, value := range content {
+		draft.content[key] = value
+	}
+	if routingNotice != "" {
+		draft.content["RoutingNotice"] = routingNotice
+	}
+	// Only Versus makes the acknowledge link. A sender could lead people elsewhere.
+	if _, set := draft.content["AckURL"]; set {
+		delete(draft.content, "AckURL")
+		content = draft.content
+	}
+	draft.incident = m.NewIncident(teamID, &content, draft.resolved)
+	if id != "" {
+		draft.incident.ID = id
 	}
 
 	// The ack link only has value until on-call escalates, so its lifetime is
 	// the effective on-call acknowledgment wait window for THIS incident
 	// (cfg.OnCall.WaitMinutes already reflects any oncall_wait_minutes override
-	// applied during config resolution above). When that window is zero on-call
+	// applied during config resolution). When that window is zero on-call
 	// triggers immediately, so an ack can never forestall escalation — a
 	// dead/instantly-expired link is worse than none, so we emit no AckURL.
-	if !resolved && cfg.OnCall.Enable && !options.SkipOnCall && cfg.OnCall.WaitMinutes > 0 && (!utils.IsKubernetesIssueIncident(contentClone) || cfg.PublicHost != "") {
+	// The same goes for a link made while the shared signing key is missing.
+	if !draft.resolved && !ackKeyMissing.Load() && cfg.OnCall.Enable && !skipOnCall && cfg.OnCall.WaitMinutes > 0 && (!utils.IsKubernetesIssueIncident(content) || cfg.PublicHost != "") {
 		ttl := time.Duration(cfg.OnCall.WaitMinutes) * time.Minute
-		ackURL := AckURL(cfg, incident.ID, ttl)
-		contentClone["AckURL"] = ackURL
-
-		incident.Content = &contentClone
+		draft.content["AckURL"] = AckURL(cfg, draft.incident.ID, ttl)
+		draft.incident.Content = &draft.content
 	}
-
-	// Persist FIRST so every received alert is recorded, even if a
-	// downstream channel later fails. Failures here are non-fatal. The record
-	// is persisted with its live resolved state (payload-resolved only); a
-	// webhook auto-resolve is applied as a follow-up write AFTER fan-out and
-	// on-call, so it never gates them.
-	var rec *storage.IncidentRecord
-	var persistErr error
-	if store != nil {
-		rec = buildIncidentRecord(incident, cfg, contentClone, resolved, hint)
-		rec.OrgID = storage.NormalizeOrgID(options.OrgID)
-		if options.Detection != nil {
-			if existing, err := store.GetIncident(incident.ID); err == nil {
-				rec = existing
-				rec.Title = ExtractTitle(contentClone)
-				rec.Service = ExtractService(contentClone)
-				rec.Source = resolveSource(contentClone, hint)
-				merged := make(map[string]interface{}, len(rec.Content)+len(contentClone))
-				for key, value := range rec.Content {
-					merged[key] = value
-				}
-				for key, value := range contentClone {
-					merged[key] = value
-				}
-				rec.Content = merged
-			}
-			applyDetectionDecision(rec, *options.Detection)
-		}
-		if !options.SkipOnCall {
-			// On-call is recorded as started only once the provider has
-			// accepted the page, below. A send that dies before then leaves
-			// the flag off, so its retry still pages.
-			rec.OnCallTriggered = false
-		}
-		rec.ChannelsEnabled = attempted
-		rec.NotifyStatus = "pending"
-		if err := saveIncidentRecord(rec, options.Detection != nil); err != nil {
-			if utils.IsKubernetesIssueIncident(contentClone) {
-				result.Err = fmt.Errorf("persist detection incident: %w", err)
-				return result
-			}
-			log.Printf("incident: persist warning: %v", err)
-		} else {
-			result.Stored = true
-		}
-		result.NotifyStatus = rec.NotifyStatus
-	}
-
-	// A claimed detection notification carries its delivery ID to every
-	// channel: in the template data, and as a header where the channel is a
-	// webhook. It is the same on every attempt to send this notification and
-	// is not stored on the incident.
-	if options.Detection != nil && incident.Content != nil {
-		if deliveryID := options.Detection.DeliveryID(); deliveryID != "" {
-			sendContent := make(map[string]interface{}, len(*incident.Content)+1)
-			for key, value := range *incident.Content {
-				sendContent[key] = value
-			}
-			sendContent["DeliveryID"] = deliveryID
-			incident.Content = &sendContent
-			incident.DeliveryID = deliveryID
-		}
-	}
-
-	// Fan out to every enabled channel. SendAllAlerts (unlike the
-	// legacy SendAlert) does NOT short-circuit on the first failure —
-	// a broken Slack must not silently mute Telegram or Email.
-	fanOut := alert.SendAllAlerts(incident)
-	sendErr := utils.SafeError(fanOut.Err)
-
-	// Stamp the final fan-out outcome so the UI can show whether the
-	// alert actually reached its channels. ChannelsEnabled is every
-	// channel the fan-out tried, ChannelsNotified the ones that
-	// succeeded; their difference is the failed set. "none" means there
-	// was no channel to try, which is not the same as a delivery.
-	if store != nil && rec != nil {
-		if options.Detection != nil {
-			if latest, err := store.GetIncident(rec.ID); err == nil {
-				rec = latest
-			}
-		}
-		rec.ChannelsEnabled = attempted
-		rec.ChannelsNotified = fanOut.Succeeded
-		switch {
-		case len(attempted) == 0:
-			rec.NotifyStatus = "none"
-			rec.NotifyError = ""
-		case sendErr == nil:
-			rec.NotifyStatus = "sent"
-			rec.NotifyError = ""
-		case len(fanOut.Succeeded) == 0:
-			rec.NotifyStatus = "failed"
-			rec.NotifyError = utils.SafeErrorText(sendErr)
-		default:
-			rec.NotifyStatus = "partial"
-			rec.NotifyError = utils.SafeErrorText(sendErr)
-		}
-		if err := saveIncidentRecord(rec, options.Detection != nil); err != nil {
-			if utils.IsKubernetesIssueIncident(contentClone) {
-				persistErr = err
-			}
-			log.Printf("incident: persist status warning: %v", err)
-		}
-		result.NotifyStatus = rec.NotifyStatus
-		result.NotifyError = rec.NotifyError
-	}
-
-	// On-call escalation. We still kick this off even when *some*
-	// channels failed — partial delivery is exactly the case where an
-	// escalation matters most. Only skip when no channel succeeded
-	// AND there are no channels configured at all (nothing to escalate
-	// off of).
-	var oncallErr error
-	if !resolved && cfg.OnCall.Enable && !options.SkipOnCall && (rec == nil || !rec.Resolved) {
-		if !core.IsOnCallWorkflowInitialized() {
-			// On-call was requested (globally or via a per-incident
-			// override) but the workflow singleton was never initialized
-			// at boot — escalation is simply skipped so the incident still
-			// persists and the caller keeps running instead of panicking.
-			log.Printf("incident: on-call requested for %s but workflow not initialized; skipping on-call", incident.ID)
-		} else {
-			workflow := core.GetOnCallWorkflow()
-			err := workflow.StartContext(ctx, incident.ID, cfg.OnCall)
-			result.OnCallTriggered = err == nil
-			if err != nil {
-				err = utils.SafeError(err)
-				oncallErr = err
-				result.OnCallError = err.Error()
-			}
-			// Record the outcome only now that the provider answered: the
-			// stored flag says on-call started only when it did. A failed
-			// save leaves the flag off, so a retry pages rather than
-			// trusting a page that never went out.
-			if store != nil && rec != nil {
-				rec.OnCallTriggered = err == nil
-				rec.OnCallError = result.OnCallError
-				if err := saveIncidentRecord(rec, options.Detection != nil); err != nil {
-					log.Printf("incident: persist oncall status warning: %v", err)
-				}
-			}
-		}
-	}
-
-	// Webhook auto-resolve finalize: the full unresolved flow above (AckURL,
-	// fan-out, on-call) has already run byte-for-byte as a normal incident.
-	// The ONLY additional effect is to stamp the stored record resolved so it
-	// leaves the open list — the same load / set resolved+resolved_at / save
-	// the admin resolve endpoint performs.
-	if autoResolve && store != nil && rec != nil {
-		now := time.Now().UTC()
-		rec.Resolved = true
-		rec.ResolvedAt = &now
-		if err := saveIncidentRecord(rec, options.Detection != nil); err != nil {
-			log.Printf("incident: persist auto-resolve warning: %v", err)
-		}
-	}
-
-	switch {
-	case sendErr != nil && oncallErr != nil:
-		result.Err = fmt.Errorf("send: %w; oncall: %v", sendErr, oncallErr)
-	case sendErr != nil:
-		result.Err = sendErr
-	case oncallErr != nil:
-		result.Err = oncallErr
-	}
-	result.Err = errors.Join(result.Err, persistErr)
-	return result
+	return draft
 }
 
 func saveIncidentRecord(rec *storage.IncidentRecord, detection bool) error {
@@ -586,20 +535,8 @@ func enabledChannels(cfg *config.Config) []string {
 	return out
 }
 
-// isResolved checks if the alert is resolved by checking common status fields
+// isResolved reports whether the sender says that the problem is over. Such an
+// alert starts no on-call page.
 func isResolved(content map[string]interface{}) bool {
-	// List of common field names that might indicate status
-	statusFields := []string{"status", "state", "alertState"}
-
-	for _, field := range statusFields {
-		if val, ok := content[field]; ok {
-			if strVal, isString := val.(string); isString {
-				// Case-insensitive check for "resolved"
-				return strings.EqualFold(strVal, "resolved")
-			}
-		}
-	}
-
-	// Not resolved (trigger On-Call)
-	return false
+	return utils.ReadAlertState(content) == utils.AlertOver
 }

@@ -24,6 +24,8 @@ import {
   fieldSetLabel,
   initialChannelValues,
   noEncryptionKeyMessage,
+  passwordRequiredMessage,
+  smtpPasswordNeeded,
   type ChannelName,
 } from "@/lib/agentChannels";
 import { ChannelIcon } from "@/components/ChannelIcon";
@@ -34,6 +36,7 @@ import { FormRow, SETTINGS_INPUT, Switch } from "@/components/settings/FormContr
 import { useEffectiveRole } from "@/lib/useEffectiveRole";
 import { adminGateState } from "@/lib/role";
 import { useToast } from "@/components/toastContext";
+import { errorSentence } from "@/lib/plainText";
 
 // AgentChannelsSettingsControl — the operator surface for the Enterprise
 // runtime notification-channel config override (Item 2, the runtimeai sibling).
@@ -135,9 +138,7 @@ export function AgentChannelsSettingsControl() {
         <CardPad className="flex items-center justify-between gap-3 text-xs">
           <span className="flex items-center gap-1.5 text-sev-critical">
             <AlertCircle size={13} />
-            {settings.error instanceof Error
-              ? settings.error.message
-              : "Couldn't read channel settings."}
+            {errorSentence(settings.error, "Couldn't read channel settings.")}
           </span>
           <button className="btn" onClick={() => settings.refetch()}>
             Retry
@@ -183,7 +184,7 @@ export function AgentChannelsSettingsControl() {
               {isOverride && (
                 <span
                   className="size-1.5 rounded-full bg-link"
-                  aria-label="has a runtime override"
+                  aria-label="has settings saved here"
                 />
               )}
             </button>
@@ -254,9 +255,10 @@ function ChannelCard({
         });
         return; // surfaced inline below
       }
+      if (passwordRequiredMessage(err)) return; // shown at the password field
       toast.push({
         title: `Couldn't save ${channelLabel(channel)}`,
-        description: err instanceof Error ? err.message : String(err),
+        description: errorSentence(err),
         tone: "error",
       });
     },
@@ -272,7 +274,7 @@ function ChannelCard({
     onError: (err) => {
       toast.push({
         title: `Couldn't revert ${channelLabel(channel)}`,
-        description: err instanceof Error ? err.message : String(err),
+        description: errorSentence(err),
         tone: "error",
       });
     },
@@ -284,7 +286,7 @@ function ChannelCard({
     onError: (err) =>
       toast.push({
         title: `${channelLabel(channel)} test failed`,
-        description: err instanceof Error ? err.message : String(err),
+        description: errorSentence(err),
         tone: "error",
       }),
   });
@@ -292,6 +294,8 @@ function ChannelCard({
   const busy = save.isPending || clear.isPending || test.isPending;
   const onOverride = view?.source === "override";
   const noKeyMsg = noEncryptionKeyMessage(save.error);
+  const mailServerChanged = smtpPasswordNeeded(channel, view, values);
+  const passwordError = values.password?.trim() ? null : passwordRequiredMessage(save.error) ?? mailServerChanged;
 
   // "Use proxy" is rendered on its OWN line below the field grid (not inline),
   // and REVEALS the proxy reference when checked. gridFields is every other
@@ -325,7 +329,7 @@ function ChannelCard({
                 disabled={busy}
                 onClick={() => clear.mutate()}
                 className="btn max-lg:h-10"
-                title="Clear the runtime override and follow the deployed default"
+                title="Remove the settings saved here and use the config file"
               >
                 Clear override
               </button>
@@ -334,7 +338,7 @@ function ChannelCard({
                 disabled={busy}
                 onClick={() => test.mutate()}
                 className="btn max-lg:h-10"
-                title="Send a synthetic test alert to this channel"
+                title="Send a test alert to this channel"
               >
                 <Send size={13} aria-hidden />
                 Test
@@ -343,7 +347,7 @@ function ChannelCard({
           )}
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || mailServerChanged !== null}
             onClick={() => save.mutate()}
             className="btn btn-primary max-lg:h-10"
           >
@@ -371,6 +375,8 @@ function ChannelCard({
 
       {gridFields.map((f) => {
         const mf = view?.fields?.[f.name];
+        const error = f.name === "password" ? passwordError : null;
+        const errorId = `${channel}-${f.name}-error`;
         if (f.bool) {
           return (
             <FormRow key={f.name} label={f.label} htmlFor={`${channel}-${f.name}`} align="center">
@@ -388,14 +394,18 @@ function ChannelCard({
             key={f.name}
             label={f.label}
             htmlFor={`${channel}-${f.name}`}
-            help={f.secret ? `${fieldSetLabel(mf?.set ?? false, mf?.hint ?? "")}, blank keeps it` : undefined}
+            error={error ?? undefined}
+            errorId={errorId}
+            help={f.secret && !error ? `${fieldSetLabel(mf?.set ?? false, mf?.hint ?? "")}, blank keeps it` : undefined}
           >
             <div className="relative max-w-md">
               <input
                 id={`${channel}-${f.name}`}
                 type={f.secret && !showSecret[f.name] ? "password" : "text"}
                 autoComplete="off"
-                placeholder={f.secret && mf?.set ? "•••• stored" : ""}
+                aria-invalid={error ? true : undefined}
+                aria-describedby={error ? errorId : undefined}
+                placeholder={f.secret && mf?.set && !error ? "•••• stored" : ""}
                 value={values[f.name] ?? ""}
                 disabled={busy}
                 onChange={(e) =>
@@ -492,7 +502,7 @@ function ProvenanceChip({ source }: { source: "override" | "yaml" }) {
     <span
       className={clsx("pill", override && "pill-accent")}
     >
-      {override ? "runtime override" : "default"}
+      {override ? "Saved here" : "From config file"}
     </span>
   );
 }
@@ -510,10 +520,9 @@ function ChannelsShell({ children, muted }: { children: React.ReactNode; muted?:
 // LockedBody — the shared Enterprise-only locked upsell, channels copy.
 function LockedBody() {
   return (
-    <EnterpriseLockedBody as="h4" title="Runtime channel config is an Enterprise capability">
+    <EnterpriseLockedBody as="h4" title="Changing channels here is an Enterprise capability">
       Configure notification channels — rotate a Slack/Telegram/Teams/Lark/Viber
-      credential or SMTP login and toggle a channel — at runtime, without editing
-      config files or restarting, and revert instantly. Available on Versus
+      credential or SMTP login and turn a channel on or off — here, without a restart. Available on Versus
       Enterprise.
     </EnterpriseLockedBody>
   );

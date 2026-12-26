@@ -5,6 +5,7 @@ import type {
   KubernetesResource,
   KubernetesWorkload,
 } from "@/lib/api";
+import { amountText, coresNumber } from "@/lib/kubernetesLearning";
 import { useKubernetesCluster } from "@/lib/useKubernetesCluster";
 import { CursorPagination } from "@/components/Pagination";
 import {
@@ -22,10 +23,10 @@ import {
 } from "@/lib/kubernetesResourceDetail";
 import { counted } from "@/lib/kubernetesEvidence";
 import { historyOffMessage } from "@/lib/kubernetesNamespaceAccess";
-import { clockLabel } from "@/lib/kubernetesClock";
+import { clockLabel, dateTimeLabel, fullClock } from "@/lib/kubernetesClock";
 function metricValue(value: number | null, field: "cpu" | "memory") {
   if (value === null) return "Unavailable";
-  if (field === "cpu") return `${Math.round(value * 1000)} mCPU`;
+  if (field === "cpu") return amountText(value, "cores");
   return value >= 1024 ** 3
     ? `${(value / 1024 ** 3).toFixed(2)} GiB`
     : `${(value / 1024 ** 2).toFixed(1)} MiB`;
@@ -128,14 +129,14 @@ export function ResourceMetrics({
   const crashPage = crashesQuery.data;
   const crashCount = crashPage && !crashPage.count_unknown ? crashPage.crash_count ?? 0 : undefined;
   // A gap in capture means a count holds only for the part that was captured.
-  const crashScope = crashPage?.gaps?.length || crashPage?.capture_gaps?.length ? "in the covered part of the last 24h" : "in the last 24h";
+  const crashScope = crashPage?.gaps?.length || crashPage?.capture_gaps?.length ? "in the part of the last 24h Versus recorded" : "in the last 24h";
   const crashJournalLine = crashesQuery.historyOff ? historyOffMessage
-    : crashesQuery.isError ? "Crash evidence unavailable"
-    : crashesQuery.isFetching && !crashPage ? "Loading captured crashes"
-    : crashCount === 0 && !crashPage?.count_capped ? `None captured ${crashScope}`
-    : crashCount !== undefined && crashPage?.count_capped ? `${Math.min(crashCount, 1000).toLocaleString("en-US")}+ captured crashes ${crashScope}`
-    : crashCount !== undefined ? `${counted(crashCount, "captured crash")} ${crashScope}`
-    : lastCrash ? `Last crash ${lastCrash.reason || lastCrash.waiting_reason || "Termination"} ${clockLabel(lastCrash.at, { hour: "2-digit", minute: "2-digit", hour12: false })}`
+    : crashesQuery.isError ? "Crashes unavailable"
+    : crashesQuery.isFetching && !crashPage ? "Loading crashes"
+    : crashCount === 0 && !crashPage?.count_capped ? `No crashes ${crashScope}`
+    : crashCount !== undefined && crashPage?.count_capped ? `${Math.min(crashCount, 1000).toLocaleString("en-US")}+ crashes ${crashScope}`
+    : crashCount !== undefined ? `${counted(crashCount, "crash")} ${crashScope}`
+    : lastCrash ? `Last crash ${lastCrash.reason || lastCrash.waiting_reason || "Termination"} ${clockLabel(lastCrash.at, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })}`
     : "Crash count unknown";
   const mainContainer = typeof resource.summary?.main_container === "string" ? resource.summary.main_container : workload?.containers?.length === 1 ? workload.containers[0].name : null;
   return (
@@ -167,11 +168,11 @@ export function ResourceMetrics({
                 aria-label={metricValue(value, field)}
                 className={`mt-2 text-lg font-semibold ${metricThreshold(value === null ? null : (percent ?? 0))}`}
               >
-                {value === null ? "Unavailable" : field === "cpu" ? `${Math.round(value * 1000)}m` : metricValue(value, field).replace(/\.0(?= MiB)/, "")}
+                {value === null ? "Unavailable" : metricValue(value, field).replace(/\.0(?= MiB)/, "")}
                 {/* Nothing known reads as one "Unavailable", not "Unavailable of Unavailable". */}
                 {value !== null && limit === null && metricLimitUnset(workload, field, resource) ? (
-                  <span className="metric-allocation" data-no-limit>· no limit</span>
-                ) : (value !== null || limit !== null) && <span className="metric-allocation">of {field === "cpu" && limit !== null && limit >= 1 ? `${limit} ${limit === 1 ? "core" : "cores"}` : metricValue(limit, field)}</span>}
+                  <span className="metric-allocation" data-no-limit>no limit</span>
+                ) : (value !== null || limit !== null) && <span className="metric-allocation">of {metricValue(limit, field)}</span>}
               </p>
               {partial && (
                 <p className="text-2xs text-ink-400">
@@ -201,7 +202,7 @@ export function ResourceMetrics({
           </p>
           <div
             className="relative mt-3 h-6 border-b border-ink-700"
-            aria-label="24 hour crash ticks"
+            aria-label="Crashes in the last 24 hours"
           >
             {crashes
               .filter((crash) => Date.parse(crash.at) >= now - 86400000)
@@ -231,11 +232,11 @@ export function ResourceMetrics({
           </p>
           {typeof start === "string" && <p className="metric-uptime-since mt-1 text-2xs text-ink-400">
             since restart at{" "}
-            <time dateTime={start} title={new Date(start).toLocaleString()}>{clockLabel(start, { hour: "2-digit", minute: "2-digit", hour12: false })}</time>
+            <time dateTime={start} title={dateTimeLabel(start)}>{clockLabel(start, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })}</time>
           </p>}
         </div>
       </div>
-      {!crashesQuery.isError && crashesQuery.data && (crashesQuery.data.next || crashesQuery.paging.canPrevious) && <nav aria-label="Captured crash pages" className="text-2xs text-ink-300">
+      {!crashesQuery.isError && crashesQuery.data && (crashesQuery.data.next || crashesQuery.paging.canPrevious) && <nav aria-label="Crash pages" className="text-2xs text-ink-300">
         <CursorPagination state={crashesQuery.paging} busy={crashesQuery.isFetching} next={crashesQuery.data.next} total={crashesQuery.data.count_unknown ? undefined : crashesQuery.data.total} limit={crashesQuery.data.limit} capped={crashesQuery.data.count_capped} count={crashesQuery.data.items?.length} />
       </nav>}
       {/* A later crash page whose link expired cannot load again; restart
@@ -244,8 +245,8 @@ export function ResourceMetrics({
           tile that shows the first page again. The padding keeps the
           button's focus ring clear of the drawer's clipped edge. */}
       {crashesQuery.isError && !crashesQuery.historyOff && crashesQuery.paging.cursor && <div role="status" className="flex flex-wrap items-center gap-x-3 gap-y-1 p-1 text-2xs text-ink-300">
-        <span>This crash page could not be loaded; its link may have expired.</span>
-        <button type="button" className="btn text-link" onClick={() => { crashesQuery.paging.resetPage(); restartsHeading.current?.focus(); }}>Restart crashes</button>
+        <span>This list changed since you opened it.</span>
+        <button type="button" className="btn text-link" onClick={() => { crashesQuery.paging.resetPage(); restartsHeading.current?.focus(); }}>Back to the first page</button>
       </div>}
       <section
         id="resource-usage-chart"
@@ -292,7 +293,7 @@ export function ResourceMetrics({
           <p role="status" className="py-3 text-xs text-ink-400">
             {history.some((query) => query.isPending)
               ? "Loading usage history."
-              : "Metrics unavailable. Waiting for a live sample."}
+              : "Waiting for the first reading."}
           </p>
         )}
       </section>
@@ -409,7 +410,7 @@ function UsageChart({
   }
   const title = field === "cpu" ? "CPU" : "Memory";
   const activeDescription = active
-    ? `${clockLabel(active.observedAt, {})}: ${metricValue(active[field], field)}${active.coverage ? ` with ${active.coverage[field]} of ${active.coverage.total} tracked Pods sampled` : ""}`
+    ? `${clockLabel(active.observedAt, fullClock)}: ${metricValue(active[field], field)}${active.coverage ? ` with ${active.coverage[field]} of ${active.coverage.total} Pods read` : ""}`
     : "Use arrow keys or hover to inspect usage samples.";
   return (
     <figure aria-label="CPU and memory usage chart">
@@ -466,7 +467,7 @@ function UsageChart({
           preserveAspectRatio="none"
           viewBox="0 0 792 142"
           role="img"
-          aria-label={`Workload CPU and memory collected since ${clockLabel(start, {})}, independently scaled with request, limit and crash markers`}
+          aria-label={`Workload CPU and memory collected since ${clockLabel(start, fullClock)}, independently scaled with request, limit and crash markers`}
           onPointerMove={(event) => {
             if (!validSamples.length) return;
             const bounds = event.currentTarget.getBoundingClientRect();
@@ -548,7 +549,7 @@ function UsageChart({
               fill="currentColor"
             >
               <title>
-                {clockLabel(sample.observedAt, {})}{" "}
+                {clockLabel(sample.observedAt, fullClock)}{" "}
                 {metricValue(sample[metric], metric)}
               </title>
             </circle>
@@ -614,17 +615,17 @@ function UsageChart({
                 fontSize="10"
                 fill="currentColor"
               >
-                {clockLabel(active.observedAt, {})}:{" "}
+                {clockLabel(active.observedAt, fullClock)}:{" "}
                 {metricValue(active[field], field)}
                 <title>{activeDescription}</title>
               </text>
             </g>
           )}
           <g fill="currentColor" fontSize="10">
-            {hasScale && <><text x="0" y="24">{field === "cpu" ? `${Math.round(maximum(field) * 1000)}m` : metricValue(maximum(field), field).replace(/\.0 MiB/, " Mi").replace(" MiB", " Mi").replace(" GiB", " Gi")}</text>
-            <text x="0" y="69">{field === "cpu" ? `${Math.round(maximum(field) / 2 * 1000)}m` : metricValue(maximum(field) / 2, field).replace(/\.0 MiB/, " Mi").replace(" MiB", " Mi").replace(" GiB", " Gi")}</text>
+            {hasScale && <><text x="0" y="24">{field === "cpu" ? coresNumber(maximum(field)) : metricValue(maximum(field), field).replace(/\.0 MiB/, " Mi").replace(" MiB", " Mi").replace(" GiB", " Gi")}</text>
+            <text x="0" y="69">{field === "cpu" ? coresNumber(maximum(field) / 2) : metricValue(maximum(field) / 2, field).replace(/\.0 MiB/, " Mi").replace(" MiB", " Mi").replace(" GiB", " Gi")}</text>
             <text x="0" y="112">0</text></>}
-            {[0, .25, .5, .75, 1].map((fraction) => <text key={fraction} x={48 + fraction * 720} y="135" textAnchor={fraction === 0 ? "start" : fraction === 1 ? "end" : "middle"}>{fraction === 1 ? "now" : new Date(start + fraction * (now - start)).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })}</text>)}
+            {[0, .25, .5, .75, 1].map((fraction) => <text key={fraction} x={48 + fraction * 720} y="135" textAnchor={fraction === 0 ? "start" : fraction === 1 ? "end" : "middle"}>{fraction === 1 ? "now" : new Date(start + fraction * (now - start)).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })}</text>)}
           </g>
         </svg>
       </div>
@@ -644,7 +645,7 @@ function UsageChart({
           <tbody>
             {samples.map((sample) => (
               <tr key={sample.observedAt}>
-                <td>{new Date(sample.observedAt).toLocaleString()}</td>
+                <td>{dateTimeLabel(sample.observedAt)}</td>
                 <td className="text-right">
                   {metricValue(sample[metric], metric)}
                 </td>

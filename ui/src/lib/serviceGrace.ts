@@ -8,8 +8,6 @@
 // the service DETAIL page report the same status — this module only turns that
 // status into the operator-facing action set + labels.
 
-import { formatDuration } from "@/lib/format";
-
 // GraceAction is the wire action the controlGrace endpoint accepts: "end"
 // closes the grace window now; "restart" resets/re-enters it.
 export type GraceAction = "end" | "restart";
@@ -39,14 +37,16 @@ export function graceActionsForSelection(
   return actions;
 }
 
-// graceRemainingLabel renders the Services table's Grace column: the remaining
-// window while in grace, or "—" when the service is tracked (not in grace). It
-// reads the SAME server-computed status the detail page shows, so the two
-// surfaces never disagree.
+// graceRemainingLabel says how much of the grace window is left, and nothing
+// once it is over. It reads the SAME server-computed status the detail page
+// shows, so the two surfaces never disagree.
 export function graceRemainingLabel(
   inGrace: boolean,
   secondsRemaining: number,
 ): string {
-  if (!inGrace) return "—";
-  return formatDuration(Math.max(0, secondsRemaining) * 1000);
+  if (!inGrace) return "";
+  const minutes = Math.floor(secondsRemaining / 60);
+  if (minutes < 1) return "Less than 1 min";
+  if (minutes < 60) return `${minutes} min`;
+  return minutes % 60 === 0 ? `${minutes / 60} h` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
 }

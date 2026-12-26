@@ -19,7 +19,7 @@ describe("Resource presentation values", () => {
     expect(elapsed(new Date(now - 125 * 60000).toISOString())).toBe("2h 5m");
     expect(elapsed(new Date(now - 1500 * 60000).toISOString())).toBe("1d 1h");
     expect(elapsed(new Date(now + 60000).toISOString())).toBe("0m");
-    expect(clock(new Date(now).toISOString())).toBe(new Date(now).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }));
+    expect(clock(new Date(now).toISOString())).toBe(new Date(now).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }));
   });
 
   it("keeps resource navigation identities stable and unknown kinds unsupported", () => {

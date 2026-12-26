@@ -1,7 +1,12 @@
 package services
 
 import (
+	"bytes"
 	"errors"
+	"log"
+	"os"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -33,7 +38,7 @@ func TestSetEmitInterceptor_NilDefaultInert(t *testing.T) {
 
 	SetEmitInterceptor(nil) // ensure clean slate
 
-	d := resolveEmitDecision(map[string]interface{}{"title": "x"}, "team")
+	d := resolveEmitDecision(EmitAttempt{Content: map[string]interface{}{"title": "x"}, TeamID: "team"})
 	if d.Action != EmitProceed {
 		t.Fatalf("nil-default decision = %v, want EmitProceed", d.Action)
 	}
@@ -47,7 +52,7 @@ func TestSetEmitInterceptor_NilDefaultInert(t *testing.T) {
 	})
 	SetEmitInterceptor(nil)
 
-	d = resolveEmitDecision(map[string]interface{}{"title": "x"}, "team")
+	d = resolveEmitDecision(EmitAttempt{Content: map[string]interface{}{"title": "x"}, TeamID: "team"})
 	if d.Action != EmitProceed {
 		t.Fatalf("after nil clear decision = %v, want EmitProceed", d.Action)
 	}
@@ -68,13 +73,13 @@ func TestSetEmitInterceptor_LastWins(t *testing.T) {
 		return EmitDecision{Action: EmitSuppress, Reason: "second"}
 	})
 
-	d := resolveEmitDecision(nil, "")
+	d := resolveEmitDecision(EmitAttempt{})
 	if d.Action != EmitSuppress || d.Reason != "second" {
 		t.Fatalf("last-wins decision = %+v, want EmitSuppress/second", d)
 	}
 
 	SetEmitInterceptor(nil)
-	if got := resolveEmitDecision(nil, ""); got.Action != EmitProceed {
+	if got := resolveEmitDecision(EmitAttempt{}); got.Action != EmitProceed {
 		t.Fatalf("after nil clear = %v, want EmitProceed", got.Action)
 	}
 }
@@ -85,12 +90,18 @@ func TestResolveEmitDecision_FailOpenOnPanic(t *testing.T) {
 	t.Cleanup(func() { SetEmitInterceptor(nil) })
 
 	SetEmitInterceptor(func(map[string]interface{}, string) EmitDecision {
-		panic("boom")
+		panic(errors.New("password=interceptor-secret"))
 	})
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 
-	d := resolveEmitDecision(map[string]interface{}{"title": "x"}, "team")
+	d := resolveEmitDecision(EmitAttempt{Content: map[string]interface{}{"title": "x"}, TeamID: "team"})
 	if d.Action != EmitProceed {
 		t.Fatalf("panicking interceptor decision = %v, want EmitProceed (fail-open)", d.Action)
+	}
+	if text := out.String(); strings.Contains(text, "interceptor-secret") {
+		t.Fatalf("the log holds the value of the panic: %s", text)
 	}
 }
 
@@ -190,7 +201,7 @@ func TestCreateIncident_DeliveryHandledIgnoredForWebhook(t *testing.T) {
 	if err := CreateIncident("team", &content); err != nil {
 		t.Fatalf("CreateIncident: %v", err)
 	}
-	incidents, err := provider.ListIncidents(0)
+	incidents, err := storedIncidents(provider)
 	if err != nil || len(incidents) != 1 {
 		t.Fatalf("webhook incidents=%+v err=%v", incidents, err)
 	}
@@ -574,4 +585,30 @@ func cloneContent(src map[string]interface{}) map[string]interface{} {
 		out[k] = v
 	}
 	return out
+}
+
+// Clearing the interceptor while alerts ask for a decision is safe: each gets
+// the answer of the interceptor or the default.
+func TestSetEmitInterceptor_ClearedWhileAlertsAsk(t *testing.T) {
+	t.Cleanup(func() { SetEmitInterceptor(nil) })
+	suppress := func(map[string]interface{}, string) EmitDecision { return EmitDecision{Action: EmitSuppress} }
+	var asking sync.WaitGroup
+	for range 4 {
+		asking.Go(func() {
+			for range 500 {
+				if got := resolveEmitDecision(EmitAttempt{}).Action; got != EmitSuppress && got != EmitProceed {
+					t.Errorf("decision = %v, want the one of the interceptor or the default", got)
+				}
+				hasEmitInterceptor()
+			}
+		})
+	}
+	for range 500 {
+		SetEmitInterceptor(suppress)
+		SetEmitInterceptor(nil)
+	}
+	asking.Wait()
+	if hasEmitInterceptor() || resolveEmitDecision(EmitAttempt{}).Action != EmitProceed {
+		t.Error("a cleared interceptor still decides")
+	}
 }

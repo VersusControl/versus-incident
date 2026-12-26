@@ -66,7 +66,7 @@ Versus names each service from the first label it finds: `service`,
 | Signal | Comes from | Watches |
 |---|---|---|
 | Traffic | request counters such as `*_requests_total` | how busy the service is |
-| Errors | the 5xx share of those requests | how often requests fail |
+| Errors | the failed share of those requests, from a label such as `code` or `result` | how often requests fail |
 | Latency | duration histograms such as `*_duration_seconds*` | the p99 response time |
 | Resource use | memory, CPU, queue, pool and goroutine gauges | one signal per gauge |
 
@@ -120,10 +120,10 @@ condition:
 ## What you see in the UI
 
 **Agent Learning → Metrics** lists every signal Versus watches, by service,
-with its source and unit. The **Ready** tab shows signals whose normal is
+with its normal value and unit. Open a signal to see its source. The **Ready** tab shows signals whose normal is
 learned; **Still learning** shows the rest.
 
-![Agent Learning → Metrics for the Prometheus example: the checkout service's error rate, about 0.3%, and request rate, about 7.6 requests a second, both Ready](../../docs/images/ds-prometheus-ui-dark.png)
+![Agent Learning → Metrics for the Prometheus example: the checkout service's error rate, about 0.49%, p99 latency, about 248 ms, and request rate, about 11 requests a second, all Ready](../../docs/images/ds-prometheus-ui-dark.png)
 
 Incidents from this source appear on the **Incidents** page and name the
 source they came from. In shadow, would-have-raised results are in
@@ -195,8 +195,8 @@ docker compose -f examples/metrics-source/docker-compose.yml logs versus \
 ```
 
 Open `http://localhost:3000` and sign in as `admin` with that password. Within
-a minute **Agent Learning → Metrics** lists `checkout` with its request rate
-and error rate. Wait about 2 minutes, until they are learned, then fire a
+a minute **Agent Learning → Metrics** lists `checkout` with its request rate,
+error rate and p99 latency. Wait about 2 minutes, until they are learned, then fire a
 90-second error and latency spike:
 
 ```bash
@@ -206,8 +206,11 @@ docker compose -f examples/metrics-source/docker-compose.yml run --rm metrics-sp
 About a minute into the spike, an incident appears on the **Incidents** page:
 
 ```text
-Anomaly: checkout — error_rate (… above baseline …)
+Spike in checkout: error_rate
 ```
+
+The summary starts with what was measured, for example "Measured error_rate at
+45%, usually 0.49% (92 times as high), in 3 checks in a row."
 
 A spike fired before the signals are learned is taken as normal and raises
 nothing. Check the same data in Prometheus at `http://localhost:9090`.

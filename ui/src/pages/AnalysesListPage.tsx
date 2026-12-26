@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { Eye, Loader2, X } from "lucide-react";
-import { api, type AnalysisRecord } from "@/lib/api";
+import { api, type AnalysisIndex, type AnalysisRecord } from "@/lib/api";
 import { fmtAbs, fmtRel, formatDuration, incidentTitle } from "@/lib/format";
 import { useTableKeys } from "@/lib/hooks";
 import { usePagination } from "@/lib/pagination";
@@ -26,6 +26,7 @@ import {
 import { SkRows } from "@/components/Skeleton";
 import { RetryableError } from "@/components/RetryableError";
 import { EmptyState } from "@/components/feedback";
+import { analysisStatusLabel, serverError } from "@/lib/plainText";
 
 const COLS = 9;
 
@@ -47,9 +48,13 @@ export function AnalysesListPage() {
   const q = params.get("q") ?? "";
 
   const analysesQ = useInfiniteQuery({
-    queryKey: ["analyses-all"],
-    queryFn: ({ pageParam }) =>
-      api.listAllAnalysesIndex({ offset: pageParam }),
+    queryKey: ["analyses-all", incidentFilter],
+    // One incident's analyses may be older than all on the first page, so they
+    // are asked for by themselves.
+    queryFn: ({ pageParam }): Promise<AnalysisIndex & { more?: boolean }> =>
+      incidentFilter
+        ? api.listAnalyses(incidentFilter).then((r) => ({ ...r, total: r.analyses.length }))
+        : api.listAllAnalysesIndex({ offset: pageParam }),
     initialPageParam: 0,
     // next_offset is the resume cursor; null/undefined means no more rows.
     getNextPageParam: (last) => last.next_offset ?? undefined,
@@ -74,6 +79,14 @@ export function AnalysesListPage() {
     return pages.flatMap((p) => p.analyses);
   }, [analysesQ.data]);
   const total = analysesQ.data?.pages[0]?.total;
+  const subtitle =
+    total === undefined
+      ? undefined
+      : !incidentFilter
+        ? `${total} stored`
+        : analysesQ.data?.pages[0]?.more
+          ? `The newest ${total} of this incident`
+          : `${total} of this incident`;
 
   const incidentsQ = useQuery({
     queryKey: ["incidents"],
@@ -150,7 +163,7 @@ export function AnalysesListPage() {
     <>
       <TopBar
         title="Analyses"
-        subtitle={total !== undefined ? `${total} stored` : undefined}
+        subtitle={subtitle}
       />
 
       <main className="flex-1 overflow-auto p-6">
@@ -375,7 +388,7 @@ export function AnalysesListPage() {
                             tone={rec.status === "ok" ? "good" : "bad"}
                             title="AI call status"
                           >
-                            {rec.status}
+                            {analysisStatusLabel(rec.status)}
                           </Pill>
                         </td>
                       </tr>
@@ -453,7 +466,7 @@ function AnalysisPeekBody({
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-2">
-        <Pill tone={rec.status === "ok" ? "good" : "bad"}>{rec.status}</Pill>
+        <Pill tone={rec.status === "ok" ? "good" : "bad"}>{analysisStatusLabel(rec.status)}</Pill>
         <SeverityBadge severity={rec.finding?.Severity} />
       </div>
 
@@ -493,7 +506,7 @@ function AnalysisPeekBody({
 
       {rec.error && (
         <div className="rounded-control border border-sev-critical/40 bg-sev-critical/5 p-2 text-2xs text-sev-critical">
-          <span className="font-semibold">Error:</span> {rec.error}
+          <span className="font-semibold">Error:</span> {serverError(rec.error)}
         </div>
       )}
     </div>

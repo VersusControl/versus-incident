@@ -60,8 +60,7 @@ To watch only some AWS services, list their namespaces:
 
 Versus reads AWS credentials from the standard chain: environment variables,
 `~/.aws/credentials`, IRSA on EKS, the ECS task role or the EC2 instance
-profile. There are no keys in the file. The identity needs two read-only
-actions:
+profile. The identity needs two read-only actions:
 
 ```json
 {
@@ -81,9 +80,8 @@ Every option, its default and the cost controls are in the
 
 ## Run it against your AWS account
 
-There is no local CloudWatch, so there is no Docker Compose example. Run Versus
-Enterprise where it can reach AWS, against a region with resources that report
-metrics.
+Run Versus Enterprise where it can reach AWS, against a region with resources
+that report metrics.
 
 **1. Save the source** above as `agent_sources.yaml` in an empty folder.
 
@@ -119,13 +117,12 @@ docker logs versus-enterprise 2>&1 | grep -A6 "DEFAULT ADMIN CREDENTIALS"
 CloudWatch data arrives a few minutes late, and real traffic needs time: let
 Versus learn for a few days.
 
-**5. Shadow, then detect.** In **Admin → Runtime mode**, switch to **Shadow**
-and check **AI → Decisions** for a few days. When the results look right, add
-an AI key in **Admin → AI provider** and arm **Detect**.
+**5. Shadow, then detect.** In **Admin → Agent mode**, switch to **Shadow**
+and check **AI → Decisions** for a few days. When the results look right,
+turn on **Detect**.
 
-There is no fake spike for CloudWatch. To see an incident sooner, put real
-load on a watched resource, such as CPU load on a test EC2 instance, and keep
-it there for several minutes.
+To see an incident sooner, put real load on a watched resource, such as CPU
+load on a test EC2 instance, and keep it there for several minutes.
 
 **Clean up:**
 

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +15,7 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/agent/ai/router"
 	"github.com/VersusControl/versus-incident/pkg/agent/ledger"
 	"github.com/VersusControl/versus-incident/pkg/core"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 )
 
 const (
@@ -174,12 +174,23 @@ func (service *Service) Send(ctx context.Context, id, message string, attachment
 	if err != nil {
 		return nil, err
 	}
-	result, err = service.execute(runCtx, session, id, message, attachment)
-	if releaseErr := service.release(id); releaseErr != nil {
-		return result, errors.Join(err, releaseErr)
-	}
-	return result, err
+	defer func() {
+		if releaseErr := service.release(id); releaseErr != nil {
+			err = errors.Join(err, releaseErr)
+		}
+	}()
+	return service.execute(runCtx, session, id, message, attachment)
 }
+
+// Why a run ended without an answer, in the words the user reads.
+const (
+	RunFailedText    = "The agent could not finish this answer. Try again, and check the server log if it continues."
+	RunCancelledText = "The answer was stopped."
+	RunTimedOutText  = "The answer took too long and was stopped. Try again, or ask for less at once."
+	RunLimitedText   = "Versus reached its limit of AI requests for this hour. Try again in the next hour."
+)
+
+var errRunFailed = errors.New("chat: run failed")
 
 // Start atomically admits and starts a detached turn. Admission errors such as
 // an already-active session are returned before an SSE response is committed.
@@ -189,18 +200,25 @@ func (service *Service) Start(ctx context.Context, id, message string, attachmen
 		return nil, err
 	}
 	outcome := make(chan TurnOutcome, 1)
-	go func() {
+	safego.Go("chat turn", func() {
 		defer close(outcome)
-		defer func() {
-			if recover() != nil {
-				log.Printf("chat service panic: operation=run session_id=%q code=panic\n%s", id, debug.Stack())
-				service.persistFailure(runCtx, id, "Chat run failed before an assistant answer.")
-				outcome <- TurnOutcome{Err: errors.Join(errors.New("chat: run failed"), service.release(id))}
-			}
-		}()
-		result, runErr := service.execute(runCtx, session, id, message, attachment)
-		outcome <- TurnOutcome{Result: result, Err: errors.Join(runErr, service.release(id))}
-	}()
+		// Sent whatever happens below: a channel that closes without an
+		// outcome reads as a run that succeeded.
+		last := TurnOutcome{Err: errRunFailed}
+		defer func() { outcome <- last }()
+		var result *core.ChatTurnResult
+		runErr := safego.Call("chat turn", func() (err error) {
+			result, err = service.execute(runCtx, session, id, message, attachment)
+			return err
+		})
+		if errors.Is(runErr, safego.ErrPanic) {
+			log.Printf("chat run failed: session_id=%q code=panic; the \"chat turn stopped on an internal error\" line has the cause", id)
+			result, runErr = nil, errRunFailed
+			service.persistFailure(runCtx, id, "Chat run failed before an assistant answer.")
+		}
+		releaseErr := safego.Call("chat session release", func() error { return service.release(id) })
+		last = TurnOutcome{Result: result, Err: errors.Join(runErr, releaseErr)}
+	})
 	return outcome, nil
 }
 
@@ -265,12 +283,22 @@ func (service *Service) prepare(ctx context.Context, id, message string, attachm
 	}
 	service.active[id] = activeRun{cancel: cancel}
 	service.mu.Unlock()
+	// Until the run is handed to the caller, the session is freed here, also
+	// when a step panics.
+	held, leased := true, false
+	defer func() {
+		switch {
+		case held && leased:
+			_ = service.release(id)
+		case held:
+			service.mu.Lock()
+			defer service.mu.Unlock()
+			delete(service.active, id)
+			cancel()
+		}
+	}()
 	epoch, acquired, err := service.store.AcquireLease(id, service.owner, service.leaseTTL)
 	if err != nil || !acquired {
-		service.mu.Lock()
-		delete(service.active, id)
-		service.mu.Unlock()
-		cancel()
 		if err != nil {
 			return nil, nil, "", nil, err
 		}
@@ -279,15 +307,22 @@ func (service *Service) prepare(ctx context.Context, id, message string, attachm
 	service.mu.Lock()
 	service.active[id] = activeRun{cancel: cancel, epoch: epoch}
 	service.mu.Unlock()
+	leased = true
 	runID := uuid.NewString()
 	if service.ledger == nil || service.ledger.Begin(runCtx, ledger.Trigger{
 		RunID: runID, Kind: ledger.TriggerUser, Principal: service.store.org,
 		Org: service.store.org, Surface: "api", PolicyVersion: "oss-default", At: service.now().UTC(),
 	}) != nil {
+		held = false
 		return nil, nil, "", nil, errors.Join(ledger.ErrLedgerUnavailable, service.release(id))
 	}
 	runCtx = ledger.WithRun(runCtx, service.ledger, runID)
-	go service.renewLease(runCtx, id, epoch, cancel)
+	safego.Go("chat lease renewal", func() {
+		// Without renewals another replica may take the session: end the turn.
+		defer cancel()
+		service.renewLease(runCtx, id, epoch, cancel)
+	})
+	held = false
 	return runCtx, session, message, cloneAttachment(attachment), nil
 }
 
@@ -330,11 +365,12 @@ func (service *Service) release(id string) error {
 }
 
 func (service *Service) persistFailure(ctx context.Context, id, message string) {
-	events := recordedEvents(ctx)
-	if err := service.persistTerminal(ctx, id, core.ChatEvent{Kind: core.ChatEventRunFailed, Error: "chat run failed"}, message, events); err != nil {
+	if err := safego.Call("chat failure record", func() error {
+		return service.persistTerminal(ctx, id, core.ChatEvent{Kind: core.ChatEventRunFailed, Error: RunFailedText}, message, recordedEvents(ctx))
+	}); err != nil {
 		log.Printf("chat persistence failed: operation=persist_panic session_id=%q code=backend_failure", id)
 	}
-	if err := service.store.SetStatus(id, SessionFailed, false); err != nil {
+	if err := safego.Call("chat failure record", func() error { return service.store.SetStatus(id, SessionFailed, false) }); err != nil {
 		log.Printf("chat persistence failed: operation=set_failed_status session_id=%q code=backend_failure", id)
 	}
 }
@@ -391,21 +427,21 @@ func (service *Service) execute(runCtx context.Context, session *Session, id, me
 	result, runErr = service.router.RunChat(runCtx, core.ChatTask{SessionID: id, Message: message, Attachment: cloneAttachment(attachment)})
 	events := recordedEvents(runCtx)
 	if runErr != nil {
-		terminal := core.ChatEvent{Kind: core.ChatEventRunFailed, Error: "chat run failed"}
+		terminal := core.ChatEvent{Kind: core.ChatEventRunFailed, Error: RunFailedText}
 		message := "Chat run ended without an assistant answer."
 		if errors.Is(runErr, context.Canceled) {
 			terminal.Kind = core.ChatEventRunCancelled
-			terminal.Error = "run cancelled"
+			terminal.Error = RunCancelledText
 		} else if errors.Is(runErr, context.DeadlineExceeded) {
-			terminal.Error = "run timed out"
+			terminal.Error = RunTimedOutText
 		} else if errors.Is(runErr, router.ErrRateLimited) {
 			terminal.Kind = "run_throttled"
-			terminal.Error = "rate limit reached; retry next hour"
-			message = "Chat run was throttled before an assistant answer."
+			terminal.Error = RunLimitedText
+			message = RunLimitedText
 			finalStatus = SessionIdle
 		} else if errors.Is(runErr, errModelResponseUnavailable) {
-			terminal.Error = "model response unavailable"
-			message = "The model could not produce a response. Verify the configured AI provider credentials, model access, and completion-token budget, then retry."
+			terminal.Error = RunFailedText
+			message = "The model could not produce a response. Check the API key and the model in the AI settings, then try again."
 			logDetail := message
 			var modelErr *modelResponseError
 			if errors.As(runErr, &modelErr) && modelErr.diagnostic != "" {

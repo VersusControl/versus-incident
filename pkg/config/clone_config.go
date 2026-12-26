@@ -1,5 +1,7 @@
 package config
 
+import "slices"
+
 func cloneConfig(src *Config) *Config {
 	if src == nil {
 		return nil
@@ -36,7 +38,8 @@ func cloneStorageConfig(src StorageConfig) StorageConfig {
 		Type:     src.Type,
 		Postgres: StoragePostgresConfig{DSN: src.Postgres.DSN, MaxOpenConns: src.Postgres.MaxOpenConns, HistoryReadConcurrency: src.Postgres.HistoryReadConcurrency},
 		File: StorageFileConfig{
-			MaxIncidents: src.File.MaxIncidents,
+			MaxIncidents:    src.File.MaxIncidents,
+			MaxHistoryBytes: src.File.MaxHistoryBytes,
 		},
 		Redis: StorageRedisConfig{
 			Host:               src.Redis.Host,
@@ -57,13 +60,19 @@ func cloneStorageConfig(src StorageConfig) StorageConfig {
 // Helper function to deep clone the AlertConfig struct
 func cloneAlertConfig(src AlertConfig) AlertConfig {
 	return AlertConfig{
-		DebugBody: src.DebugBody,
-		Slack:     cloneSlackConfig(src.Slack),
-		Telegram:  cloneTelegramConfig(src.Telegram),
-		Viber:     cloneViberConfig(src.Viber),
-		Email:     cloneEmailConfig(src.Email),
-		MSTeams:   cloneMSTeamsConfig(src.MSTeams),
-		Lark:      cloneLarkConfig(src.Lark),
+		DebugBody:                 src.DebugBody,
+		SendTimeout:               src.SendTimeout,
+		MaxRequestBytes:           src.MaxRequestBytes,
+		MaxAlertsPerRequest:       src.MaxAlertsPerRequest,
+		MaxWaitingAlerts:          src.MaxWaitingAlerts,
+		MaxWaitingAlertsPerSource: src.MaxWaitingAlertsPerSource,
+		Tokens:                    slices.Clone(src.Tokens),
+		Slack:                     cloneSlackConfig(src.Slack),
+		Telegram:                  cloneTelegramConfig(src.Telegram),
+		Viber:                     cloneViberConfig(src.Viber),
+		Email:                     cloneEmailConfig(src.Email),
+		MSTeams:                   cloneMSTeamsConfig(src.MSTeams),
+		Lark:                      cloneLarkConfig(src.Lark),
 	}
 }
 
@@ -74,6 +83,7 @@ func cloneSlackConfig(src SlackConfig) SlackConfig {
 		Enable:                      src.Enable,
 		Token:                       src.Token,
 		ChannelID:                   src.ChannelID,
+		OtherChannelIDs:             slices.Clone(src.OtherChannelIDs),
 		TemplatePath:                src.TemplatePath,
 		MessageProperties: SlackMessageProperties{
 			DisableButton: src.MessageProperties.DisableButton,
@@ -90,6 +100,7 @@ func cloneTelegramConfig(src TelegramConfig) TelegramConfig {
 		Enable:                      src.Enable,
 		BotToken:                    src.BotToken,
 		ChatID:                      src.ChatID,
+		OtherChatIDs:                slices.Clone(src.OtherChatIDs),
 		TemplatePath:                src.TemplatePath,
 		UseProxy:                    src.UseProxy,
 	}
@@ -103,8 +114,10 @@ func cloneViberConfig(src ViberConfig) ViberConfig {
 		APIType:                     src.APIType,
 		BotToken:                    src.BotToken,
 		UserID:                      src.UserID,
+		OtherUserIDs:                slices.Clone(src.OtherUserIDs),
 		TemplatePath:                src.TemplatePath,
 		ChannelID:                   src.ChannelID,
+		OtherChannelIDs:             slices.Clone(src.OtherChannelIDs),
 		UseProxy:                    src.UseProxy,
 	}
 }
@@ -119,6 +132,7 @@ func cloneEmailConfig(src EmailConfig) EmailConfig {
 		Username:                    src.Username,
 		Password:                    src.Password,
 		To:                          src.To,
+		OtherRecipients:             slices.Clone(src.OtherRecipients),
 		Subject:                     src.Subject,
 		TemplatePath:                src.TemplatePath,
 	}

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -200,6 +201,14 @@ func (s *ServiceOverrideStore) List(org string) []OverrideRule {
 	return out
 }
 
+// Reasons Put refuses a rule.
+var (
+	ErrOverrideSource  = errors.New("unknown override source type")
+	ErrOverrideEmpty   = errors.New("override match and service are required")
+	ErrOverrideTooLong = errors.New("override entry exceeds maximum length")
+	ErrOverrideLimit   = errors.New("too many override rules")
+)
+
 // Put validates and persists one new override rule for org, assigning a stable
 // ID. It rejects an unknown source type, a blank match/service, an over-long
 // entry, and an over-full rule set. A rule with the SAME (source_type, match)
@@ -211,13 +220,13 @@ func (s *ServiceOverrideStore) Put(org string, in OverrideRule) (OverrideRule, e
 	match := strings.TrimSpace(in.Match)
 	service := strings.TrimSpace(in.Service)
 	if !validOverrideSource(sourceType) {
-		return OverrideRule{}, fmt.Errorf("invalid source_type %q", in.SourceType)
+		return OverrideRule{}, fmt.Errorf("%w: %q", ErrOverrideSource, in.SourceType)
 	}
 	if match == "" || service == "" {
-		return OverrideRule{}, fmt.Errorf("match and service are required")
+		return OverrideRule{}, ErrOverrideEmpty
 	}
 	if len(match) > overrideMaxMatchLen || len(service) > overrideMaxServiceLen {
-		return OverrideRule{}, fmt.Errorf("entry exceeds maximum length")
+		return OverrideRule{}, ErrOverrideTooLong
 	}
 
 	s.mu.Lock()
@@ -235,7 +244,7 @@ func (s *ServiceOverrideStore) Put(org string, in OverrideRule) (OverrideRule, e
 		}
 	}
 	if existingID == "" && len(s.rules[org]) >= overrideMaxRulesPerOrg {
-		return OverrideRule{}, fmt.Errorf("too many override rules")
+		return OverrideRule{}, ErrOverrideLimit
 	}
 
 	rule := OverrideRule{

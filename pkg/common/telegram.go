@@ -2,13 +2,11 @@ package common
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"mime/multipart"
 	"net/http"
-	"path/filepath"
-	"text/template"
 
 	"github.com/VersusControl/versus-incident/pkg/config"
 	"github.com/VersusControl/versus-incident/pkg/core"
@@ -17,6 +15,7 @@ import (
 )
 
 type TelegramProvider struct {
+	sendScope
 	kubernetesIssueTemplatePath string
 	botToken                    string
 	chatID                      string
@@ -27,11 +26,11 @@ type TelegramProvider struct {
 type TelegramMessage struct {
 	ChatID    string `json:"chat_id"`
 	Text      string `json:"text"`
-	ParseMode string `json:"parse_mode"`
+	ParseMode string `json:"parse_mode,omitempty"`
 }
 
 func NewTelegramProvider(cfg config.TelegramConfig, proxyConfig config.ProxyConfig) *TelegramProvider {
-	client := utils.CreateHTTPClient(proxyConfig, cfg.UseProxy)
+	client := withoutLosingAlerts(utils.CreateHTTPClient(proxyConfig, cfg.UseProxy))
 
 	return &TelegramProvider{
 		kubernetesIssueTemplatePath: cfg.KubernetesIssueTemplatePath,
@@ -73,7 +72,9 @@ func (t *TelegramProvider) SendAttachment(i *m.Incident, att core.Attachment) er
 	}
 
 	url := fmt.Sprintf("https://api.telegram.org/bot%s/sendPhoto", t.botToken)
-	req, err := http.NewRequest("POST", url, &buf)
+	ctx, cancel := t.beginUpload()
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, &buf)
 	if err != nil {
 		return fmt.Errorf("telegram: create request: %w", err)
 	}
@@ -81,20 +82,22 @@ func (t *TelegramProvider) SendAttachment(i *m.Incident, att core.Attachment) er
 
 	resp, err := t.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("telegram: sendPhoto: %w", err)
+		return fmt.Errorf("telegram: sendPhoto: %w", core.SendError(ctx, err))
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("telegram sendPhoto returned non-200 status code: %d, body: %s", resp.StatusCode, string(body))
-	}
-	return nil
+	return telegramError(resp, "telegram sendPhoto")
 }
 
+// SendAlert implements core.AlertProvider.
 func (t *TelegramProvider) SendAlert(i *m.Incident) error {
-	funcMaps := utils.GetTemplateFuncMaps()
+	_, err := t.SendAlertWithNote(i)
+	return err
+}
 
+// SendAlertWithNote sends an alert. The note is what the incident says of an
+// alert that arrived in another form than its template makes, or "".
+func (t *TelegramProvider) SendAlertWithNote(i *m.Incident) (note string, err error) {
 	tplPath := t.templatePath
 	if i.Content != nil && utils.IsKubernetesIssueIncident(*i.Content) {
 		tplPath = utils.KubernetesIssueTemplatePath(t.kubernetesIssueTemplatePath, utils.KubernetesIssueTelegramTemplatePath)
@@ -102,29 +105,36 @@ func (t *TelegramProvider) SendAlert(i *m.Incident) error {
 		tplPath = utils.AgentTelegramTemplatePath
 	}
 
-	tmpl, err := template.New(filepath.Base(tplPath)).Funcs(funcMaps).ParseFiles(tplPath)
-	if err != nil {
-		return fmt.Errorf("failed to parse template: %w", err)
-	}
+	last := t.lastMoment()
+	alert := t.renderAlertText(t.Name(), tplPath, utils.HTMLStyle, i, contentOf(i))
+	return t.sendOnceMore(last, t.Name(), tplPath, alert.note, func(ctx context.Context) error {
+		return t.sendMessage(ctx, shortenForTelegram(alert, ackAddress(i)), "HTML")
+	}, func(ctx context.Context) error {
+		text, err := t.plainVersion(utils.HTMLStyle, alert, i, ackAddress(i))
+		if err != nil {
+			return err
+		}
+		return t.sendMessage(ctx, text, "")
+	})
+}
 
-	var message bytes.Buffer
-	if err := tmpl.Execute(&message, i.Content); err != nil {
-		return fmt.Errorf("failed to execute template: %w", err)
-	}
+// SendShortVersion implements ShortSender.
+func (t *TelegramProvider) SendShortVersion(i *m.Incident) (note string, err error) {
+	return t.sendOnceMore(t.lastMoment(), t.Name(), "", NoteStopped, func(ctx context.Context) error {
+		return t.sendMessage(ctx, t.stoppedVersion(t.Name(), utils.HTMLStyle, i, false), "HTML")
+	}, func(ctx context.Context) error {
+		return t.sendMessage(ctx, t.stoppedVersion(t.Name(), utils.PlainStyle, i, true), "")
+	})
+}
 
-	telegramMsg := TelegramMessage{
-		ChatID:    t.chatID,
-		Text:      message.String(),
-		ParseMode: "HTML",
-	}
-
-	jsonData, err := json.Marshal(telegramMsg)
+func (t *TelegramProvider) sendMessage(ctx context.Context, text, parseMode string) error {
+	jsonData, err := json.Marshal(TelegramMessage{ChatID: t.chatID, Text: text, ParseMode: parseMode})
 	if err != nil {
 		return fmt.Errorf("failed to marshal message: %w", err)
 	}
 
 	url := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", t.botToken)
-	req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonData))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewBuffer(jsonData))
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
@@ -133,16 +143,9 @@ func (t *TelegramProvider) SendAlert(i *m.Incident) error {
 
 	resp, err := t.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("failed to send message: %w", err)
+		return fmt.Errorf("failed to send message: %w", core.SendError(ctx, err))
 	}
 	defer resp.Body.Close()
 
-	// Read and print response body
-	body, _ := io.ReadAll(resp.Body)
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("telegram API returned non-200 status code: %d, body: %s", resp.StatusCode, string(body))
-	}
-
-	return nil
+	return telegramError(resp, "telegram API")
 }

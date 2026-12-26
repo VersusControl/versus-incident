@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/kubernetes"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/gofiber/fiber/v2"
 )
 
@@ -99,7 +100,7 @@ func serveKubernetesLogSSE(ctx *fiber.Ctx, initialCursor string, run func(contex
 	ctx.Set(fiber.HeaderCacheControl, "no-store")
 	ctx.Set("X-Accel-Buffering", "no")
 	ctx.Set("X-Content-Type-Options", "nosniff")
-	ctx.Context().SetBodyStreamWriter(func(writer *bufio.Writer) {
+	ctx.Context().SetBodyStreamWriter(safego.Stream("kubernetes log stream", func(writer *bufio.Writer) {
 		defer cancel()
 		if closeSession != nil {
 			defer closeSession()
@@ -139,17 +140,19 @@ func serveKubernetesLogSSE(ctx *fiber.Ctx, initialCursor string, run func(contex
 		events := make(chan kubernetesSSEMessage)
 		result := make(chan error, 1)
 		workerDone := make(chan struct{})
-		go func() {
+		safego.Go("kubernetes log reader", func() {
 			defer close(workerDone)
-			result <- run(streamContext, func(event string, value any) error {
-				select {
-				case events <- kubernetesSSEMessage{event: event, value: value}:
-					return nil
-				case <-streamContext.Done():
-					return streamContext.Err()
-				}
+			result <- safego.Call("kubernetes log reader", func() error {
+				return run(streamContext, func(event string, value any) error {
+					select {
+					case events <- kubernetesSSEMessage{event: event, value: value}:
+						return nil
+					case <-streamContext.Done():
+						return streamContext.Err()
+					}
+				})
 			})
-		}()
+		})
 		defer func() { cancel(); <-workerDone }()
 		probe := time.NewTicker(time.Second)
 		defer probe.Stop()
@@ -180,6 +183,6 @@ func serveKubernetesLogSSE(ctx *fiber.Ctx, initialCursor string, run func(contex
 				}
 			}
 		}
-	})
+	}))
 	return nil
 }

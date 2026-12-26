@@ -36,6 +36,7 @@ telegram:
   enable: false
   bot_token: ${TELEGRAM_BOT_TOKEN}
   chat_id: ${TELEGRAM_CHAT_ID}
+  other_chat_ids: ${TELEGRAM_OTHER_CHAT_IDS} # optional: allow only these chats and the default in alert URLs
   template_path: "config/telegram_message.tmpl"
   use_proxy: false             # route through the global proxy: block
 ```
@@ -54,13 +55,24 @@ proxy:
 
 ## Per-request override
 
-Route a single incident to a different chat:
+To send one incident to another chat, name it in the alert URL:
 
 ```bash
 curl -X POST "http://localhost:3000/api/incidents?telegram_chat_id=-1001234567890" \
   -H "Content-Type: application/json" \
   -d '{ "Logs": "API latency spike" }'
 ```
+
+For more safety, allow only the chats you list and the default one:
+
+```yaml
+alert:
+  telegram:
+    other_chat_ids: ["-1001234567890"]
+```
+
+For any other chat, the alert then goes to your default chat and the
+incident says which setting to change.
 
 ## Template
 
@@ -75,4 +87,3 @@ functions.
 > the `escapeHTML` function (e.g. `<code>{{ escapeHTML .PatternTemplate }}</code>`)
 > so log text or miner placeholders like `<*>` cannot break Telegram's HTML
 > parser. Static tags such as `<b>`/`<code>`/`<pre>` stay literal.
-</content>

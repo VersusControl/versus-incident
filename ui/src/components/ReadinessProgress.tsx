@@ -3,10 +3,10 @@ import type { Readiness } from "@/lib/api";
 import { deriveReadiness } from "@/lib/readiness";
 
 // ReadinessProgress — the "how close to known" indicator for peek panels and
-// detail pages. A slim progress bar + a <seen>/<needed> count, NO time estimate
+// detail pages. A slim progress bar + a "<seen> of <needed>" count, NO time estimate
 // (matches the Logs Verdict cell). States:
 //   ready          → full bar + check + "Ready"
-//   learning       → accent bar + "seen / needed"
+//   learning       → accent bar + "seen of needed"
 //   absent         → "—"
 // It reads the server Readiness facts via lib/readiness.ts so the number
 // stays consistent across every table, peek and detail surface.
@@ -30,7 +30,7 @@ export function ReadinessProgress({ readiness }: { readiness?: Readiness }) {
   if (d.indeterminate) {
     return (
       <span className="text-2xs text-ink-300">
-        <span className="tabular-nums text-ink-100">{readiness.seen}</span> seen
+        <span className="tabular-nums text-ink-100">{readiness.seen.toLocaleString("en-US")}</span> seen
       </span>
     );
   }
@@ -43,9 +43,8 @@ export function ReadinessProgress({ readiness }: { readiness?: Readiness }) {
     <span className="inline-flex items-center gap-2">
       <Track pct={pct} tone="warn" />
       <span className="text-2xs tabular-nums text-ink-300">
-        <span className="text-ink-100">{readiness.seen}</span>
-        <span className="text-ink-600">/</span>
-        {readiness.needed}
+        <span className="text-ink-100">{readiness.seen.toLocaleString("en-US")}</span>
+{` of ${readiness.needed.toLocaleString("en-US")}`}
       </span>
     </span>
   );

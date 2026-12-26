@@ -2,27 +2,43 @@ package common
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
-	"path/filepath"
-	"text/template"
+	"strings"
 
 	"github.com/VersusControl/versus-incident/pkg/config"
+	"github.com/VersusControl/versus-incident/pkg/core"
 	m "github.com/VersusControl/versus-incident/pkg/models"
 	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 type MSTeamsProvider struct {
+	sendScope
 	client                      *http.Client
 	kubernetesIssueTemplatePath string
 	powerAutomateURL            string
 	templatePath                string
 }
 
+// teamsTransport opens a connection for each request. On one that was used
+// before, Go repeats a request with an Idempotency-Key when the connection ends
+// without an answer, and tells only how the repeat went. The first one may have
+// arrived all the same.
+var teamsTransport = func() *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone() // it uses the proxy of the environment
+	transport.DisableKeepAlives = true
+	return transport
+}()
+
+func teamsClient() *http.Client {
+	return withoutLosingAlerts(&http.Client{Transport: teamsTransport, Timeout: utils.ClientTimeout})
+}
+
 func NewMSTeamsProvider(cfg config.MSTeamsConfig) *MSTeamsProvider {
 	return &MSTeamsProvider{
-		client:                      http.DefaultClient,
+		client:                      teamsClient(),
 		kubernetesIssueTemplatePath: cfg.KubernetesIssueTemplatePath,
 		powerAutomateURL:            cfg.PowerAutomateURL,
 		templatePath:                cfg.TemplatePath,
@@ -32,56 +48,98 @@ func NewMSTeamsProvider(cfg config.MSTeamsConfig) *MSTeamsProvider {
 // Name implements core.AlertProvider.
 func (m *MSTeamsProvider) Name() string { return "msteams" }
 
-func (m *MSTeamsProvider) SendAlert(i *m.Incident) error {
-	funcMaps := utils.GetTemplateFuncMaps()
+// SendAlert implements core.AlertProvider.
+func (t *MSTeamsProvider) SendAlert(i *m.Incident) error {
+	_, err := t.SendAlertWithNote(i)
+	return err
+}
 
-	tplPath := m.templatePath
-	if i.Content != nil && utils.IsKubernetesIssueIncident(*i.Content) {
-		tplPath = utils.KubernetesIssueTemplatePath(m.kubernetesIssueTemplatePath, utils.KubernetesIssueMSTeamsTemplatePath)
-	} else if i.Content != nil && utils.IsAgentIncident(*i.Content) {
-		tplPath = utils.AgentMSTeamsTemplatePath
+// SendAlertWithNote sends an alert. The note is what the incident says of an
+// alert that arrived in another form than its template makes, or "".
+func (t *MSTeamsProvider) SendAlertWithNote(i *m.Incident) (note string, err error) {
+	tplPath := t.templateFor(i)
+	last := t.lastMoment()
+	alert := t.renderAlertText(t.Name(), tplPath, utils.MarkdownStyle, i, contentOf(i))
+	return t.sendOnceMore(last, t.Name(), tplPath, alert.note, func(ctx context.Context) error {
+		payload, err := teamsPayload(t.powerAutomateURL, alert, i, utils.ShortenedIncident)
+		if err != nil {
+			return fmt.Errorf("failed to prepare message payload: %w", err)
+		}
+		return t.post(ctx, deliveryKey(i), payload)
+	}, func(ctx context.Context) error {
+		text, err := t.plainVersion(utils.MarkdownStyle, alert, i, ackAddress(i))
+		if err != nil {
+			return err
+		}
+		payload, err := plainTeamsPayload(t.powerAutomateURL, text, utils.ContainsMarkdownSyntax(alert.text))
+		if err != nil {
+			return fmt.Errorf("failed to prepare message payload: %w", err)
+		}
+		return t.post(ctx, plainDeliveryKey(i), payload)
+	})
+}
+
+func (t *MSTeamsProvider) templateFor(i *m.Incident) string {
+	switch content := contentOf(i); {
+	case utils.IsKubernetesIssueIncident(content):
+		return utils.KubernetesIssueTemplatePath(t.kubernetesIssueTemplatePath, utils.KubernetesIssueMSTeamsTemplatePath)
+	case utils.IsAgentIncident(content):
+		return utils.AgentMSTeamsTemplatePath
 	}
+	return t.templatePath
+}
 
-	tmpl, err := template.New(filepath.Base(tplPath)).Funcs(funcMaps).ParseFiles(tplPath)
+// SendShortVersion implements ShortSender. The request is of the kind the
+// template makes, which its file tells without running it.
+func (t *MSTeamsProvider) SendShortVersion(i *m.Incident) (note string, err error) {
+	tmpl, err := parseAlertTemplate(t.templateFor(i))
+	card := err != nil || utils.ContainsMarkdownSyntax(ownText(tmpl))
+	payload, err := plainTeamsPayload(t.powerAutomateURL, t.stoppedVersion(t.Name(), utils.PlainStyle, i, true), card)
 	if err != nil {
-		return fmt.Errorf("failed to parse template: %w", err)
+		return "", fmt.Errorf("failed to prepare message payload: %w", err)
 	}
+	ctx, cancel := t.begin()
+	defer cancel()
+	return noteOf(NoteStopped, t.post(ctx, deliveryKey(i), payload))
+}
 
-	// Execute template - this preserves the existing template format
-	var message bytes.Buffer
-	if err := tmpl.Execute(&message, i.Content); err != nil {
-		return fmt.Errorf("failed to execute template: %w", err)
+// plainTeamsPayload is the smallest request that shows a text. It is of the
+// kind the refused one was: a connector message, a card or the text of a
+// workflow, without the fields of the incident.
+func plainTeamsPayload(webhookURL, text string, card bool) ([]byte, error) {
+	switch {
+	case utils.IsTeamsConnectorURL(webhookURL):
+		return json.Marshal(utils.MSTeamsMessage{Text: utils.EscapeTeams(text)})
+	case !card:
+		return json.Marshal(map[string]string{"messageText": text})
 	}
-
-	// Convert the message to the appropriate payload format
-	jsonData, err := utils.ConvertToTeamsPayload(m.powerAutomateURL, message.String(), i)
-	if err != nil {
-		return fmt.Errorf("failed to prepare message payload: %w", err)
+	var body []interface{}
+	for line := range strings.SplitSeq(text, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			body = append(body, map[string]interface{}{"type": "TextBlock", "text": utils.EscapeTeams(line), "wrap": true})
+		}
 	}
+	return json.Marshal(utils.AdaptiveCard{Type: "AdaptiveCard", Schema: "http://adaptivecards.io/schemas/adaptive-card.json", Version: "1.2", Body: body})
+}
 
-	// Send to Power Automate
-	client := m.client
+// post sends one payload to the webhook.
+func (t *MSTeamsProvider) post(ctx context.Context, idempotencyKey string, payload []byte) error {
+	client := t.client
 	if client == nil {
-		client = http.DefaultClient
+		client = teamsClient()
 	}
-	req, err := http.NewRequest(http.MethodPost, m.powerAutomateURL, bytes.NewBuffer(jsonData))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.powerAutomateURL, bytes.NewBuffer(payload))
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	setIdempotencyKey(req, i)
+	setIdempotencyKey(req, idempotencyKey)
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("failed to send message: %w", err)
+		return fmt.Errorf("failed to send message: %w", core.SendError(ctx, err))
 	}
 	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("MS Teams API returned %d status code: %s", resp.StatusCode, string(body))
-	}
-
-	return nil
+	return msteamsError(resp, utils.IsTeamsConnectorURL(t.powerAutomateURL))
 }
 
 // SendText implements core.TextSender: the image-fallback path for Teams,
@@ -90,22 +148,11 @@ func (m *MSTeamsProvider) SendAlert(i *m.Incident) error {
 // incident carrier has no raw content, so nothing unredacted is passed
 // through ConvertToTeamsPayload.
 func (m *MSTeamsProvider) SendText(i *m.Incident, text string) error {
-	payload, err := utils.ConvertToTeamsPayload(m.powerAutomateURL, text, i)
+	payload, err := teamsPayload(m.powerAutomateURL, alertText{text: text}, i, utils.ShortenedText)
 	if err != nil {
 		return fmt.Errorf("failed to prepare text payload: %w", err)
 	}
-	client := m.client
-	if client == nil {
-		client = http.DefaultClient
-	}
-	resp, err := client.Post(m.powerAutomateURL, "application/json", bytes.NewBuffer(payload))
-	if err != nil {
-		return fmt.Errorf("failed to send text: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("MS Teams API returned %d status code: %s", resp.StatusCode, string(body))
-	}
-	return nil
+	ctx, cancel := m.begin()
+	defer cancel()
+	return m.post(ctx, deliveryKey(i), payload)
 }

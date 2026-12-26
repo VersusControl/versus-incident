@@ -15,16 +15,16 @@ func (budgetOnCallProvider) TriggerOnCall(ctx context.Context, _ string, _ *conf
 	<-ctx.Done()
 	return ctx.Err()
 }
-func TestOnCallStartContextHonorsBudget(t *testing.T) {
+func TestOnCallPageHonorsBudget(t *testing.T) {
 	redisClient := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1"})
 	defer redisClient.Close()
 	w := NewOnCallWorkflow(redisClient, budgetOnCallProvider{})
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
 	defer cancel()
-	if err := w.StartContext(ctx, "incident", config.OnCallConfig{}); !errors.Is(err, context.DeadlineExceeded) {
+	if err := w.Page(ctx, "incident", config.OnCallConfig{}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal(err)
 	}
-	if err := w.StartContext(ctx, "incident", config.OnCallConfig{}); !errors.Is(err, context.DeadlineExceeded) {
+	if err := w.Page(ctx, "incident", config.OnCallConfig{}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal(err)
 	}
 }

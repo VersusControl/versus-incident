@@ -47,13 +47,13 @@ function signal(type: "metric" | "trace", name: string): BaselineRow {
   };
 }
 
-function renderPage() {
+function renderPage(name = "checkout") {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={queryClient}>
       <ToastProvider>
         <MemoryRouter
-          initialEntries={["/agent/services/checkout"]}
+          initialEntries={[`/agent/services/${name}`]}
           future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
         >
           <Routes>
@@ -97,6 +97,34 @@ describe("ServiceDetailPage intel cards", () => {
     expect(within(traces.closest("section")!).getByText("GET /checkout")).toBeTruthy();
     expect(within(traces.closest("section")!).queryByRole("checkbox")).toBeNull();
     await waitFor(() => expect(api.getServiceIntel).toHaveBeenCalledTimes(1));
+  });
+
+  it("says what the log lines without a service are and how to move them", async () => {
+    vi.mocked(api.getServiceIntel).mockRejectedValue(new ApiError(403, "locked"));
+    renderPage("_unknown");
+    expect(await screen.findByText("The agent found no service name in these log lines, so it keeps them together here.")).toBeTruthy();
+    expect(screen.getByText("No service found")).toBeTruthy();
+    expect(document.body.textContent).toContain("select them there and choose Assign to service.");
+    expect(document.body.textContent).toContain("agent.service_patterns in config.yaml, then restart Versus.");
+    expect(document.body.textContent).not.toMatch(/_unknown|[·•]/);
+    expect(api.getServiceDetail).toHaveBeenCalledWith("_unknown");
+  });
+
+  it("says what an admin's trace query holds, and asks the server by the raw name", async () => {
+    vi.mocked(api.getServiceIntel).mockRejectedValue(new ApiError(403, "locked"));
+    renderPage("_custom_");
+    expect(await screen.findByText("These traces match the search query set on a traces source, so they can come from several services.")).toBeTruthy();
+    expect(screen.getByText("Your trace query")).toBeTruthy();
+    expect(document.body.textContent).not.toContain("_custom_");
+    expect(api.getServiceDetail).toHaveBeenCalledWith("_custom_");
+  });
+
+  it("points to Logs while the server lists no log lines without a service", async () => {
+    vi.mocked(api.getServiceDetail).mockRejectedValue(new ApiError(404, "not found"));
+    vi.mocked(api.getServiceIntel).mockRejectedValue(new ApiError(403, "locked"));
+    renderPage("_unknown");
+    expect(await screen.findByRole("link", { name: "Open Logs" })).toBeTruthy();
+    expect(document.body.textContent).not.toContain("_unknown");
   });
 
   it("renders an independent empty state in each card", async () => {

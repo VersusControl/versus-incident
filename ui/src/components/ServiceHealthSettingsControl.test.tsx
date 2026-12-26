@@ -74,7 +74,7 @@ describe("ServiceHealthSettingsControl", () => {
   it("renders load errors and non-conflict save errors", async () => {
     vi.mocked(api.getServiceHealthSettings).mockRejectedValueOnce(new Error("settings unavailable"));
     const { unmount } = renderControl();
-    expect(await screen.findByText("settings unavailable")).toBeTruthy();
+    expect(await screen.findByText("Settings unavailable")).toBeTruthy();
     unmount();
 
     vi.mocked(api.getServiceHealthSettings).mockResolvedValue({ interval_seconds: 60, window_seconds: 300, revision: 4 });
@@ -82,6 +82,6 @@ describe("ServiceHealthSettingsControl", () => {
     renderControl();
     fireEvent.change((await screen.findAllByRole("spinbutton"))[0], { target: { value: "90" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    expect((await screen.findByRole("alert")).textContent).toContain("settings unavailable");
+    expect((await screen.findByRole("alert")).textContent).toContain("Settings unavailable");
   });
 });

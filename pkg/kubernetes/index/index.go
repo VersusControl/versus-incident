@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/VersusControl/versus-incident/pkg/safego"
 )
 
 var (
@@ -629,7 +631,14 @@ func (index *Index) RefreshGuarded(ctx context.Context, kind string, interval ti
 	index.refreshes[kind] = call
 	index.mu.Unlock()
 
-	records, complete, err := load(ctx)
+	// A load that panics is a failed load: the callers waiting on this refresh
+	// get an answer and the next one starts afresh.
+	var records []Record
+	var complete bool
+	err := safego.Call("kubernetes inventory read", func() (err error) {
+		records, complete, err = load(ctx)
+		return err
+	})
 	// A kind the cluster does not serve is recorded as known and empty, and
 	// marked so its first real listing later is a baseline instead of a wave of
 	// created changes.
@@ -647,16 +656,30 @@ func (index *Index) RefreshGuarded(ctx context.Context, kind string, interval ti
 			}
 			return index.ingest(kind, records, complete, now, absent)
 		}
-		if guard == nil {
-			err = commit()
-		} else {
-			err = guard(commit)
-		}
+		err = safego.Call("kubernetes inventory update", func() error {
+			if guard == nil {
+				return commit()
+			}
+			return guard(commit)
+		})
 	}
+	index.finishRefresh(kind, call, now, err)
+	return err
+}
+
+// finishRefresh records how a refresh ended and frees the callers waiting for
+// it.
+func (index *Index) finishRefresh(kind string, call *refreshCall, now time.Time, err error) {
 	index.mu.Lock()
+	defer index.mu.Unlock()
+	defer func() {
+		call.err = err
+		delete(index.refreshes, kind)
+		close(call.done)
+	}()
 	_, known := index.kinds[kind]
 	if err != nil && !errors.Is(err, context.Canceled) && !(known && errors.Is(err, ErrNotAttempted)) {
-		status = index.kinds[kind]
+		status := index.kinds[kind]
 		status.State = "error"
 		status.LastAttemptAt = now.UTC()
 		status.Partial = true
@@ -671,11 +694,6 @@ func (index *Index) RefreshGuarded(ctx context.Context, kind string, interval ti
 		status.Records = kindRecordCount(index.records, kind)
 		index.kinds[kind] = status
 	}
-	call.err = err
-	delete(index.refreshes, kind)
-	close(call.done)
-	index.mu.Unlock()
-	return err
 }
 
 // inventoryFailureClass names why a kind's listing failed. A loader may supply
@@ -689,6 +707,8 @@ func inventoryFailureClass(err error) string {
 		}
 	}
 	switch {
+	case errors.Is(err, safego.ErrPanic):
+		return "internal_error"
 	case errors.Is(err, ErrRecordLimit), errors.Is(err, ErrScopeLimit):
 		return "record_limit"
 	case errors.Is(err, ErrInvalidRecord):

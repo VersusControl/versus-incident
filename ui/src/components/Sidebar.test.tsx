@@ -255,7 +255,7 @@ describe("Sidebar — deployment-aware navigation groups", () => {
       const link = screen.getByRole("link", {
         name: `${name} Enterprise`,
       });
-      expect(link.getAttribute("title")).toContain("AI agent is disabled");
+      expect(link.getAttribute("title")).toContain("Turn on the AI agent");
       expect(within(link).getByLabelText("Enterprise")).toBeTruthy();
     }
 

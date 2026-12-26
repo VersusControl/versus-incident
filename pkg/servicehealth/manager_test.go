@@ -33,6 +33,8 @@ type failOnceCASStore struct {
 	storage.Provider
 	mu   sync.Mutex
 	fail bool
+	// beforeFail, if set, runs in the middle of the failing write.
+	beforeFail func()
 }
 
 func (store *failOnceCASStore) CompareAndSwapBlob(key string, expected, replacement []byte) (bool, error) {
@@ -40,6 +42,9 @@ func (store *failOnceCASStore) CompareAndSwapBlob(key string, expected, replacem
 	defer store.mu.Unlock()
 	if store.fail {
 		store.fail = false
+		if store.beforeFail != nil {
+			store.beforeFail()
+		}
 		return false, errors.New("injected CAS failure")
 	}
 	return store.Provider.(storage.BlobCAS).CompareAndSwapBlob(key, expected, replacement)

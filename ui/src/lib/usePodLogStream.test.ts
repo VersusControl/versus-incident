@@ -62,7 +62,7 @@ describe("Pod log stream lifecycle", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(result.current.status).toBe("error");
-    expect(result.current.message).toBe("Cluster credentials unavailable");
+    expect(result.current.message).toBe("Cluster credentials unavailable.");
     expect(result.current.code).toBe("credential_unavailable");
   });
 
@@ -92,7 +92,7 @@ describe("Pod log stream lifecycle", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
     expect(stream).toHaveBeenCalledTimes(4);
     expect(result.current.status).toBe("error");
-    expect(result.current.message).toMatch(/^renewal unavailable .*exhausted/);
+    expect(result.current.message).toBe("Renewal unavailable. Could not reconnect. Reload logs to try again.");
     expect(result.current.buffer.lines).toEqual([]);
   });
   it("replenishes admission retries after an admitted read later rotates within the same selection", async () => {
@@ -123,7 +123,7 @@ describe("Pod log stream lifecycle", () => {
     });
     expect(fetch).toHaveBeenCalledTimes(3);
     expect(result.current.status).toBe("reconnecting");
-    expect(result.current.message).not.toContain("exhausted");
+    expect(result.current.message).not.toContain("Reload logs");
     await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
     expect(fetch).toHaveBeenCalledTimes(4);
     expect(new URL(String(fetch.mock.calls[3][0]), "http://localhost").searchParams.get("cursor")).toBe("rotation-checkpoint");
@@ -172,7 +172,7 @@ describe("Pod log stream lifecycle", () => {
     expect(fetch).toHaveBeenCalledTimes(4);
     expect(result.current.status).toBe("error");
     expect(result.current.message).toContain("The concurrent Pod log stream limit");
-    expect(result.current.message).toContain("Admission retry attempts exhausted");
+    expect(result.current.message).toContain("Reload logs to try again");
     rerender({ ...options, previous, paused: true });
     rerender({ ...options, previous });
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
@@ -204,14 +204,14 @@ describe("Pod log stream lifecycle", () => {
     rerender(options);
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
     expect(stream).toHaveBeenCalledTimes(2);
-    expect(result.current.message).toContain("Admission retry attempts exhausted");
+    expect(result.current.message).toContain("Reload logs to try again");
     stream.mockImplementation(async (_namespace, _pod, _options, emit) => {
       emit({ event: "error", text: "", container: "app", code: "previous_unavailable", retryable: true });
     });
     rerender({ ...options, previous: true });
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
     expect(stream).toHaveBeenCalledTimes(3);
-    expect(result.current.message).toContain("no previous container instance");
+    expect(result.current.message).toContain("no earlier logs");
   });
 
   it("schedules one busy retry when a terminal SSE event is followed by a reader failure", async () => {
@@ -324,9 +324,9 @@ describe("Pod log stream lifecycle", () => {
     const { result, rerender } = renderHook((props) => usePodLogStream(props), { initialProps: options });
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
     expect(stream).toHaveBeenCalledTimes(4);
-    expect(result.current.message).toContain("Kubelet unreachable Check node connectivity");
+    expect(result.current.message).toContain("Kubelet unreachable. Check node connectivity");
     expect(result.current.message).not.toContain("upstream_unavailable");
-    expect(result.current.message).toContain("exhausted");
+    expect(result.current.message).toContain("Reload logs");
     rerender({ ...options, paused: true });
     rerender(options);
     expect(stream).toHaveBeenCalledTimes(4);
@@ -402,12 +402,12 @@ describe("Pod log stream lifecycle", () => {
     const { result, rerender } = renderHook((props) => usePodLogStream(props), { initialProps: options });
     await act(async () => { await vi.advanceTimersByTimeAsync(8000); });
     expect(stream).toHaveBeenCalledTimes(4);
-    expect(result.current.message).toContain("exhausted");
+    expect(result.current.message).toContain("Reload logs");
     rerender({ ...options, previous: true });
     await act(async () => { await vi.advanceTimersByTimeAsync(8000); });
     expect(stream).toHaveBeenCalledTimes(5);
     expect(result.current.status).toBe("error");
-    expect(result.current.message).toContain("before completion");
+    expect(result.current.message).toContain("before all logs were read");
   });
 
   it("resets target-bound cursors on container changes and preserves server limits", async () => {
@@ -448,11 +448,11 @@ describe("Pod log stream lifecycle", () => {
     const { result, rerender } = renderHook((props) => usePodLogStream(props), { initialProps: options });
     await act(async () => { await vi.advanceTimersByTimeAsync(8000); });
     expect(stream).toHaveBeenCalledTimes(1);
-    expect(result.current.message).toContain("without a resume cursor");
+    expect(result.current.message).toContain("some lines may be missing");
     rerender({ ...options, paused: true });
     rerender(options);
     expect(stream).toHaveBeenCalledTimes(1);
-    expect(result.current.message).toContain("cannot resume");
+    expect(result.current.message).toContain("some lines may be missing");
   });
 
   it("caps consecutive retryable errors despite initial server heartbeats", async () => {
@@ -468,7 +468,7 @@ describe("Pod log stream lifecycle", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
     expect(stream).toHaveBeenCalledTimes(4);
     expect(attemptTimes).toEqual([0, 1000, 3000, 7000]);
-    expect(result.current.message).toContain("exhausted");
+    expect(result.current.message).toContain("Reload logs");
     expect(stream.mock.calls.map((call) => call[2].timestamps)).toEqual([false, false, false, false]);
   });
 
@@ -507,7 +507,7 @@ describe("Pod log stream lifecycle", () => {
     expect(stream).toHaveBeenCalledTimes(4);
     await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
     expect(stream).toHaveBeenCalledTimes(6);
-    expect(result.current.message).toContain("exhausted");
+    expect(result.current.message).toContain("Reload logs");
   });
 
   it("does not treat a delayed initial heartbeat as a stable upstream connection", async () => {
@@ -522,7 +522,7 @@ describe("Pod log stream lifecycle", () => {
     const { result } = renderHook(() => usePodLogStream(options));
     await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
     expect(stream).toHaveBeenCalledTimes(4);
-    expect(result.current.message).toContain("exhausted");
+    expect(result.current.message).toContain("Reload logs");
   });
 
   it("suppresses only the 31 matching overlap identities after a checkpoint interruption", async () => {
@@ -606,7 +606,7 @@ describe("Pod log stream lifecycle", () => {
     expect(stream).toHaveBeenCalledTimes(1);
     expect(result.current.status).toBe("ended");
     expect(result.current.buffer.lines.map((line) => line.text)).toEqual(["tiny"]);
-    expect(result.current.message).not.toMatch(/cannot resume|gap|uncertain/);
+    expect(result.current.message).not.toMatch(/some lines may be missing|gap|uncertain/);
     rerender({ ...options, restart: 1 });
     await act(async () => undefined);
     expect(stream).toHaveBeenCalledTimes(2);
@@ -1261,12 +1261,12 @@ describe("Earlier log window merge", () => {
 
 describe("log failure wording", () => {
   it.each([
-    ["invalid_arguments", undefined, "The log request did not name a container this Pod accepts. Pick a container and retry."],
+    ["invalid_arguments", undefined, "This Pod has no container with that name. Pick a container and retry."],
     ["forbidden", "", "Permission to read these logs was denied."],
     ["credential_unavailable", "credential_unavailable", "Cluster credentials are unavailable or were rejected."],
-    ["upstream_unavailable", "Kubelet unreachable", "Kubelet unreachable"],
-    ["something_new", undefined, "Logs are unavailable right now."],
-    [undefined, "log_stream_busy", "Logs are unavailable right now."],
+    ["upstream_unavailable", "Kubelet unreachable", "Kubelet unreachable."],
+    ["something_new", undefined, "Logs could not be read right now."],
+    [undefined, "log_stream_busy", "Logs could not be read right now."],
   ])("words %s with message %s as a sentence, never the class", (code, message, expected) => {
     expect(logFailureSentence(code, message)).toBe(expected);
   });
@@ -1278,7 +1278,7 @@ describe("log failure wording", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(50); });
     expect(result.current.status).toBe("error");
     expect(result.current.code).toBe("invalid_arguments");
-    expect(result.current.message).toBe("The log request did not name a container this Pod accepts. Pick a container and retry.");
+    expect(result.current.message).toBe("This Pod has no container with that name. Pick a container and retry.");
     expect(result.current.message).not.toContain("invalid_arguments");
   });
 });

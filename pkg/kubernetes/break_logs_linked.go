@@ -17,6 +17,7 @@ import (
 	kubebreaks "github.com/VersusControl/versus-incident/pkg/kubernetes/breaks"
 	kubechanges "github.com/VersusControl/versus-incident/pkg/kubernetes/changes"
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 )
 
 type linkedCacheEntry struct {
@@ -639,35 +640,43 @@ func (service *Service) runDemandBreakSettles(loop *captureLoop) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
-		store := service.changeStore()
-		now := time.Now().UTC()
-		if store != nil && loop.ctx.Err() == nil {
-			due, err := service.dueBreakSettles(now)
-			if err == nil && len(due) > 0 {
-				err = service.commitCredential(loop.ctx, func(ctx context.Context) error { return store.ClaimLeaseContext(ctx, loop.owner, now, 45*time.Second) })
-				if err == nil {
-					owned, cancel := context.WithTimeout(loop.ctx, 45*time.Second)
-					owned = captureReadContext(owned, loop.owner)
-					loop.mu.Lock()
-					loop.owned, loop.ownedContext = true, owned
-					loop.mu.Unlock()
-					var running sync.WaitGroup
-					service.scheduleBreakSettles(owned, loop.owner, &running)
-					running.Wait()
-					cancel()
-					loop.mu.Lock()
-					loop.owned, loop.ownedContext = false, nil
-					loop.mu.Unlock()
-					_ = store.ReleaseLease(loop.owner)
-				}
-			}
-		}
+		safego.Do("kubernetes break logs", func() { service.settleOnDemand(loop) })
 		select {
 		case <-loop.ctx.Done():
 			return
 		case <-ticker.C:
 		}
 	}
+}
+
+// settleOnDemand runs the due jobs, if any, under a capture lease of its own.
+func (service *Service) settleOnDemand(loop *captureLoop) {
+	store := service.changeStore()
+	now := time.Now().UTC()
+	if store == nil || loop.ctx.Err() != nil {
+		return
+	}
+	if due, err := service.dueBreakSettles(now); err != nil || len(due) == 0 {
+		return
+	}
+	if err := service.commitCredential(loop.ctx, func(ctx context.Context) error { return store.ClaimLeaseContext(ctx, loop.owner, now, 45*time.Second) }); err != nil {
+		return
+	}
+	defer store.ReleaseLease(loop.owner)
+	owned, cancel := context.WithTimeout(loop.ctx, 45*time.Second)
+	owned = captureReadContext(owned, loop.owner)
+	loop.mu.Lock()
+	loop.owned, loop.ownedContext = true, owned
+	loop.mu.Unlock()
+	defer func() {
+		loop.mu.Lock()
+		defer loop.mu.Unlock()
+		loop.owned, loop.ownedContext = false, nil
+	}()
+	defer cancel()
+	var running sync.WaitGroup
+	defer running.Wait()
+	service.scheduleBreakSettles(owned, loop.owner, &running)
 }
 
 func (service *Service) runBreakSettles(ctx context.Context, owner string, done chan<- struct{}) {
@@ -677,7 +686,7 @@ func (service *Service) runBreakSettles(ctx context.Context, owner string, done 
 	var running sync.WaitGroup
 	defer running.Wait()
 	for {
-		service.scheduleBreakSettles(ctx, owner, &running)
+		safego.Do("kubernetes break logs", func() { service.scheduleBreakSettles(ctx, owner, &running) })
 		select {
 		case <-ctx.Done():
 			return
@@ -697,37 +706,55 @@ func (service *Service) scheduleBreakSettles(ctx context.Context, owner string, 
 		return
 	}
 	for _, item := range due {
-		select {
-		case breakSettleSlots <- struct{}{}:
-		default:
+		if !service.startBreakSettle(ctx, store, item, owner, now, running) {
 			return
 		}
-		raw := fmt.Sprintf("%v/%s/%s/%d", service.indexScope(), owner, item.ID, item.Attempts+1)
-		digest := sha256.Sum256([]byte(raw))
-		token := hex.EncodeToString(digest[:])
-		if err := store.AcquireBreakSettleSlot(token, now); err != nil {
-			<-breakSettleSlots
-			continue
-		}
-		var claimed breaklogs.Manifest
-		err := service.commitCredential(ctx, func(ctx context.Context) error {
-			var claimErr error
-			claimed, claimErr = store.ClaimBreakSettleContext(ctx, item.ID, owner, now)
-			return claimErr
-		})
-		if err != nil {
-			_ = store.ReleaseBreakSettleSlot(token)
-			<-breakSettleSlots
-			continue
-		}
-		running.Add(1)
-		go func(manifest breaklogs.Manifest, token string) {
-			defer running.Done()
-			defer func() { <-breakSettleSlots }()
-			defer store.ReleaseBreakSettleSlot(token)
-			service.settleBreakLogs(ctx, store, manifest, owner)
-		}(claimed, token)
 	}
+}
+
+// startBreakSettle claims one job and starts it. It reports false when every
+// slot is taken. A job that did not start gives its slots back.
+func (service *Service) startBreakSettle(ctx context.Context, store *kubechanges.Store, item breaklogs.Manifest, owner string, now time.Time, running *sync.WaitGroup) bool {
+	select {
+	case breakSettleSlots <- struct{}{}:
+	default:
+		return false
+	}
+	started := false
+	defer func() {
+		if !started {
+			<-breakSettleSlots
+		}
+	}()
+	raw := fmt.Sprintf("%v/%s/%s/%d", service.indexScope(), owner, item.ID, item.Attempts+1)
+	digest := sha256.Sum256([]byte(raw))
+	token := hex.EncodeToString(digest[:])
+	if err := store.AcquireBreakSettleSlot(token, now); err != nil {
+		return true
+	}
+	defer func() {
+		if !started {
+			_ = store.ReleaseBreakSettleSlot(token)
+		}
+	}()
+	var claimed breaklogs.Manifest
+	err := service.commitCredential(ctx, func(ctx context.Context) error {
+		var claimErr error
+		claimed, claimErr = store.ClaimBreakSettleContext(ctx, item.ID, owner, now)
+		return claimErr
+	})
+	if err != nil {
+		return true
+	}
+	running.Add(1)
+	started = true
+	safego.Go("kubernetes break logs", func() {
+		defer running.Done()
+		defer func() { <-breakSettleSlots }()
+		defer store.ReleaseBreakSettleSlot(token)
+		service.settleBreakLogs(ctx, store, claimed, owner)
+	})
+	return true
 }
 
 // Eligibility is shared by demand admission and the owned scheduler. Checking

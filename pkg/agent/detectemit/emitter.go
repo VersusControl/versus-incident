@@ -1,11 +1,13 @@
 package detectemit
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"sync"
 	"unicode/utf8"
 
@@ -89,6 +91,12 @@ type DetectEmitter struct {
 	// audit record. nil uses the built-in redaction rules.
 	Scrub func(string) string
 
+	// TurnOnAI is the suggestion a templated finding ends with when AI is off
+	// or not set up: where this deployment turns it on. Empty is
+	// TurnOnAIInConfig. It is not given when the model was only over its
+	// hourly limit or failing.
+	TurnOnAI string
+
 	// Logf replaces log.Printf, for tests that compare the emitted lines.
 	// nil uses log.Printf.
 	Logf func(format string, args ...any)
@@ -122,11 +130,24 @@ type DetectRequest struct {
 
 	// Subject and Evidence are optional. When set they are copied into the
 	// finding, and into the templated finding's summary; when empty the
-	// output is the same as without them. A subject whose kind is unknown
-	// or whose name fails core.FindingSubject.Valid is dropped; a valid
-	// name is scrubbed like evidence.
+	// output is the same as without them. With Evidence set, Title is
+	// scrubbed too. A subject whose kind is unknown or
+	// whose name fails core.FindingSubject.Valid is dropped; a valid name is
+	// scrubbed like evidence.
 	Subject  core.FindingSubject
 	Evidence []core.EvidenceItem
+
+	// Measured says that Title and Explanation are whole sentences about
+	// what was measured, not a pattern and its numbers. They are scrubbed.
+	// Evidence is shown to the model together with Service, and follows
+	// Explanation in a summary the model writes, which is kept short. A
+	// templated finding is titled by Title alone, and the emitted result has
+	// no pattern template.
+	Measured bool
+
+	// Suggestions are the next steps a templated finding gives in place of
+	// the general one. A finding the model writes has the model's.
+	Suggestions []string
 
 	// ClaimGuard, when set, is handed to the Emitter on the result: the
 	// incident path runs it inside the store write that claims the
@@ -225,6 +246,10 @@ func (e *DetectEmitter) Emit(ctx context.Context, r DetectRequest) string {
 	if utils.SeverityRank(r.Severity) > utils.SeverityRank(ruleSeverity) {
 		ruleSeverity = utils.NormalizeSeverity(r.Severity)
 	}
+	r.Explanation = e.scrub(r.Explanation)
+	if r.Measured || len(r.Evidence) > 0 {
+		r.Title = utils.OneLine(e.scrub(r.Title), 0)
+	}
 	patternID := r.ConditionKey
 	service := r.Service
 	source := r.Source
@@ -264,8 +289,34 @@ func (e *DetectEmitter) Emit(ctx context.Context, r DetectRequest) string {
 		RuleSeverity: result.RuleSeverity,
 	}
 
+	// written completes a finding whose text the model wrote.
+	written := func(f *core.AIFinding) {
+		addSubjectAndEvidence(f, r.Subject, evidence, len(r.Evidence), false)
+		if r.Measured {
+			limitModelText(f)
+			addMeasured(f, r.Explanation, evidence, len(r.Evidence))
+		} else {
+			addMeasured(f, r.Explanation, nil, 0)
+		}
+	}
+
+	// The model is shown the title; an alert that states its measurement has
+	// no pattern template to print beside it.
+	task := core.DetectTask{Result: result, Explanation: r.Explanation}
+	if r.Measured {
+		task.Measured = true
+		task.Evidence, task.Service = evidence, e.scrub(service)
+		result.Template = ""
+	}
+
 	templated := func() *core.AIFinding {
 		f := TemplatedFinding(result, verdict, service, r.Score, r.BaselineStd, r.Explanation)
+		if r.Measured && r.Title != "" {
+			f.Title = truncateString(r.Title, 200)
+		}
+		if len(r.Suggestions) > 0 {
+			f.Suggestions = slices.Clone(r.Suggestions)
+		}
 		addSubjectAndEvidence(f, r.Subject, evidence, len(r.Evidence), true)
 		return f
 	}
@@ -278,6 +329,7 @@ func (e *DetectEmitter) Emit(ctx context.Context, r DetectRequest) string {
 		e.printf("%sagent[detect:basic]: templated alert pattern=%q service=%q verdict=%s freq=%d %s",
 			colorGreen, patternID, service, verdict, len(signals), colorReset)
 		finding := templated()
+		finding.Suggestions = append(finding.Suggestions, cmp.Or(e.TurnOnAI, TurnOnAIInConfig))
 		evt.Finding = finding
 		evt.Model = "heuristic"
 		outcome := e.send(ctx, finding, result, source, service, "emitted_basic")
@@ -293,7 +345,7 @@ func (e *DetectEmitter) Emit(ctx context.Context, r DetectRequest) string {
 	if cached, ok := detectAI.Cache.Get(patternID); ok {
 		e.printf("%sagent[detect]: cache hit pattern=%q verdict=%s freq=%d%s",
 			colorGreen, patternID, verdict, len(signals), colorReset)
-		addSubjectAndEvidence(cached, r.Subject, evidence, len(r.Evidence), false)
+		written(cached)
 		evt.Finding = cached
 		outcome := e.send(ctx, cached, result, source, service, "cached")
 		evt.Outcome = outcome
@@ -323,13 +375,13 @@ func (e *DetectEmitter) Emit(ctx context.Context, r DetectRequest) string {
 
 	// 4. Real AI call. On error, fall back to the deterministic finding so a
 	// transient AI outage never drops a page.
-	call, err := detectAI.Detect.Run(ctx, core.DetectTask{Result: result})
+	call, err := detectAI.Detect.Run(ctx, task)
 	if err != nil {
-		e.printf("agent[detect]: AI failed pattern=%q: %v; sending templated alert", patternID, err)
+		e.printf("agent[detect]: AI failed pattern=%q: %v; sending templated alert", patternID, utils.SafeErrorText(err))
 		finding := templated()
 		evt.Finding = finding
 		evt.Model = "heuristic"
-		evt.Error = err.Error()
+		evt.Error = utils.SafeErrorText(err)
 		outcome := e.send(ctx, finding, result, source, service, "emitted_basic_error")
 		evt.Outcome = outcome
 		e.record(evt, result.DetectionEmission)
@@ -339,7 +391,7 @@ func (e *DetectEmitter) Emit(ctx context.Context, r DetectRequest) string {
 	// Cache the model's own text; subject and evidence belong to this
 	// request and are attached after.
 	detectAI.Cache.Put(patternID, finding)
-	addSubjectAndEvidence(finding, r.Subject, evidence, len(r.Evidence), false)
+	written(finding)
 
 	evt.Finding = finding
 	evt.Model = call.Model
@@ -385,10 +437,10 @@ func (e *DetectEmitter) send(ctx context.Context, finding *core.AIFinding, resul
 		// A delivery the caller's own deadline or cancel ended is not a send
 		// failure; the caller retries it, so it stays out of the default log.
 		if ctx.Err() != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
-			logging.Debugf("agent[detect]: emit pattern=%q ended with its context: %v", result.PatternID, err)
+			logging.Debugf("agent[detect]: emit pattern=%q ended with its context: %v", result.PatternID, utils.SafeErrorText(err))
 			return "send_error"
 		}
-		e.printf("agent[detect]: emit failed pattern=%q: %v", result.PatternID, err)
+		e.printf("agent[detect]: emit failed pattern=%q: %v", result.PatternID, utils.SafeErrorText(err))
 		return "send_error"
 	}
 	e.printf("%sagent[detect]: emitted pattern=%q service=%q severity=%q confidence=%.2f title=%q%s",

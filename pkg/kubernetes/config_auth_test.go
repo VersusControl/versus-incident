@@ -174,7 +174,7 @@ func TestProviderGeneratedKubeconfigCredentials(t *testing.T) {
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			path := writeKubeconfigDocument(t, kubeconfigDocumentForUser(kubeUser{Exec: &testCase.exec}))
-			if _, err := ResolveAuthentication(AuthOptions{Mode: "kubeconfig", KubeconfigPath: path}); err == nil || !strings.Contains(err.Error(), "configure auth.mode as eks, aks, or gke") {
+			if _, err := ResolveAuthentication(AuthOptions{Mode: "kubeconfig", KubeconfigPath: path}); err == nil || !strings.Contains(err.Error(), "signs in with a command or an auth provider") {
 				t.Fatalf("provider exec credential error = %v", err)
 			}
 		})

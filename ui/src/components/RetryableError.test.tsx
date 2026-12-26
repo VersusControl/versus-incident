@@ -11,8 +11,8 @@ describe("RetryableError for passing Kubernetes answers", () => {
 
   it.each([
     ["connector_reconnecting", "Reconnecting to the cluster…"],
-    ["history_store_unavailable", "Saved history is temporarily unavailable."],
-    ["history_store_timeout", "Saved history is temporarily unavailable."],
+    ["history_store_unavailable", "Saved history could not be read right now."],
+    ["history_store_timeout", "Saved history could not be read right now."],
   ])("reads %s calmly, without the failure lead-in or the server's remedy", (code, text) => {
     vi.useFakeTimers();
     const retry = vi.fn();

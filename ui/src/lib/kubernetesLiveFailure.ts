@@ -1,6 +1,6 @@
 import { ApiError } from "./api";
 import { kubernetesFailureCode } from "./kubernetesContinuity";
-import { datedClock } from "./kubernetesClock";
+import { datedClock, hourMinute } from "./kubernetesClock";
 
 /**
  * The server is rebuilding its connection to the cluster. It answers 503 with
@@ -26,7 +26,7 @@ export function kubernetesServerTimeout(error: unknown): boolean {
 }
 
 export const reconnectingMessage = "Reconnecting to the cluster…";
-export const historyStoreDownMessage = "Saved history is temporarily unavailable";
+export const historyStoreDownMessage = "Saved history could not be read right now";
 
 /**
  * The one line for a refresh that failed while earlier data stays on screen.
@@ -35,7 +35,7 @@ export const historyStoreDownMessage = "Saved history is temporarily unavailable
  * server sent outranks it.
  */
 export function refreshFailureLabel(error: unknown, dataAt: number | string | undefined, retryInMs: number, now: number = Date.now()): string {
-  const time = datedClock(dataAt, { hour: "2-digit", minute: "2-digit" }, now);
+  const time = datedClock(dataAt, hourMinute, now);
   const shown = time ? `showing data as of ${time}` : "showing earlier data";
   if (kubernetesHistoryStoreDown(error)) return `The history database is not responding — ${shown}`;
   if (kubernetesServerTimeout(error)) {
@@ -71,8 +71,8 @@ export function retryCountdown(retryAt: number, now: number): string {
 export function usageRefreshNote(error: unknown, shown: { kept: boolean; fromOverview: boolean }): string {
   const cause = kubernetesHistoryStoreDown(error) ? "The history database is not responding"
     : kubernetesServerTimeout(error) ? "Couldn't refresh — try again"
-      : "Usage snapshot unavailable";
-  return shown.kept ? `${cause}; showing the last usage figures` : shown.fromOverview ? `${cause}; using overview snapshot` : cause;
+      : "CPU and memory usage could not be read";
+  return shown.kept ? `${cause}; showing the last usage figures` : shown.fromOverview ? `${cause}; showing the last saved figures` : cause;
 }
 
 /**

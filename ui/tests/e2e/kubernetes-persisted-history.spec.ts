@@ -30,7 +30,7 @@ async function watchHistorySkeletons(page: Page) {
   await page.evaluate(() => {
     document.documentElement.dataset.historySkeletons = "0";
     new MutationObserver(() => {
-      if (document.querySelector('[aria-label="Loading projected change history"], [aria-label="Loading related root change history"], [aria-label="Loading break timeline"]')) {
+      if (document.querySelector('[aria-label="Loading change history"], [aria-label="Loading related changes"], [aria-label="Loading break timeline"]')) {
         document.documentElement.dataset.historySkeletons = String(Number(document.documentElement.dataset.historySkeletons) + 1);
       }
     }).observe(document.body, { childList: true, subtree: true });
@@ -80,14 +80,14 @@ test("live authenticated persisted history and commit stream smoke (no intercept
   });
   expect(stream).toEqual({ status: 200, event: true });
   await expect(page.getByRole("region", { name: "Kubernetes change timeline" })).toBeVisible();
-  await expect(page.getByLabel("Loading projected change history")).toHaveCount(0);
+  await expect(page.getByLabel("Loading change history")).toHaveCount(0);
   await page.getByRole("tab", { name: "Breaks only", exact: true }).click();
   const liveBreak = page.getByRole("link", { name: "Open break details", exact: true }).first();
   await expect(liveBreak, "kind triage fixtures must publish an actual retained break").toBeVisible();
   const logRequest = page.waitForRequest(request => new URL(request.url()).pathname.endsWith("/break-logs"));
   await liveBreak.click();
   await expect(page.getByRole("region", { name: "Resource timeline chart", exact: true })).toBeVisible();
-  await expect(page.getByText("Retained root context is unavailable.", { exact: false })).toHaveCount(0);
+  await expect(page.getByText("Could not load the saved history of this resource.", { exact: false })).toHaveCount(0);
   const logURL = await logRequest;
   const logResponse = await page.request.get(logURL.url());
   const logBody = await logResponse.json();
@@ -237,15 +237,15 @@ for (const width of [1440, 390]) for (const theme of ["dark", "light"] as const)
       await capture(page, width, theme, "seeded-hung-intercepted");
       fixture.setFault("timeout");
       fixture.release();
-      await expect(page.getByText(/Couldn't refresh — showing stored break evidence/)).toBeVisible();
+      await expect(page.getByText(/Couldn't refresh — showing the saved break/)).toBeVisible();
       await expect(chart).toBeVisible();
       await capture(page, width, theme, "seeded-504-intercepted");
-      await expect(page.getByText("Retained root context is unavailable.", { exact: false }), "a transient confirmation failure must not contradict the retained seeded evidence").toHaveCount(0);
+      await expect(page.getByText("Could not load the saved history of this resource.", { exact: false }), "a transient confirmation failure must not contradict the retained seeded evidence").toHaveCount(0);
       const deepLink = page.url();
       fixture.setFault("denied");
-      await page.getByRole("button", { name: "Retry root context", exact: true }).click();
+      await page.getByRole("button", { name: "Retry", exact: true }).click();
       await expect(chart).toHaveCount(0);
-      await expect(page.getByText(/Couldn't refresh — showing stored break evidence/)).toHaveCount(0);
+      await expect(page.getByText(/Couldn't refresh — showing the saved break/)).toHaveCount(0);
       const unseededBefore = fixture.reads.filter(url => url.pathname.endsWith("/changes")).length;
       fixture.holdLookup();
       await page.reload();
@@ -257,7 +257,7 @@ for (const width of [1440, 390]) for (const theme of ["dark", "light"] as const)
       expect(page.url()).toBe(deepLink);
       fixture.setFault("mismatch");
       await page.reload();
-      await expect(page.getByText("Retained root context is unavailable.", { exact: false })).toBeVisible();
+      await expect(page.getByText("Could not load the saved history of this resource.", { exact: false })).toBeVisible();
       await expect(chart).toHaveCount(0);
     } finally { fixture.release(); await page.unrouteAll({ behavior: "ignoreErrors" }); }
   });
@@ -271,7 +271,6 @@ test("intercepted last-good window slide capped cursor and commit reconnect", as
     await page.goto("/agent/kubernetes?view=timeline");
     const timeline = page.getByRole("region", { name: "Kubernetes change timeline" });
     await expect(timeline).toContainText("1000+");
-    await expect(timeline).toContainText("Counts are lower bounds from a bounded sample.");
     await timeline.getByRole("navigation", { name: "Timeline pages" }).getByRole("button", { name: /Next/ }).click();
     await expect.poll(() => fixture.reads.some(url => url.searchParams.get("cursor") === "persisted+/cursor")).toBe(true);
     await expect(timeline).toContainText("1000+");
@@ -284,7 +283,7 @@ test("intercepted last-good window slide capped cursor and commit reconnect", as
     await page.clock.fastForward(31_000);
     await expect.poll(() => fixture.reads.filter(url => url.pathname.endsWith("/timeline")).length).toBeGreaterThan(before);
     await expect(page.getByRole("link", { name: "Open break details" })).toBeVisible();
-    await expect(page.getByLabel("Loading projected change history")).toHaveCount(0);
+    await expect(page.getByLabel("Loading change history")).toHaveCount(0);
     await expect(page.locator("html")).toHaveAttribute("data-history-skeletons", "0");
     await expect.poll(() => fixture.connections()).toBeGreaterThan(1);
     await expect.poll(() => fixture.reconnectHints.slice(1)).toContain("7");
@@ -316,7 +315,7 @@ test("intercepted Overview and Issues seed every retained break shape during loo
       await page.goto(`/agent/kubernetes?view=${sample.view}`);
       await page.getByRole("button", { name: `Timeline for ${selected.root.name}`, exact: true }).click();
       await expect(page.getByRole("region", { name: "Resource timeline chart", exact: true })).toBeVisible();
-      await expect(page.getByLabel("Loading related root change history")).toHaveCount(0);
+      await expect(page.getByLabel("Loading related changes")).toHaveCount(0);
       await expect.poll(() => fixture.reads.some(url => url.pathname.endsWith("/break-logs"))).toBe(true);
       await expect(page.getByText("Saved break evidence", { exact: true })).toBeVisible();
     } finally { fixture.release(); await page.unrouteAll({ behavior: "ignoreErrors" }); }
@@ -357,13 +356,13 @@ test("intercepted pending refresh preserves rows on range change but isolates a 
     await expect(row).toBeVisible();
     await page.getByRole("group", { name: "Timeline window", exact: true }).getByRole("button", { name: "6h", exact: true }).click();
     await expect(row).toBeVisible();
-    await expect(page.getByLabel("Loading projected change history")).toHaveCount(0);
+    await expect(page.getByLabel("Loading change history")).toHaveCount(0);
     await expect(page.locator("html")).toHaveAttribute("data-history-skeletons", "0");
     await page.getByRole("combobox", { name: "Timeline kind", exact: true }).selectOption("Pod");
     await expect(row).toHaveCount(0);
-    await expect(page.getByLabel("Loading projected change history")).toBeVisible();
+    await expect(page.getByLabel("Loading change history")).toBeVisible();
     fixture.release();
-    await expect(page.getByLabel("Loading projected change history")).toHaveCount(0);
+    await expect(page.getByLabel("Loading change history")).toHaveCount(0);
   } finally { fixture.release(); await page.unrouteAll({ behavior: "ignoreErrors" }); }
 });
 
@@ -398,7 +397,7 @@ test("intercepted first open before first commit recovers without reload", async
     fixture.publishFirstCommit();
     await expect(page.getByRole("link", { name: "Open break details", exact: true })).toBeVisible();
     await expect.poll(() => fixture.connections()).toBeGreaterThan(1);
-    await expect(page.getByLabel("Loading projected change history")).toHaveCount(0);
+    await expect(page.getByLabel("Loading change history")).toHaveCount(0);
     await capture(page, 1440, "dark", "r1-first-commit-recovered-intercepted");
     await page.getByRole("tab", { name: "Overview", exact: true }).click();
     await expect(page.getByRole("button", { name: "Timeline for qa-checkout", exact: true })).toBeVisible();

@@ -2,7 +2,8 @@
 
 Patterns for templates that go beyond one tool and one field. Each tip shows
 a template and what it renders. The functions are listed in
-[Template Syntax](./template-syntax.md).
+[Template Syntax](./template-syntax.md). The examples are for Slack; in another
+channel, use its own escape function in place of `escapeSlack`.
 
 ## Start from a built-in template
 
@@ -23,13 +24,14 @@ Tell the tools apart by a field only one of them sends:
 
 ```text
 {{- if .receiver -}}
-🔥 *{{ upper .status }}* · {{ .commonLabels.alertname }} (Alertmanager)
+🔥 *{{ escapeSlack (upper (toString (or .status "unknown"))) }}: {{ escapeSlack (fields .commonLabels).alertname }}* (Alertmanager)
 {{- else if .AlarmName -}}
-☁️ *{{ .NewStateValue }}* · {{ .AlarmName }} (CloudWatch)
+☁️ *{{ escapeSlack .NewStateValue }}: {{ escapeSlack .AlarmName }}* (CloudWatch)
 {{- else if .data -}}
-🐞 *{{ .data.issue.title }}* (Sentry)
+🐞 *{{ escapeSlack (fields (fields .data).issue).title }}* (Sentry)
 {{- else if .log -}}
-📄 *Error in {{ default .kubernetes.labels.app "unknown app" }}* (Fluent Bit)
+{{- $labels := fields (fields .kubernetes).labels -}}
+📄 *Error in {{ escapeSlack (default $labels.app "unknown app") }}* (Fluent Bit)
 {{- else -}}
 ℹ️ Alert received
 {{- end }}
@@ -39,7 +41,7 @@ For a CloudWatch alarm with `"AlarmName": "checkout-api-5xx"` and
 `"NewStateValue": "ALARM"`, this renders:
 
 ```text
-☁️ *ALARM* · checkout-api-5xx (CloudWatch)
+☁️ *ALARM: checkout-api-5xx* (CloudWatch)
 ```
 
 A field that a tool does not send is empty, so `if` on it is safe. Passing a
@@ -54,8 +56,9 @@ Look the severity up in a `dict` instead of chaining `if`s, and fall back with
 
 ```text
 {{- $icons := dict "critical" "🔴" "high" "🟠" "warning" "🟡" -}}
-{{- $severity := lower (toString (default .commonLabels.severity "info")) -}}
-{{ or (index $icons $severity) "ℹ️" }} *{{ upper $severity }}* {{ .commonLabels.alertname }}
+{{- $labels := fields .commonLabels -}}
+{{- $severity := lower (toString (default $labels.severity "info")) -}}
+{{ or (index $icons $severity) "ℹ️" }} *{{ escapeSlack (upper $severity) }}* {{ escapeSlack $labels.alertname }}
 ```
 
 For `"severity": "critical"` and `"alertname": "HighErrorRate"`, this renders:
@@ -70,7 +73,8 @@ Numbers in the alert JSON are decimals. Compare them with `ge` or `le`, and
 write the threshold with a decimal point:
 
 ```text
-{{- $rate := (index .alerts 0).annotations.error_rate -}}
+{{- $first := fields (index (alertEntries .alerts) 0) -}}
+{{- $rate := or (fields $first.annotations).error_rate 0.0 -}}
 {{ if ge $rate 10.0 }}🚨 *Error rate {{ printf "%.1f" $rate }}%*: page on-call
 {{- else if ge $rate 5.0 }}⚠️ *Error rate {{ printf "%.1f" $rate }}%*: watch it
 {{- end }}
@@ -90,7 +94,7 @@ A key such as `instance-id` or `app.kubernetes.io/name` cannot follow a dot.
 Read it with `index`:
 
 ```text
-🖥 Instance: {{ index .detail "instance-id" }}
+🖥 Instance: {{ escapeSlack (index .detail "instance-id") }}
 ```
 
 For `"detail": {"instance-id": "i-0abc123"}`, this renders
@@ -103,11 +107,14 @@ line per alert, and keep long text short:
 
 ```text
 {{- $n := len .alerts -}}
-🔥 *{{ .commonLabels.alertname }}*: {{ $n }} alert{{ if gt $n 1 }}s{{ end }}
-{{ range .alerts -}}
-• `{{ .labels.instance }}` {{ truncate (toString .annotations.summary) 60 }}
+🔥 *{{ escapeSlack (fields .commonLabels).alertname }}*: {{ $n }} alert{{ if gt $n 1 }}s{{ end }}
+{{ range alertEntries .alerts -}}
+{{ $summary := truncate (toString (or (fields .annotations).summary "")) 60 -}}
+• `{{ escapeSlack (codeSpan (fields .labels).instance) }}` {{ escapeSlack $summary }}
 {{ end -}}
 ```
+
+Shorten text first and escape it last, as here.
 
 For two `HighErrorRate` alerts, this renders:
 

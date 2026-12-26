@@ -285,7 +285,7 @@ func TestCreateIncidentFromFinding_BatchIndependentCoalescing(t *testing.T) {
 				}
 			}
 
-			incidents, err := mem.ListIncidents(0)
+			incidents, err := storedIncidents(mem)
 			if err != nil {
 				t.Fatalf("ListIncidents: %v", err)
 			}
@@ -331,7 +331,7 @@ func TestContinueDetectionEpisode_ExistingOnlyWithoutFanout(t *testing.T) {
 	if _, err := ContinueDetectionEpisode(occurrence); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("ContinueDetectionEpisode(without active episode) = %v, want ErrNotFound", err)
 	}
-	incidents, err := provider.ListIncidents(0)
+	incidents, err := storedIncidents(provider)
 	if err != nil || len(incidents) != 0 || orchestrations.Load() != 0 {
 		t.Fatalf("known no-episode state: incidents=%d orchestrations=%d err=%v", len(incidents), orchestrations.Load(), err)
 	}
@@ -351,7 +351,7 @@ func TestContinueDetectionEpisode_ExistingOnlyWithoutFanout(t *testing.T) {
 	if decision.Action != storage.DetectionEpisodeCoalesced || decision.NotificationClaimed || decision.OccurrenceCount != 5 {
 		t.Fatalf("continuation decision = %+v", decision)
 	}
-	incidents, err = provider.ListIncidents(0)
+	incidents, err = storedIncidents(provider)
 	if err != nil || len(incidents) != 1 || incidents[0].OccurrenceCount != 5 ||
 		incidents[0].Content["Frequency"] != int64(5) || orchestrations.Load() != 1 {
 		t.Fatalf("continued incident=%+v orchestrations=%d err=%v", incidents, orchestrations.Load(), err)
@@ -381,7 +381,7 @@ func TestCreateIncidentFromFinding_EscalatesSameIncidentOnce(t *testing.T) {
 			t.Fatalf("CreateIncidentFromFinding(%s): %v", severity, err)
 		}
 	}
-	incidents, err := mem.ListIncidents(0)
+	incidents, err := storedIncidents(mem)
 	if err != nil {
 		t.Fatalf("ListIncidents: %v", err)
 	}
@@ -493,7 +493,7 @@ func TestCreateIncidentFromFinding_RenewsLiveClaimDuringFanout(t *testing.T) {
 			if ownerErr != nil {
 				t.Fatalf("owner CreateIncidentFromFinding: %v", ownerErr)
 			}
-			incidents, err := provider.ListIncidents(0)
+			incidents, err := storedIncidents(provider)
 			if err != nil || len(incidents) != 1 {
 				t.Fatalf("incidents=%+v err=%v", incidents, err)
 			}
@@ -648,7 +648,7 @@ func TestCreateIncidentFromFinding_RenewalErrorStillCompletesClaim(t *testing.T)
 	if err := createIncidentFromFindingWithLease(finding, result, "loki", "checkout", 30*time.Millisecond); err != nil {
 		t.Fatalf("post-completion occurrence: %v", err)
 	}
-	incidents, err := base.ListIncidents(0)
+	incidents, err := storedIncidents(base)
 	if err != nil || len(incidents) != 1 || incidents[0].HighestNotifiedSeverity != "low" {
 		t.Fatalf("completed incident=%+v err=%v", incidents, err)
 	}
@@ -881,7 +881,7 @@ func TestCreateIncidentFromFinding_PostgresLiveOwnerExactlyOnce(t *testing.T) {
 	if onCallProvider.calls.Load() != 1 {
 		t.Fatalf("on-call triggers=%d, want one", onCallProvider.calls.Load())
 	}
-	incidents, err := provider.ListIncidents(0)
+	incidents, err := storedIncidents(provider)
 	if err != nil {
 		t.Fatalf("ListIncidents: %v", err)
 	}
@@ -944,7 +944,7 @@ func TestCreateIncidentFromFinding_EscalationDoesNotRestartOnCall(t *testing.T) 
 			if err := CreateIncidentFromFinding(finding, result, "loki", "checkout"); err != nil {
 				t.Fatalf("initial CreateIncidentFromFinding: %v", err)
 			}
-			initial, err := store.ListIncidents(0)
+			initial, err := storedIncidents(store)
 			if err != nil || len(initial) != 1 {
 				t.Fatalf("initial incidents=%d err=%v", len(initial), err)
 			}
@@ -953,7 +953,7 @@ func TestCreateIncidentFromFinding_EscalationDoesNotRestartOnCall(t *testing.T) 
 			if err := CreateIncidentFromFinding(finding, result, "loki", "checkout"); err != nil {
 				t.Fatalf("escalation CreateIncidentFromFinding: %v", err)
 			}
-			incidents, err := store.ListIncidents(0)
+			incidents, err := storedIncidents(store)
 			if err != nil || len(incidents) != 1 {
 				t.Fatalf("escalated incidents=%d err=%v", len(incidents), err)
 			}
@@ -1038,7 +1038,7 @@ func TestCreateIncidentFromFinding_ConcurrentEscalationClaimsOnce(t *testing.T) 
 	if err := CreateIncidentFromFinding(low, result, "loki", "checkout"); err != nil {
 		t.Fatalf("initial CreateIncidentFromFinding: %v", err)
 	}
-	initial, err := provider.ListIncidents(0)
+	initial, err := storedIncidents(provider)
 	if err != nil || len(initial) != 1 {
 		t.Fatalf("initial incidents=%d err=%v", len(initial), err)
 	}
@@ -1062,7 +1062,7 @@ func TestCreateIncidentFromFinding_ConcurrentEscalationClaimsOnce(t *testing.T) 
 	for err := range errorsCh {
 		t.Errorf("concurrent CreateIncidentFromFinding: %v", err)
 	}
-	incidents, err := provider.ListIncidents(0)
+	incidents, err := storedIncidents(provider)
 	if err != nil {
 		t.Fatalf("ListIncidents: %v", err)
 	}
@@ -1111,7 +1111,7 @@ func TestCreateIncidentFromFinding_ConcurrentFirstOwnerExactCount(t *testing.T) 
 	for err := range errorsCh {
 		t.Errorf("CreateIncidentFromFinding: %v", err)
 	}
-	incidents, err := provider.ListIncidents(0)
+	incidents, err := storedIncidents(provider)
 	if err != nil {
 		t.Fatalf("ListIncidents: %v", err)
 	}
@@ -1239,7 +1239,7 @@ func TestCreateIncidentFromFinding_EpisodeErrorFailsOpen(t *testing.T) {
 	if err := CreateIncidentFromFinding(finding, result, "loki", "checkout"); err != nil {
 		t.Fatalf("CreateIncidentFromFinding: %v", err)
 	}
-	incidents, err := base.ListIncidents(0)
+	incidents, err := storedIncidents(base)
 	if err != nil || len(incidents) != 1 {
 		t.Fatalf("fail-open incidents=%d err=%v", len(incidents), err)
 	}
@@ -1323,7 +1323,7 @@ func TestCreateIncidentFromFinding_InterceptorCompletionIsTerminal(t *testing.T)
 				t.Fatalf("repeat metadata=%+v, first outcome should have completed as %q", result.DetectionEmission, testCase.want)
 			}
 			if testCase.action == EmitSuppress || testCase.action == EmitGroup {
-				incidents, err := provider.ListIncidents(0)
+				incidents, err := storedIncidents(provider)
 				if err != nil || len(incidents) != 1 {
 					t.Fatalf("terminal incidents=%+v err=%v", incidents, err)
 				}
@@ -1468,7 +1468,7 @@ func TestCreateIncidentFromFinding_ClaimGuard(t *testing.T) {
 		if !errors.Is(err, errStale) || !errors.Is(err, storage.ErrDetectionClaimFenced) {
 			t.Fatalf("refused guard error = %v", err)
 		}
-		incidents, listErr := store.ListIncidents(0)
+		incidents, listErr := storedIncidents(store)
 		if calls != 1 || notified != 0 || listErr != nil || len(incidents) != 0 || openEpisodes(t, store) != 0 {
 			t.Fatalf("refused guard: calls=%d notified=%d incidents=%d episodes=%d", calls, notified, len(incidents), openEpisodes(t, store))
 		}
@@ -1480,7 +1480,7 @@ func TestCreateIncidentFromFinding_ClaimGuard(t *testing.T) {
 		store := storage.NewMemory()
 		calls := 0
 		notified, emission, err := emit(t, store, func(context.Context, *sql.Tx) error { calls++; return nil })
-		incidents, listErr := store.ListIncidents(0)
+		incidents, listErr := storedIncidents(store)
 		if err != nil || calls != 1 || notified != 1 || listErr != nil || len(incidents) != 1 || emission.EpisodeAction != "opened" {
 			t.Fatalf("accepted guard: err=%v calls=%d notified=%d incidents=%d emission=%+v", err, calls, notified, len(incidents), emission)
 		}
@@ -1488,7 +1488,7 @@ func TestCreateIncidentFromFinding_ClaimGuard(t *testing.T) {
 	t.Run("store without an episode claim", func(t *testing.T) {
 		base := storage.NewMemory()
 		notified, _, err := emit(t, failingDetectionEpisodeStore{Provider: base, err: storage.ErrUnsupported}, func(context.Context, *sql.Tx) error { return nil })
-		incidents, listErr := base.ListIncidents(0)
+		incidents, listErr := storedIncidents(base)
 		if err == nil || notified != 0 || listErr != nil || len(incidents) != 0 {
 			t.Fatalf("unfenceable store: err=%v notified=%d incidents=%d", err, notified, len(incidents))
 		}

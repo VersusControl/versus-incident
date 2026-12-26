@@ -2,13 +2,15 @@ package controllers
 
 import (
 	"errors"
-	"log"
+	"log/slog"
 	"strconv"
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/core"
+	"github.com/VersusControl/versus-incident/pkg/logging"
 	"github.com/VersusControl/versus-incident/pkg/services"
 	"github.com/VersusControl/versus-incident/pkg/storage"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 	"github.com/gofiber/fiber/v2"
 )
 
@@ -31,29 +33,30 @@ func HandleAck(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "on-call is not enabled"})
 	}
 
+	// The acknowledgement is stored, and stored first: on-call looks there right
+	// before it pages, from the moment the incident exists.
 	store := services.Storage()
-	if checker, ok := store.(storage.IncidentMutationChecker); ok {
-		if err := checker.CheckIncidentMutable(incidentID); errors.Is(err, storage.ErrNotFound) {
-			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "incident not found"})
-		} else if errors.Is(err, storage.ErrReadOnlyIncident) {
-			return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": err.Error()})
-		} else if err != nil {
-			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
-		}
+	if store == nil {
+		return ackNotStored(c, errors.New("no storage is configured"))
 	}
-
-	if err := core.GetOnCallWorkflow().Ack(incidentID); err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+	if err := store.UpdateIncidentAck(incidentID, time.Now().UTC()); err != nil {
+		return ackNotStored(c, err)
 	}
-
-	// Stamp the persisted incident as acknowledged.
-	if store != nil {
-		if err := store.UpdateIncidentAck(incidentID, time.Now().UTC()); err != nil {
-			log.Printf("ack persistence warning: incident_id=%q error=%v", incidentID, err)
-		} else {
-			services.MarkIncidentCountsStale()
-		}
-	}
+	services.MarkIncidentCountsStale()
+	core.GetOnCallWorkflow().ClearWaiting(incidentID)
 
 	return c.Status(fiber.StatusCreated).JSON(fiber.Map{"status": "success"})
+}
+
+var ackWarnings logging.Throttle
+
+func ackNotStored(c *fiber.Ctx, err error) error {
+	switch {
+	case errors.Is(err, storage.ErrNotFound):
+		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "This incident is not in the history, so it can't be acknowledged"})
+	case errors.Is(err, storage.ErrReadOnlyIncident):
+		return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": "This incident belongs to an earlier installation and can't be changed, so on-call may still be paged for it. To stop that, acknowledge it in your on-call service"})
+	}
+	ackWarnings.Fail(slog.LevelError, "ack", "storage", "ack: an acknowledgement could not be stored, so on-call is still paged; check the storage: %s", utils.SafeErrorText(err))
+	return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "The acknowledgement could not be stored, so on-call will still be paged. Open the link again in a moment"})
 }

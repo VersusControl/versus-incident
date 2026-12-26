@@ -23,6 +23,7 @@ import {
   type SSOPolicyInput,
 } from "@/lib/api";
 import { noEncryptionKeyMessage } from "@/lib/agentAI";
+import { clientSecretRequiredMessage } from "@/lib/agentChannels";
 import { classifySsoError, formatList, parseList, type SsoErrorState } from "@/lib/ssoConfig";
 import { useDeploymentOrg } from "@/lib/useDeploymentOrg";
 import { useEffectiveRole } from "@/lib/useEffectiveRole";
@@ -33,6 +34,7 @@ import { CardPad, SettingsCard, SettingsFooter } from "@/components/settings/Set
 import { FormRow, SETTINGS_INPUT, Switch } from "@/components/settings/FormControls";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useToast } from "@/components/toastContext";
+import { errorSentence } from "@/lib/plainText";
 
 // AgentSSOConnectionsControl — the operator surface for the Enterprise
 // multi-IdP "connections" (the Keycloak-style identity-provider list). An org
@@ -261,7 +263,7 @@ function ConnectionRow({
     onError: (err) => {
       toast.push({
         title: "Couldn't remove connection",
-        description: err instanceof Error ? err.message : String(err),
+        description: errorSentence(err),
         tone: "error",
       });
     },
@@ -415,9 +417,10 @@ function ConnectionEditor({
         setSecretInput("");
         return;
       }
+      if (clientSecretRequiredMessage(err)) return; // shown at the secret field
       toast.push({
         title: "Couldn't save identity provider",
-        description: err instanceof Error ? err.message : String(err),
+        description: errorSentence(err),
         tone: "error",
       });
     },
@@ -425,6 +428,7 @@ function ConnectionEditor({
 
   const busy = save.isPending;
   const noKeyMsg = noEncryptionKeyMessage(save.error);
+  const secretError = secretInput.trim() ? null : clientSecretRequiredMessage(save.error);
   const parsedDomains = parseList(domains);
   const rejectAll = parsedDomains.length === 0;
   const idInvalid = isNew && id.trim() !== "" && !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(id.trim().toLowerCase());
@@ -478,7 +482,7 @@ function ConnectionEditor({
         <FormRow
           label="Connection ID"
           htmlFor="conn-id"
-          help="Lowercase slug used in the login URL"
+          help="Short lowercase name used in the sign-in address"
           error={idInvalid ? "ID must be 1–64 chars of lowercase letters, digits, “-” or “_”." : undefined}
           errorId="conn-id-error"
         >
@@ -526,7 +530,7 @@ function ConnectionEditor({
       )}
 
       {type === "oidc" && (
-        <FormRow label="Issuer (IdP discovery URL)" htmlFor="conn-issuer">
+        <FormRow label="Issuer (discovery URL of your identity provider)" htmlFor="conn-issuer">
           <input
             id="conn-issuer"
             type="url"
@@ -557,14 +561,18 @@ function ConnectionEditor({
       <FormRow
         label="Client secret"
         htmlFor="conn-secret"
-        help={view?.client_secret_set ? "Leave blank to keep the current secret" : undefined}
+        help={view?.client_secret_set && !secretError ? "Leave blank to keep the current secret" : undefined}
+        error={secretError ?? undefined}
+        errorId="conn-secret-error"
       >
         <div className="relative max-w-md">
           <input
             id="conn-secret"
             type={showSecret ? "text" : "password"}
             autoComplete="off"
-            placeholder={view?.client_secret_set ? "•••• stored" : "client secret"}
+            aria-invalid={secretError ? true : undefined}
+            aria-describedby={secretError ? "conn-secret-error" : undefined}
+            placeholder={view?.client_secret_set && !secretError ? "•••• stored" : "client secret"}
             value={secretInput}
             disabled={busy}
             onChange={(e) => setSecretInput(e.target.value)}
@@ -630,8 +638,7 @@ function ConnectionEditor({
                 No allowed domains — every login will be rejected
               </p>
               <p className="mt-0.5 text-ink-300">
-                The allow-list is empty, so the provider fails closed. Add at least
-                one domain to admit those users.
+                Add at least one domain to let people sign in.
               </p>
             </div>
           </div>
@@ -676,7 +683,7 @@ function ErrorRow({ error, retry }: { error: unknown; retry: () => void }) {
     <div className="flex items-center justify-between gap-3 text-xs">
       <span className="flex items-center gap-1.5 text-sev-critical">
         <AlertCircle size={13} />
-        {error instanceof Error ? error.message : "Couldn't read identity providers."}
+        {errorSentence(error, "Couldn't read identity providers.")}
       </span>
       <button className="btn" onClick={retry}>
         Retry
@@ -736,7 +743,7 @@ function SSOEnforcementControl({
     onError: (err) => {
       toast.push({
         title: "Couldn't update the login policy",
-        description: err instanceof Error ? err.message : String(err),
+        description: errorSentence(err),
         tone: "error",
       });
     },
@@ -766,9 +773,9 @@ function SSOEnforcementControl({
         align="center"
         help={
           <>
-            People must sign in through an IdP
+            People must sign in through your identity provider
             <br />
-            The default admin stays as break glass
+            The default admin can still sign in in an emergency
           </>
         }
       >

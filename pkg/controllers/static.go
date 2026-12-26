@@ -17,9 +17,10 @@ import (
 //
 // Call this AFTER all API/admin routes are registered; otherwise the
 // catch-all would shadow them.
-func MountStaticUI(app *fiber.App) {
-	dist := ui.Dist()
+func MountStaticUI(app *fiber.App) { MountUI(app, ui.Dist()) }
 
+// MountUI is MountStaticUI with the files of another UI build.
+func MountUI(app *fiber.App, dist fs.FS) {
 	// First check if the build is present. If only `.gitkeep` is there
 	// (e.g. running the binary before `npm run build`), surface a clear
 	// hint at "/" instead of an empty 404.
@@ -52,8 +53,13 @@ func MountStaticUI(app *fiber.App) {
 
 	// SPA fallback: anything under "/" that isn't an asset, isn't an API
 	// route, and isn't already matched by the FS handler should serve
-	// index.html so the React router can take over.
+	// index.html so the React router can take over. Only reads get the page: a
+	// sender that posts an alert to a mistyped URL must not be told that it
+	// was accepted.
 	app.Use(func(c *fiber.Ctx) error {
+		if method := c.Method(); method != fiber.MethodGet && method != fiber.MethodHead {
+			return refusal{fiber.StatusNotFound, "not_found", "Nothing is at this address. Check the address and the request method."}.send(c)
+		}
 		if excludeFromSPAFallback(c.Path()) {
 			return fiber.ErrNotFound
 		}

@@ -8,32 +8,34 @@
   literal; numeric fields (printf) need no escaping.
 */}}
 {{- $sevIcons := dict "critical" "🔴" "high" "🟠" "medium" "🟡" "low" "🟢" "info" "ℹ️" -}}
-{{- $sev := lower (or .Severity "info") -}}
+{{- $sev := lower (toString (or .Severity "info")) -}}
 {{- $sevIcon := or (index $sevIcons $sev) "ℹ️" -}}
+{{- /* A Kubernetes learning finding says in its summary what was measured, where and by what. It has no pattern, frequency or baseline of its own, and a confidence only when AI wrote the text: it is 0 otherwise. An incident of an SLO is like it. */ -}}
+{{- $finding := regexMatch "^(anomaly:|intel:slo$)" (toString (or .Source "")) -}}
 <b>🤖 Versus Agent — {{ escapeHTML (or .AlertName "AI-detected incident") }}</b>
 
-<b>{{ $sevIcon }} Severity:</b> {{ escapeHTML (upper (or .Severity "INFO")) }}
+<b>{{ $sevIcon }} Severity:</b> {{ escapeHTML (upper (toString (or .Severity "INFO"))) }}
 <b>Service:</b> {{ escapeHTML (or .ServiceName "_unknown") }}
-{{- if .Source }}
+{{- if and .Source (not $finding) }}
 <b>Source:</b> {{ escapeHTML .Source }}
 {{- end }}
 {{- if .Category }}
 <b>Category:</b> {{ escapeHTML .Category }}
 {{- end }}
-{{- if .Verdict }}
-<b>Verdict:</b> {{ escapeHTML .Verdict }}
+{{- if and (verdictLabel .Verdict) (not $finding) }}
+<b>Verdict:</b> {{ verdictLabel .Verdict }}
 {{- end }}
 {{- if .Confidence }}
-<b>Confidence:</b> {{ printf "%.2f" .Confidence }}
+<b>Confidence:</b> {{ twoDecimals .Confidence }}
 {{- end }}
 
 <b>Summary:</b>
 {{ escapeHTML (or .Summary "(no summary)") }}
 
-{{- if .Frequency }}
-<b>Frequency:</b> {{ .Frequency }}{{ if ne .Baseline nil }} (baseline {{ printf "%.2f" .Baseline }}){{ end }}
+{{- if and .Frequency (not $finding) }}
+<b>Frequency:</b> {{ .Frequency }}{{ if ne .Baseline nil }} (baseline {{ twoDecimals .Baseline }}){{ end }}
 {{- end }}
-{{- if .PatternID }}
+{{- if and .PatternID (not $finding) (not (regexMatch "\\p{Cc}" (toString .PatternID))) }}
 <b>Pattern:</b> <code>{{ escapeHTML .PatternID }}</code>
 {{- end }}
 {{- if .PatternTemplate }}
@@ -43,7 +45,7 @@
 {{- if .Suggestions }}
 
 <b>Suggestions:</b>
-{{- range $i, $s := .Suggestions }}
+{{- range $i, $s := listOf .Suggestions }}
 • {{ escapeHTML $s }}
 {{- end }}
 {{- end }}
@@ -52,4 +54,8 @@
 
 <b>Sample log:</b>
 <pre>{{ escapeHTML .Logs }}</pre>
+{{- end }}
+{{- if .AckURL }}
+
+{{ if linkURL .AckURL }}<a href="{{ escapeHTML (linkURL .AckURL) }}">Acknowledge</a>{{ else }}Acknowledge: {{ escapeHTML .AckURL }}{{ end }}
 {{- end }}

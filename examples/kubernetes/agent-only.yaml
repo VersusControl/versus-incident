@@ -32,10 +32,10 @@ metadata:
   name: versus-incident
   namespace: versus
   labels:
-    helm.sh/chart: versus-incident-1.4.38
+    helm.sh/chart: versus-incident-1.4.39
     app.kubernetes.io/name: versus-incident
     app.kubernetes.io/instance: versus-incident
-    app.kubernetes.io/version: "1.4.38"
+    app.kubernetes.io/version: "1.4.39"
     app.kubernetes.io/managed-by: Helm
 ---
 # Source: versus-incident/templates/secret.yaml
@@ -45,10 +45,10 @@ metadata:
   name: versus-incident-secrets
   namespace: versus
   labels:
-    helm.sh/chart: versus-incident-1.4.38
+    helm.sh/chart: versus-incident-1.4.39
     app.kubernetes.io/name: versus-incident
     app.kubernetes.io/instance: versus-incident
-    app.kubernetes.io/version: "1.4.38"
+    app.kubernetes.io/version: "1.4.39"
     app.kubernetes.io/managed-by: Helm
 type: Opaque
 data:
@@ -61,10 +61,10 @@ metadata:
   name: versus-incident-config
   namespace: versus
   labels:
-    helm.sh/chart: versus-incident-1.4.38
+    helm.sh/chart: versus-incident-1.4.39
     app.kubernetes.io/name: versus-incident
     app.kubernetes.io/instance: versus-incident
-    app.kubernetes.io/version: "1.4.38"
+    app.kubernetes.io/version: "1.4.39"
     app.kubernetes.io/managed-by: Helm
 data:
   config.yaml: |
@@ -83,6 +83,7 @@ data:
       type: file
       file:
         max_incidents: 1000
+        max_history_bytes: 50331648
 
     kubernetes:
       evidence:
@@ -92,11 +93,18 @@ data:
 
     alert:
       debug_body: false
+      send_timeout: "10s"
+      max_request_bytes: 1048576
+      max_alerts_per_request: 500
+      max_waiting_alerts: 100000
+      max_waiting_alerts_per_source: 10000
+      tokens: ${ALERT_TOKENS}
 
       slack:
         enable: false
         token: ${SLACK_TOKEN}
         channel_id: ${SLACK_CHANNEL_ID}
+        other_channel_ids: []
         template_path: "/app/config/slack_message.tmpl"
         kubernetes_issue_template_path: ""
         message_properties:
@@ -238,10 +246,10 @@ metadata:
   name: versus-incident-data
   namespace: versus
   labels:
-    helm.sh/chart: versus-incident-1.4.38
+    helm.sh/chart: versus-incident-1.4.39
     app.kubernetes.io/name: versus-incident
     app.kubernetes.io/instance: versus-incident
-    app.kubernetes.io/version: "1.4.38"
+    app.kubernetes.io/version: "1.4.39"
     app.kubernetes.io/managed-by: Helm
 spec:
   accessModes:
@@ -257,10 +265,10 @@ metadata:
   name: versus-incident
   namespace: versus
   labels:
-    helm.sh/chart: versus-incident-1.4.38
+    helm.sh/chart: versus-incident-1.4.39
     app.kubernetes.io/name: versus-incident
     app.kubernetes.io/instance: versus-incident
-    app.kubernetes.io/version: "1.4.38"
+    app.kubernetes.io/version: "1.4.39"
     app.kubernetes.io/managed-by: Helm
 spec:
   type: ClusterIP
@@ -280,10 +288,10 @@ metadata:
   name: versus-incident
   namespace: versus
   labels:
-    helm.sh/chart: versus-incident-1.4.38
+    helm.sh/chart: versus-incident-1.4.39
     app.kubernetes.io/name: versus-incident
     app.kubernetes.io/instance: versus-incident
-    app.kubernetes.io/version: "1.4.38"
+    app.kubernetes.io/version: "1.4.39"
     app.kubernetes.io/managed-by: Helm
 spec:
   replicas: 1
@@ -301,8 +309,8 @@ spec:
         app.kubernetes.io/name: versus-incident
         app.kubernetes.io/instance: versus-incident
       annotations:
-        checksum/config: baa9a2caa487c01b7ea02f01fca0efa4f5be0d39c7ab5af96d132cde5b623013
-        checksum/secret: 03d7afc7b05a9cefccc6bdf251ce7d465ae6369476e18d1b2232201578245616
+        checksum/config: 63dadb6378a6314e949b480f0d19c5d6938f7e0a85c543d0981162178e31cd1c
+        checksum/secret: 7a33adb1ef677bd9fe76649f1d5f5fd1363dc825b6a9bce57fa45e8149d7d9f2
     spec:
       serviceAccountName: versus-incident
       terminationGracePeriodSeconds: 30

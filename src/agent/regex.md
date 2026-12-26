@@ -51,7 +51,7 @@ Four rules govern how these patterns behave:
 3. **Bare log levels are refused.** If a group captures exactly `TRACE` / `DEBUG` / `INFO` / `WARN` / `WARNING` / `ERROR` / `FATAL`, that match is skipped and the next pattern is tried — a service is never named `DEBUG`.
 4. **Colour codes are stripped first.** ANSI colour escapes from console loggers are removed before matching, so a colourised name matches the same as a plain one.
 
-If nothing matches (or the list is empty), the service is **`_unknown`**.
+If nothing matches (or the list is empty), the line shows under "No service found".
 
 ### The one rule you can't skip: a capture group
 
@@ -103,13 +103,13 @@ Before you ship any regex, confirm it does what you think:
 1. **Paste a real log line and your regex into [regex101](https://regex101.com)** with the **Go** flavor selected.
 2. **For service patterns, check group 1** is the service name — not the timestamp, thread, or log level.
 3. **Restart the agent and read the startup logs.** A compile error or `missing capture group` means the pattern was skipped — fix it and restart.
-4. **Watch the [Patterns](./catalog.md) page.** For service patterns, confirm the `service` column shows the name you expect. For pre-filter rules, confirm the `rule` column shows your rule name. For redaction, confirm the sample reads `<REDACTED:…>`.
+4. **Check the result in Agent Learning → Logs.** For service patterns, the Service column shows the name you expect. For pre-filter rules, open a pattern: Rule shows your rule name. For redaction, its example log line reads `<REDACTED:…>`.
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | Pattern ignored at startup | Invalid regex, or a service pattern with no `( … )` group | Fix the syntax / add one capture group. |
 | Wrong service captured | A looser pattern matched first, or the group grabbed the wrong field | Move your specific pattern **above** the generic ones; anchor it with `\b`. |
-| Everything is `_unknown` | No `service_patterns` matches your log shape | Add a pattern that matches a real line, with one capture group. |
+| Everything shows "No service found" | No `service_patterns` matches your log shape | Add a pattern that matches a real line, with one capture group. |
 | A line you wanted isn't learned | The pre-filter dropped it | Add a rule, or broaden `default_pattern`. |
 
 ## See also

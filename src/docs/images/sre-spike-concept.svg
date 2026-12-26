@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="408" viewBox="0 0 760 408" style="max-width:100%;height:auto" role="img" aria-label="On the left, the rate of the known checkout-api pattern payment declined for order star (card_expired): it ticks along at about one and a half per second inside a narrow normal band of plus or minus 0 point 3, then jumps to six per second at 14:05; because the pattern is known, the known check alone stays quiet; on the right, the Decisions Spike tab row for checkout-api with the pattern, source prod and verdict spike; when you open the detect decision, its side panel shows why it tripped: 6 point 0 per second equals 15 sigma above 1 point 5 per second plus or minus 0 point 3, because six minus one and a half, divided by 0 point 3, is 15 wobbles above normal, past the default bar of 3; in shadow mode this is a would have alerted entry, in detect mode an incident sent to your channels">
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="408" viewBox="0 0 760 408" style="max-width:100%;height:auto" role="img" aria-label="On the left, the rate of the known checkout-api pattern payment declined for order star (card_expired): it ticks along at about one and a half per second inside a narrow normal band of plus or minus 0 point 3, then jumps to six per second at 14:05; because the pattern is known, the known check alone stays quiet; on the right, the Decisions Spike tab row for checkout-api with the pattern, source prod and verdict spike; when you open the detect decision, its side panel shows why it tripped: seen 6 times a second, usually 1.5 times a second, 4 times as often, in the last check; the jump is 15 times the usual wobble, past the default bar of 3; in shadow mode this is a would have alerted entry, in detect mode an incident sent to your channels">
   <title>Spike detection catches a known error firing far more than usual</title>
-  <desc>Left: the rate of a known declined card pattern, flat at about one and a half per second inside its wobble band, jumping to six per second at 14:05; right: the Decisions Spike row for that pattern with its source and verdict spike, and the detect side panel with the recorded reason, 15 sigma above normal</desc>
+  <desc>Left: the rate of a known declined card pattern, flat at about one and a half per second inside its wobble band, jumping to six per second at 14:05; right: the Decisions Spike row for that pattern with its source and verdict spike, and the detect side panel with the reason, seen 6 times a second against a usual 1.5</desc>
   <defs>
     <style>
       text{font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;fill:#000000}
@@ -46,16 +46,17 @@
   <rect x="416" y="120" width="308" height="76" rx="10" fill="#FFFFFF" stroke="#12222F" stroke-width="1.5"/>
   <text x="428" y="142" class="f12 b nm">checkout-api</text>
   <rect x="662" y="129" width="50" height="18" rx="9" fill="#BACFE3" stroke="#12222F"/>
-  <text x="687" y="142" class="c f11 mid">spike</text>
+  <text x="687" y="142" class="c f11 mid">Spike</text>
   <text x="428" y="166" class="c f10">payment declined for order &lt;*&gt; (card_expired)</text>
   <text x="428" y="186" class="f11 sec">Source prod</text>
 
   <text x="416" y="220" class="zone">DETECT SIDE PANEL</text>
   <rect x="416" y="228" width="308" height="56" rx="8" fill="#F7F9FB" stroke="#D8E0E8"/>
   <text x="430" y="246" class="f11 sec">Why it tripped</text>
-  <text x="430" y="270" class="c f12">6.0/s = 15.0σ above 1.5/s ± 0.3</text>
-  <text x="416" y="306" class="f12 nm">(6.0 − 1.5) / 0.3 = 15 wobbles above normal</text>
-  <text x="416" y="324" class="f12 sec">σ: the usual wobble, the bar is 3 by default</text>
+  <text x="430" y="262" class="f11">Seen 6 times a second, usually 1.5 times a</text>
+  <text x="430" y="276" class="f11">second (4 times as often), in the last check.</text>
+  <text x="416" y="306" class="f12 nm">The jump is 15 times the usual wobble</text>
+  <text x="416" y="324" class="f12 sec">By default, 3 times is enough for a spike</text>
   <text x="416" y="348" class="f12">Shadow: a would have alerted entry</text>
   <text x="416" y="366" class="f12">Detect: an incident sent to your channels</text>
 

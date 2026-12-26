@@ -210,13 +210,13 @@ describe("NowPage Agent pulse", () => {
     const pulse = screen.getByRole("region", { name: "Agent pulse" });
     expect(await within(pulse).findByRole("link", { name: /Logs 12 patterns/ })).toBeTruthy();
     expect(within(pulse).getByRole("heading", { name: "Signal activity" })).toBeTruthy();
-    expect(within(pulse).getByText("Current catalog · recorded events")).toBeTruthy();
+    expect(within(pulse).getByText("What the agent has learned and recorded")).toBeTruthy();
     expect((await within(pulse).findByRole("link", { name: /Metrics 2 signals 1 ready/ })).getAttribute("href")).toBe("/agent/metrics");
     expect((await within(pulse).findByRole("link", { name: /Traces 2 signals 1 ready/ })).getAttribute("href")).toBe("/agent/traces");
     expect(within(pulse).getByRole("link", { name: /Shadow 3 events/ }).getAttribute("href")).toBe("/agent/decisions?tab=shadow");
     expect(within(pulse).getByRole("link", { name: /Detect 4 events/ }).getAttribute("href")).toBe("/agent/decisions?tab=detect");
     expect(within(pulse).getByRole("link", { name: /Agent overview/ }).getAttribute("href")).toBe("/agent");
-    for (const removedContent of ["Runtime mode", "Configured AI model", "o4-mini", "openai"]) {
+    for (const removedContent of ["Agent mode", "Configured AI model", "o4-mini", "openai"]) {
       expect(within(pulse).queryByText(removedContent, { exact: true })).toBeNull();
     }
   });
@@ -410,7 +410,7 @@ describe("NowPage count availability", () => {
   }
 
   async function openTile(): Promise<HTMLElement> {
-    return screen.findByRole("link", { name: /^Open .*created · 24h$/ });
+    return screen.findByRole("link", { name: /^Open .*created in 24 h$/ });
   }
 
   function expectNoZeroCount() {
@@ -482,8 +482,8 @@ describe("NowPage count availability", () => {
     // server never said stale.
     const value = await within(await openTile()).findByText("1");
     expect(value.closest("[title]")?.getAttribute("title")).toBe(countedHint);
-    const header = screen.getByTitle(new RegExp(`3 open in .* · ${countedHint}$`));
-    expect(within(header).getByText("AI: 1 · Webhook: 2")).toBeTruthy();
+    const header = screen.getByTitle(new RegExp(`3 open in .*, ${countedHint}$`));
+    expect(within(header).getByText("AI: 1, Webhook: 2")).toBeTruthy();
     expect(screen.queryByText("Count unavailable")).toBeNull();
     expectNoZeroCount();
   });
@@ -551,8 +551,8 @@ describe("NowPage count availability", () => {
     const value = await within(tile).findByText("1");
     expect(value.closest("[title]")?.getAttribute("title")).toBe(countedHint);
     // The header badge keeps its number and carries the same hint.
-    const header = screen.getByTitle(new RegExp(`3 open in .* · ${countedHint}$`));
-    expect(within(header).getByText("AI: 1 · Webhook: 2")).toBeTruthy();
+    const header = screen.getByTitle(new RegExp(`3 open in .*, ${countedHint}$`));
+    expect(within(header).getByText("AI: 1, Webhook: 2")).toBeTruthy();
     // The origin tab badges carry it too.
     const aiTab = screen.getByRole("tab", { name: /^AI Detected 1$/ });
     expect(within(aiTab).getByTitle(countedHint)).toBeTruthy();
@@ -565,7 +565,7 @@ describe("NowPage count availability", () => {
 
     const tile = await openTile();
     await within(tile).findByText("1");
-    expect(screen.getByText("AI: 1 · Webhook: 2")).toBeTruthy();
+    expect(screen.getByText("AI: 1, Webhook: 2")).toBeTruthy();
     expect(screen.queryByText("Count unavailable")).toBeNull();
     expect(screen.queryByTitle(/Counted at/)).toBeNull();
   });

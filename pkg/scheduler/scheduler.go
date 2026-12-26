@@ -28,6 +28,9 @@ import (
 	"math/rand"
 	"sync"
 	"time"
+
+	"github.com/VersusControl/versus-incident/pkg/safego"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 // defaultJitter caps the random startup delay applied before a job's first
@@ -236,10 +239,10 @@ func (s *Scheduler) Run(ctx context.Context) {
 	var wg sync.WaitGroup
 	for _, j := range jobs {
 		wg.Add(1)
-		go func(j Job) {
+		safego.Go("scheduled job "+j.Name, func() {
 			defer wg.Done()
-			s.runJob(ctx, j)
-		}(j)
+			safego.Loop(ctx, "scheduled job "+j.Name, func() { s.runJob(ctx, j) })
+		})
 	}
 	wg.Wait()
 	log.Printf("scheduler: all jobs stopped")
@@ -292,12 +295,8 @@ func (s *Scheduler) jitterFor(j Job) time.Duration {
 // invoke runs the job once, isolating panics and suppressing the error log
 // when the failure is just the context being canceled mid-run.
 func (s *Scheduler) invoke(ctx context.Context, j Job) {
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("scheduler: job %q panicked: %v", j.Name, r)
-		}
-	}()
+	defer safego.Recover("scheduled job " + j.Name)
 	if err := j.Run(ctx); err != nil && ctx.Err() == nil {
-		log.Printf("scheduler: job %q failed: %v", j.Name, err)
+		log.Printf("scheduler: job %q failed: %v", j.Name, utils.SafeErrorText(err))
 	}
 }

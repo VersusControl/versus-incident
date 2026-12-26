@@ -30,9 +30,9 @@ export function AgentRequiredRoute({ title, children }: { title: string; childre
           <div className="flex items-start gap-3">
             <AlertTriangle size={19} className="mt-0.5 shrink-0 text-sev-warn" aria-hidden />
             <div className="min-w-0">
-              <h2 className="text-sm font-semibold text-ink-50">AI Agent is disabled</h2>
+              <h2 className="text-sm font-semibold text-ink-50">AI Agent is off</h2>
               <p className="mt-2 text-sm leading-6 text-ink-200">
-                Enable the AI Agent with <code>AGENT_ENABLE=true</code>, restart Versus, then check again.
+                Start Versus with <code>AGENT_ENABLE=true</code>, then check again.
               </p>
               <button type="button" className="btn mt-4" {...busyButtonProps(config.isFetching, () => void config.refetch())}>
                 <RefreshCw size={13} className={config.isFetching ? "animate-spin" : undefined} aria-hidden />

@@ -11,6 +11,7 @@ import {
   type ReactNode,
 } from "react";
 import { notifyManager, useQueries, useQuery, useQueryClient, type Query } from "@tanstack/react-query";
+import { amountText } from "@/lib/kubernetesLearning";
 import { scrollRailMask, useScrollRail } from "@/lib/useScrollRail";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { KubernetesFirstReadyContext, kubernetesCheckingAccess, useBrokenIssues, useKubernetesCluster, useKubernetesCursorReset, useKubernetesQuery, useKubernetesCommitEvents, useOverviewChanges } from "@/lib/useKubernetesCluster";
@@ -55,14 +56,14 @@ import { SkCard } from "@/components/Skeleton";
 import { KubernetesSyncHealthSurface } from "@/components/KubernetesSyncHealth";
 import { KubernetesPreparingPanel } from "@/components/KubernetesPreparingPanel";
 import { KubernetesSyncStateIndicator } from "@/components/KubernetesSyncStateIndicator";
-import { datedClockTime } from "@/lib/kubernetesClock";
+import { datedClockTime, dateTimeLabel } from "@/lib/kubernetesClock";
 import { kubernetesReconnecting, listRefreshNote, reconnectingMessage, syncStatusRefreshNote, usageRefreshNote } from "@/lib/kubernetesLiveFailure";
 import { kubernetesFailureRefetchInterval, kubernetesRetryAfterPending, kubernetesWarmingRetryInterval } from "@/lib/kubernetesFailureBackoff";
 import { kubernetesAccessLost, kubernetesReadNeedsRecovery, kubernetesReportAuthorityLost, kubernetesQueryUsesKinds, kubernetesInventoryNotReady, kubernetesFailureCode } from "@/lib/kubernetesContinuity";
 import { clusterSyncEnvelope, firstReadyAt, isZeroTime, reportSyncHealth, syncDataTime, syncFailureLabel, syncFailureReport, syncHealth, syncPollIntervalMs, syncReportPollIntervalMs, syncReportStaleAt, syncStatusUnloadedAfterMs } from "@/lib/kubernetesSyncHealth";
 import { isNotConfiguredAnswer, reportProvesConfigured } from "@/lib/kubernetesConnector";
 import { KubernetesMetricsServerNotice } from "@/components/KubernetesAccessNotices";
-import { connectorSetupDetail, countsKnown, metricsApiMissing, metricsState, KubernetesNamespaceAccessContext, kubernetesQuickstartUrl, namespaceAccess, namespaceAccessLabel, notCollectedKinds } from "@/lib/kubernetesNamespaceAccess";
+import { connectorSettingsDocsUrl, connectorSetupDetail, countsKnown, metricsApiMissing, metricsState, KubernetesNamespaceAccessContext, kubernetesQuickstartUrl, namespaceAccess, namespaceAccessLabel, notCollectedKinds } from "@/lib/kubernetesNamespaceAccess";
 import { TopBar } from "@/components/TopBar";
 import { useCursorPagination, type CursorPaginationState } from "@/lib/pagination";
 import { ResourceEvents, ResourceFacts, ResourceHeader, ResourceRelations, ResourceTimeline, ResourceYaml } from "./KubernetesResourceDetail";
@@ -82,6 +83,7 @@ import { failureWarnings, timelineWarnings } from "./kubernetesWarningItems";
 import { criticalPillText, overviewCount, warningPillText } from "@/lib/kubernetesEvidence";
 import { busyButtonProps } from "@/lib/busyButton";
 import { ActiveFilterChips } from "@/components/FilterPanel";
+import { readableLabel } from "@/lib/plainText";
 
 type KubernetesDrawerTab = ResourceDetailTab;
 
@@ -234,10 +236,7 @@ function formatAmount(value: number, maximumFractionDigits = 2): string {
 
 function formatCPU(value: string | undefined): string {
   const cores = parseQuantity(value);
-  if (cores === null) return "Unavailable";
-  if (Math.abs(cores) < 1) return `${formatAmount(cores * 1000, 3)} mCPU`;
-  const formatted = formatAmount(cores, 3);
-  return `${formatted} ${formatted === "1" || formatted === "-1" ? "core" : "cores"}`;
+  return cores === null ? "Unavailable" : amountText(cores, "cores");
 }
 
 function formatMemory(value: string | undefined): string {
@@ -1112,8 +1111,9 @@ function KubernetesDashboard() {
                 ? <div data-connector-detail={connectorDetail.code} className="mt-3 space-y-1 text-sm">
                   <p className="text-ink-200">{connectorDetail.message}</p>
                   {connectorDetail.action && <p className="text-ink-300">{connectorDetail.action}</p>}
+                  <a className="inline-flex items-center gap-1 text-link" href={connectorSettingsDocsUrl} target="_blank" rel="noopener noreferrer">Connector settings guide <ExternalLink size={12} aria-hidden="true" /></a>
                 </div>
-                : <p className="mt-3 text-sm text-ink-300">Kubernetes connector is not configured.</p>}
+                : <p className="mt-3 text-sm text-ink-300">Connect a Kubernetes cluster to see it here.</p>}
               <div className="mt-4 flex flex-wrap gap-2">
                 <a className="btn" href={kubernetesQuickstartUrl} target="_blank" rel="noopener noreferrer">Quickstart <ExternalLink size={13} aria-hidden="true" /></a>
                 <a className="btn" href="https://docs.versusincident.com/#/agent/connectors/kubernetes" target="_blank" rel="noopener noreferrer">Documentation <ExternalLink size={13} aria-hidden="true" /></a>
@@ -1165,7 +1165,7 @@ function KubernetesDashboard() {
               unreadable={syncReport.isPending ? [] : [...health.unreadable, ...metricsRefused]}
               notCollected={notCollected}
               namespaceScoped={syncReport.isPending ? [] : health.namespaceScoped}
-              title={syncReport.data && !syncReport.isError ? `Cluster sync ${health.state} across ${syncReport.data.total_kinds} resource types` : "Kubernetes index status unavailable"}
+              title={syncReport.data && !syncReport.isError ? `Cluster sync: ${syncReport.data.total_kinds} resource ${syncReport.data.total_kinds === 1 ? "type" : "types"}` : "Cluster sync status unavailable"}
             />
             <CoverageMarker reasons={overviewWarningMessages} />
             <button
@@ -1313,21 +1313,21 @@ function KubernetesDashboard() {
                 Metrics {aggregateUsage.availability}
               </span>
               <span>
-                source{" "}
-                {aggregateUsage.source?.replace("_", " ") ?? "unavailable"}
+                From{" "}
+                {aggregateUsage.source ? readableLabel(aggregateUsage.source) : "an unknown source"}
               </span>
-              <span>Aggregate {formatCPU(aggregateUsage.cpu)} CPU, {formatMemory(aggregateUsage.memory)} memory</span>
+              <span>CPU in use: {formatCPU(aggregateUsage.cpu).replace(" CPU ", " ")}, memory in use: {formatMemory(aggregateUsage.memory)}</span>
               <span role="status">
                 {usage.isPending || metricsSyncing
-                  ? "Loading usage snapshot"
+                  ? "Loading CPU and memory usage"
                   : usage.isError
                     ? usageRefreshNote(usage.error, { kept: Boolean(usage.data) && !usageAccessDenied, fromOverview: Boolean(aggregateUsage.fromOverview) })
-                    : `Usage ${aggregateUsage.availability === "unavailable" ? "unavailable" : aggregateUsage.fresh ? "fresh" : "stale"}; ${usage.data?.pod_metrics?.complete === true ? usage.data.pod_metrics.total : "Unavailable"} pod metrics; ${usage.data?.node_metrics?.complete === true ? usage.data.node_metrics.total : "Unavailable"} node metrics${usage.data?.truncated ? "; sample list partial" : ""}${aggregateUsage.incomplete ? aggregateUsage.fromOverview ? "; latest metrics source incomplete; using overview snapshot" : "; metrics source incomplete; aggregate unavailable" : ""}`}
+                    : `Usage ${aggregateUsage.availability === "unavailable" ? "unavailable" : aggregateUsage.fresh ? "up to date" : "out of date"}; read from ${usage.data?.pod_metrics?.complete === true ? usage.data.pod_metrics.total : "an unknown number of"} Pods and ${usage.data?.node_metrics?.complete === true ? usage.data.node_metrics.total : "an unknown number of"} Nodes${usage.data?.truncated ? "; some values are missing" : ""}${aggregateUsage.incomplete ? aggregateUsage.fromOverview ? "; some values are missing, so the last saved figures are shown" : "; some values are missing, so there is no total" : ""}`}
               </span>
               {aggregateUsage.observedAt && (
                 <span>
                   Sampled{" "}
-                  {new Date(aggregateUsage.observedAt).toLocaleString()}
+                  {dateTimeLabel(aggregateUsage.observedAt)}
                 </span>
               )}
             </div>}
@@ -1349,7 +1349,7 @@ function KubernetesDashboard() {
                 // header's one line, so the list below never moves.
                 ? <span role="status" data-workloads-refresh-note title={listRefreshNote(workloads.error)} className="min-w-0 truncate text-xs text-ink-300">{listRefreshNote(workloads.error)}</span>
                 : <span className="text-xs text-ink-400">
-                {workloadsAccessDenied ? "Inventory unavailable" : !workloads.data ? workloads.isPending || workloadWarming ? "Loading inventory" : "Inventory unavailable" : workloads.data.counts && !unknownWorkloadCounts.length ? `${workloadTotal} total` : "Count unavailable"}
+                {workloadsAccessDenied ? "Resources unavailable" : !workloads.data ? workloads.isPending || workloadWarming ? "Loading resources" : "Resources unavailable" : workloads.data.counts && !unknownWorkloadCounts.length ? `${workloadTotal} total` : "Count unavailable"}
               </span>
             }
           >
@@ -1383,7 +1383,7 @@ function KubernetesDashboard() {
               </div>
             )}
             <KindTabs label="Workload kind" kinds={workloadKindOptions} counts={workloadsAccessDenied ? {} : workloadCounts} allKnown={!unknownWorkloadCounts.length} selected={workloadKind} onSelect={setWorkloadKind} />
-            {workloadCursorExpired && <p role="status" className="px-4 py-2 text-xs text-sev-warning">This inventory page expired or its filters changed. Restart paging.<button type="button" className="ml-2 text-link" onClick={workloadPaging.resetPage}>Restart inventory paging</button></p>}
+            {workloadCursorExpired && <p role="status" className="px-4 py-2 text-xs text-sev-warning">This list changed since you opened it.<button type="button" className="ml-2 text-link" onClick={workloadPaging.resetPage}>Back to the first page</button></p>}
             {workloadCursorReset === "notice" && <ListChangedNotice onBack={workloadPaging.resetPage} />}
             {(workloads.isPending || workloadWarming && !workloads.data) && (
               <div className="p-4">
@@ -1397,8 +1397,8 @@ function KubernetesDashboard() {
             )}
             {(workloadsAccessDenied || !workloads.data && !workloads.isPending && !workloadWarming && !workloadCursorExpired && !workloadCursorReset) && (
               <p role="status" className="p-4 text-sm text-sev-warning">
-                Resource inventory is unavailable.
-                {workloadRecoveryExhausted && <button type="button" className="ml-2 text-link" onClick={() => void workloads.refetch()}>Retry inventory</button>}
+                Could not load the resources.
+                {workloadRecoveryExhausted && <button type="button" className="ml-2 text-link" onClick={() => void workloads.refetch()}>Retry</button>}
               </p>
             )}
             {/* The rows already in hand survive a background resync: once this
@@ -1486,7 +1486,7 @@ function KubernetesDashboard() {
               )}
               {(nodesAccessDenied || nodes.isError && !nodes.data && !nodeCursorReset) && (
                 <p role="status" className="p-4 text-sm text-sev-warning">
-                  Nodes are unavailable.
+                  Could not load the Nodes.
                 </p>
               )}
               {nodeCursorReset === "notice" && !nodesAccessDenied && <ListChangedNotice onBack={nodePaging.resetPage} />}
@@ -1579,7 +1579,7 @@ function KubernetesDashboard() {
           <div role="tabpanel" className="resource-tabpanel" data-view={drawerTab} id="kubernetes-drawer-panel" aria-labelledby={`kubernetes-drawer-tab-${drawerTab}`}>
           {(detail.isPending || (workloadDetailEnabled && workloadDetail.isPending)) && <ResourcePreparing resource={selected} readingRelated={!detail.isPending} />}
           {detailGone && <p role="status" className="p-4 text-sm text-ink-300">This {selected.kind} no longer exists in the cluster. It may have been deleted or replaced.</p>}
-          {detailUnavailable && <p role="status" className="p-4 text-sm text-ink-300">This {selected.kind} is unavailable. It may have been deleted, or its kind is not read by this connector.</p>}
+          {detailUnavailable && <p role="status" className="p-4 text-sm text-ink-300">This {selected.kind} could not be read. It may have been deleted, or the connector may not read this resource type.</p>}
           {detailDenied && <p role="status" className="p-4 text-sm text-ink-300">This {selected.kind} can't be read with the current access to this cluster.</p>}
           {detail.isError && !detailMissing && <RetryableError error={detail.error} onRetry={() => detail.refetch()} retrying={detail.isRefetching} context="Couldn't load resource detail" />}
           {detail.data && detailResource && <>
@@ -1708,11 +1708,11 @@ function CommandPalette({
       <div id="kubernetes-palette-results" role="listbox" className="max-h-[65vh] overflow-y-auto">
         {matchingTabs.length > 0 && <div className="border-b border-ink-700 p-2"><p className="px-2 py-1 text-2xs uppercase text-ink-400">Views</p>{matchingTabs.map((tab) => <button type="button" role="option" aria-selected="false" className="block w-full rounded-control px-3 py-2 text-left text-sm text-ink-200 hover:bg-ink-800" onClick={() => onSelectView(tab.id)} key={tab.id}>{tab.label}</button>)}</div>}
         {!query.trim() && recent.length > 0 && <div className="border-b border-ink-700 p-2"><p className="px-2 py-1 text-2xs uppercase text-ink-400">Recent resources</p>{recent.map((item) => <button type="button" role="option" aria-selected="false" className="block w-full truncate rounded-control px-3 py-2 text-left text-xs text-ink-200 hover:bg-ink-800" onClick={() => onRecent(item)} key={item}>{item}</button>)}</div>}
-        {loading && <p role="status" className="p-4 text-xs text-ink-300">Searching discovered resources.</p>}
+        {loading && <p role="status" className="p-4 text-xs text-ink-300">Searching resources.</p>}
         {results.map((resource) => <button type="button" role="option" aria-selected="false" className="flex w-full items-center justify-between gap-3 border-b border-ink-700 px-4 py-3 text-left hover:bg-ink-800" onClick={() => onSelectResource(resource)} key={`${resource.resource_id}:${resource.namespace}:${resource.name}`}><span className="min-w-0"><span className="block truncate text-sm text-ink-100">{resource.name}</span><span className="block truncate text-2xs text-ink-400">{resource.kind} {resource.namespace || "Cluster scope"}</span></span><span className="pill">Open</span></button>)}
         {query.trim() && !loading && results.length === 0 && <p role="status" className="p-4 text-xs text-ink-300">No matching resources found.</p>}
       </div>
-      <p className="border-t border-ink-700 px-4 py-2 text-2xs text-ink-400">Search uses projected names and metadata only.</p>
+      <p className="border-t border-ink-700 px-4 py-2 text-2xs text-ink-400">Searches resource names and labels.</p>
     </section>
   </div>;
 }
@@ -1943,7 +1943,7 @@ function ClusterHealthHeader({
   // A namespace-only identity cannot read cluster-scoped kinds by design, so
   // that gap alone does not mark the overview as partial.
   const partial = Boolean(failureWarnings(overview.partial_failures?.filter((failure) => !namespaceOnly || !["namespace_scope", "forbidden"].includes(failure.class))).length) || Boolean(sync?.partial);
-  const syncLabel = sync?.state === "failed" || sync?.state === "degraded" ? syncFailureLabel(sync.state === "failed" ? "failed" : "degraded", { onScreen: true, time: syncDataTime(overview.observed_at, sync.age_s) }) : namespaceOnly ? namespaceAccessLabel(readableNamespaces) : !isZeroTime(overview.observed_at) ? `Snapshot ${Math.max(0, Math.round((Date.now() - Date.parse(overview.observed_at)) / 1000))}s ago` : "Snapshot unavailable";
+  const syncLabel = sync?.state === "failed" || sync?.state === "degraded" ? syncFailureLabel(sync.state === "failed" ? "failed" : "degraded", { onScreen: true, time: syncDataTime(overview.observed_at, sync.age_s) }) : namespaceOnly ? namespaceAccessLabel(readableNamespaces) : !isZeroTime(overview.observed_at) ? `Updated ${Math.max(0, Math.round((Date.now() - Date.parse(overview.observed_at)) / 1000))} s ago` : "No data yet";
   const observed = Date.parse(overview.observed_at);
   return (
     <header className="relative grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 px-3 py-2 sm:flex sm:flex-wrap sm:justify-between sm:px-4 sm:py-3">
@@ -1962,8 +1962,8 @@ function ClusterHealthHeader({
           </h2>
           <p className="mt-0.5 text-2xs text-ink-300">
             {Number.isFinite(observed)
-              ? isZeroTime(overview.observed_at) ? "Snapshot unavailable" : `Snapshot ${datedClockTime(new Date(observed), Date.now(), { hour12: false })}`
-              : "Snapshot time not reported"}
+              ? isZeroTime(overview.observed_at) ? "No data yet" : `Updated ${datedClockTime(new Date(observed), Date.now(), { hourCycle: "h23" })}`
+              : "Update time unknown"}
           </p>
         </div>
       </div>
@@ -2140,7 +2140,7 @@ function workloadStatus(item: KubernetesResource): string {
   const failed = asArray(item.conditions).find(
     (entry) => entry.status === "False",
   );
-  if (failed) return failed.reason || `${failed.type} false`;
+  if (failed) return failed.reason || `Not ${readableLabel(failed.type)}`;
   const summary = item.summary ?? {};
   if (typeof summary.phase === "string" && summary.phase) return summary.phase;
   const count = (...keys: string[]) => {
@@ -2282,7 +2282,7 @@ function NodePods({
       )}
       {isError && (
         <p role="status" className="p-4 text-sm text-sev-warning">
-          Scheduled pods are unavailable.
+          Could not load the Pods on this Node.
         </p>
       )}
       {listChanged && <ListChangedNotice onBack={listChanged} />}

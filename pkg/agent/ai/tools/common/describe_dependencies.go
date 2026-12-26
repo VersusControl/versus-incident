@@ -183,7 +183,7 @@ type dependencyNeighbour struct {
 }
 
 // Invoke implements core.AnalyzeTool.
-func (d DescribeDependencies) Invoke(_ context.Context, args json.RawMessage) (*core.ToolResult, error) {
+func (d DescribeDependencies) Invoke(ctx context.Context, args json.RawMessage) (*core.ToolResult, error) {
 	var a describeDependenciesArgs
 	if len(args) > 0 {
 		if err := json.Unmarshal(args, &a); err != nil {
@@ -220,33 +220,36 @@ func (d DescribeDependencies) Invoke(_ context.Context, args json.RawMessage) (*
 		return res, nil
 	}
 
-	firing := d.servicesWithRecentIncident(timeRange)
+	firing := d.servicesWithRecentIncident(ctx, timeRange, d.Graph.upstream[a.Service], d.Graph.downstream[a.Service])
 	res.Found = true
 	res.Data["upstream"] = annotate(d.Graph.upstream[a.Service], firing)
 	res.Data["downstream"] = annotate(d.Graph.downstream[a.Service], firing)
 	return res, nil
 }
 
-// servicesWithRecentIncident returns the set of service names that have
-// at least one incident newer than the cutoff. A nil store yields a nil
-// set (annotations default to false).
-func (d DescribeDependencies) servicesWithRecentIncident(timeRange aitools.TimeRange) map[string]bool {
+// servicesWithRecentIncident returns which of the neighbours have an incident
+// in the window. A nil store yields a nil set (annotations default to false).
+func (d DescribeDependencies) servicesWithRecentIncident(ctx context.Context, timeRange aitools.TimeRange, neighbours ...[]string) map[string]bool {
 	if d.Store == nil {
 		return nil
 	}
-	all, err := incidentsForScope(d.Store, d.Scope)
+	set := make(map[string]bool)
+	for _, list := range neighbours {
+		for _, service := range list {
+			set[strings.ToLower(service)] = false
+		}
+	}
+	err := storage.WalkIncidentsInRangeForScope(ctx, d.Store, d.Scope, timeRange.Start, timeRange.End, func(rec *storage.IncidentRecord) error {
+		service := strings.ToLower(rec.ServiceLabel())
+		if _, neighbour := set[service]; neighbour {
+			set[service] = true
+		}
+		return nil
+	})
 	if err != nil {
 		// Annotation is best-effort; a store error degrades to no flags
 		// rather than failing the whole lookup.
 		return nil
-	}
-	set := make(map[string]bool)
-	for _, rec := range all {
-		service := rec.ServiceLabel()
-		if service == "" || rec.CreatedAt.Before(timeRange.Start) || rec.CreatedAt.After(timeRange.End) {
-			continue
-		}
-		set[strings.ToLower(service)] = true
 	}
 	return set
 }

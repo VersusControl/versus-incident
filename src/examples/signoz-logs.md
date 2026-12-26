@@ -140,7 +140,7 @@ agent: tick signoz:prod-logs signals=42 matched=42 patterns=7 cursor=2026-08-22T
 
 `signals=0` on every tick means the query is connecting but matching nothing. In rough order of likelihood: the API key has no role (Step 1), the filter expression is wrong, or the window genuinely has no logs. Check them in that order — the first costs nothing to rule out, and it's the one that looks least like the problem.
 
-Or just look at it. Open <http://localhost:3000/> and go to the **Patterns** page — every template the agent has learned, most frequent first, with the service it was attributed to. If templates are showing up with sensible services attached, the source is working and you're only waiting on the baseline.
+Or just look at it. Open <http://localhost:3000/> and go to **Agent Learning → Logs**: every pattern the agent has learned, grouped by service. If patterns are showing up with sensible services attached, the source is working and you're only waiting on the baseline.
 
 ## When the field mapping looks wrong
 

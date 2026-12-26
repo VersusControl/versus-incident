@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -47,12 +48,13 @@ func signedAckPath(id string, ttl time.Duration) string {
 
 type ackStorage struct {
 	storage.Provider
-	checkErr  error
 	updateErr error
 }
 
+// CheckIncidentMutable is about changing the incident, and the link may
+// acknowledge one that can't be changed otherwise.
 func (s *ackStorage) CheckIncidentMutable(string) error {
-	return s.checkErr
+	return storage.ErrReadOnlyIncident
 }
 
 func (s *ackStorage) UpdateIncidentAck(string, time.Time) error {
@@ -61,82 +63,89 @@ func (s *ackStorage) UpdateIncidentAck(string, time.Time) error {
 
 type ackRedis struct {
 	redis.UniversalClient
-	delCalls *int
+	cleared chan string
 }
 
-func (ackRedis) Exists(ctx context.Context, _ ...string) *redis.IntCmd {
-	cmd := redis.NewIntCmd(ctx)
-	cmd.SetVal(1)
-	return cmd
+func (r ackRedis) Del(ctx context.Context, keys ...string) *redis.IntCmd {
+	r.cleared <- keys[0]
+	return redis.NewIntCmd(ctx)
 }
 
-func (r ackRedis) Del(ctx context.Context, _ ...string) *redis.IntCmd {
-	if r.delCalls != nil {
-		*r.delCalls++
-	}
-	cmd := redis.NewIntCmd(ctx)
-	cmd.SetVal(1)
-	return cmd
-}
-
-func TestHandleAck_StorageSentinelResponses(t *testing.T) {
+// The answer says whether the acknowledgement is stored, because on-call is
+// paged otherwise. It holds no error text of the storage.
+func TestHandleAck_StorageResponses(t *testing.T) {
 	installAckKey(t)
 	t.Cleanup(func() {
 		core.SetOnCallWorkflow(nil)
 		services.SetStorage(nil)
 	})
-
-	tests := []struct {
+	backend := fmt.Errorf("disk path /secret/store")
+	for _, tc := range []struct {
 		name       string
-		checkErr   error
 		updateErr  error
 		wantStatus int
 		wantError  string
-		wantAcked  bool
 	}{
-		{"pre-check not found", storage.ErrNotFound, nil, fiber.StatusNotFound, "incident not found", false},
-		{"pre-check read only", storage.ErrReadOnlyIncident, nil, fiber.StatusConflict, storage.ErrReadOnlyIncident.Error(), false},
-		{"update not found", nil, storage.ErrNotFound, fiber.StatusCreated, "", true},
-		{"update read only", nil, storage.ErrReadOnlyIncident, fiber.StatusCreated, "", true},
-		{"update backend failure", nil, fmt.Errorf("disk path /secret/store"), fiber.StatusCreated, "", true},
-	}
-	for _, tc := range tests {
+		{"update not found", storage.ErrNotFound, fiber.StatusNotFound, "not in the history"},
+		{"update read only", storage.ErrReadOnlyIncident, fiber.StatusConflict, "acknowledge it in your on-call service"},
+		{"update backend failure", backend, fiber.StatusServiceUnavailable, "could not be stored"},
+		{"stored", nil, fiber.StatusCreated, ""},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ackCalls := 0
-			core.SetOnCallWorkflow(core.NewOnCallWorkflow(ackRedis{delCalls: &ackCalls}, nil))
-			services.SetStorage(&ackStorage{
-				Provider:  storage.NewMemory(),
-				checkErr:  tc.checkErr,
-				updateErr: tc.updateErr,
-			})
-
+			cleared := make(chan string, 1)
+			core.SetOnCallWorkflow(core.NewOnCallWorkflow(ackRedis{cleared: cleared}, nil))
+			services.SetStorage(&ackStorage{Provider: storage.NewMemory(), updateErr: tc.updateErr})
 			resp, err := ackTestApp().Test(httptest.NewRequest("GET", signedAckPath("i-123", time.Hour), nil))
 			if err != nil {
-				t.Fatalf("app.Test: %v", err)
+				t.Fatal(err)
 			}
 			defer resp.Body.Close()
-
-			if resp.StatusCode != tc.wantStatus {
-				t.Fatalf("status = %d, want %d", resp.StatusCode, tc.wantStatus)
-			}
-			var body struct {
-				Error  string `json:"error"`
-				Status string `json:"status"`
-			}
+			var body struct{ Error, Status string }
 			if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-				t.Fatalf("decode response: %v", err)
+				t.Fatal(err)
 			}
-			if body.Error != tc.wantError {
-				t.Fatalf("error = %q, want %q", body.Error, tc.wantError)
+			if resp.StatusCode != tc.wantStatus || !strings.Contains(body.Error, tc.wantError) || strings.Contains(body.Error, "secret") {
+				t.Fatalf("answered %d %q, want %d %q", resp.StatusCode, body.Error, tc.wantStatus, tc.wantError)
 			}
-			if tc.wantAcked {
-				if ackCalls != 1 || body.Status != "success" {
-					t.Fatalf("ack calls = %d, status = %q; want one call and success", ackCalls, body.Status)
+			if tc.wantError == "" {
+				if id := <-cleared; id != "i-123" || body.Status != "success" || body.Error != "" {
+					t.Fatalf("cleared %q, body %+v", id, body)
 				}
-			} else if ackCalls != 0 {
-				t.Fatalf("ack calls = %d, want 0", ackCalls)
 			}
 		})
+	}
+}
+
+// Somebody can acknowledge as soon as the incident is stored, also without
+// Redis, and again: the first time stays.
+func TestHandleAck_NeedsOnlyTheIncident(t *testing.T) {
+	installAckKey(t)
+	core.SetOnCallWorkflow(core.NewOnCallWorkflow(nil, nil))
+	mem := storage.NewMemory()
+	services.SetStorage(mem)
+	t.Cleanup(func() {
+		core.SetOnCallWorkflow(nil)
+		services.SetStorage(nil)
+	})
+	if err := mem.SaveIncident(&storage.IncidentRecord{ID: "i-123", CreatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	var first time.Time
+	for i := range 2 {
+		resp, err := ackTestApp().Test(httptest.NewRequest("GET", signedAckPath("i-123", time.Hour), nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		rec, err := mem.GetIncident("i-123")
+		if err != nil || resp.StatusCode != fiber.StatusCreated || rec.AckedAt == nil {
+			t.Fatalf("ack %d answered %d, stored %+v (%v)", i, resp.StatusCode, rec, err)
+		}
+		if i == 0 {
+			first = *rec.AckedAt
+		} else if !rec.AckedAt.Equal(first) {
+			t.Fatalf("acknowledged at %v, want the first time %v", rec.AckedAt, first)
+		}
 	}
 }
 
@@ -156,34 +165,6 @@ func TestHandleAck_UninitializedReturns503(t *testing.T) {
 
 	if resp.StatusCode != fiber.StatusServiceUnavailable {
 		t.Fatalf("expected %d when on-call uninitialized, got %d", fiber.StatusServiceUnavailable, resp.StatusCode)
-	}
-}
-
-// TestHandleAck_InitializedProceeds proves that when the workflow IS installed
-// and the token is valid the handler skips the 503 guard and delegates to Ack.
-// With a workflow that has no Redis client, Ack reports it isn't fully wired,
-// so the handler returns the existing 500 error path — the key point being it
-// is NOT the 503 guard, NOT the 401 auth guard, and it does NOT panic.
-func TestHandleAck_InitializedProceeds(t *testing.T) {
-	installAckKey(t)
-	core.SetOnCallWorkflow(core.NewOnCallWorkflow(nil, nil))
-	t.Cleanup(func() { core.SetOnCallWorkflow(nil) })
-
-	app := ackTestApp()
-	resp, err := app.Test(httptest.NewRequest("GET", signedAckPath("i-123", time.Hour), nil))
-	if err != nil {
-		t.Fatalf("app.Test: %v", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == fiber.StatusServiceUnavailable {
-		t.Fatalf("did not expect the 503 uninitialized guard once the workflow is installed")
-	}
-	if resp.StatusCode == fiber.StatusUnauthorized {
-		t.Fatalf("did not expect the 401 auth guard for a valid token")
-	}
-	if resp.StatusCode != fiber.StatusInternalServerError {
-		t.Fatalf("expected %d from the Ack error path, got %d", fiber.StatusInternalServerError, resp.StatusCode)
 	}
 }
 

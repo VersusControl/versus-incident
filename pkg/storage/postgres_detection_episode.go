@@ -289,7 +289,8 @@ func (p *postgresProvider) recordDetectionOccurrence(ctx context.Context, orgID 
 			highest_observed_severity = $7, highest_notified_severity = NULLIF($8, ''),
 			content = jsonb_set(
 				jsonb_set(COALESCE(content, '{}'::jsonb), '{Frequency}', to_jsonb($4::bigint), true),
-				'{Severity}', to_jsonb($10::text), true)
+				'{Severity}', to_jsonb($10::text), true),
+			severity = $10::text
 			WHERE org_id = $1 AND id = $9`, orgID, episode.EpisodeID, fingerprint,
 			episode.OccurrenceCount, episode.FirstSeen, episode.LastSeen,
 			episode.HighestObservedSeverity, episode.HighestNotifiedSeverity, episode.IncidentID,
@@ -437,7 +438,8 @@ func (p *postgresProvider) completeDetectionNotification(ctx context.Context, or
 		highest_observed_severity = $7, highest_notified_severity = NULLIF($8, ''),
 		content = jsonb_set(
 			jsonb_set(COALESCE(content, '{}'::jsonb), '{Frequency}', to_jsonb($4::bigint), true),
-			'{Severity}', to_jsonb($10::text), true)
+			'{Severity}', to_jsonb($10::text), true),
+		severity = $10::text
 		WHERE org_id = $1 AND id = $9`, orgID, episode.EpisodeID, episode.Fingerprint, episode.OccurrenceCount,
 		episode.FirstSeen, episode.LastSeen, episode.HighestObservedSeverity,
 		episode.HighestNotifiedSeverity, episode.IncidentID,

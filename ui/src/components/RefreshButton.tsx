@@ -1,7 +1,7 @@
 import { AlertTriangle, RefreshCw } from "lucide-react";
 import clsx from "clsx";
 
-export const REFRESH_FAILED_TEXT = "Couldn't refresh · showing the last loaded data";
+export const REFRESH_FAILED_TEXT = "Couldn't refresh, showing the last loaded data";
 
 // RefreshButton is the header's manual refresh. When a background refresh
 // fails while data is already on screen, the same button turns into the

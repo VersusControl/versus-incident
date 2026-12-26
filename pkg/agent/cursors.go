@@ -18,6 +18,9 @@ type CursorStore struct {
 
 	mu  sync.RWMutex
 	mem map[string]time.Time
+	// unsaved names the cursors that Redis did not accept, so an older one it
+	// still holds is not used when it answers again.
+	unsaved map[string]bool
 }
 
 // NewCursorStore returns a CursorStore. Pass `rdb=nil` for in-memory only.
@@ -26,13 +29,17 @@ func NewCursorStore(rdb redis.UniversalClient) *CursorStore {
 		rdb:       rdb,
 		keyPrefix: "versus:agent:cursor:",
 		mem:       make(map[string]time.Time),
+		unsaved:   make(map[string]bool),
 	}
 }
 
 // Get returns the cursor for a source. The bool is false when no cursor has
 // been recorded yet (caller should fall back to AgentConfig.Lookback).
 func (s *CursorStore) Get(ctx context.Context, source string) (time.Time, bool) {
-	if s.rdb != nil {
+	s.mu.RLock()
+	newer := s.unsaved[source]
+	s.mu.RUnlock()
+	if s.rdb != nil && !newer {
 		v, err := s.rdb.Get(ctx, s.keyPrefix+source).Result()
 		if err == nil {
 			if t, perr := time.Parse(time.RFC3339Nano, v); perr == nil {
@@ -56,7 +63,15 @@ func (s *CursorStore) Set(ctx context.Context, source string, t time.Time) error
 	if s.rdb == nil {
 		return nil
 	}
-	return s.rdb.Set(ctx, s.keyPrefix+source, t.UTC().Format(time.RFC3339Nano), 0).Err()
+	err := s.rdb.Set(ctx, s.keyPrefix+source, t.UTC().Format(time.RFC3339Nano), 0).Err()
+	s.mu.Lock()
+	if err != nil {
+		s.unsaved[source] = true
+	} else {
+		delete(s.unsaved, source)
+	}
+	s.mu.Unlock()
+	return err
 }
 
 // Reset forgets every recorded cursor so the next Pull for each source starts
@@ -69,10 +84,17 @@ func (s *CursorStore) Set(ctx context.Context, source string, t time.Time) error
 //
 // The in-memory map is always cleared; when Redis backs the store every
 // persisted cursor key under the prefix is deleted too. Redis errors are
-// returned so the caller can decide whether the rewind fully succeeded.
+// returned so the caller can decide whether the rewind fully succeeded. While
+// Redis is down nothing is forgotten.
 func (s *CursorStore) Reset(ctx context.Context) error {
+	if s.rdb != nil {
+		if err := s.rdb.Ping(ctx).Err(); err != nil {
+			return err
+		}
+	}
 	s.mu.Lock()
 	s.mem = make(map[string]time.Time)
+	s.unsaved = make(map[string]bool)
 	s.mu.Unlock()
 	if s.rdb == nil {
 		return nil

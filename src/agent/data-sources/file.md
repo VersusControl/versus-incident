@@ -25,7 +25,7 @@ rotated or truncated, Versus starts again from the top of the new file.
 
 | Key | Default | What it does |
 |---|---|---|
-| `path` | required | The file to read. One file per source; globs are not supported. |
+| `path` | required | The exact path of the file to read. Add one source per file. |
 | `format` | `text` | `text` or `json` (one JSON object per line). |
 | `from_beginning` | `false` | Read the existing content on first start. |
 | `cursor_path` | `.versus-cursor-<name>` next to the log | Where Versus records how far it has read. |
@@ -44,7 +44,7 @@ For Docker's JSON log files, use `format: json` with `message_field: log` and
 New patterns from the file appear in **Agent Learning → Logs**, grouped by
 service, within one poll of the lines being written.
 
-![Agent Learning → Logs for the file example: 34 templates learned from the log file, grouped by service such as notifier, jobrunner, db-pool and storage, each with its count and all still learning](../../docs/images/ds-file-ui-dark.png)
+![Agent Learning → Logs for the file example: 6 log patterns, one each for jobrunner, cache, archiver, scheduler, checkout-api and db-pool, all Still learning and seen 6 of 10 times](../../docs/images/ds-file-ui-dark.png)
 
 ## Permissions
 

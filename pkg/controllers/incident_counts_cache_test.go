@@ -359,7 +359,14 @@ func TestListReadPastTheLimitAnswersRetryable503(t *testing.T) {
 // test never comes near.
 func eventually(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(60 * time.Second)
+	eventuallyWithin(t, 60*time.Second, what, cond)
+}
+
+// eventuallyWithin is eventually with a longer hang guard, for waits that cover
+// a cycle of the product's own.
+func eventuallyWithin(t *testing.T, guard time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(guard)
 	for pause := time.Millisecond; !cond(); pause = min(2*pause, 10*time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatalf("hang guard reached: %s", what)

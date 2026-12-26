@@ -3,7 +3,7 @@
 Versus Incident escalates unacknowledged alerts to AWS Incident Manager, PagerDuty, ServiceNow, or incident.io. Start here to learn the model and pick a provider.
 
 
-This document provides a step-by-step guide to integrating Versus Incident with an on-call solutions. We currently support AWS Incident Manager, PagerDuty, ServiceNow, and incident.io, with plans to support more tools in the future.
+This document provides a step-by-step guide to integrating Versus Incident with an on-call solutions. We currently support AWS Incident Manager, PagerDuty, ServiceNow, and incident.io.
 
 Before diving into how Versus integrates with on-call systems, let's start with the basics. You need to understand the on-call platforms we support:
 

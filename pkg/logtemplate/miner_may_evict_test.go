@@ -131,3 +131,37 @@ func TestMinerRefusedCountsEachRefusal(t *testing.T) {
 		t.Fatalf("refused %d, held %d", m.Refused(), m.Len())
 	}
 }
+
+// A hook that panics fails the line it was asked for, and the miner still
+// takes the next one.
+func TestMinerWorksAfterAHookPanics(t *testing.T) {
+	broken := true
+	m := New(Options{MaxClusters: 1, MayEvict: func(Eviction) bool {
+		if broken {
+			panic("broken hook")
+		}
+		return true
+	}})
+	m.Cluster("first line")
+	for name, call := range map[string]func(){
+		"a new line":          func() { m.Cluster("another longer line") },
+		"a restored template": func() { m.AddCluster("restored", "a restored template here", 1) },
+	} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatalf("%s did not reach the hook", name)
+				}
+			}()
+			call()
+		}()
+		if !m.mu.TryLock() {
+			t.Fatalf("the miner stays locked after %s panicked", name)
+		}
+		m.mu.Unlock()
+	}
+	broken = false
+	if id, _, isNew := m.Cluster("another longer line"); id == "" || !isNew {
+		t.Fatalf("the next line gave %q, new=%v, want a new template", id, isNew)
+	}
+}

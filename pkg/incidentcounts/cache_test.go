@@ -532,6 +532,9 @@ func TestPanickingCountLeavesTheCacheUsable(t *testing.T) {
 	if got := strings.Count(buf.String(), "ERROR "); got != 1 || !strings.Contains(buf.String(), "panicked") {
 		t.Fatalf("log after one panic = %q, want one error line", buf.String())
 	}
+	if text := buf.String(); strings.Contains(text, "broken backend") || !strings.Contains(text, "(string)") || !strings.Contains(text, "TestPanickingCount") {
+		t.Fatalf("log = %q, want the kind of panic and its place, not its text", text)
+	}
 	clock.Advance(FreshFor)
 	counter := &immediateCounter{}
 	counter.value.Store(8)

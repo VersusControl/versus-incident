@@ -19,6 +19,7 @@ import (
 	kubegraph "github.com/VersusControl/versus-incident/pkg/kubernetes/graph"
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
 	"github.com/VersusControl/versus-incident/pkg/logging"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 )
 
@@ -465,7 +466,7 @@ func (service *Service) evaluateIssueAlertsWithDeferred(items, deferred []kubebr
 	copyItems := append([]kubebreaks.Break(nil), items...)
 	complete := settled && !partial && len(deferred) == 0
 	service.changes.mu.Unlock()
-	go func() {
+	safego.Go("kubernetes issue alerts", func() {
 		defer cancel()
 		stop := context.AfterFunc(service.identity.ctx, cancel)
 		defer stop()
@@ -477,7 +478,7 @@ func (service *Service) evaluateIssueAlertsWithDeferred(items, deferred []kubebr
 			service.changes.mu.Unlock()
 		}()
 		service.logIssueAlertDelivery(service.emitIssueAlertCycle(ctx, copyItems, roots, listed, owner, now, window, complete))
-	}()
+	})
 }
 
 // issueAlertStoreError is a failure of the alert run's own store reads and
@@ -520,9 +521,9 @@ func (service *Service) logIssueAlertDelivery(err error) {
 		problems().Fail(slog.LevelWarn, key, "detection claim wait", "kubernetes: cluster %q issue alerts waited on the database to record the alert and will retry next cycle; check the database's load and locks on the detection episodes table", service.scope.ClusterID)
 	case isHistoryStoreError(err):
 		problems().Fail(slog.LevelWarn, key, "storage unavailable", "kubernetes: cluster %q issue alerts paused (storage unavailable); they resume on the next cycle the history store answers; check that the storage backend is reachable", service.scope.ClusterID)
-	case errors.As(err, new(issueAlertStoreError)):
+	case errors.As(err, new(issueAlertStoreError)) || errors.Is(err, storage.ErrIncidentNotStored):
 		// The alert run's own reads and writes failed, before or around the
-		// channel: the channel is not at fault, and the alerts are evaluated
+		// channel, or the incident could not be stored: the channel is not at fault, and the alerts are evaluated
 		// again on the next cycle.
 		if storageTimedOut(err) {
 			problems().Fail(slog.LevelWarn, key, "database timeout", "kubernetes: cluster %q issue alerts are waiting: the database did not answer in time; they are sent once it answers; check the database's load and free connections", service.scope.ClusterID)

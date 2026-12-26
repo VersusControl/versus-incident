@@ -124,23 +124,26 @@ When your RDS_CPU_High alarm triggers, SNS will send a notification to your HTTP
 Create Slack and Telegram templates, e.g. `config/slack_message.tmpl`:
 
 ```tmpl
-*🚨 CloudWatch Alarm: {{.AlarmName}}*
-----------  
-Description: {{.AlarmDescription}}
-Current State: {{.NewStateValue}}
-Timestamp: {{.StateChangeTime}}
-----------  
-Owner <@${USERID}>: Investigate immediately!
+*🚨 CloudWatch Alarm: {{ escapeSlack .AlarmName }}*
+----------
+Description: {{ escapeSlack .AlarmDescription }}
+Current State: {{ escapeSlack .NewStateValue }}
+Timestamp: {{ escapeSlack .StateChangeTime }}
+----------
+Investigate immediately!
 ```
 
 `config/telegram_message.tmpl`:
 
 ```tmpl
-🚨 <b>{{.AlarmName}}</b>
-📌 <b>Status:</b> {{.NewStateValue}}
-⚠️ <b>Description:</b> {{.AlarmDescription}}
-🕒 <b>Time:</b> {{.StateChangeTime}}
+🚨 <b>{{ escapeHTML (or .AlarmName "unknown") }}</b>
+📌 <b>Status:</b> {{ escapeHTML (or .NewStateValue "unknown") }}
+⚠️ <b>Description:</b> {{ escapeHTML (or .AlarmDescription "unknown") }}
+🕒 <b>Time:</b> {{ escapeHTML (or .StateChangeTime "unknown") }}
 ```
+
+Escape alert text with `escapeSlack` in Slack and `escapeHTML` in Telegram, so it
+shows as text in the message.
 
 Deploy with Docker:
 

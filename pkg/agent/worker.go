@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/VersusControl/versus-incident/pkg/agent/detectemit"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"log"
 	"sync"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/scheduler"
 	"github.com/VersusControl/versus-incident/pkg/signalsources"
 	"github.com/VersusControl/versus-incident/pkg/storage"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 // Worker runs the agent loop:
@@ -27,7 +29,7 @@ type Worker struct {
 	cfg      config.AgentConfig
 	sources  []core.SignalSource
 	cursors  *CursorStore // nil → in-memory fallback
-	redactor *Redactor
+	redactor signalRedactor
 	matcher  *RegexMatcher
 	miner    *Miner
 	catalog  *Catalog
@@ -120,7 +122,6 @@ func NewWorker(opt WorkerOptions) (*Worker, error) {
 		cfg:                      opt.Cfg,
 		sources:                  opt.Sources,
 		cursors:                  opt.Cursors,
-		redactor:                 opt.Redactor,
 		matcher:                  opt.Matcher,
 		miner:                    opt.Miner,
 		catalog:                  opt.Catalog,
@@ -132,6 +133,9 @@ func NewWorker(opt WorkerOptions) (*Worker, error) {
 		continueDetectionEpisode: opt.ContinueDetectionEpisode,
 		healthRecorder:           opt.HealthRecorder,
 		orgID:                    storage.NormalizeOrgID(opt.OrgID),
+	}
+	if opt.Redactor != nil {
+		w.redactor = opt.Redactor
 	}
 
 	if w.miner == nil {
@@ -233,7 +237,10 @@ func (w *Worker) Run(ctx context.Context) {
 	// worker's context so shutdown cancels in-flight jobs. In community
 	// mode no job is registered, so this starts nothing and OSS behaviour
 	// is byte-for-byte unchanged.
-	go scheduler.NewFromRegistry().Run(ctx)
+	// A restart of this loop starts its own, so the previous one ends with it.
+	jobs, stopJobs := context.WithCancel(ctx)
+	defer stopJobs()
+	safego.Go("agent scheduler", func() { scheduler.NewFromRegistry().Run(jobs) })
 
 	// Stagger initial pull so multiple sources don't hammer their backends
 	// at the same instant on startup.
@@ -255,19 +262,19 @@ func (w *Worker) Run(ctx context.Context) {
 			log.Printf("agent: worker stopping; flushing catalog…")
 			flushed := true
 			if err := w.catalog.Persist(); err != nil {
-				log.Printf("agent: final catalog flush failed: %v", err)
+				log.Printf("agent: final catalog flush failed: %v", utils.SafeErrorText(err))
 				flushed = false
 			} else {
 				log.Printf("agent: catalog flushed on shutdown (%d patterns)", w.catalog.Len())
 			}
 			if w.shadow != nil {
 				if err := w.shadow.Persist(); err != nil {
-					log.Printf("agent: final shadow flush failed: %v", err)
+					log.Printf("agent: final shadow flush failed: %v", utils.SafeErrorText(err))
 				}
 			}
 			if w.detect != nil {
 				if err := w.detect.Persist(); err != nil {
-					log.Printf("agent: final detect flush failed: %v", err)
+					log.Printf("agent: final detect flush failed: %v", utils.SafeErrorText(err))
 				}
 			}
 			if flushed {
@@ -285,7 +292,7 @@ func (w *Worker) Run(ctx context.Context) {
 			flushed := true
 			if w.catalog.Dirty() {
 				if err := w.catalog.Persist(); err != nil {
-					log.Printf("agent: catalog flush failed: %v", err)
+					log.Printf("agent: catalog flush failed: %v", utils.SafeErrorText(err))
 					flushed = false
 				} else {
 					log.Printf("agent: catalog flushed (%d patterns)", w.catalog.Len())
@@ -293,14 +300,14 @@ func (w *Worker) Run(ctx context.Context) {
 			}
 			if w.shadow != nil && w.shadow.Dirty() {
 				if err := w.shadow.Persist(); err != nil {
-					log.Printf("agent: shadow flush failed: %v", err)
+					log.Printf("agent: shadow flush failed: %v", utils.SafeErrorText(err))
 				} else {
 					log.Printf("agent: shadow log flushed (%d events)", w.shadow.Len())
 				}
 			}
 			if w.detect != nil && w.detect.Dirty() {
 				if err := w.detect.Persist(); err != nil {
-					log.Printf("agent: detect flush failed: %v", err)
+					log.Printf("agent: detect flush failed: %v", utils.SafeErrorText(err))
 				} else {
 					log.Printf("agent: detect log flushed (%d events)", w.detect.Len())
 				}
@@ -336,7 +343,7 @@ func (w *Worker) commitSources(ctx context.Context) {
 			continue
 		}
 		if err := committer.Commit(ctx); err != nil {
-			log.Printf("agent: %s: persisting the delivered-row set failed: %v (a restart before the next commit may re-emit up to one reorder window; no row is lost)", src.Name(), err)
+			log.Printf("agent: %s: persisting the delivered-row set failed: %v (a restart before the next commit may re-emit up to one reorder window; no row is lost)", src.Name(), utils.SafeErrorText(err))
 		}
 	}
 }
@@ -348,10 +355,10 @@ func (w *Worker) commitSources(ctx context.Context) {
 // periodic one.
 func StartWorker(ctx context.Context, w *Worker) <-chan struct{} {
 	done := make(chan struct{})
-	go func() {
+	safego.Go("agent worker", func() {
 		defer close(done)
-		w.Run(ctx)
-	}()
+		safego.Loop(ctx, "agent worker", func() { w.Run(ctx) })
+	})
 	return done
 }
 

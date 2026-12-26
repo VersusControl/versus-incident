@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	texttemplate "text/template"
+	"unicode/utf8"
 )
 
 func TestTemplateDict_Set(t *testing.T) {
@@ -42,18 +43,29 @@ func TestRegisterAndGetIncludeFunc(t *testing.T) {
 	}
 }
 
+// bounded is a function of the map that fails only once a render made too much.
+func bounded[A, R any](f interface{}) func(A) R {
+	return func(a A) R {
+		result, err := f.(func(A) (R, error))(a)
+		if err != nil {
+			panic(err)
+		}
+		return result
+	}
+}
+
 func TestGetTemplateFuncMaps_StringHelpers(t *testing.T) {
 	fm := GetTemplateFuncMaps()
-	if got := fm["upper"].(func(string) string)("aB"); got != "AB" {
+	if got := bounded[string, string](fm["upper"])("aB"); got != "AB" {
 		t.Errorf("upper = %q", got)
 	}
-	if got := fm["lower"].(func(string) string)("aB"); got != "ab" {
+	if got := bounded[string, string](fm["lower"])("aB"); got != "ab" {
 		t.Errorf("lower = %q", got)
 	}
-	if got := fm["title"].(func(string) string)("hello world"); !strings.HasPrefix(got, "Hello") {
+	if got := bounded[string, string](fm["title"])("hello world"); !strings.HasPrefix(got, "Hello") {
 		t.Errorf("title = %q", got)
 	}
-	if got := fm["toString"].(func(interface{}) string)(42); got != "42" {
+	if got := bounded[interface{}, string](fm["toString"])(42); got != "42" {
 		t.Errorf("toString = %q", got)
 	}
 	if got := fm["truncate"].(func(string, int) string)("abcdef", 3); got != "abc" {
@@ -157,11 +169,11 @@ func TestGetTemplateFuncMaps_ListAppendStringSlice(t *testing.T) {
 	if len(list) != 2 {
 		t.Fatalf("list len %d", len(list))
 	}
-	app := fm["append"].(func([]interface{}, ...interface{}) []interface{})(list, "c")
+	app, _ := fm["append"].(func([]interface{}, ...interface{}) ([]interface{}, error))(list, "c")
 	if len(app) != 3 || app[2] != "c" {
 		t.Errorf("append = %v", app)
 	}
-	ss := fm["stringSlice"].(func([]interface{}) []string)([]interface{}{1, "x", true})
+	ss := bounded[[]interface{}, []string](fm["stringSlice"])([]interface{}{1, "x", true})
 	if len(ss) != 3 || ss[0] != "1" || ss[1] != "x" || ss[2] != "true" {
 		t.Errorf("stringSlice = %v", ss)
 	}
@@ -259,7 +271,10 @@ func TestGetTemplateFuncMaps_Logical(t *testing.T) {
 
 func TestGetTemplateFuncMaps_AddMixedNumeric(t *testing.T) {
 	fm := GetTemplateFuncMaps()
-	add := fm["add"].(func(interface{}, interface{}) interface{})
+	add := func(a, b interface{}) interface{} {
+		sum, _ := fm["add"].(func(interface{}, interface{}) (interface{}, error))(a, b)
+		return sum
+	}
 	if add(1, 2) != 3 {
 		t.Error("int+int")
 	}
@@ -285,7 +300,10 @@ func TestGetTemplateFuncMaps_AddMixedNumeric(t *testing.T) {
 
 func TestGetTemplateFuncMaps_RegexMatch(t *testing.T) {
 	fm := GetTemplateFuncMaps()
-	rm := fm["regexMatch"].(func(string, string) bool)
+	rm := func(pattern, s string) bool {
+		match, _ := fm["regexMatch"].(func(string, string) (bool, error))(pattern, s)
+		return match
+	}
 	if !rm(`^foo`, "foobar") {
 		t.Error("expected match")
 	}
@@ -358,7 +376,7 @@ func TestIsTrue_ViaTemplate(t *testing.T) {
 }
 
 func TestEscapeHTMLFunc(t *testing.T) {
-	esc, ok := GetTemplateFuncMaps()["escapeHTML"].(func(interface{}) string)
+	escape, ok := GetTemplateFuncMaps()["escapeHTML"].(func(interface{}) (string, error))
 	if !ok {
 		t.Fatal("escapeHTML not registered as func(interface{}) string")
 	}
@@ -376,7 +394,7 @@ func TestEscapeHTMLFunc(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := esc(c.in); got != c.want {
+			if got, err := escape(c.in); err != nil || got != c.want {
 				t.Errorf("escapeHTML(%v) = %q, want %q", c.in, got, c.want)
 			}
 		})
@@ -425,5 +443,24 @@ func TestAgentTelegramTemplateEscapesDynamicFields(t *testing.T) {
 	// Static markup must remain literal (proves we escaped values, not tags).
 	if !strings.Contains(out, "<code>") || !strings.Contains(out, "<pre>") {
 		t.Errorf("static HTML tags should remain literal:\n%s", out)
+	}
+}
+
+// A part of a text never starts or ends inside a letter.
+func TestSliceKeepsWholeLetters(t *testing.T) {
+	slice := GetTemplateFuncMaps()["slice"].(func(interface{}, int, int) string)
+	const text = "a\u00e9\u26a0b"
+	for start := range len(text) + 1 {
+		for end := start; end <= len(text); end++ {
+			if got := slice(text, start, end); !utf8.ValidString(got) || !strings.Contains(text, got) {
+				t.Errorf("%d to %d is %q", start, end, got)
+			}
+		}
+		if got := slice(text, 0, start) + slice(text, start, len(text)); got != text {
+			t.Errorf("cut at %d, the parts are %q", start, got)
+		}
+	}
+	if got := slice("firing", 0, 4); got != "firi" {
+		t.Errorf("%q", got)
 	}
 }

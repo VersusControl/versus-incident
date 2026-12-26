@@ -79,7 +79,7 @@ func (service *Service) Traffic(ctx context.Context, query TrafficQuery) (Traffi
 	provider := service.traffic.provider
 	service.traffic.mu.RUnlock()
 	if provider == nil {
-		return Traffic{Available: false, Reason: "no flow source connected; configure a supported traffic contributor", Window: query.Window}, nil
+		return Traffic{Available: false, Reason: "Traffic between workloads needs Versus Enterprise and a data source that reports it.", Window: query.Window}, nil
 	}
 	result, err := provider.ReadTraffic(ctx, query)
 	if err != nil {
@@ -89,7 +89,7 @@ func (service *Service) Traffic(ctx context.Context, query TrafficQuery) (Traffi
 		result.Edges = nil
 		result.External = nil
 		if result.Reason == "" {
-			result.Reason = "no flow source connected"
+			result.Reason = "No data source reports traffic for this cluster. Connect one to see which workloads call each other."
 		}
 		return result, nil
 	}

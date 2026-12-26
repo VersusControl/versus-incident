@@ -2,10 +2,16 @@ import { describe, expect, it } from "vitest";
 import { Boxes, FileCode, KeyRound, Network } from "lucide-react";
 import { Box, Copy } from "lucide-react";
 import type { KubernetesTopologyCard, KubernetesTopologyEdge } from "@/lib/kubernetesTopologyApi";
-import { cardKind, cardName, cardSubtitle, chainOwners, countsLine, isMutedCard, replicaText, shortName, soleKind } from "./cardText";
+import { cardKind, cardName, cardSubtitle, chainOwners, countsLine, healthText, isMutedCard, replicaText, shortName, soleKind } from "./cardText";
 import { cardIcon } from "./kindIcons";
 
 const group = (extra: Partial<KubernetesTopologyCard>): KubernetesTopologyCard => ({ id: "app:fsap/x", type: "group", name: "x", namespace: "fsap", group: "x", broken: 0, ...extra });
+
+describe("health", () => {
+  it("is named in words", () => {
+    expect(["ok", "warning", "critical", undefined].map(healthText)).toEqual(["Healthy", "Warning", "Critical", ""]);
+  });
+});
 
 describe("group card kind", () => {
   it("calls configuration several apps share Shared config, with its own kind's icon", () => {
@@ -35,7 +41,7 @@ describe("group card kind", () => {
 describe("counts line", () => {
   it("keeps each kind with its number, so a wrap never splits them", () => {
     const text = countsLine({ ReplicaSet: 72, Secret: 56, Pod: 40 });
-    expect(text.split(" · ")).toEqual(["ReplicaSet 72", "Secret 56", "Pod 40"]);
+    expect(text.split(", ")).toEqual(["ReplicaSet 72", "Secret 56", "Pod 40"]);
   });
 });
 
@@ -43,34 +49,34 @@ const res = (kind: string, name: string, extra: Partial<KubernetesTopologyCard> 
 
 describe("workload card text", () => {
   it("reads each workload's ready and desired replicas after its kind, short when fewer are ready", () => {
-    expect(cardSubtitle(res("Deployment", "web", { replicas: { ready: 3, desired: 3 } }))).toBe("Deployment · 3/3 ready");
-    expect(cardSubtitle(res("StatefulSet", "db", { replicas: { ready: 1, desired: 3 } }))).toBe("StatefulSet · 1/3 ready");
-    expect(cardSubtitle(res("DaemonSet", "agent", { replicas: { ready: 33, desired: 33 } }))).toBe("DaemonSet · 33/33 ready");
-    expect(cardSubtitle(res("ReplicaSet", "web-7d9f6c8b5", { replicas: { ready: 2, desired: 2 } }))).toBe("ReplicaSet · 2/2 ready");
+    expect(cardSubtitle(res("Deployment", "web", { replicas: { ready: 3, desired: 3 } }))).toBe("Deployment, 3/3 ready");
+    expect(cardSubtitle(res("StatefulSet", "db", { replicas: { ready: 1, desired: 3 } }))).toBe("StatefulSet, 1/3 ready");
+    expect(cardSubtitle(res("DaemonSet", "agent", { replicas: { ready: 33, desired: 33 } }))).toBe("DaemonSet, 33/33 ready");
+    expect(cardSubtitle(res("ReplicaSet", "web-7d9f6c8b5", { replicas: { ready: 2, desired: 2 } }))).toBe("ReplicaSet, 2/2 ready");
     expect(replicaText(res("Deployment", "web", { replicas: { ready: 2, desired: 3 } }))).toEqual({ text: "2/3 ready", alert: true });
     expect(replicaText(res("Deployment", "web", { replicas: { ready: 3, desired: 3 } }))?.alert).toBe(false);
     // Folded counts no longer stand in for replica health.
-    expect(cardSubtitle(res("Deployment", "web", { replicas: { ready: 1, desired: 1 }, collapsed: { count: 3, kinds: { ReplicaSet: 2, Pod: 1 }, health: "ok" } }))).toBe("Deployment · 1/1 ready");
+    expect(cardSubtitle(res("Deployment", "web", { replicas: { ready: 1, desired: 1 }, collapsed: { count: 3, kinds: { ReplicaSet: 2, Pod: 1 }, health: "ok" } }))).toBe("Deployment, 1/1 ready");
   });
 
   it("reads a replica count the answer leaves out as 0", () => {
-    expect(cardSubtitle(res("Deployment", "web"))).toBe("Deployment · 0/0 ready");
+    expect(cardSubtitle(res("Deployment", "web"))).toBe("Deployment, 0/0 ready");
     expect(replicaText(res("Deployment", "web", { replicas: { ready: 0, desired: 2 } }))).toEqual({ text: "0/2 ready", alert: true });
     expect(replicaText(res("Service", "web"))).toBeNull();
     expect(replicaText({ id: "app:shop/web", type: "group", name: "web", broken: 0 })).toBeNull();
   });
 
   it("reads a Pod's state and restarts, one restart singular, none as 0", () => {
-    expect(cardSubtitle(res("Pod", "web-1", { status: "Running", restarts: 0 }))).toBe("Pod · Running · 0 restarts");
-    expect(cardSubtitle(res("Pod", "web-1", { status: "Running", restarts: 1 }))).toBe("Pod · Running · 1 restart");
-    expect(cardSubtitle(res("Pod", "web-1", { status: "CrashLoopBackOff", restarts: 14 }))).toBe("Pod · CrashLoopBackOff · 14 restarts");
-    expect(cardSubtitle(res("Pod", "web-1"))).toBe("Pod · 0 restarts");
+    expect(cardSubtitle(res("Pod", "web-1", { status: "Running", restarts: 0 }))).toBe("Pod, Running, 0 restarts");
+    expect(cardSubtitle(res("Pod", "web-1", { status: "Running", restarts: 1 }))).toBe("Pod, Running, 1 restart");
+    expect(cardSubtitle(res("Pod", "web-1", { status: "CrashLoopBackOff", restarts: 14 }))).toBe("Pod, CrashLoopBackOff, 14 restarts");
+    expect(cardSubtitle(res("Pod", "web-1"))).toBe("Pod, 0 restarts");
   });
 });
 
 describe("Job card text", () => {
   it("reads succeeded of completions as done, and is red only once Pods have failed, never while it runs", () => {
-    expect(cardSubtitle(res("Job", "nightly", { replicas: { ready: 1, desired: 1, failed: 0 } }))).toBe("Job · 1/1 done");
+    expect(cardSubtitle(res("Job", "nightly", { replicas: { ready: 1, desired: 1, failed: 0 } }))).toBe("Job, 1/1 done");
     expect(replicaText(res("Job", "nightly", { replicas: { ready: 0, desired: 1, failed: 0 } }))).toEqual({ text: "0/1 done", alert: false });
     expect(replicaText(res("Job", "nightly", { replicas: { ready: 0, desired: 1 } }))?.alert).toBe(false);
     expect(replicaText(res("Job", "nightly", { replicas: { ready: 0, desired: 1, failed: 2 } }))).toEqual({ text: "0/1 done", alert: true });
@@ -78,8 +84,8 @@ describe("Job card text", () => {
   });
 
   it("reads a Job with no completions as how many succeeded", () => {
-    expect(cardSubtitle(res("Job", "queue", { replicas: { ready: 3, desired: 0, failed: 0 } }))).toBe("Job · 3 done");
-    expect(cardSubtitle(res("Job", "queue"))).toBe("Job · 0 done");
+    expect(cardSubtitle(res("Job", "queue", { replicas: { ready: 3, desired: 0, failed: 0 } }))).toBe("Job, 3 done");
+    expect(cardSubtitle(res("Job", "queue"))).toBe("Job, 0 done");
   });
 });
 
@@ -124,7 +130,7 @@ describe("chain card names", () => {
     const older: KubernetesTopologyCard = { id: `older:${dep.id.slice(4)}`, type: "older_revisions", kind: "ReplicaSet", name: "", broken: 0, count: 8, parent: dep.id };
     const more: KubernetesTopologyCard = { id: `more:${dep.id.slice(4)}/Pod`, type: "more", kind: "Pod", name: "", broken: 0, count: 3, parent: dep.id };
     const shared: KubernetesTopologyCard = { id: "shared:shop", type: "shared_config", kind: "", name: "Shared config", broken: 0, count: 2, counts: { ConfigMap: 2 } };
-    expect([cardName(older), cardSubtitle(older)]).toEqual(["8 older revisions", "ReplicaSet · 0 replicas"]);
+    expect([cardName(older), cardSubtitle(older)]).toEqual(["8 older revisions", "ReplicaSet, 0 replicas"]);
     expect([cardName(more), cardSubtitle(more)]).toEqual(["+3 more Pods", ""]);
     expect(cardName({ ...more, kind: "Job", count: 1 })).toBe("+1 more Job");
     expect([cardName(shared), cardSubtitle(shared), cardKind(shared)]).toEqual(["Shared config (2)", "ConfigMap\u00a02", "Shared config"]);

@@ -37,15 +37,17 @@ viber:
   bot_token: ${VIBER_BOT_TOKEN}
   # Channel API (recommended)
   channel_id: ${VIBER_CHANNEL_ID}  # required when api_type: channel
+  other_channel_ids: ${VIBER_OTHER_CHANNEL_IDS} # optional: allow only these channels and the default in alert URLs
   # Bot API (1:1 messages)
   user_id: ${VIBER_USER_ID}        # required when api_type: bot
+  other_user_ids: ${VIBER_OTHER_USER_IDS}       # optional: allow only these users and the default in alert URLs
   template_path: "config/viber_message.tmpl"
   use_proxy: false                 # route through the global proxy: block
 ```
 
 ## Per-request override
 
-Redirect a single incident to a different destination:
+To send one incident to another channel or user, name it in the alert URL:
 
 ```bash
 # Channel mode
@@ -57,10 +59,21 @@ curl -X POST "http://localhost:3000/api/incidents?viber_user_id=abcd..." \
   -H "Content-Type: application/json" -d '{ "Logs": "Queue backed up" }'
 ```
 
+For more safety, allow only the channels or users you list and the default one:
+
+```yaml
+alert:
+  viber:
+    other_channel_ids: ["01234..."]
+    other_user_ids: ["abcd..."]
+```
+
+For any other value, the alert then goes to your default channel or
+user and the incident says which setting to change.
+
 ## Template
 
 Rendered with Go's `text/template` from `config/viber_message.tmpl`. Agent
 detections use `config/agent_viber.tmpl` when present. See
 [Template Syntax](../../webhook/template-syntax.md) for the available fields and
 functions.
-</content>

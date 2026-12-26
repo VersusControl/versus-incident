@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/kubernetes/breaklogs"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
 	"github.com/VersusControl/versus-incident/pkg/storage"
@@ -289,6 +290,9 @@ type Service struct {
 	// optionalStartWindow bounds how long a cycle starts optional kind reads;
 	// zero means the default window.
 	optionalStartWindow time.Duration
+	// logWindow bounds a log stream by its longest duration; nil is
+	// context.WithTimeout. Tests end the window on an event.
+	logWindow func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	// restoreProofTime replaces the time a stored generation's restore proof
 	// may take, and readerProofTime the time a read waits for that proof,
 	// when set; tests use them to hold a proof open until an event.
@@ -527,16 +531,19 @@ func (registry *ServiceRegistry) resolveContext() (context.Context, context.Canc
 	if registry == nil {
 		return context.WithTimeout(context.Background(), 10*time.Second)
 	}
+	return context.WithTimeout(registry.lifetimeContext(), 10*time.Second)
+}
+
+func (registry *ServiceRegistry) lifetimeContext() context.Context {
 	registry.mu.Lock()
+	defer registry.mu.Unlock()
 	if registry.lifetime == nil {
 		registry.lifetime, registry.stopLifetime = context.WithCancel(context.Background())
 		if registry.closed {
 			registry.stopLifetime()
 		}
 	}
-	lifetime := registry.lifetime
-	registry.mu.Unlock()
-	return context.WithTimeout(lifetime, 10*time.Second)
+	return registry.lifetime
 }
 
 func NewServiceRegistry(base *Service) *ServiceRegistry {
@@ -676,15 +683,19 @@ func (registry *ServiceRegistry) ResolveCluster(orgID, clusterID string) (*Servi
 	held := make(chan error, 1)
 	done := make(chan resolved, 1)
 	ctx, cancel := registry.resolveContext()
-	go func() {
+	safego.Go("kubernetes cluster connection", func() {
 		defer cancel()
-		service, err := registry.resolveCluster(ctx, orgID, clusterID, held)
+		var service *Service
+		err := safego.Call("kubernetes cluster connection", func() (err error) {
+			service, err = registry.resolveCluster(ctx, orgID, clusterID, held)
+			return err
+		})
 		if err != nil && errors.Is(err, context.Canceled) && registry.isClosed() {
 			// Close cancelled the resolve: the cluster is no longer served.
 			err = ErrClusterUnavailable
 		}
 		done <- resolved{service, err}
-	}()
+	})
 	select {
 	case result := <-done:
 		return result.service, result.err
@@ -922,15 +933,15 @@ func (registry *ServiceRegistry) resolveCluster(ctx context.Context, orgID, clus
 		}
 		registry.mu.Unlock()
 		drained := make(chan struct{})
-		go func() {
+		safego.Go("kubernetes collection stop", func() {
 			var workers sync.WaitGroup
 			for _, old := range oldServices {
 				workers.Add(1)
-				go func(old *Service) { defer workers.Done(); old.StopCapture() }(old)
+				safego.Go("kubernetes collection stop", func() { defer workers.Done(); old.StopCapture() })
 			}
 			workers.Wait()
 			close(drained)
-		}()
+		})
 		select {
 		case <-drained:
 		case <-ctx.Done():
@@ -956,7 +967,26 @@ func (registry *ServiceRegistry) resolveCluster(ctx context.Context, orgID, clus
 		clear(previous.client.metadataDenied)
 		previous.client.metadataMu.Unlock()
 	}
+	service, captureContext := registry.install(ctx, orgID, clusterID, previous, fresh)
+	if service == nil {
+		if fresh != previous {
+			fresh.identity.cancel()
+		}
+		return nil, ErrClusterUnavailable
+	}
+	if captureContext != nil {
+		service.StartCapture(captureContext)
+	}
+	return service, nil
+}
+
+// install puts fresh in the place of previous, unless it is the same, and
+// returns the cluster's service for orgID and the context to collect under, if
+// collection has started. The service is nil when previous is no longer the
+// cluster's or ctx has ended.
+func (registry *ServiceRegistry) install(ctx context.Context, orgID, clusterID string, previous, fresh *Service) (*Service, context.Context) {
 	registry.mu.Lock()
+	defer registry.mu.Unlock()
 	current := false
 	for _, entry := range registry.entries {
 		if entry.Info.ID == clusterID && entry.Service == previous {
@@ -965,11 +995,7 @@ func (registry *ServiceRegistry) resolveCluster(ctx context.Context, orgID, clus
 		}
 	}
 	if registry.closed || !current || ctx.Err() != nil {
-		registry.mu.Unlock()
-		if fresh != previous {
-			fresh.identity.cancel()
-		}
-		return nil, ErrClusterUnavailable
+		return nil, nil
 	}
 	if fresh != previous {
 		for key, old := range registry.services {
@@ -997,12 +1023,7 @@ func (registry *ServiceRegistry) resolveCluster(ctx context.Context, orgID, clus
 		service.readOrgs = tenancy.TrustedOrgScope(registry.bootScope, orgID).OrgIDs()
 		registry.services[key] = service
 	}
-	captureContext := registry.captureContext
-	registry.mu.Unlock()
-	if captureContext != nil {
-		service.StartCapture(captureContext)
-	}
-	return service, nil
+	return service, registry.captureContext
 }
 
 // replacedCredentialOffered reports whether a user request may start a
@@ -1158,15 +1179,22 @@ func (service *Service) Discover(ctx context.Context) (result Discovery, resultE
 	call := &discoveryCall{done: make(chan struct{})}
 	service.discoveryCalls[key] = call
 	service.mu.Unlock()
+	finished := false
 	defer func() {
 		// Requests sharing this discovery get exactly what it returns, after
-		// its closing check.
-		result, resultErr = closeDiscovery(result, resultErr)
-		service.mu.Lock()
-		call.result, call.err = cloneDiscovery(result), resultErr
-		delete(service.discoveryCalls, key)
-		close(call.done)
-		service.mu.Unlock()
+		// its closing check, and an error when it panicked.
+		shared, sharedErr := Discovery{}, safego.ErrPanic
+		defer func() {
+			service.mu.Lock()
+			defer service.mu.Unlock()
+			call.result, call.err = cloneDiscovery(shared), sharedErr
+			delete(service.discoveryCalls, key)
+			close(call.done)
+		}()
+		if finished {
+			result, resultErr = closeDiscovery(result, resultErr)
+			shared, sharedErr = result, resultErr
+		}
 	}()
 	discovery := Discovery{ObservedAt: time.Now().UTC()}
 	type apiVersions struct {
@@ -1174,6 +1202,7 @@ func (service *Service) Discover(ctx context.Context) (result Discovery, resultE
 	}
 	var core apiVersions
 	if err := service.client.GetJSON(ctx, "/api", &core); err != nil {
+		finished = true
 		return Discovery{}, err
 	}
 	if containsString(core.Versions, "v1") {
@@ -1223,6 +1252,7 @@ func (service *Service) Discover(ctx context.Context) (result Discovery, resultE
 	service.mu.Lock()
 	service.cache[key] = discoveryCacheEntry{discovery: cloneDiscovery(discovery), expires: time.Now().Add(cacheTTL)}
 	service.mu.Unlock()
+	finished = true
 	return discovery, nil
 }
 
@@ -3053,7 +3083,7 @@ func discoveryVersionFailure(discovery Discovery, resourceID string) (string, bo
 // credential may read: the cluster did not answer in time or at all.
 func transientInventoryClass(class string) bool {
 	switch class {
-	case "timeout", "unavailable", "throttled", "budget_exhausted":
+	case "timeout", "unavailable", "throttled", "budget_exhausted", classInternalError:
 		return true
 	}
 	return false
@@ -3066,7 +3096,15 @@ func pinnedGroupVersion(resourceID string) string {
 	}
 	return parts[0] + "~" + parts[1]
 }
+
+// classInternalError is the class of work that panicked: neither the cluster
+// nor its settings are at fault.
+const classInternalError = "internal_error"
+
 func errorClass(err error) string {
+	if errors.Is(err, safego.ErrPanic) {
+		return classInternalError
+	}
 	var evidence *evidenceReadError
 	if errors.As(err, &evidence) {
 		return errorClass(evidence.cause)

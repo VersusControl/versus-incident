@@ -33,11 +33,11 @@ raises nothing.
 
 ## What you see in the UI
 
-![Agent Learning → Traces for the example: the _custom_ service request target with its p99 latency, about 132 ms, and its error rate, both Ready](../docs/images/ent-traces-ui-dark.png)
+![Agent Learning → Traces for the example: p99 latency and error rate for the checkout service's GET /orders, about 128 ms, and POST /checkout, about 130 ms, and for Your trace query, about 144 ms; every error rate is about 0% and all are Ready](../docs/images/ent-traces-ui-dark.png)
 
 | Where | What |
 |---|---|
-| **Agent Learning → Traces** | Each service and operation with its p99 latency and error rate signals and its source. **Ready** once learned, **Still learning** before. |
+| **Agent Learning → Traces** | Each service and operation with its p99 latency and error rate signals. Open one to see its source. **Ready** once learned, **Still learning** before. |
 | **Incidents** | One incident per operation that stays out of its normal, naming the source. |
 | **AI → Decisions**, **Shadow** tab | What the source would have raised, in shadow mode. |
 | An incident's **Analyze** button | With an AI key, the AI reads the related spans and explains the cause. |
@@ -92,8 +92,8 @@ half of them errors during a spike.
       discovery_interval: 1m
 ```
 
-The example sets its own `query`, so its targets are listed under the service
-`_custom_` with the operation `service request`.
+Versus finds the operations of `checkout` on its own. The targets of your own
+`query` are listed under "Your trace query".
 
 **1. Start the stack** with demo traffic and your license key. Use both Compose
 files on every command:
@@ -115,8 +115,8 @@ docker compose -f examples/metrics-source/docker-compose.yml \
 
 Open `http://localhost:3000` and sign in as `admin`.
 
-**3. Let it learn.** Within a minute **Agent Learning → Traces** lists the
-`_custom_` targets with their error rate and p99 latency. Wait a few minutes (about 5),
+**3. Let it learn.** Within a minute **Agent Learning → Traces** lists
+`checkout` and "Your trace query" with their error rate and p99 latency. Wait a few minutes (about 5),
 until they are on the **Ready** tab.
 
 **4. Fire a 90-second spike:**

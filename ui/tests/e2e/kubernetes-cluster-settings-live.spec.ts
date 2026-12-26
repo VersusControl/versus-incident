@@ -14,7 +14,7 @@ const viewport = { width: 1440, height: 900 };
 const dotSeparator = /[·•∙]| \. /;
 const surface = "kubernetes-cluster-settings";
 const phase = process.env.E2E_CLUSTER_SETTINGS_PHASE ?? "sources";
-const delayName = "Ingestion delay override (seconds)";
+const delayName = "Wait for logs (seconds)";
 const delayError = "Enter a whole number from 0 to 3600, or leave empty.";
 
 type Settings = {
@@ -204,14 +204,14 @@ test.describe("Kubernetes cluster settings on a live server", () => {
         await pick(page, "qa-break-loki");
         const mapping = logCapture.getByRole("region", { name: "Loki mapping" });
         await expect(mapping).toBeVisible();
-        await expect(logCapture.getByRole("list", { name: "Read order at break" })).toContainText("Not saved");
+        await expect(logCapture.getByRole("list", { name: "Where Versus reads logs" })).toContainText("Not saved");
         await mapping.getByRole("button", { name: "Use this source" }).click();
         await savedNote(page);
         await expect(mapping.getByText("Linked", { exact: true })).toBeVisible();
         expect((await stored(page)).break_logs.linked_source).toBe("qa-break-loki");
         await page.reload();
         await expect(picker(page)).toHaveText("qa-break-loki");
-        await expect(card(page).getByRole("list", { name: "Read order at break" })).toContainText("Linked");
+        await expect(card(page).getByRole("list", { name: "Where Versus reads logs" })).toContainText("Linked");
         // No unsaved-changes bar here: the card's Save is the only save.
         await expect(page.getByRole("region", { name: "Unsaved changes" })).toHaveCount(0);
         await mapping.getByRole("button", { name: "Test link" }).click();
@@ -243,7 +243,7 @@ test.describe("Kubernetes cluster settings on a live server", () => {
         const delay = mapping.getByRole("spinbutton", { name: delayName });
         const save = mapping.getByRole("button", { name: /^(Use this source|Save)$/ });
         await expect(delay).toHaveValue("");
-        await expect(delay).toHaveAttribute("placeholder", "Source default");
+        await expect(delay).toHaveAttribute("placeholder", "Usual time for this source");
         for (const bad of ["-5", "4000", "1.5"]) {
           await delay.fill(bad);
           await expect(mapping.getByRole("alert")).toHaveText(delayError);

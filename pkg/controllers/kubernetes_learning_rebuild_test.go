@@ -295,6 +295,9 @@ func TestKubernetesLearningRebuildValidatesRequestBeforeAsking(t *testing.T) {
 			t.Fatalf("%s: audited %+v, want one denied refusal", tc.name, events)
 		}
 	}
+	if want := "Choose metrics. It is the one with a history to rebuild from."; errRebuildLane.message != want {
+		t.Fatalf("a request without metrics is told %q, want %q", errRebuildLane.message, want)
+	}
 	if calls := fake.calls(); len(calls) != 0 {
 		t.Fatalf("rebuilder asked %v for invalid requests", calls)
 	}
@@ -381,7 +384,7 @@ func TestKubernetesLearningRebuildAuditsEachStep(t *testing.T) {
 	fake.job, fake.err = kubernetes.RebuildJob{}, kubernetes.ErrRebuildRunning
 	status, value = rebuildCall(t, app, http.MethodPost, rebuildPreviewPath, rebuildBody, headers)
 	expect("concurrent preview", fiber.StatusConflict, status, value, auditLearningRebuildRefused, middleware.AdminAuditDenied, "step=preview", window, "code=rebuild_running")
-	if value["code"] != "rebuild_running" || !strings.Contains(value["error"].(string), "a rebuild is running") {
+	if value["code"] != "rebuild_running" || !strings.Contains(value["error"].(string), "already running for this cluster") {
 		t.Fatalf("concurrent preview answered %v", value)
 	}
 	fake.err = kubernetes.ErrRebuildPreviewExpired

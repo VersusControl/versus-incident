@@ -2,6 +2,7 @@ import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft } from "lucide-react";
 import { api } from "@/lib/api";
+import { useAIOffHelp } from "@/lib/useAIOffHelp";
 import { SYSTEM_PROMPT_PARENT } from "@/lib/systemPromptNav";
 import { TopBar } from "@/components/TopBar";
 import { SkCard } from "@/components/Skeleton";
@@ -16,11 +17,13 @@ export function SystemPromptPage() {
     refetchInterval: false,
   });
 
+  const aiOffHelp = useAIOffHelp(prompt.isSuccess && !prompt.data);
+
   return (
     <>
       <TopBar
         title="System prompt"
-        subtitle="Constant header sent to the model on every detect-mode AI call."
+        subtitle="Constant header sent to the model on every AI call in Detect mode."
         actions={
           <Link to={SYSTEM_PROMPT_PARENT} className="btn">
             <ArrowLeft size={12} aria-hidden /> Back
@@ -50,7 +53,7 @@ export function SystemPromptPage() {
             <div className="card">
               <EmptyState
                 title="No system prompt available"
-                hint="The agent's AI bundle may be disabled (ai.enable=false)."
+                hint={aiOffHelp}
               />
             </div>
           ))}

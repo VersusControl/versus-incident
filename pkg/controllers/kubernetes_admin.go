@@ -16,6 +16,7 @@ import (
 	kubernetesindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
 	"github.com/VersusControl/versus-incident/pkg/logging"
 	"github.com/VersusControl/versus-incident/pkg/middleware"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 
 	"github.com/gofiber/fiber/v2"
 )
@@ -209,7 +210,7 @@ func (controller *KubernetesAdminController) commitStream(ctx *fiber.Ctx) error 
 	ctx.Set(fiber.HeaderContentType, "text/event-stream")
 	ctx.Set(fiber.HeaderCacheControl, "no-cache, no-store")
 	ctx.Set("X-Accel-Buffering", "no")
-	ctx.Context().SetBodyStreamWriter(func(writer *bufio.Writer) {
+	ctx.Context().SetBodyStreamWriter(safego.Stream("kubernetes update stream", func(writer *bufio.Writer) {
 		defer unsubscribe()
 		write := func(event string, value any, id uint64) bool {
 			raw, err := json.Marshal(value)
@@ -267,7 +268,7 @@ func (controller *KubernetesAdminController) commitStream(ctx *fiber.Ctx) error 
 				}
 			}
 		}
-	})
+	}))
 	return nil
 }
 
@@ -513,7 +514,7 @@ func (controller *KubernetesAdminController) stream(ctx *fiber.Ctx) error {
 	ctx.Set(fiber.HeaderCacheControl, "no-cache")
 	ctx.Set(fiber.HeaderConnection, "keep-alive")
 	ctx.Set("X-Accel-Buffering", "no")
-	ctx.Context().SetBodyStreamWriter(func(writer *bufio.Writer) {
+	ctx.Context().SetBodyStreamWriter(safego.Stream("kubernetes inventory stream", func(writer *bufio.Writer) {
 		defer unsubscribe()
 		heartbeat := time.NewTicker(15 * time.Second)
 		defer heartbeat.Stop()
@@ -565,7 +566,7 @@ func (controller *KubernetesAdminController) stream(ctx *fiber.Ctx) error {
 				}
 			}
 		}
-	})
+	}))
 	return nil
 }
 

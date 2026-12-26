@@ -30,7 +30,8 @@
 .resource-timeline-marker { position: absolute; z-index: 2; width: 20px; height: 20px; transform: translateX(-50%); display: grid; place-items: center; }
 .resource-timeline-change span, .resource-timeline-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: rgb(var(--accent)); box-shadow: 0 0 0 2px rgb(var(--surface)); }
 .resource-timeline-crash { color: rgb(var(--sev-critical)); font: 20px/20px Inter, sans-serif; font-weight: 600; }
-.resource-timeline-event-label { position: absolute; top: 12px; transform: translateX(calc(-100% - 10px)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12px/16px "JetBrains Mono", monospace; }
+/* Opaque and above the break, now and log-window lines, so none of them runs through the words. */
+.resource-timeline-event-label { position: absolute; top: 12px; z-index: 1; background: rgb(var(--surface)); transform: translateX(calc(-100% - 10px)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12px/16px "JetBrains Mono", monospace; }
 .resource-timeline-crash-label { transform: translateX(12px); font-family: Inter, sans-serif; }
 .resource-timeline-config-label { font-family: Inter, sans-serif; }
 .resource-timeline-marker:focus-visible, .resource-timeline-event-label:focus-visible { outline: 2px solid rgb(var(--link)); outline-offset: -2px; }
@@ -51,7 +52,7 @@
 .resource-timeline, #kubernetes-break-logs { --break-log-tone: 45 212 191; }
 :root[data-theme="light"] .resource-timeline, :root[data-theme="light"] #kubernetes-break-logs { --break-log-tone: 15 118 110; }
 .break-log-bracket { position: absolute; inset-block: 0; border: 1px dashed rgb(var(--break-log-tone)); background: rgb(var(--break-log-tone) / .08); }
-.break-log-window-caption { position: absolute; bottom: calc(100% + 2px); box-sizing: border-box; width: 220px; max-width: 100%; padding: 2px 6px; overflow-wrap: anywhere; border: 1px solid rgb(var(--break-log-tone)); border-radius: 6px; background: rgb(var(--surface)); color: rgb(var(--break-log-tone)); }
+.break-log-window-caption { position: absolute; text-align: center; bottom: calc(100% + 2px); box-sizing: border-box; width: 220px; max-width: 100%; padding: 2px 6px; overflow-wrap: anywhere; border: 1px solid rgb(var(--break-log-tone)); border-radius: 6px; background: rgb(var(--surface)); color: rgb(var(--break-log-tone)); }
 .break-log-handle { position: absolute; bottom: -5px; z-index: 4; width: 24px; height: 30px; transform: translateX(-50%); pointer-events: auto; cursor: ew-resize; touch-action: none; }
 .break-log-handle::after { content: ""; display: block; width: 6px; height: 20px; margin: auto; border-radius: 3px; background: rgb(var(--break-log-tone)); }
 .break-log-handle:focus-visible { outline: 2px solid rgb(var(--link)); outline-offset: 2px; }

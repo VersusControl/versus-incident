@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+
+	"github.com/VersusControl/versus-incident/pkg/safego"
 )
 
 // inventoryReadMerge joins page reads of one scope's inventory that overlap.
@@ -42,14 +44,17 @@ func (p *postgresProvider) readInventoryMerged(ctx context.Context, scope Kubern
 		}
 		call = &inventoryReadCall{done: make(chan struct{})}
 		merge.calls[key] = call
-		go func() {
+		safego.Go("kubernetes inventory read", func() {
 			merge.reads.Add(1)
-			call.read, call.found, call.err = p.readKubernetesInventory(context.WithoutCancel(ctx), scope, since)
+			call.err = safego.Call("kubernetes inventory read", func() (err error) {
+				call.read, call.found, err = p.readKubernetesInventory(context.WithoutCancel(ctx), scope, since)
+				return err
+			})
 			merge.mu.Lock()
 			delete(merge.calls, key)
 			merge.mu.Unlock()
 			close(call.done)
-		}()
+		})
 	}
 	merge.mu.Unlock()
 	merge.callers.Add(1)

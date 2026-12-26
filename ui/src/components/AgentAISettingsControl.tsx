@@ -15,9 +15,11 @@ import { ApiError, api, AI_PROVIDERS, type AISettingsView } from "@/lib/api";
 import {
   effectiveAITransportLabel,
   buildAISettingsSave,
+  keyRequiredMessage,
   keySetLabel,
   noEncryptionKeyMessage,
   projectAISettingsProvider,
+  usesConfigFileAI,
 } from "@/lib/agentAI";
 import { AdminAccessNotice } from "@/components/AdminAccessNotice";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
@@ -27,6 +29,7 @@ import { FormRow, SETTINGS_INPUT, Switch } from "@/components/settings/FormContr
 import { useEffectiveRole } from "@/lib/useEffectiveRole";
 import { adminGateState } from "@/lib/role";
 import { useToast } from "@/components/toastContext";
+import { errorSentence } from "@/lib/plainText";
 
 // AgentAISettingsControl — the operator surface for the Enterprise runtime
 // AI-settings override. It reads /enterprise/api/agent/ai-settings on
@@ -90,7 +93,7 @@ export function AgentAISettingsControl() {
     );
   }
   if (gate === "locked") {
-    return <AIShell muted><AINote><LockedBody /></AINote></AIShell>;
+    return <WithoutLicense />;
   }
   if (gate === "sign-in") {
     return <AIShell><AINote><AdminAccessNotice reason="sign-in" /></AINote></AIShell>;
@@ -126,9 +129,7 @@ export function AgentAISettingsControl() {
         <div className="flex items-center justify-between gap-3 text-xs">
           <span className="flex items-center gap-1.5 text-sev-critical">
             <AlertCircle size={13} />
-            {settings.error instanceof Error
-              ? settings.error.message
-              : "Couldn't read AI settings."}
+            {errorSentence(settings.error, "The saved AI settings could not be read. Check the Versus server log, then retry.")}
           </span>
           <button className="btn" onClick={() => settings.refetch()}>
             Retry
@@ -154,6 +155,46 @@ export function AgentAISettingsControl() {
   );
 }
 
+// WithoutLicense: the config file decides, except that an admin's "off" from
+// before the license ended still holds. Only then is there a button here; while
+// AI is off for another reason, the card says which one and what to do.
+function WithoutLicense() {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const config = useQuery({ queryKey: ["agent-config"], queryFn: api.getAgentConfig, retry: false });
+  const turnOn = useMutation({
+    mutationFn: () => api.setAISettings(true),
+    onSuccess: (saved) => {
+      // While AI stays off, the card shows the reason the server now gives.
+      if (saved.enabled) toast.push({ title: "AI is on", tone: "ok" });
+      return qc.invalidateQueries({ queryKey: ["agent-config"] });
+    },
+    onError: (err) => toast.push({ title: "Couldn't turn on AI", description: errorSentence(err), tone: "error" }),
+  });
+  const ai = config.data?.ai;
+  const stillOff = turnOn.data?.enabled === false;
+  if (!ai || ai.enable || !(ai.can_turn_on || ai.how_to_turn_on || stillOff)) return <AIShell muted><AINote><LockedBody /></AINote></AIShell>;
+  // This is the page that sentence sends people to.
+  const reason = ai.how_to_turn_on?.replace(/\s*Turn it on in Admin > AI provider\.$/, "") || "AI is off.";
+  return (
+    <AIShell meta={<span className="pill">Disabled</span>}>
+      <AINote>
+        <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-ink-300">
+          <p role={stillOff ? "alert" : undefined}>
+            {stillOff && "AI is still off. "}{reason}{ai.can_turn_on && " Turning it on uses the provider and key in the config file."}
+          </p>
+          {ai.can_turn_on && (
+            <button type="button" className="btn" disabled={turnOn.isPending} onClick={() => turnOn.mutate()}>
+              {turnOn.isPending ? <Loader2 size={13} className="animate-spin" aria-hidden /> : <Sparkles size={13} aria-hidden />} Turn on AI
+            </button>
+          )}
+        </div>
+      </AINote>
+      {!ai.can_turn_on && <AINote><LockedBody /></AINote>}
+    </AIShell>
+  );
+}
+
 // SettingsBody — the populated control. Split out so the local enable/key form
 // state lives below the data-loading guards (no conditional hooks).
 function SettingsBody({
@@ -170,7 +211,10 @@ function SettingsBody({
   // Local enable mirrors the effective enable from GET; it re-syncs whenever a
   // fresh authoritative view arrives. The key field is transient (in-memory
   // only) and never seeded from the (masked) server view.
-  const [enabled, setEnabled] = useState(view.enabled);
+  // With a key problem AI was turned on and only its key fails, so the switch
+  // shows on and a save with a new key turns AI on again.
+  const keyProblem = Boolean(view.problem) && view.problem !== "damaged";
+  const [enabled, setEnabled] = useState(view.enabled || keyProblem);
   const [provider, setProvider] = useState(projectAISettingsProvider(view));
   const [baseURL, setBaseURL] = useState(view.base_url ?? "");
   const [keyInput, setKeyInput] = useState("");
@@ -178,20 +222,23 @@ function SettingsBody({
   const [confirmClear, setConfirmClear] = useState(false);
 
   useEffect(() => {
-    setEnabled(view.enabled);
+    setEnabled(view.enabled || keyProblem);
     setProvider(projectAISettingsProvider({
       provider: view.provider,
       base_url: view.base_url,
+      yaml_provider: view.yaml_provider,
     }));
     setBaseURL(view.base_url ?? "");
   }, [
     view.enabled,
+    keyProblem,
     view.source,
     view.key_set,
     view.last4,
     view.provider,
     view.base_url,
     view.base_url_inherited,
+    view.yaml_provider,
   ]);
 
   const save = useMutation({
@@ -199,10 +246,17 @@ function SettingsBody({
       enabled: boolean;
       provider: string;
       apiKey: string;
-      baseURL: string;
+      baseURL?: string;
     }) => api.setAISettings(vars.enabled, vars.provider, vars.apiKey, vars.baseURL),
-    onSuccess: () => {
-      toast.push({ title: "AI settings saved", tone: "ok" });
+    onSuccess: (saved, sent) => {
+      toast.push(sent.enabled && !saved.enabled
+        ? { title: "Settings saved, but AI is still off", description: saved.problem_text || undefined, tone: "error" }
+        : { title: "AI settings saved", tone: "ok" });
+      if (sent.baseURL === undefined) {
+        // Only the switch was sent: show the provider and address still in use.
+        setProvider(projectAISettingsProvider(saved));
+        setBaseURL(saved.base_url ?? "");
+      }
       setKeyInput(""); // drop the transient key the moment the PUT lands
       setShowKey(false);
       invalidate();
@@ -215,9 +269,10 @@ function SettingsBody({
         setKeyInput(""); // never keep a key we couldn't store
         return;
       }
+      if (keyRequiredMessage(err)) return; // shown at the key field
       toast.push({
         title: "Couldn't save AI settings",
-        description: err instanceof Error ? err.message : String(err),
+        description: errorSentence(err),
         tone: "error",
       });
     },
@@ -226,7 +281,7 @@ function SettingsBody({
   const clear = useMutation({
     mutationFn: () => api.clearAISettings(),
     onSuccess: () => {
-      toast.push({ title: "Reverted to YAML floor", tone: "ok" });
+      toast.push({ title: "Back to the settings from the config file", tone: "ok" });
       setConfirmClear(false);
       setKeyInput("");
       setShowKey(false);
@@ -236,7 +291,7 @@ function SettingsBody({
     onError: (err) => {
       toast.push({
         title: "Couldn't revert AI settings",
-        description: err instanceof Error ? err.message : String(err),
+        description: errorSentence(err),
         tone: "error",
       });
     },
@@ -245,12 +300,15 @@ function SettingsBody({
   const busy = save.isPending || clear.isPending;
   const onOverride = view.source === "override";
   const noKeyMsg = noEncryptionKeyMessage(save.error);
+  const keyError = keyInput.trim() ? null : keyRequiredMessage(save.error) ?? (keyProblem && view.problem_text ? view.problem_text : null);
+  const fromFile = usesConfigFileAI(view);
   const {
     input,
     providerNotice,
     endpointNotice,
     requireKey,
     customEndpointMissing,
+    keepsRest,
   } = buildAISettingsSave(
     view,
     enabled,
@@ -258,6 +316,8 @@ function SettingsBody({
     keyInput,
     baseURL,
   );
+
+  const edited = provider !== projectAISettingsProvider(view) || baseURL.trim() !== (view.base_url ?? "").trim() || keyInput.trim() !== "";
 
   const onSave = () => {
     if (requireKey || customEndpointMissing) return;
@@ -267,8 +327,12 @@ function SettingsBody({
   const keyHelp = requireKey
     ? `Required for ${provider}`
     : provider === "ollama"
-      ? "Cleared when saved"
-      : "Leave blank to keep the current key";
+      ? view.key_set || keyInput.trim() ? "Cleared when saved" : undefined
+      : view.key_set && !keyProblem && !providerNotice.show && !endpointNotice.show
+        ? "Leave blank to keep the current key"
+        : fromFile && input.baseURL === undefined && !keepsRest && provider !== "ollama"
+          ? "Leave blank to use the AI in the config file"
+          : undefined;
 
   return (
     <>
@@ -280,12 +344,12 @@ function SettingsBody({
             </span>
             <span className="inline-flex items-center gap-1.5 text-2xs text-ink-300">
               <KeyRound size={12} aria-hidden className="text-ink-400" />
-              {keySetLabel(view.key_set, view.last4)}
+              {fromFile ? "From the config file" : keySetLabel(view.key_set, view.last4)}
             </span>
           </>
         }
         footer={
-          <SettingsFooter hint="Detect mode requires AI">
+          <SettingsFooter hint="Detect works with or without AI">
             <SaveButton
               saving={save.isPending}
               disabled={busy || requireKey || customEndpointMissing}
@@ -294,7 +358,12 @@ function SettingsBody({
           </SettingsFooter>
         }
       >
-        <FormRow label="Enable AI for this org" htmlFor="ai-enabled" align="center" help="Turns AI calls on for the agent">
+        {view.problem && !(keyProblem && view.problem_text) && (
+          <CardPad>
+            <Notice warn message="The saved AI settings can't be used, so AI is off. Enter them again and save to repair them." />
+          </CardPad>
+        )}
+        <FormRow label="Enable AI" htmlFor="ai-enabled" align="center" help="When off, Versus sends nothing to the AI provider, including for chat and runbook search.">
           <Switch id="ai-enabled" checked={enabled} disabled={busy} onChange={setEnabled} />
         </FormRow>
 
@@ -306,7 +375,7 @@ function SettingsBody({
               Custom calls an OpenAI-compatible URL
               <span className="mt-0.5 flex items-center gap-1.5">
                 <Cpu size={12} aria-hidden />
-                Effective transport: {effectiveAITransportLabel(view.base_url, view.provider)}
+                Connects with: {effectiveAITransportLabel(view.base_url, view.provider || view.yaml_provider)}
               </span>
             </>
           }
@@ -325,6 +394,9 @@ function SettingsBody({
             ))}
             <option value="custom">Custom</option>
           </select>
+          {keepsRest && edited && (
+            <Notice warn={false} message="With AI off, saving keeps the current provider and key." />
+          )}
           {providerNotice.show && (
             <Notice warn={providerNotice.tone === "warn"} message={providerNotice.message} />
           )}
@@ -349,12 +421,14 @@ function SettingsBody({
         )}
 
         {/* Masked API key (transient — never persisted to browser storage) */}
-        <FormRow label="API key" htmlFor="ai-api-key" help={keyHelp}>
+        <FormRow label="API key" htmlFor="ai-api-key" help={keyHelp} error={keyError ?? undefined} errorId="ai-api-key-error">
           <div className="relative max-w-md">
             <input
               id="ai-api-key"
               type={showKey ? "text" : "password"}
               autoComplete="off"
+              aria-invalid={keyError ? true : undefined}
+              aria-describedby={keyError ? "ai-api-key-error" : undefined}
               placeholder={view.key_set ? "•••• stored" : "sk-…"}
               value={keyInput}
               disabled={busy}
@@ -394,13 +468,13 @@ function SettingsBody({
         <SettingsCard
           tone="danger"
           icon={<RotateCcw size={15} />}
-          title="Runtime override"
-          description="The settings above override the YAML configuration"
+          title="Saved settings"
+          description="The settings above replace the ones in the config file"
         >
           <FormRow
-            label="Clear runtime override"
+            label="Use the config file settings"
             align="center"
-            help="Reverts enable, provider, endpoint and key to the YAML configuration"
+            help="Removes the settings saved here, including the API key"
           >
             <button
               type="button"
@@ -408,24 +482,24 @@ function SettingsBody({
               onClick={() => setConfirmClear(true)}
               className="btn btn-danger max-lg:h-10"
             >
-              Clear override
-            </button>
+                Use config file
+              </button>
           </FormRow>
         </SettingsCard>
       )}
 
       {confirmClear && (
         <ConfirmDialog
-          title="Clear the AI settings override?"
+          title="Use the AI settings from the config file?"
           tone="danger"
-          confirmLabel="Clear override"
+          confirmLabel="Use config file"
           busy={clear.isPending}
           error={clear.error instanceof Error ? clear.error : null}
           onClose={() => {
             if (!clear.isPending) setConfirmClear(false);
           }}
           onConfirm={() => clear.mutate()}
-          message="The stored runtime key is deleted and the agent follows the YAML AI configuration again."
+          message="The API key saved here is deleted, and the agent uses the AI settings from the config file."
         />
       )}
     </>
@@ -469,7 +543,7 @@ function AIShell({
     <SettingsCard
       icon={<Sparkles size={15} />}
       title="Provider"
-      description="AI for this org and the model provider it calls"
+      description="Turns AI on and sets the model provider it calls"
       meta={meta}
       footer={footer}
       muted={muted}
@@ -488,9 +562,7 @@ function AINote({ children }: { children: React.ReactNode }) {
 function LockedBody() {
   return (
     <EnterpriseLockedBody as="h4" title="AI settings are an Enterprise capability">
-      Manage the agent's AI provider key and toggle AI per org at runtime —
-      without editing YAML or restarting — and revert instantly. Available on
-      Versus Enterprise.
+      Manage the agent's AI provider key and turn AI on or off here, without a restart. Available on Versus Enterprise.
     </EnterpriseLockedBody>
   );
 }

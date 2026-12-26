@@ -151,7 +151,7 @@ test.describe("alert-fatigue operator surface", () => {
     await expect(firstRow).toBeVisible({ timeout: 15_000 });
     await firstRow.locator("td").first().locator("button").click();
     await expect(
-      page.getByText("Fingerprint detail", { exact: false }),
+      page.getByText("Alert details", { exact: false }),
     ).toBeVisible({ timeout: 15_000 });
 
     // The surface raised no uncaught console errors while operating it.

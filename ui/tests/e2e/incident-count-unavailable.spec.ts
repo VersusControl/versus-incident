@@ -284,7 +284,7 @@ for (const vp of VIEWPORTS) {
               await expect(badge).toHaveText("—");
               await expect(badge).toHaveAttribute("title", "Count unavailable");
             } else {
-              await expect(badge).toContainText("AI: 1234 · Webhook: 56");
+              await expect(badge).toContainText("AI: 1234, Webhook: 56");
               const title = await badge.getAttribute("title");
               if (state === "known") expect(title).not.toContain("Counted at");
               if (state === "stale") expect(title).toContain(`Counted at ${hhmm(ctl.staleAt)}`);
@@ -340,8 +340,8 @@ for (const vp of VIEWPORTS) {
                 await expect(statusTabs.getByRole("tab", { name: "All 4642" })).toBeVisible();
                 const hint = await badgeEl.getAttribute("title");
                 if (state === "known") expect(hint).toBe("1,234");
-                if (state === "stale") expect(hint).toBe(`1,234 · Counted at ${hhmm(ctl.staleAt)}`);
-                if (state === "refetch-failed") expect(hint).toBe(`1,234 · Counted at ${hhmm(ctl.countedAt)}`);
+                if (state === "stale") expect(hint).toBe(`1,234, Counted at ${hhmm(ctl.staleAt)}`);
+                if (state === "refetch-failed") expect(hint).toBe(`1,234, Counted at ${hhmm(ctl.countedAt)}`);
                 if (state !== "refetch-failed") {
                   await expect(page.getByTestId("incident-load-more").getByRole("button")).toHaveText(
                     "Load more (1,242 in last 7d)",
@@ -454,7 +454,7 @@ test("one failed refetch never flickers the counts to a dash across two polls", 
     const ctl = newCtl();
     const page = await openSignedIn(context, ctl, "/now");
     const badge = page.locator(OPEN_BADGE);
-    await expect(badge).toContainText("AI: 1234 · Webhook: 56");
+    await expect(badge).toContainText("AI: 1234, Webhook: 56");
     await expect(page.locator(".stat-card").first().locator(".stat-value")).toHaveText("1,234");
 
     // Record every DOM change to the header badge and the count tiles.
@@ -489,7 +489,7 @@ test("one failed refetch never flickers the counts to a dash across two polls", 
     await page.clock.fastForward(15_500);
     await expect.poll(() => ctl.countFails).toBeGreaterThanOrEqual(2);
     await expect(badge).toHaveAttribute("title", new RegExp(`Counted at ${hhmm(ctl.countedAt)}`));
-    await expect(badge).toContainText("AI: 1234 · Webhook: 56");
+    await expect(badge).toContainText("AI: 1234, Webhook: 56");
     await expect(page.locator(".stat-card").first().locator(".stat-value")).toHaveAttribute(
       "title",
       `Counted at ${hhmm(ctl.countedAt)}`,
@@ -612,7 +612,7 @@ for (const theme of THEMES) {
           const bad = await bring(context, screen, "refetch-failed");
           const notice = bad.page.getByRole("button", { name: "Couldn't refresh. Retry" });
           await expect(notice).toBeVisible();
-          await expect(notice).toHaveAttribute("title", "Couldn't refresh · showing the last loaded data. Retry");
+          await expect(notice).toHaveAttribute("title", "Couldn't refresh, showing the last loaded data. Retry");
           const badFacts = await header(bad.page);
           await bad.page.locator("header").screenshot({
             path: capturePath(`incident-count-notice-${screen}`, vp.name, theme, "refetch-failed"),
@@ -637,7 +637,7 @@ for (const theme of THEMES) {
           }
           const note = badFacts.note;
           if (note?.visible) {
-            expect(note.text).toBe("Couldn't refresh · showing the last loaded data");
+            expect(note.text).toBe("Couldn't refresh, showing the last loaded data");
             expect(note.whiteSpace, `${vp.name}: note wraps`).toBe("nowrap");
             if (note.truncated) expect(note.ellipsis, `${vp.name}: note cut without ellipsis`).toBe("ellipsis");
             // The note stays left of the controls.

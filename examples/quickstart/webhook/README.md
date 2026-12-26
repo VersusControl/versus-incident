@@ -45,7 +45,8 @@ curl -X POST http://localhost:3000/api/incidents \
   -d @payloads/alertmanager.json
 ```
 
-Response: `{"status":"Incident created"}` with HTTP 201.
+Response: `{"incident_id":"<id>","notify_status":"none","status":"Incident created"}`
+with HTTP 201. `notify_status` is `none` because no channel is on yet.
 
 ## 3. See it in the UI and in Slack
 
@@ -79,22 +80,24 @@ Response: `{"status":"Incident created"}` with HTTP 201.
   With the template in `templates/slack_message.tmpl` the message reads:
 
   ```
-  🔥 *FIRING* · HighErrorRate (1 alert)
-  • *CRITICAL* on `checkout-api:8080`: 5xx error rate above 5% for 5 minutes
+  🔥 *FIRING: HighErrorRate* (1 alert)
+  *CRITICAL* on `checkout-api:8080`: 5xx error rate above 5% for 5 minutes
     _checkout-api is returning 503 on POST /api/orders._
   ```
 
-  With a bad token or channel the curl gets HTTP 500 and the error, for
-  example `slack: failed to post standard message: invalid_auth`.
+  If the token or channel is wrong, the curl still gets HTTP 201 and the
+  incident is stored. The response shows `"notify_status":"failed"` and
+  `"notify_error":"slack: failed to post standard message: invalid_auth"`.
 
 ## 4. Edit the template and resend
 
 `templates/` is mounted into the container and the template is read for every
 alert, so there is no restart. Change a line in
-`templates/slack_message.tmpl`, for example the first line:
+`templates/slack_message.tmpl`, for example the one that starts with
+`{{ $icon }}`:
 
 ```
-{{ $icon }} *{{ upper .status }}* · [checkout] {{ .commonLabels.alertname }} ({{ len .alerts }} alert{{ if gt (len .alerts) 1 }}s{{ end }})
+{{ $icon }} *{{ $status }}: [checkout] {{ escapeSlack $name }}* ({{ $count }} alert{{ if ne $count 1 }}s{{ end }})
 ```
 
 Send the same curl again and the new line shows up in Slack. The JSON body of
@@ -129,7 +132,9 @@ docker compose up -d versus
 ## 7. Alert Fatigue (Enterprise, optional)
 
 Alert Fatigue quiets an alert that keeps repeating. It needs the Enterprise
-image, a license key and Postgres. The overlay file adds all three:
+image, a license key and Postgres. Set up Slack first (step 3) and keep its
+variables exported in the same terminal: a repeat is held back once the first
+alert has reached every channel it goes to. Then start the Enterprise stack:
 
 ```bash
 export LICENSE_KEY=<your license key>      # never commit it
@@ -138,22 +143,30 @@ docker compose -f docker-compose.yml -f docker-compose.enterprise.yml logs versu
 ```
 
 Sign in at <http://localhost:3000> as `admin` with the password from the log,
-open **AI → Alert fatigue** and turn it on. Then send the warning alert a few
-times:
+open **AI → Alert fatigue** and switch on **Enable alert fatigue**. Wait 30
+seconds, then send the warning alert once:
 
 ```bash
-for i in 1 2 3 4 5; do
+curl -s -X POST http://localhost:3000/api/incidents \
+  -H 'Content-Type: application/json' \
+  -d @payloads/alertmanager-warning.json
+```
+
+When the message shows in Slack, send the same alert four more times:
+
+```bash
+for i in 1 2 3 4; do
   curl -s -X POST http://localhost:3000/api/incidents \
     -H 'Content-Type: application/json' \
     -d @payloads/alertmanager-warning.json
 done
 ```
 
-The **Fingerprints** table on the Alert fatigue screen shows one row: severity
-**WARN**, **Repeats** 5, status **Fatigued**, routed channel **suppressed**.
-**Service** and **Source** show `—` and the table does not show the alert
-name; open the fingerprint to see the alert content. Critical and high alerts always page and are never
-held back. Without `LICENSE_KEY` the Enterprise image runs in community mode
+Slack keeps its one message. The **Repeating alerts** table on the Alert fatigue screen shows one row:
+severity WARN, 5 repeats, status Spam and "Not sent" under **Sent to**. Select **Details** to
+see the alert's content.
+
+Critical and high alerts are always sent. Without `LICENSE_KEY` the Enterprise image runs in community mode
 and the screen stays locked.
 
 ## Settings

@@ -17,11 +17,11 @@ alerts, channels and on-call. A license key turns on the features below.
 | AI Chat and Analyze, webhook alerts, channels, on-call | Yes | Yes |
 | [Metrics](./metrics/overview.md) from Prometheus, CloudWatch and SigNoz | | Yes |
 | [Traces](./traces.md) from Tempo and SigNoz | | Yes |
-| [SLI/SLO auto-define](./slo.md) and error-budget burn alerts | | Yes |
+| [SLI/SLO auto-define](./slo.md) and alerts for missed targets, in Detect mode | | Yes |
 | [Alert fatigue](./alert-fatigue.md): repeat alerts stop paging | | Yes |
 | [Single sign-on](./sso/overview.md) with roles | | Yes |
 | [High availability](./ha/overview.md): several replicas on one Postgres | | Yes |
-| Runtime mode, AI key and channels changed from the UI, with no restart | | Yes |
+| Agent mode, AI key and channels changed from the UI, with no restart | | Yes |
 
 ### Licensed and unlicensed
 
@@ -60,7 +60,7 @@ us for a long-lived key.
 |---|---|
 | A Versus account on the Founding plan | Only a paid plan issues a license key. |
 | Postgres | Enterprise keeps users, settings and learned state there. Alert fatigue and HA need it. |
-| An AI provider key (optional) | Only to arm detect from the UI and to get AI-written summaries. |
+| An AI provider key (optional) | Only for the AI features, such as AI-written incident summaries, chat and SLI/SLO auto-define. |
 
 ## 1. Get a license key
 
@@ -71,7 +71,7 @@ from the Versus you run.
 1. **Sign up or log in** with your email and a password. The sign-up form also
    asks for an **Organization name**.
 
-   ![The management platform sign-up and log-in screen](../docs/images/enterprise-platform-login.png)
+   ![The Create your account form on the management platform: Organization name, Work email, Password and the Create account button, with a Log in link below](../docs/images/enterprise-platform-login.png)
 
 2. **Subscribe to the Founding plan.** On the free tier, click **Upgrade to
    Founding** on the dashboard. Once payment is confirmed, the dashboard shows
@@ -80,7 +80,7 @@ from the Versus you run.
    license key**. The full key is shown once. Copy it now. Later the dashboard
    shows only a masked preview; if you lose the key, click **Regenerate**.
 
-   ![Generating the enterprise license key on the dashboard](../docs/images/enterprise-generate-license-key.png)
+   ![The License Key tab after generating a key: the masked key with Reveal and Copy, the included features, the expiry date and the Regenerate button](../docs/images/enterprise-generate-license-key.png)
 
 ## 2. Give the key to Versus
 
@@ -135,58 +135,67 @@ Then, when you are ready:
 1. Add an identity provider: see [Single Sign-On](./sso/overview.md).
 2. Your team signs in with SSO. New users start as **viewer** (read-only).
 3. Promote one of them to **admin** or **owner** in **Admin → Members & roles**.
-4. Click **Disable default admin** there. Versus refuses while `admin` is the
-   only owner or admin, so you cannot lock yourself out. You can turn it back
-   on later for break-glass access.
+4. Click **Disable default admin user** there, then confirm with **Disable
+   default admin**. Versus refuses while `admin` is the only owner
+   or admin, so you cannot lock yourself out. You can turn it back on later for
+   emergency access.
 
 ## 4. Unlock the controls
 
-Open **Admin** (under **Manage** in the sidebar). Its sections are **Runtime
+Open **Admin** (under **Manage** in the sidebar). Its sections are **Agent
 mode**, **AI provider**, **Channels**, **Alert fatigue**, **Identity
 providers** and **Members & roles**.
 
 | Signed in as | What you see |
 |---|---|
 | `owner` or `admin` | Live controls. |
-| `viewer` or `responder` | A **requires the admin role** notice. |
-| Not signed in | A **sign in to manage** notice. |
+| `viewer` or `responder` | A **Requires the admin role** notice. |
+| Not signed in | A **Sign in to manage** notice. |
 | No license key | The locked **Enterprise capability** card. |
 
 ## 5. Add an AI key (optional)
 
-In **Admin → AI provider**:
+If your config file already has a working AI provider and key, turn on
+**Enable AI** in **Admin → AI provider** and click **Save**. Leave **API key** blank.
 
-1. Tick **Enable AI for this org**.
-2. Pick your provider from the **Provider** list, for example `openai`. A note
-   says that saving switches the model provider to it with the key you enter.
-3. Paste your provider key into **API key** and click **Save**.
+To enter a provider and key here instead:
 
-![Admin → AI provider: Enable AI for this org ticked, the Provider list set to openai with the note that saving will switch the model provider to openai, a masked API key, and the Save button](../docs/images/enterprise-activate-ai-key-dark.png)
+1. In **Admin → AI provider**, turn on **Enable AI**.
+2. Pick your provider from the **Provider** list, for example `openai`.
+3. Paste your provider key into **API key**. A note confirms which provider
+   saving will switch to.
+4. Click **Save**.
+
+![Admin → AI provider: Enable AI switched on, the Provider list set to openai with the note that saving will switch the model provider to openai, a masked API key, and the Save button](../docs/images/enterprise-activate-ai-key-dark.png)
 
 The key is stored encrypted. The UI shows only its last four characters and
 never returns the full key. When you change provider, enter that provider's
-key in the same save. **Clear runtime override** goes back to the AI settings
-in your config file.
+key in the same save.
+
+To go back to the AI settings in your config file, click **Use config file**
+under Saved settings. This also deletes the API key you saved here.
 
 ## 6. Switch the agent mode
 
-In **Admin → Runtime mode**, click a mode. The change applies right away, with
+In **Admin → Agent mode**, click a mode. The change applies right away, with
 no restart.
 
 | Mode | What it does |
 |---|---|
 | **Training** | Learns what normal looks like. Never alerts. |
 | **Shadow** | Records what it would have raised. Stays silent. |
-| **Detect** | Raises real incidents and pages on-call. |
+| **Detect** | Opens real incidents and sends them to your channels. High and critical ones also page on-call, if on-call is turned on. |
 
-Choosing **Detect** asks you to confirm (**Arm detect mode?** → **Arm
-detect**). From the UI, detect also needs AI turned on with a key; without
-one, the control points you to **AI provider**. Starting Versus with
-`AGENT_MODE=detect` has no such check.
+Choosing **Detect** asks you to confirm (**Turn on Detect mode?** → **Turn on
+Detect**). It works with or without an AI key.
 
-![Admin → Runtime mode with shadow active and the Arm detect mode? dialog open, with Cancel and Arm detect buttons](../docs/images/enterprise-arm-detect-dark.png)
+A warning icon on this card means that the saved mode can't be read right now.
+The agent stays in the mode shown there. Check that the storage is reachable; if
+it is, choose the mode again.
 
-Start in training, check shadow's results, then arm detect when you trust them.
+![Admin → Agent mode with shadow active and the Turn on Detect mode? dialog open, with Cancel and Turn on Detect buttons](../docs/images/enterprise-arm-detect-dark.png)
+
+Start in training, check shadow's results, then turn on Detect when you trust them.
 The modes are described in [Training Mode](../agent/training-mode.md),
 [Shadow Mode](../agent/shadow-mode.md) and [AI Detect Mode](../agent/ai-detect-mode.md).
 

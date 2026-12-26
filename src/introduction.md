@@ -89,9 +89,8 @@ on-call when it is not acknowledged in time.
 
 ## Roadmap
 
-See [ROADMAP.md](https://github.com/VersusControl/versus-incident/blob/main/ROADMAP.md) for the full list of shipped features, work
-in progress, and planned phases (more log sources, metrics, traces,
-cross-signal correlation).
+See [ROADMAP.md](https://github.com/VersusControl/versus-incident/blob/main/ROADMAP.md) for the full list of shipped features and
+where the project is heading.
 
 ## Support The Project
 

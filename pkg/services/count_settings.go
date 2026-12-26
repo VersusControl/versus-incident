@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/agent"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 )
 
@@ -92,14 +93,19 @@ func CountSettings(st storage.Provider) agent.CountSettings {
 	value := m.value
 	if !m.refreshing && m.now().Sub(m.readAt) >= CountSettingsTTL {
 		m.refreshing = true
-		go m.refresh(st, m.generation)
+		generation := m.generation
+		safego.Go("incident count settings", func() { m.refresh(st, generation) })
 	}
 	m.mu.Unlock()
 	return value
 }
 
 func (m *countSettingsMemo) refresh(st storage.Provider, generation uint64) {
-	value, err := agent.ReadCountSettings(st)
+	var value agent.CountSettings
+	err := safego.Call("incident count settings", func() (err error) {
+		value, err = agent.ReadCountSettings(st)
+		return err
+	})
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.refreshing = false
