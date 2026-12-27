@@ -511,7 +511,7 @@ Setting `externalRedis.host` while leaving `redis.enabled: true` (the default in
 
 1. Decide which mode you want.
 2. For Mode 2: set `redis.enabled: false` AND set `externalRedis.host`.
-3. Verify connectivity from the pod: `kubectl exec -it <pod> -- nc -vz <externalRedis.host> 6379`.
+3. Verify connectivity from the pod, with a debug container that shares its network: `kubectl debug -it <pod> --image=busybox:1.37 --profile=restricted -- nc -vz <externalRedis.host> 6379`.
 4. If you see timeouts, raise `externalRedis.connectionTimeout` / `readTimeout` / `writeTimeout` (now defaulted to 30s).
 
 

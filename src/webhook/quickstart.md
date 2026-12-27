@@ -47,8 +47,9 @@ Start the stack:
 docker compose up -d
 ```
 
-Check that the services are up. The **STATUS** column of `versus` and `redis`
-reads `Up …`, with `(healthy)` after a few seconds:
+Check that the services are up. The **STATUS** column reads `Up …`, with
+`(healthy)` for `versus-health` and `redis` after a few seconds. `versus-health`
+checks that Versus answers:
 
 ```bash
 docker compose ps
@@ -298,7 +299,7 @@ locked.
 
 | What you see | Fix |
 | --- | --- |
-| `curl: (7) Failed to connect` | Versus is not up yet. Run `docker compose ps` and wait for `healthy`, then `docker compose logs versus`. |
+| `curl: (7) Failed to connect` | Versus is not up yet. Run `docker compose ps` and wait until `versus-health` is `healthy`. If it stays unhealthy, read `docker compose logs versus`. |
 | curl warns that it couldn't read `payloads/alertmanager.json` | Run the curl from the `versus-incident/examples/quickstart/webhook` folder, where `payloads/` is. |
 | **Incidents** looks empty | The page opens on **AI Detected**, and the alert is filed as resolved. Pick the **Webhook / Alerts** tab, then **All**. |
 | HTTP 500 | The incident could not be stored. Read `docker compose logs versus` for the error. |

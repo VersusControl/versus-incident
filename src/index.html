@@ -778,6 +778,12 @@
       color: var(--text-tertiary) !important;
     }
 
+    /* An image with a caption line below it: both are centered. */
+    .markdown-section p.image-with-caption,
+    .markdown-section p.image-caption {
+      text-align: center !important;
+    }
+
     /* Diagrams paint their own white card, so they get no rounded frame or
        shadow; screenshots keep the card style above. */
     .markdown-section img[src$=".svg"] {
@@ -1032,6 +1038,19 @@
             });
           }
 
+          // markCaptions finds the captions: a paragraph that is one line of
+          // italics and nothing else, right below a paragraph with an image.
+          function markCaptions() {
+            document.querySelectorAll(".markdown-section p > em:only-child").forEach(function (em) {
+              var caption = em.parentElement;
+              var image = caption.previousElementSibling;
+              if (caption.textContent.trim() !== em.textContent.trim()) return;
+              if (!image || image.tagName !== "P" || !image.querySelector("img") || image.textContent.trim()) return;
+              image.classList.add("image-with-caption");
+              caption.classList.add("image-caption");
+            });
+          }
+
           // hashId reads docsify's ?id=<heading> off the current route.
           function hashId() {
             var m = /[?&]id=([^&]+)/.exec(location.hash || "");
@@ -1254,6 +1273,7 @@
           }
 
           hook.doneEach(function () {
+            markCaptions();
             markEnterprise();
             buildToc();
             markActive();

@@ -175,8 +175,8 @@ services:
 
   # One-shot: create SigNoz's first admin account and mint the query API key
   # Versus authenticates with. SigNoz GENERATES the key value, so it cannot be
-  # a compose default — the key is written to a shared volume and read by the
-  # versus entrypoint below. Export SIGNOZ_API_KEY to bring your own instead.
+  # a compose default — the key is written to a shared volume and read by
+  # versus-config below. Export SIGNOZ_API_KEY to bring your own instead.
   signoz-bootstrap:
     image: python:${PYTHON_TAG:-3.12-alpine}
     container_name: versus-signoz-bootstrap
@@ -262,6 +262,34 @@ services:
       timeout: 3s
       retries: 5
 
+  # One-shot: puts the bootstrapped key into a copy of the config folder, which
+  # Versus mounts. With SIGNOZ_API_KEY set, the config is copied unchanged and
+  # Versus reads the key from its environment.
+  versus-config:
+    image: alpine:${ALPINE_TAG:-3.25}
+    depends_on:
+      signoz-bootstrap:
+        condition: service_completed_successfully
+    environment:
+      SIGNOZ_API_KEY: ${SIGNOZ_API_KEY:-}
+    command:
+      - sh
+      - -c
+      - |
+        set -eu
+        cp -R /config/. /versus-config/
+        if [ -z "$$SIGNOZ_API_KEY" ]; then
+          key="$$(cat /bootstrap/signoz-api-key)"
+          sed -i "s|\$${SIGNOZ_API_KEY}|$$key|" /versus-config/agent_sources.yaml
+        fi
+        chown -R 65532:65532 /versus-config
+        chmod 0400 /versus-config/agent_sources.yaml
+    volumes:
+      - ./config:/config:ro
+      - signoz-bootstrap:/bootstrap:ro
+      - versus-config:/versus-config
+    restart: "no"
+
   versus:
     image: ${VERSUS_IMAGE:-ghcr.io/versuscontrol/versus-incident:latest}
     container_name: versus-signoz-app
@@ -272,7 +300,7 @@ services:
         condition: service_healthy
       otel-collector:
         condition: service_healthy
-      signoz-bootstrap:
+      versus-config:
         condition: service_completed_successfully
     ports:
       - "127.0.0.1:${VERSUS_PORT:-3000}:3000"
@@ -297,25 +325,24 @@ services:
       SIGNOZ_ADDRESS: ${SIGNOZ_READ_ADDRESS:-http://signoz:8080}
       SIGNOZ_API_KEY: ${SIGNOZ_API_KEY:-}
       SIGNOZ_QUERY: ${SIGNOZ_QUERY:-}
-    # Fall back to the bootstrapped key when the operator did not supply one.
-    entrypoint: ["/bin/sh", "-c"]
-    command:
-      - |
-        if [ -z "$${SIGNOZ_API_KEY}" ] && [ -f /bootstrap/signoz-api-key ]; then
-          SIGNOZ_API_KEY="$$(cat /bootstrap/signoz-api-key)"
-          export SIGNOZ_API_KEY
-        fi
-        exec /app/run
     volumes:
-      - ./config:/app/config:ro
-      - signoz-bootstrap:/bootstrap:ro
+      - versus-config:/app/config:ro
       - versus-data:/app/data
     restart: unless-stopped
+
+  # The Versus image has no shell or tools, so this container checks its health.
+  versus-health:
+    image: alpine:${ALPINE_TAG:-3.25}
+    command: ["sleep", "infinity"]
+    init: true
+    depends_on:
+      - versus
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/healthz"]
+      test: ["CMD", "wget", "-qO-", "http://versus:3000/healthz"]
       interval: 10s
       timeout: 3s
       retries: 5
+    restart: unless-stopped
 
 volumes:
   redis-data:
@@ -326,3 +353,4 @@ volumes:
   zookeeper-data:
   signoz-data:
   signoz-bootstrap:
+  versus-config:

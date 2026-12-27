@@ -48,9 +48,9 @@ Start the stack:
 docker compose up -d
 ```
 
-Check that the services are up. The **STATUS** column of `versus`, `redis`,
-`loki` and `grafana` reads `Up …` (Versus, Redis and Loki add `(healthy)` after a few
-seconds):
+Check that the services are up. The **STATUS** column reads `Up …`, with
+`(healthy)` for `versus-health`, `redis` and `loki` after a few seconds.
+`versus-health` checks that Versus answers:
 
 ```bash
 docker compose ps

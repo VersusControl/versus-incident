@@ -22,12 +22,12 @@ By the end you'll have:
 
 ## 1. Make a working folder
 
-Create a folder to hold the agent's settings, source list, and saved
-data. Anything in here is yours — the agent only reads from
-`/app/config` and writes to `/app/data` inside the container.
+Create a folder to hold the agent's settings, source list, and logs.
+Anything in here is yours — the agent only reads it. What the agent
+learns is saved in a Docker volume.
 
 ```bash
-mkdir -p versus-agent/{config,data,logs}
+mkdir -p versus-agent/{config,logs}
 cd versus-agent
 ```
 
@@ -38,7 +38,6 @@ versus-agent/
 ├── config/
 │   ├── config.yaml          # main settings (step 2)
 │   └── agent_sources.yaml   # list of log sources (step 3)
-├── data/                    # agent state is saved here
 └── logs/                    # the file the agent will read
 ```
 
@@ -116,15 +115,16 @@ sources:
     enable: true
     file:
       path: /app/logs/my-app.log
+      cursor_path: /app/data/my-app.cursor   # where Versus saves how far it has read
       format: text             # "text" or "json"
       from_beginning: true     # read the whole file on first start
 ```
 
 ## 4. Run with Docker
 
-Mount four things from your machine: the two config files, the data
-folder (so the learned catalog survives restarts), and the logs folder
-(so the agent can read your application's log file).
+Mount the two config files and the logs folder from your machine, so the
+agent can read your application's log file. The `versus-data` volume keeps
+the learned catalog across restarts.
 
 > **Reminder.** The agent is **off by default**. Nothing in this
 > guide happens until you set `AGENT_ENABLE=true`.
@@ -134,7 +134,7 @@ docker run -d \
   --name versus-agent \
   -p 3000:3000 \
   -v "$PWD/config:/app/config:ro" \
-  -v "$PWD/data:/app/data" \
+  -v versus-data:/app/data \
   -v "$PWD/logs:/app/logs:ro" \
   -e AGENT_ENABLE=true \
   -e AGENT_MODE=training \
@@ -233,7 +233,8 @@ one:
 
 1. Stop the agent: `docker stop versus-agent`.
 2. Edit `config/agent_sources.yaml` so `file.path` points at your
-   application's log file (mount it read-only into `/app/logs`).
+   application's log file (mount it read-only into `/app/logs`). User
+   `65532`, which Versus runs as, must be able to read the file.
 3. Start the agent again.
 4. (Optional) Click **Clear all patterns** on **Agent Learning →
    Logs** to drop what it learned from the test file.

@@ -37,8 +37,9 @@ docker compose -f examples/high-availability/docker/docker-compose.yml up -d
 docker compose -f examples/high-availability/docker/docker-compose.yml ps
 ```
 
-Compose starts Postgres, `versus-0`, `versus-1` and the load balancer. Wait
-until all four are `healthy`.
+Compose starts Postgres, two replicas, a health check for each replica and the
+load balancer. Wait until these are `healthy`: `postgres`, `versus-0-health`,
+`versus-1-health` and `lb`.
 
 **2. Open the UI through the load balancer.** Browse to
 `http://localhost:8080`. The sign-in page loads.

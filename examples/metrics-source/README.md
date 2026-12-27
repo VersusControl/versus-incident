@@ -228,7 +228,8 @@ and the `signoz_metrics` and `signoz_traces` sources
 ([config/agent_sources.signoz.yaml](config/agent_sources.signoz.yaml)). It is
 heavy (ClickHouse, ZooKeeper, a collector and the SigNoz server; budget at
 least 4 GB of Docker memory) and must not be combined with the traces overlay,
-since both publish OTLP on `:4318`.
+since both publish OTLP on `:4318`. This overlay needs Docker Compose 2.24.4 or
+later; check yours with `docker compose version`.
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.signoz.yml up -d
@@ -238,7 +239,8 @@ docker compose -f docker-compose.yml -f docker-compose.signoz.yml down -v
 
 A `signoz-bootstrap` one-shot creates the SigNoz admin
 (`admin@versus.local` / `Versus-Dev-12345` by default) and a read-only API key
-for Versus. The SigNoz UI is on <http://localhost:8080>.
+for Versus. After you change a file in `config/`, run `up -d` again and restart
+`versus`. The SigNoz UI is on <http://localhost:8080>.
 
 ## Clean up
 

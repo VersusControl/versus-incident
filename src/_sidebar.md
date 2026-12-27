@@ -114,6 +114,7 @@
   - [Regex](/agent/regex)
 
 - Migration
+  - [v1.4.40](/migration/migration-v1.4.40.md)
   - [v1.4.39](/migration/migration-v1.4.39.md)
   - [v1.4.37](/migration/migration-v1.4.37.md)
   - [v1.4.35](/migration/migration-v1.4.35.md)

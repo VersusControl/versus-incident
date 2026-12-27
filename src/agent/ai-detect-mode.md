@@ -83,8 +83,9 @@ In Slack the incident looks like this:
 
 ![A Slack message from the Versus Agent: New log message in checkout-api, with the payment processor error, a summary saying the log message appeared N times and was written without AI, three sample lines, the learned pattern and template, and suggestions](../docs/images/quickstart-sre-slack.svg)
 
-*An illustration of the Slack message.* Set up channels in
-[Notification Channels](./channels.md).
+*An illustration of the Slack message.*
+
+Set up channels in [Notification Channels](./channels.md).
 
 ## Turn it on
 

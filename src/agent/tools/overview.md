@@ -250,7 +250,15 @@ tools:
 
 Mount `tools.yaml` next to your `config.yaml` and pass secrets via
 environment variables. If using SSH keys for `recent_changes`, also mount
-the key file.
+the key file. On Linux, first make a copy of the key that Versus can read. In the
+container, Versus runs as user `65532`:
+
+```bash
+mkdir -p keys
+sudo install -o 65532 -g 65532 -m 0400 ~/.ssh/web_deploy keys/web_deploy
+```
+
+On macOS and Windows, a plain copy is enough.
 
 ```bash
 docker run -d --name versus-incident \
@@ -262,8 +270,8 @@ docker run -d --name versus-incident \
   -e AGENT_AI_API_KEY=sk-... \
   -e GIT_TOKEN=ghp_xxxxxxxxxxxx \
   -v ./config:/app/config \
-  -v ./data:/app/data \
-  -v ~/.ssh/web_deploy:/keys/web_deploy:ro \
+  -v versus-data:/app/data \
+  -v ./keys/web_deploy:/keys/web_deploy:ro \
   ghcr.io/versuscontrol/versus-incident:latest
 ```
 
@@ -293,7 +301,10 @@ services:
       GIT_TOKEN: ${GIT_TOKEN}
     volumes:
       - ./config:/app/config
-      - ./data:/app/data
+      - versus-data:/app/data
       - ./keys/web_deploy:/keys/web_deploy:ro
+
+volumes:
+  versus-data:
 ```
 

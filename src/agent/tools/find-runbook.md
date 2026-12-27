@@ -146,13 +146,14 @@ data/
     └── api-5xx-spike.md
 ```
 
-Mount the data directory at `/app/data`:
+Mount the folder into the data directory, `/app/data`:
 
 ```bash
 docker run -d --name versus-incident \
   -p 3000:3000 \
   -v "$PWD/config:/app/config" \
-  -v "$PWD/data:/app/data" \
+  -v versus-data:/app/data \
+  -v "$PWD/data/runbooks:/app/data/runbooks:ro" \
   -e AGENT_ENABLE=true \
   -e AGENT_MODE=detect \
   -e AGENT_AI_ENABLE=true \

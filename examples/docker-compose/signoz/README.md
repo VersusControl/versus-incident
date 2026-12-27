@@ -86,8 +86,11 @@ The SigNoz query key is the one credential that **cannot** be a compose default,
 because SigNoz generates its value server-side. The `signoz-bootstrap` one-shot
 therefore does what you would otherwise click through in the UI — registers the
 first admin, creates a read-only service account, grants it the `signoz-viewer`
-role, and mints a key — then writes it to a private volume that the versus
-container reads at startup. Nothing is committed and nothing is printed.
+role, and mints a key — then writes it to a private volume. The
+`versus-config` one-shot copies `config/` to a second volume, puts the key in,
+and Versus reads its config from there. After you change a file in `config/`,
+run `up -d` again and restart `versus`. Nothing is committed and nothing is
+printed.
 
 Dev defaults (override by exporting them before `up`):
 

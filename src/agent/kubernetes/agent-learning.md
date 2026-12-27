@@ -409,10 +409,11 @@ services:
       - ./connectors.yaml:/app/config/connectors.yaml:ro
 ```
 
-Mount `agent_sources.yaml` the same way if you use data sources. Check the worker from inside its container:
+Mount `agent_sources.yaml` the same way if you use data sources. Check the worker from a second container on its network:
 
 ```bash
-docker compose exec learning-worker wget -qO- http://localhost:3000/readyz
+docker run --rm --network "container:$(docker compose ps -q learning-worker)" \
+  busybox wget -qO- http://localhost:3000/readyz
 ```
 
 ### Replicas and resources
