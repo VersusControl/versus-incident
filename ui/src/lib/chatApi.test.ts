@@ -112,7 +112,7 @@ describe("chat API", () => {
     );
     await expect(api.streamChatMessage("s1", "hello", undefined, () => {})).rejects.toMatchObject({
       status: 401,
-      message: "unauthorized",
+      message: "The sign-in was not accepted. Sign in again.",
     });
     expect(expired).toHaveBeenCalledTimes(1);
     window.removeEventListener(AUTH_EXPIRED_EVENT, expired);

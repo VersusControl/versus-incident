@@ -1256,7 +1256,7 @@ func TestTerminalEncodedSizeTruncationPropagatesThroughAggregates(t *testing.T) 
 	if err != nil || !workload.Truncated || !containsString(workload.Omitted, "encoded_result_size") || len(workload.Partial) == 0 {
 		t.Fatalf("workload = %#v err=%v", workload, err)
 	}
-	events, err := service.listAllEvents(context.Background(), EventOptions{Namespace: "default", Kind: "Pod", Name: "needle-0"})
+	events, err := service.listAllEvents(context.Background(), EventOptions{Namespace: "default", Kind: "Pod", Name: "needle-0"}, maxProjectionItems)
 	if err != nil || !events.Truncated || !events.EncodedTruncated || !containsString(events.Omitted, "encoded_result_size") || len(events.Partial) == 0 {
 		t.Fatalf("events = %#v err=%v", events, err)
 	}

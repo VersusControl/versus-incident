@@ -1,4 +1,5 @@
 import type {
+  AccountLabel,
   CollectionCostView,
   CoverageView,
   GroupCorrection,
@@ -14,6 +15,9 @@ import type {
 // connected accounts in a hub and spoke, the management account of the same
 // organization not connected, two known outside accounts and one unknown.
 // Built in code for the Overview, Topology, Coverage and collection cost tests.
+
+// The API's label for an account of the same organization that is not connected.
+const SAME_ORG: AccountLabel = "same_org";
 
 export const NETWORK = "222233334444";
 export const PROD = "333344445555";
@@ -136,7 +140,7 @@ export function accountsTopology(over: Partial<TopologyView> = {}): TopologyView
       connected(PROD, "prod", 1200, 4, { role: "spoke", act_now: 2, worth_a_look: 2 }),
       connected(NETWORK, "network", 500, 1, { role: "hub", role_detail: "transit gateway", act_now: 0, worth_a_look: 1 }),
       connected(DATA, "data", 900, 1, { role: "spoke", role_detail: "attached to the transit gateway in network", act_now: 0, worth_a_look: 1 }),
-      { id: acct(MANAGEMENT), kind: "account", name: MANAGEMENT, account: MANAGEMENT, label: "same_org" },
+      { id: acct(MANAGEMENT), kind: "account", name: MANAGEMENT, account: MANAGEMENT, label: SAME_ORG },
       { id: acct(LOG_ARCHIVE), kind: "account", name: "log-archive", account: LOG_ARCHIVE, label: "known" },
       { id: acct(DATADOG), kind: "account", name: "Datadog", account: DATADOG, label: "known" },
       { id: acct(UNKNOWN), kind: "account", name: UNKNOWN, account: UNKNOWN, label: "unknown" },

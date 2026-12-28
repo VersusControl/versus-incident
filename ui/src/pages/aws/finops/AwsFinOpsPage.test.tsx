@@ -1351,7 +1351,9 @@ describe("real account shapes", () => {
       }));
       await screen.findByText(/Network traffic in Production went up/);
       await settle();
-      expect(screen.getByText(/^Nov 16 07:12 UTC · system: /)).toBeTruthy();
+      const stamp = screen.getByText("Nov 16 07:12 UTC");
+      expect(stamp.parentElement?.textContent).toMatch(/^Nov 16 07:12 UTCsystem: /);
+      expect(stamp.parentElement?.textContent).not.toMatch(/[·•∙]/);
     });
 
     it("keeps the last day label inside the chart", async () => {

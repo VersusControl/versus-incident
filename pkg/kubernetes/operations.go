@@ -13,6 +13,7 @@ import (
 	"time"
 
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 )
 
 const (
@@ -1222,7 +1223,7 @@ func (service *Service) WorkloadLogs(ctx context.Context, options WorkloadLogOpt
 	var workers sync.WaitGroup
 	for _, pod := range pods {
 		workers.Add(1)
-		go func(pod WorkloadPod) {
+		safego.Go("workload log read", func() {
 			defer workers.Done()
 			select {
 			case semaphore <- struct{}{}:
@@ -1231,9 +1232,13 @@ func (service *Service) WorkloadLogs(ctx context.Context, options WorkloadLogOpt
 				return
 			}
 			defer func() { <-semaphore }()
-			logs, readErr := service.podLogs(ctx, options.Namespace, pod.Name, options.Container, options.Previous, options.SinceSeconds, options.TailLines, true)
+			var logs PodLogs
+			readErr := safego.Call("workload log read", func() (err error) {
+				logs, err = service.podLogs(ctx, options.Namespace, pod.Name, options.Container, options.Previous, options.SinceSeconds, options.TailLines, true)
+				return err
+			})
 			results <- podResult{pod: pod, logs: logs, err: readErr}
-		}(pod)
+		})
 	}
 	workers.Wait()
 	close(results)
@@ -1479,7 +1484,7 @@ func (service *Service) Describe(ctx context.Context, resourceID, namespace, nam
 		}
 		return result.Related[i].Name < result.Related[j].Name
 	})
-	events, eventErr := service.listAllEvents(ctx, EventOptions{Namespace: namespace, Kind: resource.Kind, Name: resource.Name, UID: resource.UID})
+	events, eventErr := service.listAllEvents(ctx, EventOptions{Namespace: namespace, Kind: resource.Kind, Name: resource.Name, UID: resource.UID}, maxProjectionItems)
 	if eventErr != nil {
 		result.Partial = append(result.Partial, PartialFailure{ResourceID: "core~v1~events", Class: errorClass(eventErr)})
 	} else {
@@ -1580,10 +1585,15 @@ func (service *Service) ListEvents(ctx context.Context, options EventOptions) (E
 	return EventPage{Items: page.Items, Next: page.Continue, Truncated: page.Truncated, Partial: page.Partial, EncodedTruncated: page.EncodedTruncated, Omitted: page.Omitted}, nil
 }
 
-func (service *Service) listAllEvents(ctx context.Context, options EventOptions) (ResourcePage, error) {
+// listAllEvents pages through the events options selects until the list ends
+// or limit items are read. The caller chooses limit: a list for a screen or an
+// agent tool passes maxProjectionItems, a background read passes its own.
+// Truncated is set when events were left unread, and what was read is
+// returned with any error.
+func (service *Service) listAllEvents(ctx context.Context, options EventOptions, limit int) (ResourcePage, error) {
 	result := ResourcePage{}
-	for len(result.Items) < maxProjectionItems {
-		options.Limit = min(maxProjectionItems-len(result.Items), maxPageSize)
+	for len(result.Items) < limit {
+		options.Limit = min(limit-len(result.Items), maxPageSize)
 		page, err := service.ListEvents(ctx, options)
 		if err != nil {
 			return result, err

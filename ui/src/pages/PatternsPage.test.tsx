@@ -136,6 +136,7 @@ describe("PatternsPage peek — fetches the pattern DETAIL", () => {
     renderPage();
     await openPeek();
     expect(api.getPattern).toHaveBeenCalledWith("p-checkout-1");
+    expect(screen.getAllByText("1,200").length).toBeGreaterThan(1);
   });
 
   it("renders the redacted sample example from the fetched detail", async () => {
@@ -171,7 +172,7 @@ describe("PatternsPage peek — fetches the pattern DETAIL", () => {
 });
 
 // The Logs Verdict cell renders a learning hint next to the "Still learning"
-// pill: a seen/needed progress meter ("40 / 100"). The server always ships a
+// pill: "Seen 40 of 100 times", with what happens at 100 on hover. The server always ships a
 // positive `needed` (a non-positive auto_promote_after is normalized to the
 // default upstream), so the cell always has a count target to render against.
 describe("PatternsPage — Verdict cell learning hint", () => {
@@ -193,10 +194,10 @@ describe("PatternsPage — Verdict cell learning hint", () => {
     renderPage();
     const row = await screen.findByText("payment <*> failed");
     const cell = row.closest("tr")!;
-    expect(within(cell).getByRole("progressbar")).toBeTruthy();
-    expect(cell.textContent).toContain("40");
-    expect(cell.textContent).toContain("100");
-    expect(within(cell).queryByText(/auto-promotion off/)).toBeNull();
+    const seen = within(cell).getByText("Seen 40 of 100 times");
+    expect(within(cell).getByText("Still learning")).toBeTruthy();
+    expect(screen.getByRole("tab", { name: /Still learning/ })).toBeTruthy();
+    expect(seen.closest("[title]")?.getAttribute("title")).toBe("After 100 matching log lines, the agent counts this pattern as normal and marks it Known. From then on, only a surge can raise an alert.");
   });
 });
 
@@ -217,7 +218,7 @@ describe("PatternsPage — empty catalog", () => {
     renderPage();
     expect(await screen.findByText("No patterns learned yet")).toBeTruthy();
     expect(
-      await screen.findByText(/learns only log lines that match the learning pattern \(\?i\)\.\*error\.\* \(agent\.regex\.default_pattern\); other lines are read and skipped/),
+      await screen.findByText(/learns only log lines that match the log line filter \(\?i\)\.\*error\.\*; other lines are read and skipped/),
     ).toBeTruthy();
     expect(screen.queryByText(/builds the catalog as logs flow in/)).toBeNull();
   });
@@ -225,7 +226,7 @@ describe("PatternsPage — empty catalog", () => {
   it("still explains the skip when the agent config cannot be read", async () => {
     renderPage();
     expect(
-      await screen.findByText(/learns only log lines that match the learning pattern \(agent\.regex\.default_pattern\)/),
+      await screen.findByText(/learns only log lines that match the log line filter in Agent settings/),
     ).toBeTruthy();
   });
 });
@@ -244,7 +245,7 @@ describe("PatternsPage — server-side paging", () => {
     });
     renderPage();
     // The subtitle reflects the server total (4,200), not the one loaded row.
-    expect(await screen.findByText(/4,200 log templates learned/)).toBeTruthy();
+    expect(await screen.findByText(/4,200 log patterns learned/)).toBeTruthy();
   });
 
   it("loads the next page when Load more is clicked", async () => {
@@ -306,6 +307,19 @@ describe("PatternsPage — group by service and facet filters", () => {
     expect(screen.getByText("checkout three")).toBeTruthy();
     const collapse = screen.getByRole("button", { name: "Collapse checkout (3)" });
     expect(collapse.getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("groups patterns without a service once, under words", async () => {
+    vi.mocked(api.listPatternsIndex).mockResolvedValue({
+      patterns: [listRow({ id: "u1", template: "one", service: "_unknown" }), listRow({ id: "u2", template: "two", service: "" })],
+      total: 2,
+      next_offset: null,
+    });
+    renderPage("/agent/logs?group=service");
+    await screen.findByText("one");
+    const groups = document.querySelectorAll("[data-group-header]");
+    expect([...groups].map((group) => group.textContent)).toEqual(["No service found2"]);
+    expect(document.querySelector("main")?.innerHTML).not.toContain("_unknown");
   });
 
   it("reveals hidden rows from the Show more row", async () => {
@@ -475,9 +489,9 @@ describe("PatternsPage — server-side sort and Last seen", () => {
     fireEvent.click(sortButton(/Last seen/));
     await waitFor(() => expect(releaseLastSeen).toBeDefined());
 
-    expect(screen.getByText("2 log templates learned")).toBeTruthy();
+    expect(screen.getByText("2 log patterns learned")).toBeTruthy();
     expect(
-      (screen.getByRole("button", { name: /Clear all logs/ }) as HTMLButtonElement).disabled,
+      (screen.getByRole("button", { name: /Clear all patterns/ }) as HTMLButtonElement).disabled,
     ).toBe(false);
     expect(screen.getByText("by count <*>")).toBeTruthy();
     expect(table().getAttribute("aria-busy")).toBe("true");

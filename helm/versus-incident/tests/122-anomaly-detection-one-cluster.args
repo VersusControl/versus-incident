@@ -1,0 +1,3 @@
+# One cluster with an anomaly detection block.
+-f
+values/anomaly-detection.yaml

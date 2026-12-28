@@ -272,7 +272,7 @@ export function PodLogViewer({
   const emptyMessage = waiting
     ? "Waiting for logs…"
     : blockingError
-    ? stream.message || "Logs are unavailable. Reopen the resource or retry."
+    ? stream.message || "Logs could not be read. Try again."
     : filter && stream.buffer.lines.length
       ? "No log lines match this filter."
       : paused
@@ -282,7 +282,7 @@ export function PodLogViewer({
             ? "The previous container read ended. No further lines will arrive."
             : "The log read ended. No further lines will arrive."
           : stream.received || quiet
-            ? "No new log lines yet. The container is quiet."
+            ? "Waiting for new log lines."
             : "Waiting for the first log line…";
 
   // A read can be live with heartbeats only; after ten seconds that is a quiet
@@ -338,9 +338,9 @@ export function PodLogViewer({
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(text);
-      setActionStatus("Scrubbed logs copied.");
+      setActionStatus("Logs copied.");
     } catch {
-      setActionStatus("Clipboard access is unavailable.");
+      setActionStatus("The browser blocked copying. Allow clipboard access, then try again.");
     }
   };
   const download = () => {
@@ -352,7 +352,7 @@ export function PodLogViewer({
     link.download = `${resource.name}${previous ? "-previous" : ""}-logs.txt`;
     link.click();
     URL.revokeObjectURL(url);
-    setActionStatus("Scrubbed log download started.");
+    setActionStatus("Download started.");
   };
 
   // The container control is the same select in every mode: the workload's
@@ -555,8 +555,8 @@ export function PodLogViewer({
                       <button
                         type="button"
                         className="log-copy btn-icon"
-                        aria-label="Copy scrubbed logs"
-                        title="Copy scrubbed logs"
+                        aria-label="Copy logs"
+                        title="Copy logs"
                         disabled={!text}
                         onClick={() => void copy()}
                       >
@@ -567,8 +567,8 @@ export function PodLogViewer({
                   <button
                     type="button"
                     className="btn-icon"
-                    aria-label="Download scrubbed logs"
-                    title={stream.buffer.dropped > 0 ? `Download includes the newest ${(stream.buffer.limit ?? 10_000).toLocaleString()} lines` : "Download scrubbed logs"}
+                    aria-label="Download logs"
+                    title={stream.buffer.dropped > 0 ? `Download includes the newest ${(stream.buffer.limit ?? 10_000).toLocaleString()} lines` : "Download logs"}
                     disabled={!text}
                     onClick={download}
                   >
@@ -654,7 +654,7 @@ export function PodLogViewer({
       )}
       {stream.earlier === "error" && (
         <p role="status" className="text-2xs text-ink-400">
-          Earlier logs are unavailable for that window.
+          No earlier logs for that time.
         </p>
       )}
       <div className="log-footer flex flex-wrap items-center gap-2 text-2xs text-ink-400">
@@ -703,7 +703,7 @@ function useReportedContainers(names: string[]): string[] {
 // toLocaleTimeString builds a new formatter per call, which dominates
 // rendering thousands of rows; one shared formatter gives the same text.
 let clockFormat: Intl.DateTimeFormat | undefined;
-const logClock = () => clockFormat ??= new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+const logClock = () => clockFormat ??= new Intl.DateTimeFormat([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
 
 // One connection indicator for every mode: the dot carries the animation and
 // the word carries the state, so colour is never the only signal. A read the

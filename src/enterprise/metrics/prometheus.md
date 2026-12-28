@@ -17,24 +17,27 @@ and Grafana Cloud.
 
 `checkout` exposes `demo_http_requests_total` and a request duration histogram.
 Versus finds both, names the service from the `service` label, and learns
-`checkout`'s request rate and error rate. When a bad release makes about 45%
+`checkout`'s request rate, error rate and p99 latency. When a bad release makes about 45%
 of requests fail for 90 seconds, Versus raises one incident about a minute in:
 
 ```text
-Anomaly: checkout — error_rate (… above baseline …)
+Spike in checkout: error_rate
 ```
+
+The summary starts with what was measured, for example "Measured error_rate at
+45%, usually 0.49% (92 times as high), in 3 checks in a row."
 
 In shadow mode the same spike is recorded as a would-have-raised decision and
 nobody is paged.
 
 ## What you see in the UI
 
-![Agent Learning → Metrics for the example: checkout's error rate, about 0.3%, and request rate, about 7.6 requests a second, both Ready](../../docs/images/ent-metrics-ui-dark.png)
+![Agent Learning → Metrics for the Prometheus example: the checkout service's error rate, about 0.49%, p99 latency, about 248 ms, and request rate, about 11 requests a second, all Ready](../../docs/images/ent-metrics-ui-dark.png)
 
 | Where | What |
 |---|---|
-| **Agent Learning → Metrics** | `checkout` with its signals and the source `demo-prom`. **Ready** once a signal's normal is learned, **Still learning** before. |
-| **Incidents** | The `Anomaly: checkout — error_rate` incident, with source `demo-prom`. |
+| **Agent Learning → Metrics** | `checkout` with its three signals. Open one to see its source, Prometheus. **Ready** once a signal's normal is learned, **Still learning** before. |
+| **Incidents** | The `Spike in checkout: error_rate` incident, with source `demo-prom`. |
 | **AI → Decisions**, **Shadow** tab | What the source would have raised, in shadow mode. |
 | An incident's **Analyze** button | With an AI key, the AI reads the related metric series and explains the cause. |
 
@@ -120,9 +123,8 @@ For 90 seconds `checkout` returns about 45% `500`s with latency above 500 ms.
 About a minute in, **AI → Decisions** shows the would-have-raised result on
 the **Shadow** tab. No incident is opened.
 
-**5. Arm detect and spike again.** Detect from the UI needs AI on with a key.
-Add one in **Admin → AI provider**, then open **Admin → Runtime mode** and
-click **Detect** → **Arm detect**. Then:
+**5. Turn on Detect and spike again.** Open **Admin → Agent mode** and
+click **Detect** → **Turn on Detect**. Then:
 
 ```bash
 docker compose -f examples/metrics-source/docker-compose.yml run --rm metrics-spike
@@ -151,7 +153,6 @@ Tempo and SigNoz overlays.
 | `requires Versus Enterprise` in the logs | `LICENSE_KEY` was not exported before `up -d`, or the key lacks the `intelligence` entitlement. |
 | Nothing under **Agent Learning → Metrics** | Wait for the next discovery (1 minute here). The first pass after start can miss the `service` label. |
 | The spike raised nothing | It ran before the signals were **Ready**, or the agent is in training. |
-| **Arm detect** is refused | AI is off or has no key. Set it in **Admin → AI provider**. |
 
 ## See also
 

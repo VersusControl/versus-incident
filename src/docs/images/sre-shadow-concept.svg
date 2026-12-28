@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="390" viewBox="0 0 760 390" style="max-width:100%;height:auto" role="img" aria-label="On the left, your logs in shadow mode: a new checkout error, payment processor acme-pay did not answer within 30s, and a burst of the known payment declined for order card_expired error among ordinary cart reads; on the right, the Decisions Shadow tab with two would have alerted rows for checkout-api: one entry per source and pattern, the acme-pay timeout from source prod with verdict unknown and 60 signals, and the declined card pattern from source prod with verdict spike and 180 signals, a known pattern far above normal; a crossed out bell shows that nothing is sent, no Slack, no email, no on call">
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="390" viewBox="0 0 760 390" style="max-width:100%;height:auto" role="img" aria-label="On the left, your logs in shadow mode: a new checkout error, payment processor acme-pay did not answer within 30s, and a burst of the known payment declined for order card_expired error among ordinary cart reads; on the right, the Decisions Shadow tab with two would have alerted rows for checkout-api: one entry per source and pattern, the acme-pay timeout from source prod with verdict New and 60 signals, and the declined card pattern from source prod with verdict Spike and 180 signals, a known pattern far above normal; a crossed out bell shows that nothing is sent, no Slack, no email, no on call">
   <title>Shadow mode shows what it would have alerted on</title>
-  <desc>Left: a log stream with a new acme-pay timeout and a burst of a known declined card error; right: the Decisions Shadow list with one would have alerted row for each, verdicts unknown and spike, and a crossed out bell because nothing is sent</desc>
+  <desc>Left: a log stream with a new acme-pay timeout and a burst of a known declined card error; right: the Decisions Shadow list with one would have alerted row for each, verdicts New and Spike, and a crossed out bell because nothing is sent</desc>
   <defs>
     <style>
       text{font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;fill:#000000}
@@ -53,7 +53,7 @@
   <rect x="416" y="120" width="308" height="94" rx="10" fill="#FFFFFF" stroke="#12222F" stroke-width="1.5"/>
   <text x="428" y="142" class="f12 b nm">checkout-api</text>
   <rect x="514" y="129" width="62" height="18" rx="9" fill="#BACFE3" stroke="#12222F"/>
-  <text x="545" y="142" class="c f11 mid">unknown</text>
+  <text x="545" y="142" class="c f11 mid">New</text>
   <text x="712" y="142" class="f11 b sec end">would have alerted</text>
   <text x="428" y="164" class="c f10">checkout error: payment processor acme-pay</text>
   <text x="440" y="178" class="c f10">did not answer within 30s</text>
@@ -62,7 +62,7 @@
   <rect x="416" y="222" width="308" height="78" rx="10" fill="#FFFFFF" stroke="#12222F" stroke-width="1.5"/>
   <text x="428" y="244" class="f12 b nm">checkout-api</text>
   <rect x="514" y="231" width="50" height="18" rx="9" fill="#BACFE3" stroke="#12222F"/>
-  <text x="539" y="244" class="c f11 mid">spike</text>
+  <text x="539" y="244" class="c f11 mid">Spike</text>
   <text x="712" y="244" class="f11 b sec end">would have alerted</text>
   <text x="428" y="266" class="c f10">payment declined for order &lt;*&gt; (card_expired)</text>
   <text x="428" y="288" class="f11 sec">Source prod, Signals 180, far above normal</text>

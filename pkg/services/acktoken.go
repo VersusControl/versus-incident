@@ -10,10 +10,14 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/config"
+	"github.com/VersusControl/versus-incident/pkg/logging"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/VersusControl/versus-incident/pkg/storage"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 // The ack link delivered through an alert channel authorizes acknowledging an
@@ -43,16 +47,35 @@ const (
 )
 
 // ackSigningKey is the process-wide HMAC key used to sign and verify ack
-// tokens. Set once at startup by InitAckSigningKey. Never logged.
-var ackSigningKey []byte
+// tokens. Set by InitAckSigningKey. Never logged.
+var ackSigningKey atomic.Pointer[[]byte]
+
+// ackKeyMissing is set while the key all instances share can't be read.
+// Alerts then carry no link, since none could be accepted.
+var ackKeyMissing atomic.Bool
+
+var (
+	// ackKeyWait is how long a start waits for the shared key.
+	ackKeyWait = 5 * time.Second
+	// ackKeyRetry and ackKeyRetryMax pace the tries after a failed one.
+	ackKeyRetry, ackKeyRetryMax = time.Second, time.Minute
+)
 
 // SetAckSigningKey installs the HMAC key used to sign and verify ack tokens.
 // Called once from main after storage is wired; tests set it directly.
-func SetAckSigningKey(k []byte) { ackSigningKey = k }
+func SetAckSigningKey(k []byte) {
+	ackSigningKey.Store(&k)
+	ackKeyMissing.Store(false)
+}
 
 // AckSigningKey returns the installed ack signing key, or nil when none has
 // been configured (in which case ack verification fails closed).
-func AckSigningKey() []byte { return ackSigningKey }
+func AckSigningKey() []byte {
+	if key := ackSigningKey.Load(); key != nil {
+		return *key
+	}
+	return nil
+}
 
 // SignAckToken returns base64url(HMAC-SHA256(key, incidentID + "." + exp)).
 // It is pure — the signature depends only on its arguments — so it is the
@@ -111,7 +134,9 @@ func AckURL(cfg *config.Config, incidentID string, ttl time.Duration) string {
 //  1. Generate a random 32-byte key and persist it generate-once via the
 //     storage.BlobCreator seam under ackSigningKeyBlob. Exactly one instance
 //     wins the create; every instance then adopts the surviving bytes, so all
-//     replicas sign with the same key and links survive restarts.
+//     replicas sign with the same key and links survive restarts. When the
+//     storage fails, it returns nil and tries again in the background: a key
+//     of its own would sign links the other instances refuse.
 //  2. If the backend does not implement BlobCreator, fall back to
 //     config.GatewaySecret when set (stable across restarts, operator-owned).
 //  3. Otherwise generate an ephemeral in-memory key and warn that ack links
@@ -119,9 +144,28 @@ func AckURL(cfg *config.Config, incidentID string, ttl time.Duration) string {
 //
 // The key is never logged.
 func InitAckSigningKey(store storage.Provider, cfg *config.Config) []byte {
-	if key := generateAndPersistAckKey(store); key != nil {
-		SetAckSigningKey(key)
-		return key
+	if creator, ok := store.(storage.BlobCreator); ok {
+		ackSigningKey.Store(nil)
+		ackKeyMissing.Store(true)
+		first := make(chan error, 1)
+		safego.Go("acknowledge link key", func() { shareAckKey(store, creator, first) })
+		limit := time.NewTimer(ackKeyWait)
+		defer limit.Stop()
+		var err error
+		select {
+		case err = <-first:
+		case <-limit.C:
+			err = fmt.Errorf("no answer within %s", ackKeyWait)
+		}
+		if err == nil {
+			return AckSigningKey()
+		}
+		if !errors.Is(err, storage.ErrUnsupported) {
+			if AckSigningKey() == nil {
+				log.Printf("ack: WARNING the key for acknowledge links could not be read or saved, so alerts have no acknowledge link until it can; Versus keeps trying, check the storage: %s", utils.SafeErrorText(err))
+			}
+			return AckSigningKey()
+		}
 	}
 	if cfg != nil {
 		if s := strings.TrimSpace(cfg.GatewaySecret); s != "" {
@@ -129,43 +173,64 @@ func InitAckSigningKey(store storage.Provider, cfg *config.Config) []byte {
 			return []byte(s)
 		}
 	}
-	key := make([]byte, ackSigningKeyLen)
-	if _, err := rand.Read(key); err != nil {
-		log.Printf("ack: failed to generate an ephemeral signing key: %v", err)
-	}
+	key := newAckKey()
 	log.Printf("ack: WARNING using an in-memory ack signing key — ack links will not survive a restart; configure a database storage backend or gateway_secret for a stable key")
 	SetAckSigningKey(key)
 	return key
 }
 
-// generateAndPersistAckKey elects a single generated key across every instance
-// sharing the store via CreateBlobIfAbsent, returning the surviving bytes. It
-// returns nil when the backend does not implement BlobCreator or the
-// create/read path fails, so the caller can fall back.
-func generateAndPersistAckKey(store storage.Provider) []byte {
-	bc, ok := store.(storage.BlobCreator)
-	if !ok {
-		return nil
+func newAckKey() []byte {
+	key := make([]byte, ackSigningKeyLen)
+	_, _ = rand.Read(key) // never fails
+	return key
+}
+
+// shareAckKey installs the key all instances share, trying until it can. first
+// gets the result of the first try.
+func shareAckKey(store storage.Provider, creator storage.BlobCreator, first chan<- error) {
+	for pause := ackKeyRetry; ; pause = min(2*pause, ackKeyRetryMax) {
+		var key []byte
+		err := safego.Call("acknowledge link key", func() (err error) {
+			key, err = sharedAckKey(store, creator)
+			return err
+		})
+		switch {
+		case err == nil:
+			SetAckSigningKey(key)
+		case errors.Is(err, storage.ErrUnsupported):
+			ackKeyMissing.Store(false)
+		}
+		select {
+		case first <- err:
+		default:
+		}
+		if !ackKeyMissing.Load() {
+			return
+		}
+		logging.Debugf("ack: the shared key is not there yet: %s", utils.SafeErrorText(err))
+		time.Sleep(pause)
 	}
-	candidate := make([]byte, ackSigningKeyLen)
-	if _, err := rand.Read(candidate); err != nil {
-		log.Printf("ack: failed to generate a signing key: %v", err)
-		return nil
-	}
-	written, err := bc.CreateBlobIfAbsent(ackSigningKeyBlob, candidate)
+}
+
+// sharedAckKey elects a single generated key across every instance sharing the
+// store and returns the surviving bytes.
+func sharedAckKey(store storage.Provider, creator storage.BlobCreator) ([]byte, error) {
+	candidate := newAckKey()
+	written, err := creator.CreateBlobIfAbsent(ackSigningKeyBlob, candidate)
 	if err != nil {
-		log.Printf("ack: failed to persist the signing key: %v", err)
-		return nil
+		return nil, err
 	}
 	if written {
-		return candidate
+		return candidate, nil
 	}
 	// Another instance (or a prior boot) already wrote the key; adopt the
 	// surviving bytes so every replica signs identically.
 	surviving, err := store.ReadBlob(ackSigningKeyBlob)
-	if err != nil || len(surviving) == 0 {
-		log.Printf("ack: failed to read the persisted signing key: %v", err)
-		return nil
+	if err != nil {
+		return nil, err
 	}
-	return surviving
+	if len(surviving) == 0 {
+		return nil, errors.New("the saved key is empty")
+	}
+	return surviving, nil
 }

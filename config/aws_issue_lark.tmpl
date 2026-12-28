@@ -1,20 +1,20 @@
-{{ if eq .IssueAlert "coverage" }}⚪ **Not read**{{ else if eq .IssueAlert "first_read" }}🔵 **First read**{{ else if eq .Severity "critical" }}🔴 **Critical**{{ else }}🟠 **High**{{ end }} {{ escapeLark (or .AlertName "AWS issue") }}
+{{ if eq .IssueAlert "coverage" }}⚪ **Not read**{{ else if eq .IssueAlert "first_read" }}🔵 **First read**{{ else if eq .Severity "critical" }}🔴 **Critical**{{ else }}🟠 **High**{{ end }} {{ escapeLarkPlain (or .AlertName "AWS issue") }}
 {{ if .Where }}
-{{ escapeLark .Where }}
+{{ escapeLarkPlain .Where }}
 {{ end }}{{ if .Reopened }}
-**Why it reopened:** {{ escapeLark .Reopened }}
+**Why it reopened:** {{ escapeLarkPlain .Reopened }}
 {{ end }}{{ if .Evidence }}
-{{ range .Evidence }}- {{ escapeLark . }}
+{{ range .Evidence }}- {{ escapeLarkPlain . }}
 {{ end }}{{ end }}{{ if .LikelyCause }}
-**Likely cause:** {{ escapeLark .LikelyCause }}
+**Likely cause:** {{ escapeLarkPlain .LikelyCause }}
 {{ end }}{{ if .Steps }}
 **What to do**
-{{ range .Steps }}- {{ escapeLark .text }}
+{{ range .Steps }}- {{ escapeLarkPlain .text }}
 {{ if .command }}
 {{ larkCodeBlock .command }}
 
 {{ end }}{{ end }}{{ end }}{{ if .Notes }}
-{{ range .Notes }}- {{ escapeLark . }}
+{{ range .Notes }}- {{ escapeLarkPlain . }}
 {{ end }}{{ end }}{{ if .AckURL }}[Acknowledge]({{ .AckURL }})
-{{ end }}{{ range .Links }}[{{ escapeLark .label }}]({{ .url }})
+{{ end }}{{ range .Links }}[{{ escapeLarkPlain .label }}]({{ .url }})
 {{ end }}

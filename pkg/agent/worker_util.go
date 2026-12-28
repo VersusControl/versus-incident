@@ -3,6 +3,8 @@ package agent
 import (
 	"os"
 	"time"
+
+	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 // ANSI color codes used to make agent detection lines stand out from
@@ -47,5 +49,5 @@ func truncateString(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "…"
+	return utils.FirstBytes(s, n) + "…"
 }

@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="214" viewBox="0 0 760 214" style="max-width:100%;height:auto" role="img" aria-label="Slack message from the Versus app in the alerts channel with a red side bar, rendered by the quickstart template from the sample Alertmanager alert: first line, a fire emoji, FIRING in bold, then HighErrorRate (1 alert); second line, a bullet, CRITICAL in bold, on, checkout-api:8080 in inline code, then 5xx error rate above 5% for 5 minutes; third line, indented and in italics, checkout-api is returning 503 on POST /api/orders">
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="214" viewBox="0 0 760 214" style="max-width:100%;height:auto" role="img" aria-label="Slack message from the Versus app in the alerts channel with a red side bar, rendered by the quickstart template from the sample Alertmanager alert: first line, a fire emoji, FIRING: HighErrorRate in bold, then (1 alert); second line, CRITICAL in bold, on, checkout-api:8080 in inline code, then 5xx error rate above 5% for 5 minutes; third line, indented and in italics, checkout-api is returning 503 on POST /api/orders">
   <title>Slack message from the webhook quickstart template</title>
   <desc>The sample Alertmanager alert rendered by templates/slack_message.tmpl: FIRING HighErrorRate with one alert, CRITICAL on checkout-api:8080, and the alert description in italics</desc>
   <defs>
@@ -35,12 +35,12 @@
   <rect x="72" y="96" width="4" height="72" rx="2" fill="#C70039"/>
 
   <!-- inline code background -->
-  <rect class="code" x="185.5" y="125" width="129" height="18" rx="3"/>
+  <rect class="code" x="176.5" y="125" width="129" height="18" rx="3"/>
 
   <!-- message -->
   <text x="88" y="114">🔥</text>
-  <text x="110" y="114"><tspan class="b">FIRING</tspan> · HighErrorRate (1 alert)</text>
-  <text x="88" y="138">• <tspan class="b">CRITICAL</tspan> on <tspan class="ic" dx="4">checkout-api:8080</tspan><tspan dx="4">: 5xx error rate above 5% for 5 minutes</tspan></text>
+  <text x="110" y="114"><tspan class="b">FIRING: HighErrorRate</tspan> (1 alert)</text>
+  <text x="88" y="138"><tspan class="b">CRITICAL</tspan> on <tspan class="ic" dx="4">checkout-api:8080</tspan><tspan dx="4">: 5xx error rate above 5% for 5 minutes</tspan></text>
   <text class="i" x="96" y="160">checkout-api is returning 503 on POST /api/orders.</text>
 
   <text class="s" x="24" y="196">Rendered from payloads/alertmanager.json by templates/slack_message.tmpl</text>

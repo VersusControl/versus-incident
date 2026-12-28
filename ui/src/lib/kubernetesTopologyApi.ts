@@ -1,4 +1,5 @@
 import { ApiError, AUTH_EXPIRED_EVENT, kubernetesClusterPath, type KubernetesSync } from "./api";
+import { serverError, statusSentence } from "./plainText";
 
 // The Kubernetes Topology map's reads: one level at a time (namespaces, the
 // apps in one namespace, or one resource with what it links to directly and
@@ -177,8 +178,8 @@ async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
   if (!res.ok) {
     if (res.status === 401) window.dispatchEvent(new Event(AUTH_EXPIRED_EVENT));
     const payload = body && typeof body === "object" && "error" in body ? (body as { error: unknown }).error : null;
-    const message = typeof payload === "string" ? payload : payload && typeof payload === "object" && "message" in payload ? String((payload as { message: unknown }).message) : `HTTP ${res.status}`;
-    const failure = new ApiError(res.status, message, body);
+    const message = typeof payload === "string" ? payload : payload && typeof payload === "object" && "message" in payload ? String((payload as { message: unknown }).message) : "";
+    const failure = new ApiError(res.status, serverError(message, statusSentence(res.status)), body);
     const retryAfter = res.headers?.get("Retry-After");
     if (retryAfter && /^\d+$/.test(retryAfter)) failure.retryAfterMs = Number(retryAfter) * 1000;
     throw failure;

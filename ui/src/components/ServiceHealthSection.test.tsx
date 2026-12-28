@@ -167,6 +167,8 @@ describe("ServiceHealthSection", () => {
     const coverage = await screen.findByTestId("service-health-coverage-summary");
     expect(screen.queryByTestId("service-health-preview")).toBeNull();
     expect(coverage.textContent).toContain("1 with data");
+    expect(within(coverage).getByText("1 service")).toBeTruthy();
+    expect(within(coverage).getByText("1 needs attention")).toBeTruthy();
     expect(screen.queryByText(/Apdex|latency|error rate/i)).toBeNull();
     expect(screen.queryByText(/silent|regression/i)).toBeNull();
   });
@@ -222,7 +224,7 @@ describe("ServiceHealthSection", () => {
     await user.keyboard("{Enter}");
 
     expect(within(screen.getByRole("dialog")).getByText("checkout")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "database, No health snapshot" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "database, No health data" })).toBeTruthy();
   });
 
   it("keeps a healthy heatmap when the independent topology request fails", async () => {
@@ -251,7 +253,7 @@ describe("ServiceHealthSection", () => {
     vi.mocked(api.getServiceTopology).mockRejectedValue(new ApiError(status, "private tenant policy"));
     const { container } = renderSection();
 
-    expect(await screen.findByText("Service topology is unavailable for this session.")).toBeTruthy();
+    expect(await screen.findByText("Your role does not allow the service map. Ask an admin for access.")).toBeTruthy();
     expect(screen.getByRole("button", { name: tileName("checkout") })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
     expect(container.querySelector(".lucide-lock-keyhole")).toBeTruthy();
@@ -350,12 +352,12 @@ describe("ServiceHealthSection", () => {
     if (status === 401) {
       expect(await screen.findByText("Your session is no longer authorized.")).toBeTruthy();
     } else if (status === 403) {
-      expect(await screen.findByText("Service Health is unavailable for this session.")).toBeTruthy();
+      expect(await screen.findByText("Your role does not allow service health. Ask an admin for access.")).toBeTruthy();
     } else {
       expect(await screen.findByText("Couldn't load Service Health")).toBeTruthy();
     }
     expect(await screen.findByRole("listitem", { name: "checkout depends on database" })).toBeTruthy();
-    expect(screen.getAllByRole("button", { name: "checkout, No health snapshot" }).length).toBeGreaterThan(0);
+    expect(screen.getAllByRole("button", { name: "checkout, No health data" }).length).toBeGreaterThan(0);
     expect(screen.queryByTestId("service-health-preview")).toBeNull();
     if (status === 401 || status === 403) {
       expect(document.body.textContent).not.toContain("private health failure");

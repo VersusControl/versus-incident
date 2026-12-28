@@ -46,7 +46,7 @@ func TestChangesRouteLocksLongWindows(t *testing.T) {
 	app := changesApp(t, map[string]bool{string(core.PermissionInfrastructureView): true})
 	for _, window := range []string{"7d", "168h", "25h"} {
 		res, body := awsTestRequest(t, app, http.MethodGet, "/api/admin/aws/changes?window="+window, "")
-		if res.StatusCode != fiber.StatusForbidden || string(body) != `{"error":"window_locked","max_window":"24h","tier":"enterprise"}` {
+		if res.StatusCode != fiber.StatusForbidden || string(body) != `{"code":"window_locked","error":"Changes go back at most 24 hours here. Pick a shorter time window.","max_window":"24h","tier":"enterprise"}` {
 			t.Fatalf("window %s = %d %s", window, res.StatusCode, body)
 		}
 	}
@@ -87,7 +87,7 @@ func TestChangesRoutesRefuseFinOpsOnlyCaller(t *testing.T) {
 		{http.MethodPut, "/api/admin/aws/changes/preferences", `{"services":[]}`},
 	} {
 		res, body := awsTestRequest(t, app, route.method, route.path, route.body)
-		if res.StatusCode != fiber.StatusForbidden || string(body) != `{"code":"permission_required","error":"infrastructure:view permission is required","permission":"infrastructure:view"}` {
+		if res.StatusCode != fiber.StatusForbidden || string(body) != `{"code":"permission_required","error":"Your role doesn't allow this. Ask an admin for access.","permission":"infrastructure:view"}` {
 			t.Fatalf("%s %s with only finops:view = %d %s", route.method, route.path, res.StatusCode, body)
 		}
 	}
@@ -181,7 +181,7 @@ func TestChangesRouteLimitsSeamUnlocksLongerWindows(t *testing.T) {
 		}
 	}
 	res, body := awsTestRequest(t, app, http.MethodGet, "/api/admin/aws/changes?window=8d", "")
-	if res.StatusCode != fiber.StatusForbidden || string(body) != `{"error":"window_locked","max_window":"7d","tier":"enterprise"}` {
+	if res.StatusCode != fiber.StatusForbidden || string(body) != `{"code":"window_locked","error":"Changes go back at most 7 days here. Pick a shorter time window.","max_window":"7d","tier":"enterprise"}` {
 		t.Fatalf("8d window = %d %s", res.StatusCode, body)
 	}
 	now := time.Now().UTC()

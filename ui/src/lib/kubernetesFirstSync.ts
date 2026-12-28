@@ -20,7 +20,7 @@ export function isPreparing(cluster: PreparingSignals): boolean {
 // records a first ready publication, not merely a core-only publication.
 export const firstSyncSteps = [
   { id: "connected", label: "Connected to the cluster", active: "Connecting to the cluster" },
-  { id: "listing", label: "Listing resources", active: "Listing resources" },
+  { id: "listing", label: "Reading resources", active: "Reading resources" },
   { id: "building", label: "Building issues and timeline", active: "Building issues and timeline" },
   { id: "metrics", label: "Reading CPU and memory usage", active: "Reading CPU and memory usage" },
 ] as const;

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 )
 
 const inventoryAuthorityProbeInterval = time.Second
@@ -198,18 +199,32 @@ func (state *inventoryAuthorityProofState) verify(ctx context.Context, binding, 
 		call := &inventoryAuthorityCall{binding: binding, episode: episode, done: make(chan struct{})}
 		state.running = call
 		state.mu.Unlock()
-		result := probe()
+		return state.probe(call, probe, func(answered bool) {
+			state.binding, state.episode = binding, episode
+			state.completed = answered
+		})
+	}
+}
+
+// probe runs call, records its result and frees the callers that wait for it.
+// record runs under the lock and is told whether the probe returned: one that
+// panicked proves nothing, and is asked again after the interval.
+func (state *inventoryAuthorityProofState) probe(call *inventoryAuthorityCall, probe func() error, record func(answered bool)) error {
+	answered := false
+	result := unverifiedInventoryAuthority(safego.ErrPanic)
+	defer func() {
 		state.mu.Lock()
+		defer state.mu.Unlock()
 		call.err = result
 		state.running = nil
-		state.binding, state.episode = binding, episode
 		state.result = result
-		state.completed = true
+		record(answered)
 		state.next = state.now().Add(inventoryAuthorityProbeInterval)
 		close(call.done)
-		state.mu.Unlock()
-		return result
-	}
+	}()
+	result = probe()
+	answered = true
+	return result
 }
 
 // A short scoped control-read cache coalesces concurrent UI polling without
@@ -243,18 +258,11 @@ func (state *inventoryAuthorityProofState) verifyCurrentRead(ctx context.Context
 		call := &inventoryAuthorityCall{binding: binding, done: make(chan struct{})}
 		state.running = call
 		state.mu.Unlock()
-		result := probe()
-		state.mu.Lock()
-		call.err = result
-		call.abandoned = ctx.Err() != nil
-		state.running = nil
-		state.binding = binding
-		state.result = result
-		state.completed = ctx.Err() == nil
-		state.next = state.now().Add(inventoryAuthorityProbeInterval)
-		close(call.done)
-		state.mu.Unlock()
-		return result
+		return state.probe(call, probe, func(answered bool) {
+			call.abandoned = ctx.Err() != nil
+			state.binding = binding
+			state.completed = answered && ctx.Err() == nil
+		})
 	}
 }
 

@@ -13,7 +13,12 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import { api, ApiError, type ServiceIncidentRecent, type ServicePattern } from "@/lib/api";
-import { fmtAbs, fmtRel, formatDuration, incidentTitle } from "@/lib/format";
+import { displayService, fmtAbs, fmtRel, incidentTitle } from "@/lib/format";
+import { firstSeen, traceQueryService, unnamedService } from "@/lib/serviceNames";
+import { facetParam } from "@/lib/listFilters";
+import { graceRemainingLabel } from "@/lib/serviceGrace";
+import { GracePill } from "@/components/GracePill";
+import { NoServiceHelp, TraceQueryHelp } from "@/components/NoServiceHelp";
 import { tsValue, useSortableRows } from "@/lib/sortRows";
 import {
   learnExcludeGate,
@@ -33,13 +38,14 @@ import { SkCard } from "@/components/Skeleton";
 import { PeekPanel, PeekField } from "@/components/PeekPanel";
 import { PatternBaselines } from "@/components/PatternBaselines";
 import { SortHeader } from "@/components/SortHeader";
+import { errorSentence } from "@/lib/plainText";
 
 // ServiceDetailPage — the per-service drill-down reached from the Services list.
 // It stitches together four sections:
-//   • Overview        — first-seen + grace status (OSS)
-//   • Logs & patterns — the log-pattern catalog scoped to this service (OSS)
-//   • Incidents       — a bounded recent-incident summary (OSS)
-//   • Metrics & Traces — the Enterprise /intel half
+//   Overview        — first-seen + grace status (OSS)
+//   Logs & patterns — the log-pattern catalog scoped to this service (OSS)
+//   Incidents       — a bounded recent-incident summary (OSS)
+//   Metrics & Traces — the Enterprise /intel half
 //
 // The Metrics & Traces section degrades PURELY off HTTP status: 403 (licensed
 // but feature-off) or 404 (OSS binary — endpoint absent) renders the locked
@@ -142,7 +148,7 @@ function ServiceLearnToggle({ name }: { name: string }) {
     onError: (err) =>
       toast.push({
         title: "Couldn't update learning policy",
-        description: err instanceof Error ? err.message : String(err),
+        description: errorSentence(err),
         tone: "error",
       }),
   });
@@ -179,9 +185,9 @@ function ServiceLearnToggle({ name }: { name: string }) {
         </div>
         <div className="text-2xs text-ink-400">
           {excluded
-            ? "The agent fully ignores this service across training, shadow and detect — it is never learned, evaluated, or alerted on."
-            : "The agent watches this service in every mode. Turn on to fully ignore it — no learning, evaluation, or alerts."}
-          {readOnly && " Requires the admin role to change."}
+            ? "The agent learns nothing from this service and sends no alerts about it, in every mode."
+            : "When on, the agent learns nothing from this service and sends no alerts about it, in every mode."}
+          {readOnly && " Ask an admin to change this."}
         </div>
       </div>
     </div>
@@ -218,7 +224,7 @@ function MetricsTracesSection({ name }: { name: string }) {
     onError: (err) =>
       toast.push({
         title: "Couldn't update learning policy",
-        description: err instanceof Error ? err.message : String(err),
+        description: errorSentence(err),
         tone: "error",
       }),
   });
@@ -306,7 +312,7 @@ function MetricsTracesSection({ name }: { name: string }) {
             )}
             {gate === "readonly" && (
               <p className="text-2xs text-ink-400">
-                Ignore rules are read-only — the admin role (runtime:manage) is required to change them.
+                Ask an admin to change this.
               </p>
             )}
             <Link className="link inline-flex items-center gap-1" to="/agent/metrics">
@@ -398,7 +404,7 @@ export function ServiceDetailPage() {
     <>
       <TopBar
         title="Services"
-        subtitle={name}
+        subtitle={displayService(name)}
         actions={
           <Link className="btn" to="/agent/services">
             <ArrowLeft size={12} /> All services
@@ -411,10 +417,18 @@ export function ServiceDetailPage() {
 
         {notFound && (
           <div className="card p-6">
-            <EmptyState
-              title={`No service named "${name}".`}
-              hint="It may not have been discovered yet, or the name is misspelled."
-            />
+            {name === unnamedService ? (
+              <EmptyState
+                title="No details to show"
+                hint="Log lines without a service name have their patterns in Logs."
+                action={<Link className="btn" to={`/agent/logs?${new URLSearchParams({ [facetParam("service")]: unnamedService })}`}>Open Logs</Link>}
+              />
+            ) : (
+              <EmptyState
+                title={`No service named "${displayService(name)}"`}
+                hint="Check the name. A service appears once the agent finds its name in a log line."
+              />
+            )}
           </div>
         )}
 
@@ -423,7 +437,7 @@ export function ServiceDetailPage() {
             error={error}
             onRetry={() => refetch()}
             retrying={isRefetching}
-            context="Couldn't load service detail"
+            context="Couldn't load this service"
           />
         )}
 
@@ -440,11 +454,9 @@ export function ServiceDetailPage() {
                   <dt className="text-2xs uppercase tracking-wide text-ink-400">
                     First seen
                   </dt>
-                  <dd className="text-xs text-ink-100" title={fmtAbs(data.first_seen)}>
-                    {fmtAbs(data.first_seen)}{" "}
-                    <span className="text-ink-400">
-                      ({fmtRel(data.first_seen)})
-                    </span>
+                  <dd className="text-xs text-ink-100" title={firstSeen(data.first_seen).title}>
+                    {firstSeen(data.first_seen).when}{" "}
+                    {firstSeen(data.first_seen).ago && <span className="text-ink-400">({firstSeen(data.first_seen).ago})</span>}
                   </dd>
                 </div>
                 <div>
@@ -452,24 +464,25 @@ export function ServiceDetailPage() {
                     Status
                   </dt>
                   <dd className="text-xs">
-                    {data.in_grace ? (
-                      <Pill tone="warn">in grace</Pill>
-                    ) : (
-                      <Pill tone="good">tracked</Pill>
-                    )}
+                    <GracePill inGrace={data.in_grace} />
                   </dd>
                 </div>
-                <div>
-                  <dt className="text-2xs uppercase tracking-wide text-ink-400">
-                    Grace remaining
-                  </dt>
-                  <dd className="text-xs text-ink-100">
-                    {data.in_grace
-                      ? formatDuration(data.grace_seconds_remaining * 1000)
-                      : "—"}
-                  </dd>
-                </div>
+                {data.in_grace && (
+                  <div>
+                    <dt className="text-2xs uppercase tracking-wide text-ink-400">
+                      Grace left
+                    </dt>
+                    <dd className="text-xs text-ink-100">
+                      {graceRemainingLabel(data.in_grace, data.grace_seconds_remaining)}
+                    </dd>
+                  </div>
+                )}
               </dl>
+              {(name === unnamedService || name === traceQueryService) && (
+                <div className="mt-3 border-t border-ink-700 pt-3">
+                  {name === unnamedService ? <NoServiceHelp /> : <TraceQueryHelp />}
+                </div>
+              )}
               {/* Disable-Learn toggle (Enterprise) — absent on an
                   unlicensed/OSS binary, read-only without runtime:manage. */}
               {name && <ServiceLearnToggle name={name} />}
@@ -482,7 +495,7 @@ export function ServiceDetailPage() {
                 <h2 className="text-sm font-semibold text-ink-50">
                   Logs & patterns
                 </h2>
-                <Pill className="ml-1">{data.counts.patterns}</Pill>
+                <Pill className="ml-1">{data.counts.patterns.toLocaleString("en-US")}</Pill>
               </div>
               <table className="ddt">
                 <thead>
@@ -507,7 +520,7 @@ export function ServiceDetailPage() {
                       <td colSpan={6}>
                         <EmptyState
                           title="No log patterns for this service yet."
-                          hint="Patterns appear once the agent clusters this service's logs."
+                          hint="Patterns appear once the agent reads this service's logs."
                         />
                       </td>
                     </tr>
@@ -536,7 +549,7 @@ export function ServiceDetailPage() {
                           {p.template || p.id}
                         </Link>
                       </td>
-                      <td className="tabular-nums">{p.count}</td>
+                      <td className="tabular-nums">{p.count.toLocaleString("en-US")}</td>
                       <td>
                         <VerdictPill verdict={p.verdict} />
                       </td>
@@ -560,7 +573,7 @@ export function ServiceDetailPage() {
               <div className="flex flex-wrap items-center gap-2 p-4 pb-3">
                 <ShieldAlert size={14} className="text-ink-300" />
                 <h2 className="text-sm font-semibold text-ink-50">Incidents</h2>
-                <Pill className="ml-1">{data.incidents.count}</Pill>
+                <Pill className="ml-1">{data.incidents.count.toLocaleString("en-US")}</Pill>
                 <span className="text-2xs text-ink-400">
                   {countWindowLabel(data.incidents.count_window, "short")}
                 </span>
@@ -651,7 +664,7 @@ export function ServiceDetailPage() {
             <div className="flex items-center gap-2">
               <VerdictPill verdict={peekPattern.verdict} />
               <span className="text-2xs text-ink-400">
-                {peekPattern.source || "no source"}
+                {peekPattern.source || "No source"}
               </span>
             </div>
 
@@ -661,7 +674,7 @@ export function ServiceDetailPage() {
 
             <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
               <PeekField label="Count">
-                <span className="tabular-nums">{peekPattern.count}</span>
+                <span className="tabular-nums">{peekPattern.count.toLocaleString("en-US")}</span>
               </PeekField>
               <PeekField label="Last seen">
                 <span title={fmtAbs(peekPattern.last_seen)}>

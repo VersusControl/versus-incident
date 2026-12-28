@@ -1,0 +1,5 @@
+# History in AWS S3 through IRSA on the worker ServiceAccount.
+-f
+values/learning-worker.yaml
+-f
+values/learning-worker-history-aws.yaml

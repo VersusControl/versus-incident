@@ -28,9 +28,16 @@ COPY --from=ui-build /ui/dist ./ui/dist
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -installsuffix cgo -o /build/run ./cmd
 
 # --- Final image ---
-FROM alpine:3.25
-RUN apk add --no-cache ca-certificates tzdata
+# No shell and no package manager. The base image brings the CA certificates and
+# the time zones, and runs the process as user 65532. The digest names the image
+# for every architecture.
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+COPY --from=build /build/config /app/config
+COPY --from=build /build/run /app/run
+
+# File storage writes here. The folder belongs to the user the process runs as,
+# and a new named volume takes over that owner. /srv is an empty folder.
+COPY --from=build --chown=65532:65532 /srv /app/data
+
 WORKDIR /app
-COPY --from=build /build/config config
-COPY --from=build /build/run .
 CMD ["/app/run"]

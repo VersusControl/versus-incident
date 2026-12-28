@@ -31,9 +31,14 @@ alert:
 # Acknowledge button itself (alert.slack.messageProperties).
 templates:
   slack: |
-    {{- range .alerts }}
-    *{{ .status | upper }}: {{ .labels.alertname }}* ({{ or .labels.severity "none" }})
-    {{ or .annotations.summary .annotations.description "No description." }}
+    {{- range describeAlerts . }}
+    *{{ .Status | upper }}: {{ escapeSlack (or .Title "Alert") }}* ({{ escapeSlack (or .Severity "none") }})
+    {{ escapeSlack (or .Text .Logs "No description.") }}
+    {{- end }}
+    {{- if slackURL .AckURL }}
+    <{{ slackURL .AckURL }}|Acknowledge>
+    {{- else if .AckURL }}
+    Acknowledge: {{ escapeSlack .AckURL }}
     {{- end }}
 
 # On-call escalation is off. To page PagerDuty when an alert is not

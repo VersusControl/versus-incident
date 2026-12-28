@@ -26,7 +26,7 @@ shows **Sign in with Microsoft**. `maria@acme.com` signs in and lands as a
 | Item | Where it comes from |
 |---|---|
 | Access to the Microsoft Entra admin center | [entra.microsoft.com](https://entra.microsoft.com) or the Azure portal |
-| The Versus redirect URL | **Admin → Identity providers → Add identity provider**, field **Redirect URL (callback)** |
+| The Versus redirect URL | **Admin → Identity providers**, click **Add**, field **Redirect URL (callback)** |
 | Your email domain | For example `acme.com` |
 
 ## 1. Register the app in Entra ID
@@ -49,7 +49,8 @@ shows **Sign in with Microsoft**. `maria@acme.com` signs in and lands as a
 
 ## 2. Add the provider in Versus
 
-In **Admin → Identity providers**, click **Add identity provider**:
+Open **Admin → Identity providers**. At the top right of the Identity providers
+card, click **Add** and fill in the form:
 
 | Field | Value |
 |---|---|

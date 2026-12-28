@@ -99,3 +99,28 @@ func TestIntakeSettings_RequiresGatewaySecret(t *testing.T) {
 		t.Fatalf("status = %d, want 401 without the gateway secret", resp.StatusCode)
 	}
 }
+
+// Settings that can't be read are an error. The defaults in their place could
+// show the opposite of what is saved.
+func TestIntakeSettings_UnreadableIsAnError(t *testing.T) {
+	loadGatewayConfig(t, intakeSecret)
+	config.GetConfig().GatewaySecret = intakeSecret
+	saved := storage.NewMemory()
+	if err := saved.WriteBlob(services.IntakeSettingsBlobName, []byte("{")); err != nil {
+		t.Fatal(err)
+	}
+	services.SetStorage(saved)
+	t.Cleanup(func() { services.SetStorage(nil) })
+	app := fiber.New()
+	NewIncidentAdminController().Register(app.Group("/api"))
+	req := httptest.NewRequest("GET", "/api/admin/incidents/intake-settings", nil)
+	req.Header.Set("X-Gateway-Secret", intakeSecret)
+	res, err := app.Test(req, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != fiber.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", res.StatusCode)
+	}
+}

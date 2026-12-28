@@ -45,7 +45,7 @@ func onlyIncident(t *testing.T, content map[string]interface{}, params ...*map[s
 	if err := CreateIncident("", &content, params...); err != nil {
 		t.Fatalf("CreateIncident: %v", err)
 	}
-	recs, err := mem.ListIncidents(0)
+	recs, err := storedIncidents(mem)
 	if err != nil {
 		t.Fatalf("ListIncidents: %v", err)
 	}
@@ -111,7 +111,7 @@ func TestCreateIncident_WebhookAutoResolve(t *testing.T) {
 			if err := CreateIncident("", &c); err != nil {
 				t.Fatalf("CreateIncident: %v", err)
 			}
-			recs, _ := mem.ListIncidents(0)
+			recs, _ := storedIncidents(mem)
 			if len(recs) != 1 {
 				t.Fatalf("expected 1 incident, got %d", len(recs))
 			}
@@ -155,7 +155,7 @@ func TestCreateIncident_WebhookAutoResolve(t *testing.T) {
 		if err := CreateIncident("", &content); err != nil {
 			t.Fatalf("CreateIncident: %v", err)
 		}
-		recs, _ := mem.ListIncidents(0)
+		recs, _ := storedIncidents(mem)
 		if len(recs) != 1 {
 			t.Fatalf("expected 1 incident, got %d", len(recs))
 		}

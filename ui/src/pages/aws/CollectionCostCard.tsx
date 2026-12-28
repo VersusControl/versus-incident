@@ -93,22 +93,18 @@ function EstimateLines({ view }: { view: CollectionCostView }) {
 }
 
 /**
- * The slowed reads and the reason. Each slowed read stays on one line with the
- * separator after it, so the list wraps only between reads and a "·" never
- * starts or stands alone on a line.
+ * The slowed reads and the reason. Each slowed read stays on one line and the
+ * reads are set apart by a gap, so the list wraps only between reads.
  */
 function PlanDetail({ slowed, reason, marked = false }: { slowed: string[]; reason: string | null; marked?: boolean }) {
   return (
     <>
       {slowed.length > 0 && (
-        <span className="block font-mono tabular-nums text-ink-100" data-plan-slowed={marked ? "" : undefined}>
-          {slowed.map((item, i) => (
-            <Fragment key={item}>
-              {i > 0 && " "}
-              <span className="whitespace-nowrap" data-plan-item={marked ? "" : undefined}>
-                {i < slowed.length - 1 ? `${item} ·` : item}
-              </span>
-            </Fragment>
+        <span className="flex flex-wrap gap-x-3 font-mono tabular-nums text-ink-100" data-plan-slowed={marked ? "" : undefined}>
+          {slowed.map((item) => (
+            <span key={item} className="whitespace-nowrap" data-plan-item={marked ? "" : undefined}>
+              {item}
+            </span>
           ))}
         </span>
       )}

@@ -1,0 +1,16 @@
+{{- if and (include "versus-incident.learningWorkerEnabled" .) (ge (int (include "versus-incident.learningWorkerReplicas" .)) 2) }}
+# Keep one learning worker running through node drains. Not rendered for one
+# replica, where minAvailable: 1 would block every drain.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "versus-incident.learningWorkerFullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "versus-incident.learningWorkerLabels" . | nindent 4 }}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      {{- include "versus-incident.learningWorkerSelectorLabels" . | nindent 6 }}
+{{- end }}

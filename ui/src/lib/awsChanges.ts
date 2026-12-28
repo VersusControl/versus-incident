@@ -398,11 +398,18 @@ export function compareQueryString(q: CompareQuery): string {
 // Duck-typed on ApiError's status and body so this module stays free of a
 // runtime import cycle with the client.
 export function isWindowLocked(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
+  return answerCode(error, 403) === "window_locked";
+}
+
+// answerCode reads the code of an error answer with the given status: the
+// `code` field, or an older server's bare code in `error`.
+function answerCode(error: unknown, status: number): string | undefined {
+  if (!error || typeof error !== "object") return undefined;
   const e = error as { status?: unknown; body?: unknown };
-  if (e.status !== 403) return false;
-  const body = e.body;
-  return Boolean(body && typeof body === "object" && "error" in body && (body as { error: unknown }).error === "window_locked");
+  if (e.status !== status || !e.body || typeof e.body !== "object") return undefined;
+  const body = e.body as { code?: unknown; error?: unknown };
+  if (typeof body.code === "string") return body.code;
+  return typeof body.error === "string" ? body.error : undefined;
 }
 
 /** Any other 403: the caller's role is refused the page. A final answer, shown as a denial. */
@@ -413,11 +420,7 @@ export function isPermissionDenied(error: unknown): boolean {
 
 /** 400 `cursor_expired`: a list or group cursor's window left the 24 h tier; reload the first page. */
 export function isCursorExpired(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
-  const e = error as { status?: unknown; body?: unknown };
-  if (e.status !== 400) return false;
-  const body = e.body;
-  return Boolean(body && typeof body === "object" && "error" in body && (body as { error: unknown }).error === "cursor_expired");
+  return answerCode(error, 400) === "cursor_expired";
 }
 
 // ---------- Words ----------------------------------------------------------

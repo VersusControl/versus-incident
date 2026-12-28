@@ -17,21 +17,23 @@ It is Monday morning and you are taking over on-call. You open Chat and ask:
 > Summarize unresolved incidents from the last 24 hours.
 
 The agent searches your incident history and answers: two unresolved
-incidents, a `jobrunner` error rate spike and `checkout-api` acme-pay timeouts.
+`checkout-api` incidents, acme-pay timeouts and declined card payments far above
+normal.
 It marks what it confirmed and what is only a guess, and cites its evidence as
 **[1] Searching incident history**. You follow up:
 
 > Which services have the highest error rate?
 
-Each answer cites the tool results it used. Open one to see the raw evidence.
+Each answer cites the tool results it used. Open one to see the evidence.
 Your thread is saved, so you can return to it later in the shift.
 
 ## What you see in the UI
 
 Open **Respond → Chat**. A new thread offers suggested questions; type your own
-in **Ask about your system**.
+in **Ask about your system**. While it works, the agent says what it is checking.
+Open a step to see its request and answer under Technical details.
 
-![The DevOps Agent chat page answering Summarize unresolved incidents from the last 24 hours: the search_incidents tool call expanded with its arguments (limit 20) and output, then the answer 2 unresolved incidents, jobrunner error rate spike and checkout-api acme-pay timeouts abort checkouts, a speculative note, the evidence chip [1] Searching incident history, and the message box at the bottom](../docs/images/sre-chat-ui-dark.png)
+![The DevOps Agent chat page answering Summarize unresolved incidents from the last 24 hours: the incident history search opened to its technical details, then 2 unresolved checkout-api incidents, acme-pay timeouts and declined card payments, a speculative note, and the source [1] Searching incident history](../docs/images/sre-chat-ui-dark.png)
 
 | Control | What it does |
 |---|---|

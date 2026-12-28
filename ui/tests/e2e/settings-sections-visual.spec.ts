@@ -28,12 +28,12 @@ const SETTINGS: { id: string; label: string }[] = [
   { id: "agent-sources", label: "Data sources" },
   { id: "agent-ai", label: "AI" },
   { id: "agent-patterns", label: "Pattern learning" },
-  { id: "spike", label: "Spike baseline" },
+  { id: "spike", label: "Spikes" },
   { id: "reports", label: "Incident report" },
 ];
 
 const ADMIN: { id: string; label: string }[] = [
-  { id: "mode", label: "Runtime mode" },
+  { id: "mode", label: "Agent mode" },
   { id: "ai", label: "AI provider" },
   { id: "channels", label: "Channels" },
   { id: "alert-fatigue", label: "Alert fatigue" },
@@ -179,9 +179,9 @@ test.describe("section links and focus", () => {
     await openApp(page, "/settings?section=reports");
     await expect(heading(page)).toHaveText("Incident report");
     const nav = page.getByRole("navigation", { name: "Settings sections" });
-    await nav.getByRole("link", { name: "Spike baseline" }).click();
+    await nav.getByRole("link", { name: "Spikes" }).click();
     await expect(page).toHaveURL(/[?&]section=spike\b/);
-    await expect(heading(page)).toHaveText("Spike baseline");
+    await expect(heading(page)).toHaveText("Spikes");
     await expect(heading(page)).toBeFocused();
     for (const [tab, id, label] of [
       ["tuning", "service-health", "Service health"],
@@ -336,8 +336,8 @@ test.describe("service pattern tester", () => {
 
       await input.fill(NO_MATCH);
       await card.getByRole("button", { name: "Test patterns" }).click();
-      await expect(result).toContainText("Service: _unknown");
-      await expect(result).toContainText("no pattern matched");
+      await expect(result).toContainText("No service found");
+      await expect(result).toContainText("No pattern matched");
       const noMatch = (await result.innerText()).replace(/\s+/g, " ");
       const noMatchOutcomes = (await rows.allInnerTexts()).map((t) => t.replace(/\s+/g, " "));
       await captureWhole(page, capturePath("settings-pattern-tester", vp.width, "dark", "no-match"), vp);
@@ -416,7 +416,7 @@ test.describe("admin alert fatigue with correlation on", () => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await openApp(page, "/admin?section=alert-fatigue");
     await settle(page);
-    const toggle = page.getByRole("switch", { name: /Same-service correlation/ }).or(page.getByLabel(/Same-service correlation/)).first();
+    const toggle = page.getByRole("switch", { name: /Group alerts by service/ }).or(page.getByLabel(/Group alerts by service/)).first();
     await expect(toggle).toBeVisible();
     const wasOn = (await toggle.getAttribute("aria-checked")) === "true" || (await toggle.isChecked().catch(() => false));
     if (!wasOn) await toggle.click();

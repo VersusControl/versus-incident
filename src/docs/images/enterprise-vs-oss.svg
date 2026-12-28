@@ -67,7 +67,7 @@
   <text x="470" y="395" class="f13 b nm">SSO and roles</text>
   <text x="470" y="433" class="f13 b nm">High availability</text>
   <text x="470" y="468" class="f13 b nm">Settings from the UI</text>
-  <text x="470" y="485" class="f11 nm">Runtime mode, AI key and channels</text>
+  <text x="470" y="485" class="f11 nm">Agent mode, AI key and channels</text>
 
   <!-- license key -->
   <circle cx="370" cy="298" r="9" fill="#BACFE3" stroke="#000000" stroke-width="2"/>

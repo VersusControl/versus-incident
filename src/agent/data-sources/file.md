@@ -25,7 +25,7 @@ rotated or truncated, Versus starts again from the top of the new file.
 
 | Key | Default | What it does |
 |---|---|---|
-| `path` | required | The file to read. One file per source; globs are not supported. |
+| `path` | required | The exact path of the file to read. Add one source per file. |
 | `format` | `text` | `text` or `json` (one JSON object per line). |
 | `from_beginning` | `false` | Read the existing content on first start. |
 | `cursor_path` | `.versus-cursor-<name>` next to the log | Where Versus records how far it has read. |
@@ -44,7 +44,7 @@ For Docker's JSON log files, use `format: json` with `message_field: log` and
 New patterns from the file appear in **Agent Learning → Logs**, grouped by
 service, within one poll of the lines being written.
 
-![Agent Learning → Logs for the file example: 34 templates learned from the log file, grouped by service such as notifier, jobrunner, db-pool and storage, each with its count and all still learning](../../docs/images/ds-file-ui-dark.png)
+![Agent Learning → Logs for the file example: 6 log patterns, one each for jobrunner, cache, archiver, scheduler, checkout-api and db-pool, all Still learning and seen 6 of 10 times](../../docs/images/ds-file-ui-dark.png)
 
 ## Permissions
 
@@ -53,13 +53,38 @@ its read position: the log's own folder by default, or the folder of
 `cursor_path`. If the log folder is mounted read-only, set `cursor_path` to a
 writable path such as `/app/data/my-app.cursor`.
 
+In a container, Versus runs as user `65532`. Give it the group that can read the
+log: `stat -c %g <file>` shows the number of the group, and `--group-add <number>`
+adds it to `docker run`. In Compose, use `group_add: ["<number>"]`,
+and in Kubernetes `supplementalGroups`. Also set
+`cursor_path` to a path under `/app/data`, because this user usually can't write
+to the log's folder:
+
+```yaml
+sources:
+  - name: my-app
+    type: file
+    enable: true
+    file:
+      path: /var/log/my-app/app.log
+      cursor_path: /app/data/my-app.cursor
+```
+
+Mount a volume at `/app/data`, so Versus continues at the same line after an
+upgrade.
+
+If the source already runs without `cursor_path`,
+[copy its position file](/migration/migration-v1.4.40.md#the-position-in-a-log-file)
+before you add the setting, so Versus continues where it stopped.
+
 ## Troubleshooting
 
 | Symptom | Likely cause |
 |---|---|
 | Nothing is learned | The file does not exist yet, or the lines do not match the agent's [match pattern](../regex.md) (by default, lines containing `error`). |
 | Old lines are never read | `from_beginning` is `false`, so Versus starts at the end. Set it to `true` before the first start. |
-| `read cursor` error at startup | Versus cannot read or write its position file. Check the folder permissions or set `cursor_path`. |
+| `read cursor` error at startup | Versus cannot read its position file. Check the permissions or set `cursor_path`. |
+| `cursor save failed` in the log, and the same lines are read again after a restart | Versus cannot write its position file. Set `cursor_path` to a path under `/app/data`. |
 | JSON lines show as raw text | `format` is still `text`, or `message_field` names a field the lines do not have. |
 
 ## Try it with Docker Compose

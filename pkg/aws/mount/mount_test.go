@@ -1,6 +1,7 @@
 package mount
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,9 @@ import (
 
 	"github.com/gofiber/fiber/v2"
 
+	awscollect "github.com/VersusControl/versus-incident/pkg/aws/collect"
+	awscost "github.com/VersusControl/versus-incident/pkg/aws/cost"
+	"github.com/VersusControl/versus-incident/pkg/aws/issues"
 	awssnapshot "github.com/VersusControl/versus-incident/pkg/aws/snapshot"
 	c "github.com/VersusControl/versus-incident/pkg/config"
 	"github.com/VersusControl/versus-incident/pkg/controllers"
@@ -220,7 +224,7 @@ func TestMountDefaultsLockTheLicensedOptions(t *testing.T) {
 		t.Fatalf("finops options = %+v", got)
 	}
 	status, body := changesRequest(t, app, "window=7d")
-	if status != fiber.StatusForbidden || body != `{"error":"window_locked","max_window":"24h","tier":"enterprise"}` {
+	if status != fiber.StatusForbidden || body != `{"code":"window_locked","error":"Changes go back at most 24 hours here. Pick a shorter time window.","max_window":"24h","tier":"enterprise"}` {
 		t.Fatalf("7d = %d %s", status, body)
 	}
 	if status, body := changesRequest(t, app, "since="+time.Now().Add(-30*time.Hour).UTC().Format(time.RFC3339)); status != fiber.StatusForbidden {
@@ -300,17 +304,42 @@ func TestMountRequiresItsDependencies(t *testing.T) {
 	}
 }
 
-// TestWaitForStopHonoursGrace: a part that never stops holds shutdown only
-// for the grace period.
-func TestWaitForStopHonoursGrace(t *testing.T) {
-	never := make(chan struct{})
-	started := time.Now()
-	if waitForStop(never, 20*time.Millisecond) || time.Since(started) > time.Second {
-		t.Fatal("grace period not honoured")
-	}
+// A part that has stopped is reported as stopped; one that never stops holds
+// shutdown only until the context ends.
+func TestWaitForStopEndsWithTheContext(t *testing.T) {
 	done := make(chan struct{})
 	close(done)
-	if !waitForStop(done, time.Second) {
+	if !waitForStop(context.Background(), done) {
 		t.Fatal("a stopped part reported as running")
+	}
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	if waitForStop(ended, make(chan struct{})) {
+		t.Fatal("a part that never stopped reported as stopped")
+	}
+}
+
+// The collectors, the cost refresh and the issue evaluation can all hang at
+// once. Shutdown still waits for them only until the one deadline the caller
+// gave, not once per part.
+func TestWaitSharesOneDeadlineAcrossTheParts(t *testing.T) {
+	// The zero schedulers have no stop channel, so each wait hangs until the
+	// deadline.
+	m := &Mounted{Collectors: &awscollect.Scheduler{}, Cost: &awscost.Scheduler{}, Issues: &issues.Evaluator{}}
+	// The deadline is an hour away; the budget ends when the test cancels,
+	// as a shutdown step's budget ends for every part at the same moment.
+	budget, endBudget := context.WithCancel(context.Background())
+	ctx, cancel := context.WithDeadline(budget, time.Now().Add(time.Hour))
+	defer cancel()
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		m.Wait(ctx)
+	}()
+	endBudget()
+	select {
+	case <-returned:
+	case <-time.After(30 * time.Second):
+		t.Fatal("Wait held shutdown past the shared deadline: each hung part waited on its own")
 	}
 }

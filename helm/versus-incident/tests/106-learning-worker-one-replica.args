@@ -1,0 +1,3 @@
+# The learning worker with one replica.
+-f
+values/learning-worker.yaml

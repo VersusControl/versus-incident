@@ -1423,6 +1423,46 @@ func TestSigNozQuerier_RetriesTransientAndNotBadRequest(t *testing.T) {
 	}
 }
 
+// A single-attempt querier sends one request for a transient failure and
+// never waits, while the querier it was copied from keeps its retries.
+func TestSigNozQuerier_SingleAttemptNeverRetries(t *testing.T) {
+	var mu sync.Mutex
+	calls := 0
+	q := newSigNozTLSTestQuerier(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		http.Error(w, "busy", http.StatusServiceUnavailable)
+	}), "test-api-key")
+	var slept []time.Duration
+	q.sleep = func(d time.Duration) { slept = append(slept, d) }
+	req := SigNozQueryRangeRequest{
+		Start:   time.Now().Add(-time.Minute),
+		End:     time.Now(),
+		Queries: []SigNozBuilderQuery{{Name: "A", Signal: SigNozSignalTraces, Limit: 10}},
+	}
+
+	if _, err := q.SingleAttempt().QueryRangeRaw(context.Background(), req); err == nil {
+		t.Fatal("expected the 503 to fail the call")
+	}
+	mu.Lock()
+	got := calls
+	mu.Unlock()
+	if got != 1 || len(slept) != 0 {
+		t.Fatalf("single attempt sent %d requests and waited %d times, want 1 and 0", got, len(slept))
+	}
+
+	if _, err := q.QueryRangeRaw(context.Background(), req); err == nil {
+		t.Fatal("expected the 503 to fail the call")
+	}
+	mu.Lock()
+	got = calls
+	mu.Unlock()
+	if got != 1+sigNozMaxAttempts {
+		t.Fatalf("the original querier sent %d requests, want %d", got-1, sigNozMaxAttempts)
+	}
+}
+
 func TestSigNozQuerier_OmitsUpstreamBodyAndAPIKeyFromErrors(t *testing.T) {
 	const apiKeyCanary = "SIGNOZ_INGEST_API_KEY_CANARY_83c2"
 	const bodyCanary = "SIGNOZ_INGEST_BODY_CANARY_f60a"

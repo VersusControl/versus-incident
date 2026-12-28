@@ -292,7 +292,7 @@ test.describe("Kubernetes UI polish fakekube scale and states", () => {
         const resourceHistory = drawer.getByRole("region", { name: "Resource change history", exact: true });
         await expect(resourceHistory).toBeVisible();
         // Complete coverage reads "in this window"; gaps, pruning, partial reads or a sync that is not ok read "in the covered part of this window".
-        await expect(resourceHistory.getByText(/^No changes recorded in (the covered part of )?this window\.$/)).toBeVisible();
+        await expect(resourceHistory.getByText(/^No changes in (the part of )?this time range( Versus recorded)?\.$/)).toBeVisible();
         expect(await resourceHistory.locator("button[data-coverage-marker]").count()).toBeLessThanOrEqual(1);
         await saveCapture(page, "kubernetes-polish-resource-timeline", vp.width, theme, "empty");
 
@@ -414,17 +414,17 @@ test.describe("Kubernetes UI polish fakekube scale and states", () => {
         await expect(timelineSection.getByRole("region", { name: "Logs at break", exact: true })).toBeVisible();
         await expect(timelineSection.getByRole("group", { name: "Container log mode", exact: true }).getByRole("button")).toHaveText(["Merged", "Previous container", "Current"]);
 
-        // Captured crash evidence header "N crashes" + 2-line Capture details
-        const crashJournal = timelineSection.getByRole("region", { name: "Captured crash evidence", exact: true });
+        // Crashes header "N crashes" + 2-line Time range
+        const crashJournal = timelineSection.getByRole("region", { name: "Crashes", exact: true });
         await expect(crashJournal).toBeVisible();
         await expect(crashJournal.locator("header")).toContainText(/\d+ crashes\b/);
-        await crashJournal.getByText("Capture details", { exact: true }).click();
-        const captureCoverage = crashJournal.getByLabel("Crash capture coverage", { exact: true });
+        await crashJournal.getByText("Time range", { exact: true }).click();
+        const captureCoverage = crashJournal.getByLabel("Crash time range", { exact: true });
         await expect(captureCoverage).toBeVisible();
         const coverageLines = await captureCoverage.locator("p").allTextContents();
         expect(coverageLines).toHaveLength(2);
         expect(coverageLines[0]).toMatch(/^Window:/);
-        expect(coverageLines[1]).toMatch(/^Capture started:/);
+        expect(coverageLines[1]).toMatch(/^Recording since:/);
         await saveCapture(page, "kubernetes-polish-timeline-detail", vp.width, theme, "selected");
 
         // Traffic namespace dropdown
@@ -509,7 +509,7 @@ test.describe("Kubernetes UI polish fakekube scale and states", () => {
         const secIssues = secPage.getByRole("region", { name: "Kubernetes issues", exact: true });
         await expect(secIssues).toBeVisible();
         await expect(secPage.locator("button[data-coverage-marker]")).toHaveCount(1);
-        await expect(secIssues.getByText("Set public_host to add Timeline and DevOps Agent links on Alerts", { exact: true })).toBeVisible();
+        await expect(secIssues.getByText("To add links to alerts, set this server's public address in the Versus config", { exact: true })).toBeVisible();
         const secSwitch = secIssues.getByRole("switch", { name: "Alert on new issues", exact: true });
         await expect(secSwitch).toBeEnabled();
         await secSwitch.click();

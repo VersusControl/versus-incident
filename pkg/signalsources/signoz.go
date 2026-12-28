@@ -13,6 +13,7 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/config"
 	"github.com/VersusControl/versus-incident/pkg/core"
 	signozapp "github.com/VersusControl/versus-incident/pkg/signoz"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 // SigNozSource pulls log rows from SigNoz through the v5 query API
@@ -184,7 +185,7 @@ func (s *SigNozSource) Pull(ctx context.Context, since time.Time) ([]core.Signal
 	// failure here costs duplicates, never rows, so it is logged and the tick
 	// continues.
 	if err := s.dedup.Load(ctx); err != nil {
-		log.Printf("agent: %s: loading the persisted dedup set failed: %v (this tick may re-emit up to one reorder window)", s.Name(), err)
+		log.Printf("agent: %s: loading the persisted dedup set failed: %v (this tick may re-emit up to one reorder window)", s.Name(), utils.SafeErrorText(err))
 	}
 
 	cursor := since

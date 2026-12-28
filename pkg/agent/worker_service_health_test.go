@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"os"
 	"testing"
 	"time"
@@ -220,5 +221,58 @@ func TestWorkerHealthProjectionUsesSingleExistingClassification(t *testing.T) {
 	}
 	if len(recorder.logs) != 1 || !recorder.logs[0].LifecycleClassified {
 		t.Fatalf("projection = %#v", recorder.logs)
+	}
+}
+
+// The reads of metric and trace sources are recorded under their family, also
+// when they fail; what they read is not counted as logs.
+func TestWorkerRecordsReadsOfMetricAndTraceSources(t *testing.T) {
+	for _, kind := range []signalsources.Kind{signalsources.KindMetrics, signalsources.KindTraces} {
+		recorder := &capturingHealthRecorder{}
+		source := failingSource{name: "prom"}
+		worker := newSeamWorker(t, "training", source, AIBundle{}, nil, "org-a")
+		worker.healthRecorder = recorder
+		worker.kindByName[source.name] = kind
+
+		worker.tickSource(context.Background(), source, "training")
+
+		if len(recorder.logs) != 0 || len(recorder.sources) != 1 {
+			t.Fatalf("%s: logs %+v, reads %+v", kind, recorder.logs, recorder.sources)
+		}
+		if got := recorder.sources[0]; got.Family != string(kind) || got.SourceID != "prom" || got.OrgID != "org-a" || got.Succeeded || got.ErrorClass == "" {
+			t.Errorf("%s: read %+v", kind, got)
+		}
+	}
+}
+
+type failingSource struct{ name string }
+
+func (source failingSource) Name() string { return source.name }
+func (source failingSource) Pull(_ context.Context, since time.Time) ([]core.Signal, time.Time, error) {
+	return nil, since, errors.New("connection refused")
+}
+
+type panickingHealthRecorder struct{ capturingHealthRecorder }
+
+func (*panickingHealthRecorder) RecordSourceHealth(context.Context, core.SourceHealthObservation) error {
+	panic("source health is broken")
+}
+
+// Health records are a side effect of reading a source: a panic in one does
+// not stop the source, its learning or its cursor.
+func TestWorkerSurvivesAPanicOfTheHealthRecorder(t *testing.T) {
+	source := &healthRecordingSource{name: "loki"}
+	worker := newSeamWorker(t, "training", source, AIBundle{}, nil, "org-a")
+	worker.healthRecorder = &panickingHealthRecorder{}
+	worker.kindByName[source.name] = signalsources.KindLogs
+	worker.cursors = NewCursorStore(nil)
+
+	worker.tickSource(context.Background(), source, "training")
+
+	if _, ok := worker.cursors.Get(context.Background(), source.name); !ok {
+		t.Error("the cursor did not advance")
+	}
+	if len(worker.catalog.All()) != 1 {
+		t.Error("the log was not learned")
 	}
 }

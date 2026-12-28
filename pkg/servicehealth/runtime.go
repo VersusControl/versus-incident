@@ -23,6 +23,7 @@ type RuntimeOptions struct {
 	SourceIDs         []string
 	Providers         []core.HealthProvider
 	ProviderSourceIDs []string
+	FamilySourceIDs   map[string][]string
 	Assessor          HealthAssessor
 	EnrichmentAccess  EnrichmentAccess
 	Projection        SnapshotProjection
@@ -49,7 +50,7 @@ func NewRuntime(options RuntimeOptions) *Runtime {
 	collector := NewCollector(CollectorOptions{
 		Manager: manager, Store: options.Store, Services: options.Services,
 		Patterns: options.Patterns, SourceIDs: options.SourceIDs,
-		Providers: options.Providers, ProviderSourceIDs: options.ProviderSourceIDs,
+		Providers: options.Providers, ProviderSourceIDs: options.ProviderSourceIDs, FamilySourceIDs: options.FamilySourceIDs,
 		Assessor: options.Assessor, EnrichmentAccess: options.EnrichmentAccess, Now: options.Now,
 	})
 	runtime := &Runtime{Manager: manager}

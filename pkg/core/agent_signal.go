@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"strings"
 	"time"
 	"unicode"
@@ -164,6 +165,11 @@ type AgentResult struct {
 	// auto-discovered signals with no declared severity. It acts as a floor:
 	// the AI may escalate but must not silently demote below it.
 	RuleSeverity string
+	// ClaimGuard, when set, runs inside the store write that records this
+	// result's detection episode and claims its notification. Its error
+	// rolls that write back, and the result is not notified. On Postgres tx
+	// is the write's transaction; stores without one pass nil.
+	ClaimGuard func(ctx context.Context, tx *sql.Tx) error `json:"-"`
 }
 
 type DetectionEmissionResult struct {
@@ -295,6 +301,18 @@ type EvidenceItem struct {
 	Source  string `json:"source"`
 	Summary string `json:"summary"`
 	Detail  string `json:"detail,omitempty"`
+}
+
+// Line is the item as one line of text: "source: summary (detail)".
+func (e EvidenceItem) Line() string {
+	line := e.Summary
+	if e.Source != "" {
+		line = e.Source + ": " + line
+	}
+	if e.Detail != "" {
+		line += " (" + e.Detail + ")"
+	}
+	return line
 }
 
 // AICallResult bundles the parsed finding with the inputs and outputs

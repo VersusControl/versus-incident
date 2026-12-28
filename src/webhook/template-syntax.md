@@ -4,7 +4,7 @@ A template turns the JSON body of an alert into a channel message. Templates
 use Go template syntax: text is copied as-is, and anything inside `{{ }}` is
 filled in from the alert.
 
-The examples on this page use this Alertmanager alert:
+The examples on this page are for Slack and use this Alertmanager alert:
 
 ```json
 {
@@ -34,10 +34,12 @@ The examples on this page use this Alertmanager alert:
 Start with a dot and follow the JSON keys:
 
 ```text
-{{ .status }} · {{ .commonLabels.alertname }}
+{{ escapeSlack .status }}: {{ escapeSlack .commonLabels.alertname }}
 ```
 
-Renders: `firing · HighErrorRate`
+Renders: `firing: HighErrorRate`
+
+The table shows how to read a value. In a message, [escape it](#escape-alert-text).
 
 | To read | Write | Renders |
 | --- | --- | --- |
@@ -49,13 +51,61 @@ Renders: `firing · HighErrorRate`
 A field that is not in the alert renders as `<no value>`. Use `default` or an
 `if` to show something better.
 
+A template fails when it reads below an object the alert does not have. Put
+`fields` around an object that may be missing; the field is then empty:
+
+```text
+Team: {{ escapeSlack (default (fields .commonAnnotations).team "unassigned") }}
+```
+
+Renders: `Team: unassigned`
+
+## Escape alert text
+
+Escape every field you take from the alert, so it shows as text in the message.
+Each channel has its own function:
+
+| Channel | Text | Link |
+| --- | --- | --- |
+| Slack | `{{ escapeSlack .title }}` | `<{{ slackURL .url }}\|Open>` |
+| Telegram | `{{ escapeHTML .title }}` | `<a href="{{ escapeHTML (linkURL .url) }}">Open</a>` |
+| Microsoft Teams | `{{ escapeTeams .title }}` | `[Open]({{ markdownURL .url }})` |
+| Lark | `{{ escapeLark .title }}` | `[Open]({{ markdownURL .url }})` |
+| Email | `{{ .title }}`, escaped for you | `<a href="{{ linkURL .url }}">Open</a>` |
+| Viber | `{{ .title }}`, sent as plain text | `{{ .url }}` |
+
+The escape functions show nothing for a missing field. To show something instead, give a
+default: `{{ escapeHTML (or .title "Alert") }}`.
+
+The link functions give a web or mail address, and nothing for any other value.
+Use `with`, so that the message has no empty link:
+
+```text
+{{ with slackURL .externalURL }}<{{ . }}|Open Alertmanager>{{ end }}
+```
+
+For text between backticks, add a second function:
+
+| Channel | Between single backticks | Between code fences |
+| --- | --- | --- |
+| Slack | `escapeSlack (codeSpan .host)` | `escapeSlack (codeBlock .log)` |
+| Microsoft Teams | `codeSpan .host` | `codeBlock .log` |
+
+When on-call is on, `.AckURL` holds the acknowledge link of the incident. Write
+it like any other link:
+
+```text
+{{ with slackURL .AckURL }}<{{ . }}|Acknowledge>{{ end }}
+```
+
 ## Variables
 
 Store a value once and reuse it:
 
 ```text
-{{ $first := index .alerts 0 }}
-{{ $first.labels.alertname }} on {{ $first.labels.instance }}
+{{ $first := fields (index (alertEntries .alerts) 0) }}
+{{ $labels := fields $first.labels }}
+{{ escapeSlack $labels.alertname }} on {{ escapeSlack $labels.instance }}
 ```
 
 Renders: `HighErrorRate on checkout-api:8080`
@@ -63,7 +113,7 @@ Renders: `HighErrorRate on checkout-api:8080`
 A variable can be changed later with `=`:
 
 ```text
-{{ $icon := "🔥" }}{{ if eq .status "resolved" }}{{ $icon = "✅" }}{{ end }}{{ $icon }} {{ upper .status }}
+{{ $icon := "🔥" }}{{ if eq .status "resolved" }}{{ $icon = "✅" }}{{ end }}{{ $icon }} {{ escapeSlack (upper (toString (or .status "unknown"))) }}
 ```
 
 Renders: `🔥 FIRING`
@@ -71,8 +121,9 @@ Renders: `🔥 FIRING`
 ## Conditions
 
 ```text
-{{ if eq .commonLabels.severity "critical" }}🔴 Page now
-{{ else if eq .commonLabels.severity "warning" }}🟡 Check today
+{{ $severity := (fields .commonLabels).severity }}
+{{ if eq $severity "critical" }}🔴 Page now
+{{ else if eq $severity "warning" }}🟡 Check today
 {{ else }}ℹ️ FYI
 {{ end }}
 ```
@@ -101,10 +152,13 @@ for equality, compare it as text: `eq (toString .count) "5"`.
 item:
 
 ```text
-{{ range .alerts }}
-• {{ .labels.alertname }} on {{ .labels.instance }}: {{ .annotations.summary }}
+{{ range alertEntries .alerts }}
+{{ $labels := fields .labels }}
+• {{ escapeSlack $labels.alertname }} on {{ escapeSlack $labels.instance }}: {{ escapeSlack (fields .annotations).summary }}
 {{ end }}
 ```
+
+`alertEntries` gives the alerts of the message as a list.
 
 Renders: `• HighErrorRate on checkout-api:8080: 5xx error rate above 5% for 5 minutes`
 
@@ -112,7 +166,7 @@ To get the position too, name both: `{{ range $i, $alert := .alerts }}`.
 `range` over an object gives each key and value:
 
 ```text
-{{ range $key, $value := .commonLabels }}{{ $key }}={{ $value }} {{ end }}
+{{ range $key, $value := .commonLabels }}{{ escapeSlack $key }}={{ escapeSlack $value }} {{ end }}
 ```
 
 Renders: `alertname=HighErrorRate severity=critical`
@@ -141,7 +195,8 @@ Renders `FIRING` with no blank lines around it.
 Call a function with its arguments after it, separated by spaces:
 
 ```text
-{{ replace .commonLabels.alertname "Rate" " rate" }}
+{{ $name := toString (or (fields .commonLabels).alertname "Alert") }}
+{{ escapeSlack (replace $name "Rate" " rate") }}
 ```
 
 Renders: `HighError rate`
@@ -150,13 +205,19 @@ A pipe `|` passes a value as the **last** argument. It reads well with
 one-argument functions, and with `format`:
 
 ```text
-{{ .status | upper }} at {{ (index .alerts 0).startsAt | format "15:04" }}
+{{ $first := fields (index (alertEntries .alerts) 0) }}
+{{ or .status "unknown" | toString | upper | escapeSlack }}
+{{- with $first.startsAt }} at {{ . | toString | format "15:04" }}{{ end }}
 ```
 
 Renders: `FIRING at 09:00`
 
 Most other functions take the text first, so call them directly instead of
 piping into them: `{{ trimPrefix .x "prod-" }}`, not `{{ .x | trimPrefix "prod-" }}`.
+
+The tables below show one function at a time. In a message, put the result
+through the escape function of your channel, for example
+`{{ escapeSlack (upper .status) }}`.
 
 ### Text
 
@@ -177,7 +238,6 @@ piping into them: `{{ trimPrefix .x "prod-" }}`, not `{{ .x | trimPrefix "prod-"
 | `printf` | `{{ printf "%.1f%%" (index .alerts 0).annotations.error_rate }}` | `7.5%` |
 | `len` | `{{ len .alerts }}` | `1` (works on text, lists and objects) |
 | `urlquery` | `https://grafana.example.com/search?query={{ urlquery .commonLabels.alertname }}` | the name, escaped for a URL |
-| `escapeHTML` | `{{ escapeHTML "<5xx>" }}` | `&lt;5xx&gt;`, safe in a Telegram HTML message |
 
 `truncate` and `slice` count bytes, so they can cut an emoji or accented
 letter in half. If `slice` is given positions outside the text, it returns the
@@ -232,15 +292,17 @@ notification summary, and a plain-text copy is sent for clients that cannot
 show cards. You do not add these yourself.
 
 ````markdown
-# {{ .commonLabels.alertname }} is {{ upper .status }}
+{{- $labels := fields .commonLabels -}}
+{{- $first := fields (index (alertEntries .alerts) 0) -}}
+# {{ escapeTeams $labels.alertname }} is {{ escapeTeams (upper (toString (or .status "unknown"))) }}
 
-**Severity**: {{ .commonLabels.severity }}
+**Severity**: {{ escapeTeams $labels.severity }}
 
-{{ range .alerts -}}
-- {{ .labels.instance }}: {{ .annotations.summary }}
+{{ range alertEntries .alerts -}}
+- {{ escapeTeams (fields .labels).instance }}: {{ escapeTeams (fields .annotations).summary }}
 {{ end }}
 ```
-{{ (index .alerts 0).annotations.summary }}
+{{ codeBlock (fields $first.annotations).summary }}
 ```
 
 [Open the dashboard](https://grafana.example.com/d/checkout)

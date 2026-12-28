@@ -2,18 +2,30 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import clsx from "clsx";
 import { Modal } from "@/components/Modal";
 import { ApiError } from "@/lib/api";
-import { REASON_MAX, firstReviewDay, reasonLength, reasonProblem, reviewProblem } from "./issueWords";
+import { REASON_MAX, REASON_MIN, firstReviewDay, reasonLength, reasonProblem, reviewProblem } from "./issueWords";
 
 // Reject one issue or the ticked ones: a required reason (3 to 500
 // characters of plain text) and an optional review date. The dialog checks
-// what the server checks, so a refusal names the field; a refusal the
-// server still sends is shown in the server's words.
+// what the server checks, so a refusal names the field. A refusal the server
+// still sends is explained by its code in the user's words; the server's own
+// text is never shown.
+
+const refusal: Record<string, string> = {
+  // Only the Admin and Owner roles may acknowledge, reject and reopen issues.
+  permission_required: "Your role can't reject issues. Ask an Admin or Owner to reject it, or to give you a role that can.",
+  invalid_reason: `The reason was not accepted. Use ${REASON_MIN} to ${REASON_MAX} characters of plain text, then try again.`,
+  invalid_review_date: "The review date was not accepted. Pick a day after today, then try again.",
+  already_rejected: "This issue is already rejected. Reload the page to see it.",
+  not_found: "This issue no longer exists. Reload the page.",
+  too_many: "Reject at most 200 issues at a time. Tick fewer, then try again.",
+};
 
 function serverMessage(error: unknown): string {
   if (error instanceof ApiError) {
-    const body = error.body as { error?: unknown; code?: unknown } | undefined;
-    if (body && typeof body.error === "string" && body.error) return body.error;
-    if (error.status === 403) return "Your role can't reject issues.";
+    const body = error.body as { code?: unknown } | undefined;
+    const code = body && typeof body.code === "string" ? body.code : "";
+    if (Object.hasOwn(refusal, code)) return refusal[code];
+    if (error.status === 403) return refusal.permission_required;
   }
   return "The issue could not be rejected. Try again.";
 }

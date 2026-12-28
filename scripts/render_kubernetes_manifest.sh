@@ -12,6 +12,9 @@
 # manifest also leaves out the chart's own Secret, which would carry the
 # channel credentials; the user creates it from the command in its header.
 #
+# The manifests hold no release version, so a new version in Chart.yaml leaves
+# them unchanged. Regenerate them only when the chart or a values file changes.
+#
 # Usage:
 #   scripts/render_kubernetes_manifest.sh          rewrite the committed files
 #   scripts/render_kubernetes_manifest.sh --check  exit 1 if any is out of date
@@ -31,18 +34,29 @@ if ! command -v helm >/dev/null 2>&1; then
   exit 2
 fi
 
-APP_VERSION="$(sed -n 's/^appVersion: *"\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$CHART_DIR/Chart.yaml")"
+# Render a copy of the chart with a fixed version. The version is part of the
+# labels, and through them of the checksum annotations, so the real one would
+# change every manifest at each release.
+FIXED_VERSION="0.0.0"
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "$WORK_DIR"' EXIT
+cp -R "$CHART_DIR" "$WORK_DIR/chart"
+sed -e "s/^version:.*/version: ${FIXED_VERSION}/" \
+  -e "s/^appVersion:.*/appVersion: \"${FIXED_VERSION}\"/" \
+  "$CHART_DIR/Chart.yaml" >"$WORK_DIR/chart/Chart.yaml"
 
 # helm_template VALUES_FILE: the chart rendered with one values file. The
 # chart pins the image to v<appVersion> for Helm installs; the one-file
 # manifests are served from the main branch, so they drop that tag and pull
-# the image without a tag instead.
+# the image without a tag instead. They also drop the two version labels.
 helm_template() {
-  helm template "$RELEASE" "$CHART_DIR" \
+  helm template "$RELEASE" "$WORK_DIR/chart" \
     --namespace "$NAMESPACE" \
     -f "$EXAMPLES_DIR/$1" \
     --set gatewaySecretExistingSecret="$SIGN_IN_SECRET" |
-    sed "s|^\( *image: \"[^\":]*\):v${APP_VERSION}\"\$|\1\"|" |
+    sed -e "s|^\( *image: \"[^\":]*\):v${FIXED_VERSION}\"\$|\1\"|" \
+      -e "/^ *helm\.sh\/chart: versus-incident-${FIXED_VERSION}\$/d" \
+      -e "/^ *app\.kubernetes\.io\/version: \"${FIXED_VERSION}\"\$/d" |
     without_document_trailing_blanks
 }
 

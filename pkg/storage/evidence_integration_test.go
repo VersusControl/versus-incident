@@ -380,10 +380,10 @@ func TestPostgresEvidenceScaleReadModels(t *testing.T) {
 }
 
 func TestPostgresEvidenceTransactionsFencesAndRestartIntegration(t *testing.T) {
-	dsn := os.Getenv("TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("explicit harness Postgres required")
-	}
+	// A database of its own: the fault trigger below goes away with it, so a
+	// rerun on the same server, or another test on it, never meets the
+	// trigger.
+	dsn := worstCaseDatabase(t)
 	open := func() Provider {
 		p, err := NewPostgres(PostgresOptions{DSN: dsn})
 		if err != nil {

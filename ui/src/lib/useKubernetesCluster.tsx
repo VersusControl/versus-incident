@@ -55,7 +55,7 @@ export function useKubernetesQuery<T>(options: UseQueryOptions<T, Error, T, read
       const authority = (data as { authority?: string } | undefined)?.authority;
       // A denial is final. An unknown authority (the server could not yet
       // establish it, for example just after a restart) is worth asking again.
-      if (authority === "denied" || authority === "unknown") throw new ApiError(403, "Stored evidence authority is unavailable.", { code: `authority_${authority}`, retryable: authority === "unknown" });
+      if (authority === "denied" || authority === "unknown") throw new ApiError(403, "Could not confirm your access to the saved history. Try again.", { code: `authority_${authority}`, retryable: authority === "unknown" });
       const parts = [...options.queryKey];
       const cursorIndex = parts[0] === "kubernetes-timeline" && parts[1] === "list" ? parts.length - 1
         : parts[0] === "kubernetes-issues" && parts.length === 6 ? 5

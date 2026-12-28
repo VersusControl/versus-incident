@@ -696,9 +696,9 @@ export function AwsConnectPanel({
               </p>
             </div>
 
-            <p className="text-2xs text-ink-300">
-              {methodLabel(method)} · reads only, nothing is written to the
-              account.
+            <p className="flex flex-wrap gap-x-3 text-2xs text-ink-300">
+              <span>{methodLabel(method)}</span>
+              <span>Reads only, nothing is written to the account.</span>
             </p>
           </>
         )}

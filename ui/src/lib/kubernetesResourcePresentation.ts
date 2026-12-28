@@ -15,7 +15,7 @@ export function elapsed(at: unknown) {
 }
 export function clock(time: string) {
   return isKnownKubernetesTime(time)
-    ? clockLabel(time, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })
+    ? clockLabel(time, { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" })
     : "unavailable";
 }
 export const resourceIDs: Record<string, string> = {

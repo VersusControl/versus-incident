@@ -8,8 +8,9 @@
   - [Overview](/agent/connectors/kubernetes)
   - [Configuration](/agent/kubernetes/configuration)
   - [Multi-Cluster](/agent/kubernetes/multi-cluster)
-  - [Auto Detect Issue](/agent/kubernetes/auto-detect-issue)
   - [Topology](/agent/kubernetes/topology)
+  - [Issue Detection](/agent/kubernetes/auto-detect-issue)
+  - [Agent Learning](/agent/kubernetes/agent-learning)
 
 - AWS
   - [Overview](/agent/connectors/aws)
@@ -127,6 +128,8 @@
   - [Regex](/agent/regex)
 
 - Migration
+  - [v1.4.40](/migration/migration-v1.4.40.md)
+  - [v1.4.39](/migration/migration-v1.4.39.md)
   - [v1.4.37](/migration/migration-v1.4.37.md)
   - [v1.4.35](/migration/migration-v1.4.35.md)
   - [v1.4.34](/migration/migration-v1.4.34.md)

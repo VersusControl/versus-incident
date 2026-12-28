@@ -236,7 +236,7 @@ test.describe("Kubernetes fleet first sync", () => {
       expect(report.text).not.toMatch(/[.·•]/);
       expect(report.innerText).not.toMatch(/[.·•]/);
       expect(report.betweenParts.filter((between) => between.trim() !== "")).toEqual([]);
-      expect(report.boxes[0].text).toBe("Listing resources");
+      expect(report.boxes[0].text).toBe("Reading resources");
       expect(report.boxes.slice(1).map((box) => box.text.replace(/ [\d,]+$/, ""))).toEqual(["Pods", "Deployments", "Namespaces"]);
       expect(report.overlaps).toEqual([]);
       expect(report.clipped).toEqual([]);

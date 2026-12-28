@@ -5,6 +5,7 @@ import { detailText, resourceContainerStates, resourceRestarts, resourceStart } 
 import { isKnownKubernetesTime } from "@/lib/kubernetesTime";
 import { counted } from "@/lib/kubernetesEvidence";
 import { clock, elapsed, resourceIDs } from "@/lib/kubernetesResourcePresentation";
+import { dateTimeLabel } from "@/lib/kubernetesClock";
 
 const known = (value: unknown): string | undefined =>
   typeof value === "number" && Number.isFinite(value) || typeof value === "string" && value.trim() !== "" ? String(value) : undefined;
@@ -116,14 +117,14 @@ export function ResourceFacts({
         </dl>
         {resource.projection_truncated?.length ? (
           <p className="mt-2 text-2xs text-ink-400">
-            Some projected fields are unavailable.
+            Some fields could not be read.
           </p>
         ) : null}
       </section>
       <section className="rounded-control border border-ink-700 bg-surface-sunken p-3">
         <h3 className="mb-3 text-xs font-semibold">Conditions</h3>
         {!conditions.length && (
-          <p className="text-xs text-ink-400">No projected conditions.</p>
+          <p className="text-xs text-ink-400">No conditions.</p>
         )}
         <div className="condition-grid grid grid-cols-1 gap-x-3 sm:grid-cols-2" style={{ gridTemplateRows: `repeat(${Math.max(1, Math.ceil(conditions.length / 2))}, auto)` }}>{conditions.map((condition) => (
           <div
@@ -140,7 +141,7 @@ export function ResourceFacts({
             <span className="flex-1">
               <span title={condition.reason}>{condition.type === "ContainersReady" ? "Containers ready" : condition.type === "PodScheduled" ? "Scheduled" : condition.type}</span>
               {isKnownKubernetesTime(condition.last_transition_at) && (
-                <time dateTime={condition.last_transition_at} title={new Date(condition.last_transition_at).toLocaleString()} className="float-right ml-1 text-2xs text-ink-400">
+                <time dateTime={condition.last_transition_at} title={dateTimeLabel(condition.last_transition_at)} className="float-right ml-1 text-2xs text-ink-400">
                   {clock(condition.last_transition_at)}
                 </time>
               )}

@@ -274,13 +274,21 @@ func decodeFinOpsBody(ctx *fiber.Ctx, v any) error {
 	return dec.Decode(v)
 }
 
+// Refusals of FinOps requests the page did not build.
+var (
+	answerBadFinOpsBody = refusal{fiber.StatusBadRequest, "invalid_body",
+		"Some values in this request are not valid. Reload the page, then try again."}
+	answerBadExportTable = refusal{fiber.StatusBadRequest, "bad_query",
+		"This table can't be exported. Export the breakdown, increases or savings table."}
+)
+
 func (c *AWSFinOpsController) setIncreaseStatus(ctx *fiber.Ctx) error {
 	if c.backend == nil {
 		return finopsDisabled(ctx)
 	}
 	var ch finops.StatusChange
 	if err := decodeFinOpsBody(ctx, &ch); err != nil {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_body"})
+		return answerBadFinOpsBody.send(ctx)
 	}
 	v, err := c.backend.Service().SetIncreaseStatus(ctx.UserContext(), strings.Clone(ctx.Params("id")), ch, requestActor(ctx))
 	return writeFinOps(ctx, v, err)
@@ -296,7 +304,7 @@ func (c *AWSFinOpsController) dismissSaving(ctx *fiber.Ctx) error {
 	}
 	var req finopsDismissRequest
 	if err := decodeFinOpsBody(ctx, &req); err != nil {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_body"})
+		return answerBadFinOpsBody.send(ctx)
 	}
 	err := c.backend.Service().DismissSaving(ctx.UserContext(), strings.Clone(ctx.Params("id")), req.Reason, requestActor(ctx))
 	return writeFinOps(ctx, fiber.Map{"dismissed": true}, err)
@@ -312,7 +320,7 @@ func (c *AWSFinOpsController) putBudgets(ctx *fiber.Ctx) error {
 	}
 	var req finopsBudgetsRequest
 	if err := decodeFinOpsBody(ctx, &req); err != nil {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_body"})
+		return answerBadFinOpsBody.send(ctx)
 	}
 	bs, err := c.backend.Service().PutBudgets(ctx.UserContext(), req.Budgets)
 	if bs == nil {
@@ -331,7 +339,7 @@ func (c *AWSFinOpsController) freezeReport(ctx *fiber.Ctx) error {
 	}
 	var req finopsFreezeRequest
 	if err := decodeFinOpsBody(ctx, &req); err != nil {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_body"})
+		return answerBadFinOpsBody.send(ctx)
 	}
 	v, err := c.backend.Service().FreezeReport(ctx.UserContext(), req.Month, requestActor(ctx))
 	switch {
@@ -359,7 +367,7 @@ func (c *AWSFinOpsController) refresh(ctx *fiber.Ctx) error {
 	var req finopsRefreshRequest
 	if len(ctx.Body()) > 0 {
 		if err := decodeFinOpsBody(ctx, &req); err != nil {
-			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_body"})
+			return answerBadFinOpsBody.send(ctx)
 		}
 	}
 	plan, err := c.backend.Estimate(ctx.UserContext(), cost.KindManual)
@@ -386,7 +394,7 @@ func (c *AWSFinOpsController) drillDown(ctx *fiber.Ctx) error {
 	}
 	var req finopsDrillRequest
 	if err := decodeFinOpsBody(ctx, &req); err != nil || !twelveDigits(req.Account) || req.Service == "" || len(req.Service) > 256 {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid_body"})
+		return answerBadFinOpsBody.send(ctx)
 	}
 	err := c.backend.DrillDown(ctx.UserContext(), req.Account, req.Service)
 	return writeFinOps(ctx, fiber.Map{"drilled": true}, err)
@@ -438,7 +446,7 @@ func (c *AWSFinOpsController) exportCSV(ctx *fiber.Ctx) error {
 				csvText(i.Effort), csvText(i.Risk), csvText(i.Account), csvText(i.Region), csvText(i.Owner.Name), csvText(i.Status)})
 		}
 	default:
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "bad_query", "field": "table"})
+		return answerBadExportTable.sendWith(ctx, fiber.Map{"field": "table"})
 	}
 	var buf bytes.Buffer
 	w := csv.NewWriter(&buf)

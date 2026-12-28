@@ -8,10 +8,13 @@ import { Modal } from "@/components/Modal";
 import { TopBar } from "@/components/TopBar";
 import { RetryableError } from "@/components/RetryableError";
 import { SkCard } from "@/components/Skeleton";
+import { ReadOnlyPill } from "@/components/settings/ReadOnlyValues";
+import { usePermission } from "@/lib/usePermission";
+import { errorSentence, readableLabel, serverError } from "@/lib/plainText";
 
 const SECTIONS = ["connector", "datasource", "common"] as const;
 const SECTION_LABELS = { connector: "Connectors", datasource: "Data Source Tools", common: "Common" };
-type CatalogToolState = AgentToolState | "configured" | "development" | "shared_unknown";
+type CatalogToolState = AgentToolState | "configured" | "shared_unknown";
 type CatalogToolset = Omit<AgentToolsetAvailability, "state"> & {
   state: CatalogToolState;
   shared_state?: AgentToolState;
@@ -70,16 +73,16 @@ const SHARED_TOOL_NAMES: Record<string, string> = {
 };
 
 const PROVIDERS = [
-  { base_id: "logs", type: "loki", name: "Loki", description: "Query logs stored in Grafana Loki.", icon_key: "loki", developed: true, docs_url: "https://docs.versusincident.com/#/agent/data-sources/loki" },
-  { base_id: "logs", type: "cloudwatchlogs", name: "CloudWatch Logs", description: "Query logs stored in Amazon CloudWatch.", icon_key: "cloudwatch", developed: true, docs_url: "https://docs.versusincident.com/#/agent/data-sources/cloudwatch-logs" },
-  { base_id: "logs", type: "graylog", name: "Graylog", description: "Search logs stored in Graylog.", icon_key: "graylog", developed: true, docs_url: "https://docs.versusincident.com/#/agent/data-sources/graylog" },
-  { base_id: "logs", type: "splunk", name: "Splunk", description: "Search logs stored in Splunk.", icon_key: "splunk", developed: true, docs_url: "https://docs.versusincident.com/#/agent/data-sources/splunk" },
-  { base_id: "logs", type: "signoz", name: "SigNoz Logs", description: "Query logs stored in SigNoz.", icon_key: "signoz", developed: true, docs_url: "https://docs.versusincident.com/#/agent/data-sources/signoz" },
-  { base_id: "metrics", type: "prometheus", name: "Prometheus", description: "Query metrics from Prometheus.", icon_key: "prometheus", developed: true, docs_url: "https://docs.versusincident.com/#/agent/data-sources/prometheus" },
-  { base_id: "metrics", type: "cloudwatch_metrics", name: "CloudWatch Metrics", description: "Query metrics from Amazon CloudWatch.", icon_key: "cloudwatch", developed: true, docs_url: "https://docs.versusincident.com/#/agent/data-sources/cloudwatch-metrics" },
-  { base_id: "metrics", type: "signoz_metrics", name: "SigNoz Metrics", description: "Query metrics from SigNoz.", icon_key: "signoz", developed: true, docs_url: "https://docs.versusincident.com/#/enterprise/metrics/signoz" },
-  { base_id: "traces", type: "traces", name: "Grafana Tempo", description: "Inspect distributed traces in Grafana Tempo.", icon_key: "tempo", developed: true, docs_url: "https://docs.versusincident.com/#/agent/data-sources/traces" },
-  { base_id: "traces", type: "signoz_traces", name: "SigNoz Traces", description: "Inspect distributed traces in SigNoz.", icon_key: "signoz", developed: true, docs_url: "https://docs.versusincident.com/#/agent/data-sources/traces?id=signoz-backend" },
+  { base_id: "logs", type: "loki", name: "Loki", description: "Query logs stored in Grafana Loki.", icon_key: "loki", docs_url: "https://docs.versusincident.com/#/agent/data-sources/loki" },
+  { base_id: "logs", type: "cloudwatchlogs", name: "CloudWatch Logs", description: "Query logs stored in Amazon CloudWatch.", icon_key: "cloudwatch", docs_url: "https://docs.versusincident.com/#/agent/data-sources/cloudwatch-logs" },
+  { base_id: "logs", type: "graylog", name: "Graylog", description: "Search logs stored in Graylog.", icon_key: "graylog", docs_url: "https://docs.versusincident.com/#/agent/data-sources/graylog" },
+  { base_id: "logs", type: "splunk", name: "Splunk", description: "Search logs stored in Splunk.", icon_key: "splunk", docs_url: "https://docs.versusincident.com/#/agent/data-sources/splunk" },
+  { base_id: "logs", type: "signoz", name: "SigNoz Logs", description: "Query logs stored in SigNoz.", icon_key: "signoz", docs_url: "https://docs.versusincident.com/#/agent/data-sources/signoz" },
+  { base_id: "metrics", type: "prometheus", name: "Prometheus", description: "Query metrics from Prometheus.", icon_key: "prometheus", docs_url: "https://docs.versusincident.com/#/agent/data-sources/prometheus" },
+  { base_id: "metrics", type: "cloudwatch_metrics", name: "CloudWatch Metrics", description: "Query metrics from Amazon CloudWatch.", icon_key: "cloudwatch", docs_url: "https://docs.versusincident.com/#/agent/data-sources/cloudwatch-metrics" },
+  { base_id: "metrics", type: "signoz_metrics", name: "SigNoz Metrics", description: "Query metrics from SigNoz.", icon_key: "signoz", docs_url: "https://docs.versusincident.com/#/enterprise/metrics/signoz" },
+  { base_id: "traces", type: "traces", name: "Grafana Tempo", description: "Inspect distributed traces in Grafana Tempo.", icon_key: "tempo", docs_url: "https://docs.versusincident.com/#/agent/data-sources/traces" },
+  { base_id: "traces", type: "signoz_traces", name: "SigNoz Traces", description: "Inspect distributed traces in SigNoz.", icon_key: "signoz", docs_url: "https://docs.versusincident.com/#/agent/data-sources/traces?id=signoz-backend" },
 ] as const;
 
 function buildCatalog(toolsets: AgentToolsetAvailability[], sources: Awaited<ReturnType<typeof api.getAgentConfig>>["sources"] | undefined, configKnown: boolean): CatalogToolset[] {
@@ -92,24 +95,20 @@ function buildCatalog(toolsets: AgentToolsetAvailability[], sources: Awaited<Ret
       .map((source) => source.name) ?? [];
     const providerAvailable = configKnown && configuredSourceNames.length > 0;
     const authoritative = base.state === "needs_license" || base.state === "needs_permission";
-    const state: CatalogToolState = !provider.developed
-      ? "development"
-      : authoritative
+    const state: CatalogToolState = authoritative
         ? base.state
       : !configKnown
         ? "shared_unknown"
         : providerAvailable
           ? base.state === "unhealthy" ? "unhealthy" : "configured"
           : "needs_datasource";
-    const reason = !provider.developed
-      ? "Provider-native agent tools are in development."
-      : authoritative
+    const reason = authoritative
         ? base.reason
       : !configKnown
-        ? `Provider configuration is unavailable. This provider uses the shared ${base.display_name} agent capability.`
+        ? "The data source settings could not be read. Reload the page."
         : providerAvailable
-          ? base.state === "unhealthy" ? `The shared ${base.display_name} agent capability is unhealthy.` : `${provider.name} is configured.`
-          : `${provider.name} is not configured.`;
+          ? base.state === "unhealthy" ? `${provider.name} is not answering. Check its data source.` : `${provider.name} is ready.`
+          : `Add a ${provider.name} data source to use this tool.`;
     const baseAllowsUI = base.ui_path && !["needs_license", "needs_permission"].includes(base.state);
     return [{
       ...base,
@@ -125,7 +124,7 @@ function buildCatalog(toolsets: AgentToolsetAvailability[], sources: Awaited<Ret
       description: provider.description,
       icon_key: provider.icon_key,
       docs_url: provider.docs_url,
-      ui_path: provider.developed && providerAvailable && baseAllowsUI ? base.ui_path : undefined,
+      ui_path: providerAvailable && baseAllowsUI ? base.ui_path : undefined,
       state,
       reason,
     }];
@@ -146,6 +145,7 @@ function detailsDescriptionID(toolsetID: string): string {
 }
 
 export function AgentToolsPage() {
+  const canManage = usePermission("runtime:manage");
   const [agent, setAgent] = useState<AgentToolKind>("chat");
   const [selectedID, setSelectedID] = useState<string | null>(null);
   const queryClient = useQueryClient();
@@ -223,6 +223,7 @@ export function AgentToolsPage() {
       {selected && <ToolsetDetails
         toolset={selected}
         agent={agent}
+        readOnly={!canManage}
         toggleError={toggleError}
         onDismissToggleError={() => toggle.reset()}
         saving={toggle.isPending}
@@ -238,7 +239,6 @@ export function AgentToolsPage() {
 }
 
 function ToolsetCard({ toolset, onDetails }: { toolset: CatalogToolset; onDetails: () => void }) {
-  const development = toolset.state === "development";
   return (
     <article className="flex min-h-22 items-center gap-4 rounded-card border border-transparent bg-transparent p-4 transition-colors hover:border-ink-500/60 hover:bg-surface hover:shadow-card">
       <div className="flex size-12 shrink-0 items-center justify-center rounded-xl border border-ink-600 bg-ink-800"><ToolIcon iconKey={toolset.icon_key} /></div>
@@ -248,7 +248,7 @@ function ToolsetCard({ toolset, onDetails }: { toolset: CatalogToolset; onDetail
       </div>
       <div className="flex shrink-0 items-center gap-1">
         {toolset.ui_path && !["needs_license", "needs_permission"].includes(toolset.state) && <Link to={toolset.ui_path} aria-label={`Open ${toolset.display_name}`} title={`Open ${toolset.display_name}`} className="inline-flex size-11 items-center justify-center rounded-full text-ink-200 hover:bg-ink-700 hover:text-ink-50"><ArrowUpRight size={20} /></Link>}
-        <button type="button" onClick={onDetails} aria-label={`${toolset.display_name} ${development ? "details" : "settings"}`} title={development ? `About ${toolset.display_name}` : `${toolset.display_name} settings`} className="inline-flex size-11 items-center justify-center rounded-full text-ink-300 hover:bg-ink-700 hover:text-ink-50"><Settings size={19} /></button>
+        <button type="button" onClick={onDetails} aria-label={`${toolset.display_name} settings`} title={`${toolset.display_name} settings`} className="inline-flex size-11 items-center justify-center rounded-full text-ink-300 hover:bg-ink-700 hover:text-ink-50"><Settings size={19} /></button>
       </div>
     </article>
   );
@@ -266,19 +266,20 @@ export function StateBadge({ state }: { state: CatalogToolState }) {
     unhealthy: "Unhealthy",
     shared_unknown: "Shared status unknown",
     configured: "Configured",
-    development: "Development",
   };
   const ready = state === "available" || state === "configured";
   const off = state === "disabled_by_operator";
   return <span className={`mt-1 inline-flex items-center gap-1 text-2xs ${ready ? "text-sev-ok" : off ? "text-ink-400" : state === "unhealthy" ? "text-sev-critical" : ""}`}>{ready ? <Check size={11} /> : off ? <CircleOff size={11} /> : <AlertCircle size={11} />}{labels[state]}</span>;
 }
 
-function PolicySwitch({ checked, label, stateLabel, description, disabled, pending, onToggle }: {
+function PolicySwitch({ checked, label, stateLabel, description, disabled, readOnly, pending, onToggle }: {
   checked: boolean;
   label: string;
   stateLabel: string;
   description: string;
   disabled: boolean;
+  // readOnly locks the switch for a user who may see it but not change it.
+  readOnly: boolean;
   pending: boolean;
   onToggle: (enabled: boolean) => void;
 }) {
@@ -288,7 +289,7 @@ function PolicySwitch({ checked, label, stateLabel, description, disabled, pendi
       role="switch"
       aria-checked={checked}
       aria-label={label}
-      disabled={disabled || pending}
+      disabled={disabled || readOnly || pending}
       onClick={() => onToggle(!checked)}
       className={`relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-150 motion-reduce:transition-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-link disabled:cursor-not-allowed disabled:opacity-60 ${checked ? "bg-link" : "bg-ink-600"}`}
     >
@@ -298,6 +299,7 @@ function PolicySwitch({ checked, label, stateLabel, description, disabled, pendi
       <span className="flex flex-wrap items-center gap-2 text-xs font-medium text-ink-100">
         {stateLabel}
         <span className={`rounded-full px-1.5 py-0.5 text-2xs ${checked ? "bg-link/15 text-link" : "bg-ink-600 text-ink-300"}`}>{checked ? "Enabled" : "Disabled"}</span>
+        {readOnly && <ReadOnlyPill />}
         {pending && <Loader2 size={13} className="animate-spin text-link" aria-label="Saving" />}
       </span>
       <span className="mt-1 block text-2xs leading-5 text-ink-400">{description}</span>
@@ -305,9 +307,10 @@ function PolicySwitch({ checked, label, stateLabel, description, disabled, pendi
   </div>;
 }
 
-function ToolsetDetails({ toolset, agent, toggleError, onDismissToggleError, saving, pending, actionsToolset, actionsPending, onClose, onToggle, onToggleActions }: {
+function ToolsetDetails({ toolset, agent, readOnly, toggleError, onDismissToggleError, saving, pending, actionsToolset, actionsPending, onClose, onToggle, onToggleActions }: {
   toolset: CatalogToolset;
   agent: AgentToolKind;
+  readOnly: boolean;
   toggleError: Error | null;
   onDismissToggleError: () => void;
   saving: boolean;
@@ -318,33 +321,33 @@ function ToolsetDetails({ toolset, agent, toggleError, onDismissToggleError, sav
   onToggle: (enabled: boolean) => void;
   onToggleActions: (enabled: boolean) => void;
 }) {
-  const development = toolset.state === "development";
   const provider = Boolean(toolset.provider_type);
   const baseSatisfied = toolset.provider_type ? toolset.config_known === true && toolset.state === "configured" && (toolset.shared_state === "available" || toolset.shared_state === "disabled_by_operator") : toolset.state === "available" || toolset.state === "disabled_by_operator";
   const providerConfigured = !toolset.provider_type || Boolean(toolset.provider_configured);
   const satisfied = baseSatisfied && providerConfigured;
   const actionsSatisfied = actionsToolset?.state === "available" || actionsToolset?.state === "disabled_by_operator";
   const hiddenInternalAction = toolset.action.startsWith("/") && (toolset.id === "source-control" || toolset.section === "datasource" || toolset.section === "common");
-  const showAvailabilityAction = !development && toolset.action && !hiddenInternalAction;
-  return <Modal title={toolset.display_name} onClose={onClose} size="lg" footer={<>{toolset.docs_url && <a className="btn" href={toolset.docs_url} target="_blank" rel="noopener noreferrer">Documentation <ExternalLink size={13} /></a>}{!development && toolset.ui_path && !["needs_license", "needs_permission"].includes(toolset.state) && <Link className="btn btn-primary" to={toolset.ui_path} onClick={onClose}>Open tool <ArrowUpRight size={13} /></Link>}{showAvailabilityAction && (toolset.action.startsWith("/") ? <Link className="btn btn-primary" to={toolset.action}>{toolset.action_label}</Link> : <a className="btn btn-primary" href={toolset.action} target="_blank" rel="noopener noreferrer">{toolset.action_label} <ExternalLink size={13} /></a>)}</>}>
+  const showAvailabilityAction = toolset.action && !hiddenInternalAction;
+  return <Modal title={toolset.display_name} onClose={onClose} size="lg" footer={<>{toolset.docs_url && <a className="btn" href={toolset.docs_url} target="_blank" rel="noopener noreferrer">Documentation <ExternalLink size={13} /></a>}{toolset.ui_path && !["needs_license", "needs_permission"].includes(toolset.state) && <Link className="btn btn-primary" to={toolset.ui_path} onClick={onClose}>Open tool <ArrowUpRight size={13} /></Link>}{showAvailabilityAction && (toolset.action.startsWith("/") ? <Link className="btn btn-primary" to={toolset.action}>{toolset.action_label}</Link> : <a className="btn btn-primary" href={toolset.action} target="_blank" rel="noopener noreferrer">{toolset.action_label} <ExternalLink size={13} /></a>)}</>}>
     {toggleError && <div role="alert" className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded border border-sev-critical/40 bg-sev-critical/10 p-3 text-sm text-sev-critical">
-      <span className="flex items-center gap-2"><AlertCircle size={16} />{toggleError.message}</span>
+      <span className="flex items-center gap-2"><AlertCircle size={16} />{errorSentence(toggleError)}</span>
       <button className="btn" onClick={onDismissToggleError}><RefreshCw size={14} /> Dismiss</button>
     </div>}
     <div className="flex items-start gap-3"><div className="flex size-12 shrink-0 items-center justify-center rounded-control border border-ink-600 bg-ink-800"><ToolIcon iconKey={toolset.icon_key} /></div><div className="min-w-0"><p className="text-sm leading-6 text-ink-200">{toolset.description}</p><StateBadge state={toolset.state} /></div></div>
-    <dl className="mt-5 divide-y divide-ink-700 border-y border-ink-700 text-xs"><div className="grid grid-cols-[7rem_minmax(0,1fr)] gap-3 py-3"><dt className="text-ink-400">Availability</dt><dd className="text-ink-100">{toolset.reason}</dd></div>{!development && provider && toolset.configured_source_names && toolset.configured_source_names.length > 0 && <div className="grid grid-cols-[7rem_minmax(0,1fr)] gap-3 py-3"><dt className="text-ink-400">Configured sources</dt><dd className="text-ink-100">{toolset.configured_source_names.join(", ")}</dd></div>}{!development && !provider && toolset.health && <div className="grid grid-cols-[7rem_minmax(0,1fr)] gap-3 py-3"><dt className="text-ink-400">Health</dt><dd className="text-ink-100">{toolset.health}</dd></div>}{!development && !provider && <div className="grid grid-cols-[7rem_minmax(0,1fr)] items-center gap-3 py-3"><dt className="text-ink-400">{agent === "chat" ? "Chat agent" : "Analyze agent"}</dt><dd><PolicySwitch checked={toolset.enabled && satisfied} label={`Enable ${toolset.display_name} for ${agent}`} stateLabel={agent === "chat" ? "Chat agent" : "Analyze agent"} description={toolset.reason} disabled={!satisfied || saving} pending={pending} onToggle={onToggle} /></dd></div>}</dl>
-    {!development && toolset.id === "kubernetes" && actionsToolset && <section aria-labelledby="kubernetes-actions-policy" className="mt-4 rounded-control border border-ink-600/60 bg-ink-700/20 p-3">
+    <dl className="mt-5 divide-y divide-ink-700 border-y border-ink-700 text-xs"><div className="grid grid-cols-[7rem_minmax(0,1fr)] gap-3 py-3"><dt className="text-ink-400">Availability</dt><dd className="text-ink-100">{serverError(toolset.reason, "Ready to use.")}</dd></div>{provider && toolset.configured_source_names && toolset.configured_source_names.length > 0 && <div className="grid grid-cols-[7rem_minmax(0,1fr)] gap-3 py-3"><dt className="text-ink-400">Configured sources</dt><dd className="text-ink-100">{toolset.configured_source_names.join(", ")}</dd></div>}{!provider && toolset.health && <div className="grid grid-cols-[7rem_minmax(0,1fr)] gap-3 py-3"><dt className="text-ink-400">Health</dt><dd className="text-ink-100">{readableLabel(toolset.health)}</dd></div>}{!provider && <div className="grid grid-cols-[7rem_minmax(0,1fr)] items-center gap-3 py-3"><dt className="text-ink-400">{agent === "chat" ? "Chat agent" : "Analyze agent"}</dt><dd><PolicySwitch checked={toolset.enabled && satisfied} label={`Enable ${toolset.display_name} for ${agent}`} stateLabel={agent === "chat" ? "Chat agent" : "Analyze agent"} description={serverError(toolset.reason, "")} disabled={!satisfied || saving} readOnly={readOnly} pending={pending} onToggle={onToggle} /></dd></div>}</dl>
+    {toolset.id === "kubernetes" && actionsToolset && <section aria-labelledby="kubernetes-actions-policy" className="mt-4 rounded-control border border-ink-600/60 bg-ink-700/20 p-3">
       <div className="flex flex-wrap items-center gap-2"><h3 id="kubernetes-actions-policy" className="text-xs font-semibold text-ink-100">Actions</h3><StateBadge state={actionsToolset.state} /></div>
       <div className="mt-3"><PolicySwitch
         checked={actionsToolset.enabled && actionsSatisfied}
         label={`Enable Kubernetes actions for ${agent}`}
         stateLabel={`${agent === "chat" ? "Chat" : "Analyze"} agent`}
-        description={actionsSatisfied ? actionsToolset.reason : `Setup required. ${actionsToolset.reason}`}
+        description={actionsSatisfied ? serverError(actionsToolset.reason, "") : `Setup required. ${serverError(actionsToolset.reason, "Check this tool's settings.")}`}
         disabled={!actionsSatisfied || saving}
+        readOnly={readOnly}
         pending={actionsPending}
         onToggle={onToggleActions}
       /></div>
     </section>}
-    {!development && !satisfied && <div id={detailsDescriptionID(toolset.id)} className="mt-4 rounded-control border border-sev-warning/30 bg-sev-warning/10 p-3 text-xs leading-5 text-ink-200"><span className="font-medium">Setup required.</span> {toolset.reason}</div>}
+    {!satisfied && <div id={detailsDescriptionID(toolset.id)} className="mt-4 rounded-control border border-sev-warning/30 bg-sev-warning/10 p-3 text-xs leading-5 text-ink-200"><span className="font-medium">Setup required.</span> {serverError(toolset.reason, "Check this tool's settings.")}</div>}
   </Modal>;
 }

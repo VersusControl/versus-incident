@@ -171,6 +171,33 @@ describe("ServicesPage row actions", () => {
     );
   });
 
+  it("shows log lines without a service under words, and keeps the raw name for the server", async () => {
+    vi.mocked(api.listServicesIndex).mockResolvedValue({
+      services: { checkout: svc(), _unknown: svc({ in_grace: true, grace_seconds_remaining: 5400, first_seen: "0001-01-01T00:00:00Z" }) },
+      total: 2,
+      next_offset: null,
+    });
+    renderPage();
+    const row = (await screen.findByText("No service found")).closest("tr") as HTMLTableRowElement;
+    for (const text of ["In grace", "1 h 30 min", "Not known"]) expect(row.textContent).toContain(text);
+
+    for (const search of ["no service", "_unknown"]) {
+      fireEvent.change(screen.getByPlaceholderText("Search by service name"), { target: { value: search } });
+      await waitFor(() => expect(screen.queryByText("checkout")).toBeNull());
+      expect(screen.getByText("No service found")).toBeTruthy();
+    }
+
+    fireEvent.click(screen.getByRole("button", { name: "View log lines without a service" }));
+    const peek = within(screen.getByRole("dialog"));
+    expect(peek.getByText("The agent found no service name in these log lines, so it keeps them together here.")).toBeTruthy();
+    expect(peek.getByRole("link", { name: "See their patterns in Logs" }).getAttribute("href")).toBe("/agent/logs?f.service=_unknown");
+    expect(peek.getByRole("link", { name: /Open full page/ }).getAttribute("href")).toBe("/agent/services/_unknown");
+    expect(api.getServiceDetail).toHaveBeenCalledWith("_unknown");
+    const shown = document.body.cloneNode(true) as HTMLElement;
+    shown.querySelectorAll("code, a, input").forEach((node) => node.remove());
+    expect(shown.innerHTML).not.toMatch(/_unknown|fallback|[·•]/);
+  });
+
   it("does not navigate on a plain row click (only the eye opens the peek)", async () => {
     renderPage();
     const eye = await screen.findByLabelText("View service checkout");
@@ -501,7 +528,7 @@ describe("ServicesPage — server-side paging", () => {
       next_offset: null,
     });
     renderPage();
-    expect(await screen.findByText(/3,100 discovered/)).toBeTruthy();
+    expect(await screen.findByText(/3,100 services/)).toBeTruthy();
   });
 
   it("loads and merges the next page when Load more is clicked", async () => {

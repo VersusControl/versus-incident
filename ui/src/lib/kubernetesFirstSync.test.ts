@@ -54,7 +54,7 @@ describe("first sync wording", () => {
 
   it("returns progress as parts, not as a joined string", () => {
     expect(firstSyncProgress(progress())).toEqual({
-      step: "Listing resources",
+      step: "Reading resources",
       counts: ["Pods 3,214", "Deployments 412", "Namespaces 27"],
     });
   });
@@ -69,8 +69,8 @@ describe("first sync wording", () => {
   });
 
   it("reads the same parts as one phrase for assistive tech", () => {
-    expect(firstSyncProgressText(progress())).toBe("Listing resources, Pods 3,214, Deployments 412, Namespaces 27");
-    expect(firstSyncProgressText(progress(), 2)).toBe("Listing resources, Pods 3,214, Deployments 412");
+    expect(firstSyncProgressText(progress())).toBe("Reading resources, Pods 3,214, Deployments 412, Namespaces 27");
+    expect(firstSyncProgressText(progress(), 2)).toBe("Reading resources, Pods 3,214, Deployments 412");
     expect(firstSyncProgressText(undefined)).toBe("Preparing");
   });
 

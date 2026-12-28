@@ -30,6 +30,7 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/agent/ledger"
 	"github.com/VersusControl/versus-incident/pkg/config"
 	"github.com/VersusControl/versus-incident/pkg/core"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 )
 
 const (
@@ -519,7 +520,7 @@ func (c *traceCollector) chatModelHandler() *utilcb.ModelCallbackHandler {
 		OnEndWithStreamOutput: func(ctx context.Context, _ *callbacks.RunInfo, output *schema.StreamReader[*model.CallbackOutput]) context.Context {
 			turn, _ := ctx.Value(modelTurnCtxKey{}).(int64)
 			c.drains.Add(1)
-			go c.drainModelStream(output, turn)
+			safego.Go("analysis model stream", func() { c.drainModelStream(output, turn) })
 			return ctx
 		},
 		OnError: func(ctx context.Context, _ *callbacks.RunInfo, err error) context.Context {

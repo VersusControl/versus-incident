@@ -8,11 +8,11 @@ import (
 
 func TestIntakeSettings_DefaultsOnWhenAbsent(t *testing.T) {
 	// nil store → default ON (auto-resolve webhook incidents).
-	if got := LoadIntakeSettings(nil); !got.AutoResolveWebhook {
+	if got, err := LoadIntakeSettings(nil); err != nil || !got.AutoResolveWebhook {
 		t.Fatalf("nil-store default = %+v, want auto_resolve_webhook true", got)
 	}
 	// fresh store with no blob → same default ON.
-	if got := LoadIntakeSettings(storage.NewMemory()); !got.AutoResolveWebhook {
+	if got, err := LoadIntakeSettings(storage.NewMemory()); err != nil || !got.AutoResolveWebhook {
 		t.Fatalf("empty-store default = %+v, want auto_resolve_webhook true", got)
 	}
 }
@@ -25,7 +25,7 @@ func TestIntakeSettings_SaveLoadRoundTrip(t *testing.T) {
 	if err := SaveIntakeSettings(st, IntakeSettings{AutoResolveWebhook: false}); err != nil {
 		t.Fatalf("SaveIntakeSettings: %v", err)
 	}
-	if got := LoadIntakeSettings(st); got.AutoResolveWebhook {
+	if got, err := LoadIntakeSettings(st); err != nil || got.AutoResolveWebhook {
 		t.Fatalf("after saving false, load = %+v, want false", got)
 	}
 
@@ -33,7 +33,7 @@ func TestIntakeSettings_SaveLoadRoundTrip(t *testing.T) {
 	if err := SaveIntakeSettings(st, IntakeSettings{AutoResolveWebhook: true}); err != nil {
 		t.Fatalf("SaveIntakeSettings: %v", err)
 	}
-	if got := LoadIntakeSettings(st); !got.AutoResolveWebhook {
+	if got, err := LoadIntakeSettings(st); err != nil || !got.AutoResolveWebhook {
 		t.Fatalf("after saving true, load = %+v, want true", got)
 	}
 }

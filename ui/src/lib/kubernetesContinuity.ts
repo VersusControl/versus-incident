@@ -1,6 +1,6 @@
 import { ApiError, type KubernetesSyncHealthReport } from "./api";
 
-const published = Symbol("published Kubernetes observation");
+const published = Symbol("last cluster update");
 type Snapshot = { sync?: { state?: string; partial?: boolean; pending_kinds?: number; pending?: unknown[] }; partial_failures?: Array<{ class?: string }>; [published]?: boolean };
 
 function object(value: unknown): Record<string, unknown> | undefined {

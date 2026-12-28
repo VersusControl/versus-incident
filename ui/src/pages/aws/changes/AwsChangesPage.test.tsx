@@ -454,7 +454,7 @@ describe("Changes page — worst cases (07e)", () => {
   });
 
   it("14 a server window_locked answer is a quiet note, not an error", async () => {
-    vi.mocked(api.awsChanges).mockRejectedValue(new ApiError(403, "window_locked", { error: "window_locked", tier: "enterprise", max_window: "24h" }));
+    vi.mocked(api.awsChanges).mockRejectedValue(new ApiError(403, "Changes go back at most 24 hours here. Pick a shorter time window.", { error: "Changes go back at most 24 hours here. Pick a shorter time window.", code: "window_locked", tier: "enterprise", max_window: "24h" }));
     vi.mocked(api.awsChangesCompare).mockResolvedValue(usualCompare());
     renderPage();
     await waitFor(() => expect(document.querySelector("[data-lock-note]")).toBeTruthy());
@@ -1191,7 +1191,7 @@ describe("Changes page — docs-review fixes", () => {
 describe("Changes page — expired cursors", () => {
   it("Load more or a group expansion with an expired cursor quietly reloads the first page with a note", async () => {
     const busy = states["06-very-busy"];
-    const expired = new ApiError(400, "cursor_expired", { error: "cursor_expired" });
+    const expired = new ApiError(400, "This list changed since you opened it, and the next page is no longer kept. Reload the list.", { error: "This list changed since you opened it, and the next page is no longer kept. Reload the list.", code: "cursor_expired" });
     vi.mocked(api.awsChanges).mockImplementation(async (q: ChangesQuery) => {
       if (q.cursor) throw expired;
       return busy.view;
@@ -1221,7 +1221,7 @@ describe("Changes page — expired cursors", () => {
 });
 
 describe("Changes page — expired cursors while polling", () => {
-  const expired = new ApiError(400, "cursor_expired", { error: "cursor_expired" });
+  const expired = new ApiError(400, "This list changed since you opened it, and the next page is no longer kept. Reload the list.", { error: "This list changed since you opened it, and the next page is no longer kept. Reload the list.", code: "cursor_expired" });
   const page2 = () => ({ ...states["06-very-busy"].view, items: [item({ id: "p2-1", time: utc(3, 0), summary: "Older change on page two" })], next_cursor: null });
 
   async function openTwoPages() {

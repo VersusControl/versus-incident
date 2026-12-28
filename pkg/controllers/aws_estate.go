@@ -244,6 +244,11 @@ func resourcesQuery(ctx *fiber.Ctx) (estate.ResourcesQuery, error) {
 	return query, query.Valid()
 }
 
+// answerBadResourceFilters refuses filters, a sort or a page of the resource
+// list that the list does not offer, such as a page the list no longer holds.
+var answerBadResourceFilters = refusal{fiber.StatusBadRequest, "invalid_query",
+	"These filters or this page of the resource list are not valid. Clear the filters, or reload the list."}
+
 func (c *AWSEstateController) resources(ctx *fiber.Ctx) error {
 	if c.service == nil {
 		return ctx.JSON(fiber.Map{"enabled": false})
@@ -259,9 +264,7 @@ func (c *AWSEstateController) resources(ctx *fiber.Ctx) error {
 		}
 	}
 	if errors.Is(err, estate.ErrInvalidQuery) {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-			"error": "account, region, type, vpc, tag, tag_key, tag_value, tag_key_values, tag_key_q, q, sort, dir, limit, cursor and format must be values the resource list knows",
-			"code":  "invalid_query"})
+		return answerBadResourceFilters.send(ctx)
 	}
 	return awsEstateError(ctx, err)
 }

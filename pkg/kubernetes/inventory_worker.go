@@ -15,6 +15,7 @@ import (
 
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
 	"github.com/VersusControl/versus-incident/pkg/logging"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 	"github.com/google/uuid"
 )
@@ -179,143 +180,156 @@ func (service *Service) inventoryWorker(ctx context.Context, cache *inventoryCac
 			return
 		}
 		service.recovery.attempted()
-		provider := service.usageProvider()
-		cache.mu.RLock()
-		generation := cache.generation
-		cache.mu.RUnlock()
-		lastGood := generation
-		var err error
-		if provider != nil {
-			orgs := service.readOrgs
-			if len(orgs) == 0 {
-				orgs = []string{service.scope.OrgID}
-			}
-			for _, org := range orgs {
-				if org != service.scope.OrgID && len(generation.View.Kinds) > 0 {
-					break
-				}
-				scope := service.scope
-				scope.OrgID = org
-				candidate, record, readErr := service.refreshStoredInventory(ctx, cache, provider, scope, generation.Revision)
-				if readErr != nil {
-					err = inventoryReadFailure(readErr)
-					break
-				}
-				if !service.mayRestoreStored(candidate) {
-					candidate = inventoryGeneration{}
-				}
-				if org != service.scope.OrgID {
-					// Read-fallback inventory may seed a fresh collection, but
-					// its journal receipt belongs to its original writer. Never
-					// retry that receipt using another organization's lease.
-					candidate.EvidenceBatch = nil
-					candidate.EvidenceScope = storage.EvidenceScope{}
-					candidate.EvidenceFailure = ""
-				}
-				if record.Revision != "" && record.Revision == generation.Revision {
-					break
-				}
-				if len(candidate.View.Kinds) > 0 {
-					generation = candidate
-					break
-				}
-			}
-		}
-		if err == nil && (index == nil || loadedRevision != generation.Revision) {
-			if restoreErr := service.authorizeInventoryRestore(ctx, generation); restoreErr != nil {
-				err = restoreErr
-			}
-			// Validate into a new index before replacing the worker's last-good
-			// index. Malformed stored data is retryable, never a permanent exit.
-			if err == nil {
-				index, err = hydrateInventory(generation.View)
-			}
-			if err == nil {
-				loadedRevision = generation.Revision
-				cache.mu.Lock()
-				cache.generation, cache.failed = generation, false
-				cache.mu.Unlock()
-			}
-		}
-		// Only a restore that ended tells which generation was saved before
-		// this process started; after a failed one the next pass would read
-		// that same old generation and take it for a new publication.
-		if !startRead && err == nil {
-			startRead = true
+		var generation inventoryGeneration
+		repaired := false
+		// pass restores the stored inventory, claims the lease and collects.
+		pass := func() error {
+			provider := service.usageProvider()
 			cache.mu.RLock()
-			startRevision = cache.generation.Revision
+			generation = cache.generation
 			cache.mu.RUnlock()
-		}
-		var payloadFault inventoryPayloadError
-		if errors.As(err, &payloadFault) || errors.Is(err, kubeindex.ErrInvalidRecord) {
-			// The decoded copy of the stored generation that failed is not
-			// kept: the next pass reads the store again, so one damaged read
-			// does not fail every later pass with the same copy.
-			cache.mu.Lock()
-			cache.stored = nil
-			cache.mu.Unlock()
-			lease, owned, claimErr := service.claimInventory(ctx, provider, owner)
-			if claimErr != nil {
-				err = claimErr
-			} else if owned {
-				ownedLease = lease
-				generation = lastGood
-				index, err = hydrateInventory(lastGood.View)
+			lastGood := generation
+			var err error
+			if provider != nil {
+				orgs := service.readOrgs
+				if len(orgs) == 0 {
+					orgs = []string{service.scope.OrgID}
+				}
+				for _, org := range orgs {
+					if org != service.scope.OrgID && len(generation.View.Kinds) > 0 {
+						break
+					}
+					scope := service.scope
+					scope.OrgID = org
+					candidate, record, readErr := service.refreshStoredInventory(ctx, cache, provider, scope, generation.Revision)
+					if readErr != nil {
+						err = inventoryReadFailure(readErr)
+						break
+					}
+					if !service.mayRestoreStored(candidate) {
+						candidate = inventoryGeneration{}
+					}
+					if org != service.scope.OrgID {
+						// Read-fallback inventory may seed a fresh collection, but
+						// its journal receipt belongs to its original writer. Never
+						// retry that receipt using another organization's lease.
+						candidate.EvidenceBatch = nil
+						candidate.EvidenceScope = storage.EvidenceScope{}
+						candidate.EvidenceFailure = ""
+					}
+					if record.Revision != "" && record.Revision == generation.Revision {
+						break
+					}
+					if len(candidate.View.Kinds) > 0 {
+						generation = candidate
+						break
+					}
+				}
+			}
+			if err == nil && (index == nil || loadedRevision != generation.Revision) {
+				if restoreErr := service.authorizeInventoryRestore(ctx, generation); restoreErr != nil {
+					err = restoreErr
+				}
+				// Validate into a new index before replacing the worker's last-good
+				// index. Malformed stored data is retryable, never a permanent exit.
 				if err == nil {
-					states := make(map[string]kubeindex.KindStatus, len(generation.View.Kinds))
-					for kind, state := range generation.View.Kinds {
-						state.LastAttemptAt = time.Now().Add(-24 * time.Hour)
-						states[kind] = state
+					index, err = hydrateInventory(generation.View)
+				}
+				if err == nil {
+					loadedRevision = generation.Revision
+					cache.mu.Lock()
+					cache.generation, cache.failed = generation, false
+					cache.mu.Unlock()
+				}
+			}
+			// Only a restore that ended tells which generation was saved before
+			// this process started; after a failed one the next pass would read
+			// that same old generation and take it for a new publication.
+			if !startRead && err == nil {
+				startRead = true
+				cache.mu.RLock()
+				startRevision = cache.generation.Revision
+				cache.mu.RUnlock()
+			}
+			var payloadFault inventoryPayloadError
+			if errors.As(err, &payloadFault) || errors.Is(err, kubeindex.ErrInvalidRecord) {
+				// The decoded copy of the stored generation that failed is not
+				// kept: the next pass reads the store again, so one damaged read
+				// does not fail every later pass with the same copy.
+				cache.mu.Lock()
+				cache.stored = nil
+				cache.mu.Unlock()
+				lease, owned, claimErr := service.claimInventory(ctx, provider, owner)
+				if claimErr != nil {
+					err = claimErr
+				} else if owned {
+					ownedLease = lease
+					generation = lastGood
+					index, err = hydrateInventory(lastGood.View)
+					if err == nil {
+						states := make(map[string]kubeindex.KindStatus, len(generation.View.Kinds))
+						for kind, state := range generation.View.Kinds {
+							state.LastAttemptAt = time.Now().Add(-24 * time.Hour)
+							states[kind] = state
+						}
+						generation.View.Kinds = states
+						resourceStates := make(map[string]kubeindex.KindStatus, len(generation.ResourceStatus))
+						for id, state := range generation.ResourceStatus {
+							state.LastAttemptAt = time.Now().Add(-24 * time.Hour)
+							resourceStates[id] = state
+						}
+						generation.ResourceStatus = resourceStates
+						generation.Usage.ObservedAt = time.Time{}
+						err = service.inventoryOwnedCycle(ctx, cache, lease, index, &generation)
+						if err == nil {
+							loadedRevision = generation.Revision
+						}
 					}
-					generation.View.Kinds = states
-					resourceStates := make(map[string]kubeindex.KindStatus, len(generation.ResourceStatus))
-					for id, state := range generation.ResourceStatus {
-						state.LastAttemptAt = time.Now().Add(-24 * time.Hour)
-						resourceStates[id] = state
+				}
+				// An active foreign lease remains authoritative even when its data
+				// is unreadable. Only a successful scoped claim may re-collect.
+				if err == nil {
+					repaired = true
+					return nil
+				}
+			}
+
+			if err == nil {
+				var lease *inventoryLease
+				var owned bool
+				lease, owned, err = service.claimInventory(ctx, provider, owner)
+				if err == nil && owned {
+					// A history save may still be running on the lease this
+					// worker already holds and renewing it; every user shares
+					// that one lease, so their renewals never race.
+					lease = ownedLease.adopt(lease)
+					ownedLease = lease
+					if generation.EvidenceBatch != nil && evidenceCommitted != generation.Revision && !service.historySaveAbandoned(cache, generation.EvidenceBatch.ID) {
+						// A capture this process has not queued yet, such as the
+						// one restored at start, is queued once. Saves run off
+						// this path, fenced like the first attempt; collection
+						// never waits for them.
+						service.queueHistorySave(lease, cache, generation)
+						evidenceCommitted = generation.Revision
 					}
-					generation.ResourceStatus = resourceStates
-					generation.Usage.ObservedAt = time.Time{}
+					// A capture held while its cycle's authority proof was pending
+					// starts once the proof stands.
+					service.startHistorySave(lease, cache)
 					err = service.inventoryOwnedCycle(ctx, cache, lease, index, &generation)
 					if err == nil {
 						loadedRevision = generation.Revision
 					}
+				} else if err == nil {
+					followOwner(cache, generation)
 				}
 			}
-			// An active foreign lease remains authoritative even when its data
-			// is unreadable. Only a successful scoped claim may re-collect.
-			if err == nil {
-				continue
-			}
+			return err
 		}
-
-		if err == nil {
-			var lease *inventoryLease
-			var owned bool
-			lease, owned, err = service.claimInventory(ctx, provider, owner)
-			if err == nil && owned {
-				// A history save may still be running on the lease this
-				// worker already holds and renewing it; every user shares
-				// that one lease, so their renewals never race.
-				lease = ownedLease.adopt(lease)
-				ownedLease = lease
-				if generation.EvidenceBatch != nil && evidenceCommitted != generation.Revision && !service.historySaveAbandoned(cache, generation.EvidenceBatch.ID) {
-					// A capture this process has not queued yet, such as the
-					// one restored at start, is queued once. Saves run off
-					// this path, fenced like the first attempt; collection
-					// never waits for them.
-					service.queueHistorySave(lease, cache, generation)
-					evidenceCommitted = generation.Revision
-				}
-				// A capture held while its cycle's authority proof was pending
-				// starts once the proof stands.
-				service.startHistorySave(lease, cache)
-				err = service.inventoryOwnedCycle(ctx, cache, lease, index, &generation)
-				if err == nil {
-					loadedRevision = generation.Revision
-				}
-			} else if err == nil {
-				followOwner(cache, generation)
-			}
+		// A pass that panics is a failed one: readers are told, and the next
+		// pass waits as after any other failure.
+		err := safego.Call("kubernetes inventory", pass)
+		if err == nil && repaired {
+			continue
 		}
 		if ctx.Err() != nil {
 			return
@@ -344,6 +358,10 @@ func (service *Service) inventoryWorker(ctx context.Context, cache *inventoryCac
 			service.logInventoryCycle(err, !credentialFailure && !renewal)
 			var unanswered restoreProofUnanswered
 			cache.mu.Lock()
+			if errors.Is(err, safego.ErrPanic) {
+				// The decoded copy may be what the pass stopped on.
+				cache.stored = nil
+			}
 			if errors.As(err, &unanswered) && len(cache.generation.View.Kinds) == 0 {
 				// Nothing is loaded yet, so readers prove the stored generation
 				// themselves and read it as soon as the cluster answers again.
@@ -487,23 +505,18 @@ func (service *Service) inventoryOwnedCycle(parent context.Context, cache *inven
 		}
 	}
 
-	go func() {
+	safego.Go("kubernetes inventory lease", func() {
 		defer close(renewDone)
-		if err := service.keepInventoryLease(ctx, lease); err != nil {
+		if err := safego.Call("kubernetes inventory lease", func() error { return service.keepInventoryLease(ctx, lease) }); err != nil {
 			renewErrors <- err
 			cancel()
 		}
-	}()
+	})
 	defer func() { cancel(); <-renewDone }()
-	publishCore := func(current *inventoryGeneration) error {
-		if err := lease.publish(ctx, service, current); err != nil {
-			return err
-		}
-		committed, err := cloneInventoryGeneration(*current)
-		if err != nil {
-			return err
-		}
+	// serve makes a committed generation the one readers get.
+	serve := func(committed, published inventoryGeneration) {
 		cache.mu.Lock()
+		defer cache.mu.Unlock()
 		// This credential collected the generation itself, which proves it; no
 		// other stored generation gains anything from that.
 		service.inventoryRestore.prove(committed.Revision)
@@ -512,8 +525,17 @@ func (service *Service) inventoryOwnedCycle(parent context.Context, cache *inven
 		cache.authorityBinding = service.inventoryAuthorityBinding(committed.EvidenceScope.ClusterUID)
 		cache.authorityQuestioned = inventoryQuestionedKinds{}
 		*destination = committed
-		service.recovery.published(*current, service.scope.OrgID)
-		cache.mu.Unlock()
+		service.recovery.published(published, service.scope.OrgID)
+	}
+	publishCore := func(current *inventoryGeneration) error {
+		if err := lease.publish(ctx, service, current); err != nil {
+			return err
+		}
+		committed, err := cloneInventoryGeneration(*current)
+		if err != nil {
+			return err
+		}
+		serve(committed, *current)
 		service.queueHistorySave(lease, cache, committed)
 		return nil
 	}
@@ -530,15 +552,7 @@ func (service *Service) inventoryOwnedCycle(parent context.Context, cache *inven
 	if err := lease.publish(ctx, service, generation); err != nil {
 		return ownedError(err)
 	}
-	cache.mu.Lock()
-	service.inventoryRestore.prove(generation.Revision)
-	cache.generation, cache.failed = *generation, false
-	cache.authorityFailure = nil
-	cache.authorityBinding = service.inventoryAuthorityBinding(generation.EvidenceScope.ClusterUID)
-	cache.authorityQuestioned = inventoryQuestionedKinds{}
-	*destination = *generation
-	service.recovery.published(*generation, service.scope.OrgID)
-	cache.mu.Unlock()
+	serve(*generation, *generation)
 	service.queueHistorySave(lease, cache, *generation)
 	return nil
 }
@@ -742,7 +756,7 @@ func (service *Service) collectInventoryCycle(ctx context.Context, cache *invent
 	for _, kind := range kinds {
 		kind := kind
 		workers.Add(1)
-		go func() {
+		safego.Go("kubernetes inventory read", func() {
 			defer workers.Done()
 			select {
 			case sem <- struct{}{}:
@@ -770,7 +784,7 @@ func (service *Service) collectInventoryCycle(ctx context.Context, cache *invent
 					}
 				}
 			}
-		}()
+		})
 	}
 	workers.Wait()
 	service.recovery.stage("indexed", indexedStarted, ctx.Err())
@@ -893,7 +907,7 @@ func (service *Service) collectInventoryCycle(ctx context.Context, cache *invent
 		inventoryChanged = true
 		definition := definition
 		workers.Add(1)
-		go func() {
+		safego.Go("kubernetes inventory read", func() {
 			defer workers.Done()
 			defer func() { <-sem }()
 			items, err := service.loadAdditionalInventory(ctx, definition)
@@ -909,7 +923,7 @@ func (service *Service) collectInventoryCycle(ctx context.Context, cache *invent
 				state = kubeindex.KindStatus{State: "ready", ObservedAt: now, CompletedAt: time.Now().UTC(), LastAttemptAt: now, Records: len(items)}
 			}
 			states[definition.ID] = state
-		}()
+		})
 	}
 	workers.Wait()
 	// Kinds left when the start window closes are paced to later cycles, so
@@ -1468,7 +1482,7 @@ func (state *inventoryKindLog) throttle() *logging.Throttle {
 
 // inventoryProblemClasses are the classes a kind warning can carry, so a kind
 // that stops failing with one of them clears its warning.
-var inventoryProblemClasses = []string{"forbidden", "unauthorized", "timeout", "unavailable", "record_limit", "record_rejected", "incomplete_pages"}
+var inventoryProblemClasses = []string{"forbidden", "unauthorized", "timeout", "unavailable", classInternalError, "record_limit", "record_rejected", "incomplete_pages"}
 
 // inventoryKindProblem reports whether a kind failing with class is worth a
 // warning. A timeout counts only for Namespace and Pod: on another kind it is

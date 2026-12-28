@@ -133,7 +133,7 @@ func TestNewKubernetesServiceRequiresModeForEveryNestedAuthGroup(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := NewKubernetesService(config.KubernetesToolConfig{Endpoint: "https://cluster.example", Auth: test.auth}, tenancy.DefaultOrgScope())
-			if err == nil || !strings.Contains(err.Error(), "auth.mode is required when auth.* is configured") || strings.Contains(err.Error(), "secret") {
+			if err == nil || !strings.Contains(err.Error(), "no way to sign in is chosen (check auth.mode)") || strings.Contains(err.Error(), "secret") {
 				t.Fatalf("error = %v", err)
 			}
 		})

@@ -24,7 +24,7 @@ Each pattern starts as **still learning**. Once the agent has seen it often
 enough (100 times by default), it becomes **known**: part of your normal. You
 can also mark a pattern known yourself.
 
-![Before and after training: on the left, a raw stream of checkout-api log lines that differ only by order ID and timestamp; on the right, the Logs page rows the agent built from them, each pattern with its count, normal rate and a still learning or known verdict](../docs/images/sre-training-concept.svg)
+![Before and after training: on the left, a raw stream of checkout-api log lines that differ only by order ID and timestamp; on the right, the Logs page rows the agent built from them, each pattern with its count and a Still learning or Known verdict; the first has been seen 3 of 100 times, the second shows its usual rate](../docs/images/sre-training-concept.svg)
 
 ## Example
 
@@ -46,18 +46,18 @@ can move to [Shadow Mode](./shadow-mode.md).
 Open **Agent Learning → Logs**. The page lists every pattern the agent has
 learned, grouped by service.
 
-![Agent Learning → Logs during training: 19 log templates learned and grouped by service, each with its count, normal rate and a known verdict; the Known tab shows 19 and Still learning shows 0](../docs/images/quickstart-sre-patterns-dark.png)
+![Agent Learning → Logs during training: 19 log patterns learned, grouped by service, each with its count, usual rate and the verdict Known; the Known tab shows 19 and Still learning shows 0](../docs/images/quickstart-sre-patterns-dark.png)
 
 | What you see | What it means |
 |---|---|
 | **Still learning** / **Known** tabs | How many patterns are still being learned and how many are part of normal. |
 | **Count** | How many times the pattern has been seen. |
-| **Normal** | The pattern's usual rate, for example `≈ 0.1/s`. |
-| **Verdict** | `known` once the pattern is part of normal. |
+| **Usual rate** | How many matching lines per second are normal, for example `≈ 0.1/s`. |
+| **Verdict** | **Still learning**, with progress such as "Seen 6 of 10 times", then **Known** once the pattern is part of normal. |
 | **Mark known** | Marks a pattern as normal right away, without waiting for the count. |
 
-Open a pattern to see its full template, first and last seen times, and an
-example line. Secrets in that example are already masked
+Open a pattern to see its full text, first and last seen times, and an
+example log line. Secrets in that example are already masked
 ([Redaction](./redaction.md)).
 
 ## Turn it on
@@ -93,7 +93,7 @@ To see training end to end with demo logs, follow the
 - **How long to train?** Until new patterns stop appearing often: a few days for
   a small service, a week or two for a large setup.
 - **Too many patterns you don't care about?** Narrow what is learned with
-  [Regex](./regex.md) rules. To start over, use **Clear all logs** on the
+  [Regex](./regex.md) rules. To start over, use **Clear all patterns** on the
   **Logs** page and train again.
 - **Related lines not merging into one pattern?** Tune grouping in
   [Miner](./miner.md).

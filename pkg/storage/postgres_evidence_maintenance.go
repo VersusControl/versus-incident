@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/logging"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
@@ -97,7 +98,7 @@ func (p *postgresProvider) pendingEvidenceScopes(ctx context.Context) (int, erro
 func (p *postgresProvider) startEvidenceMaintenance() {
 	ctx, cancel := context.WithCancel(context.Background())
 	p.maintenanceCancel, p.maintenanceDone = cancel, make(chan struct{})
-	go func() {
+	safego.Go("kubernetes history maintenance", func() {
 		defer close(p.maintenanceDone)
 		// A conversion or heads batch that times out is retried at half its
 		// size, so a journal spread over many monthly partitions still
@@ -108,7 +109,12 @@ func (p *postgresProvider) startEvidenceMaintenance() {
 		step := func(run func(context.Context) (bool, error)) (bool, error) {
 			stepCtx, stop := context.WithTimeout(ctx, evidenceBackgroundBackfill.batchTimeout)
 			defer stop()
-			return run(stepCtx)
+			more := false
+			err := safego.Call("kubernetes history maintenance", func() (err error) {
+				more, err = run(stepCtx)
+				return err
+			})
+			return more, err
 		}
 		for {
 			more, err := step(func(c context.Context) (bool, error) { return p.backfillEvidenceBatch(c, conversion) })
@@ -144,7 +150,7 @@ func (p *postgresProvider) startEvidenceMaintenance() {
 			case <-timer.C:
 			}
 		}
-	}()
+	})
 }
 
 // evidenceBackfillLockBusy answers a backfill whose shared partition lock

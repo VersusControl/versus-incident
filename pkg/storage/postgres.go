@@ -18,6 +18,7 @@ import (
 
 	"github.com/VersusControl/versus-incident/pkg/logging"
 	"github.com/VersusControl/versus-incident/pkg/tenancy"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 
 	// pgx stdlib driver — registers "pgx" with database/sql.
 	"github.com/jackc/pgx/v5/pgconn"
@@ -40,7 +41,19 @@ type PostgresOptions struct {
 	// writes (1..1024, default 500). A larger capture is saved in several
 	// transactions of at most this many records.
 	EvidenceSaveChunk int
+	// WithoutHistoryMaintenance opens the provider for a process that does
+	// not own the history store, such as a worker replica beside the main
+	// server. It skips the startup history conversion, every background
+	// maintenance pass (conversion, partitions, heads, lag, compaction) and
+	// the separate history read and save pools, and holds every connection
+	// in one pool of MaxOpenConns (default 2). POSTGRES_MAX_OPEN_CONNS does
+	// not raise it: that setting sizes the main server.
+	WithoutHistoryMaintenance bool
 }
+
+// workerPostgresMaxOpenConns is the pool of a provider opened without
+// history maintenance when the caller names none.
+const workerPostgresMaxOpenConns = 2
 
 type postgresProvider struct {
 	*sqlTables
@@ -53,7 +66,12 @@ type postgresProvider struct {
 	// historySaveDB holds the connections history saves and their
 	// maintenance use, carved out of the configured total; nil when the
 	// total is too small to split, and they share db.
-	historySaveDB     *sql.DB
+	historySaveDB *sql.DB
+	// deliveryDB holds the connections of the short calls that decide who
+	// sends and pages, carved out of the total as well; see urgent.
+	deliveryDB *sql.DB
+	// pageChecks is the part of them that page checks may hold: there can be many.
+	pageChecks        chan struct{}
 	maintenanceCancel context.CancelFunc
 	maintenanceDone   chan struct{}
 	// evidenceSingleStep reads the journal in one statement instead of a walk
@@ -123,6 +141,10 @@ type postgresProvider struct {
 	// incidentWrites holds one slot per incident write holding a shared
 	// connection; nil leaves them unbounded.
 	incidentWrites chan struct{}
+	// intakeWrites is the part of them that new alerts may hold.
+	intakeWrites chan struct{}
+	// pageSources and sendSources say which sources of deliveries are next.
+	pageSources, sendSources sourceTurns
 }
 
 var (
@@ -401,11 +423,14 @@ func NewPostgres(opts PostgresOptions) (Provider, error) {
 	if err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("pgx", opts.DSN)
-	if err != nil {
-		return nil, fmt.Errorf("storage: open postgres: %w", err)
-	}
+	db := openPostgresPool(opts.DSN)
 	maxOpen := postgresPositiveOption(opts.MaxOpenConns, "POSTGRES_MAX_OPEN_CONNS", defaultPostgresMaxOpenConns)
+	if opts.WithoutHistoryMaintenance {
+		maxOpen = workerPostgresMaxOpenConns
+		if opts.MaxOpenConns > 0 && opts.MaxOpenConns <= 1024 {
+			maxOpen = opts.MaxOpenConns
+		}
+	}
 	readConcurrency := postgresPositiveOption(opts.HistoryReadConcurrency, "POSTGRES_HISTORY_READ_CONCURRENCY", 8)
 	db.SetMaxOpenConns(maxOpen)
 	db.SetMaxIdleConns(defaultPostgresMaxIdleConns)
@@ -439,7 +464,7 @@ func NewPostgres(opts PostgresOptions) (Provider, error) {
 			_ = db.Close()
 			return nil, fmt.Errorf("storage: cannot reach postgres at %s after %s: %w", redacted, budget, lastErr)
 		}
-		log.Printf("storage: cannot reach postgres at %s (attempt %d): %v; retrying in %s", redacted, attempt, lastErr, backoff)
+		log.Printf("storage: cannot reach postgres at %s (attempt %d): %v; retrying in %s", redacted, attempt, utils.SafeErrorText(lastErr), backoff)
 		time.Sleep(backoff)
 	}
 
@@ -457,6 +482,12 @@ func NewPostgres(opts PostgresOptions) (Provider, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if opts.WithoutHistoryMaintenance {
+		// History reads and saves share the one capped pool; the process
+		// that owns the history store converts and maintains it.
+		p.splitIncidentWrites(opts.DSN, maxOpen)
+		return p, nil
+	}
 	// History saves get connections of their own, taken from the configured
 	// total so the database sees no more connections than before. Incident
 	// writes wait on the incident table without a time limit by design, so a
@@ -465,25 +496,14 @@ func NewPostgres(opts PostgresOptions) (Provider, error) {
 	shared := maxOpen
 	if saves := historySaveConnections(maxOpen); saves > 0 {
 		shared = maxOpen - saves
-		p.historySaveDB, err = sql.Open("pgx", opts.DSN)
-		if err != nil {
-			_ = db.Close()
-			return nil, err
-		}
+		p.historySaveDB = openPostgresPool(opts.DSN)
 		p.historySaveDB.SetMaxOpenConns(saves)
 		p.historySaveDB.SetMaxIdleConns(saves)
-		db.SetMaxOpenConns(maxOpen - saves)
-		db.SetMaxIdleConns(min(defaultPostgresMaxIdleConns, maxOpen-saves))
 	}
 	// For the same reason incident writes hold at most part of the shared
 	// pool, so the rest stays free for the work that shares it.
-	p.incidentWrites = make(chan struct{}, IncidentWriteConnections(shared))
-	p.historyDB, err = sql.Open("pgx", opts.DSN)
-	if err != nil {
-		p.closeHistorySaveDB()
-		_ = db.Close()
-		return nil, err
-	}
+	p.splitIncidentWrites(opts.DSN, shared)
+	p.historyDB = openPostgresPool(opts.DSN)
 	p.historyDB.SetMaxOpenConns(readConcurrency)
 	// Every history connection stays open: a reused plan is per connection,
 	// and a new connection plans each statement again for every month.
@@ -493,6 +513,33 @@ func NewPostgres(opts PostgresOptions) (Provider, error) {
 	}
 	p.startEvidenceMaintenance()
 	return p, nil
+}
+
+// splitIncidentWrites gives the urgent calls connections of their own, taken
+// from shared, and bounds how many of the rest incident writes and new alerts
+// among them hold.
+func (p *postgresProvider) splitIncidentWrites(dsn string, shared int) {
+	if own := deliveryConnections(shared); own > 0 {
+		shared -= own
+		p.deliveryDB = openPostgresPool(dsn)
+		p.deliveryDB.SetMaxOpenConns(own)
+		p.deliveryDB.SetMaxIdleConns(own)
+		p.pageChecks = make(chan struct{}, max(1, own-1))
+	}
+	p.db.SetMaxOpenConns(shared)
+	p.db.SetMaxIdleConns(min(defaultPostgresMaxIdleConns, shared))
+	writes := IncidentWriteConnections(shared)
+	p.incidentWrites = make(chan struct{}, writes)
+	p.intakeWrites = make(chan struct{}, max(1, writes*2/3))
+}
+
+// deliveryConnections is how many connections the urgent calls get. A pool of
+// less than six is not split: incident writes never hold all of it.
+func deliveryConnections(shared int) int {
+	if shared < 6 {
+		return 0
+	}
+	return max(2, shared/5)
 }
 
 // historySaveConnections is how many of the total configured connections
@@ -510,23 +557,40 @@ func historySaveConnections(total int) int {
 
 // IncidentWriteConnections is how many connections of a shared pool of
 // shared connections incident writes may hold at once: half, and at least
-// one. An incident write waits on the incident table without a time limit,
-// so on a stalled table, unbounded, they would take every shared connection
+// one. On a stalled table incident writes hold their connection until their
+// limit, so, unbounded, they would take every shared connection
 // and the reads other work makes under a deadline (scheduled jobs' settings,
 // leases, counts) would time out waiting for one.
 func IncidentWriteConnections(shared int) int {
 	return max(1, shared/2)
 }
 
-// holdIncidentWrite waits for a free incident write slot and returns its
-// release. The wait has no time limit, as the write itself has none: a
-// caller is answered only once its row is written or the write failed.
+// holdIncidentWrite waits for a free incident write slot, without a time limit,
+// and returns its release.
 func (p *postgresProvider) holdIncidentWrite() func() {
 	if p.incidentWrites == nil {
 		return func() {}
 	}
 	p.incidentWrites <- struct{}{}
 	return func() { <-p.incidentWrites }
+}
+
+// holdIncidentWriteContext is holdIncidentWrite that stops waiting for a
+// slot when ctx ends.
+func (p *postgresProvider) holdIncidentWriteContext(ctx context.Context) (func(), error) {
+	return holdSlot(ctx, p.incidentWrites)
+}
+
+func holdSlot(ctx context.Context, slots chan struct{}) (release func(), _ error) {
+	if slots == nil {
+		return func() {}, ctx.Err()
+	}
+	select {
+	case slots <- struct{}{}:
+		return func() { <-slots }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // evidenceSaveDB is the pool history saves and their maintenance use.
@@ -812,18 +876,7 @@ func (p *postgresProvider) ReadBlob(name string) ([]byte, error) {
 // ReadBlobContext reads a blob and stops when ctx ends or the blob operation
 // bound passes, so a database that does not answer never holds the caller.
 func (p *postgresProvider) ReadBlobContext(parent context.Context, name string) ([]byte, error) {
-	ctx, cancel := blobOperationContext(parent)
-	defer cancel()
-	var data []byte
-	q := fmt.Sprintf(`SELECT data FROM %s WHERE name = $1`, blobTable(name))
-	err := p.blobDB(name).QueryRowContext(ctx, q, name).Scan(&data)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil // missing blob → nil,nil per Provider contract
-	}
-	if err != nil {
-		return nil, fmt.Errorf("storage: read blob %q: %w", name, err)
-	}
-	return data, nil
+	return readPostgresBlob(parent, p.blobDB(name), name)
 }
 
 func (p *postgresProvider) WriteBlob(name string, data []byte) error {
@@ -833,18 +886,7 @@ func (p *postgresProvider) WriteBlob(name string, data []byte) error {
 // WriteBlobContext writes a blob and stops when ctx ends or the blob operation
 // bound passes.
 func (p *postgresProvider) WriteBlobContext(parent context.Context, name string, data []byte) error {
-	ctx, cancel := blobOperationContext(parent)
-	defer cancel()
-	q := fmt.Sprintf(`
-		INSERT INTO %s (name, data, updated_at)
-		VALUES ($1, $2, NOW())
-		ON CONFLICT (name) DO UPDATE
-		SET data = EXCLUDED.data, updated_at = NOW()
-	`, blobTable(name))
-	if _, err := p.blobDB(name).ExecContext(ctx, q, name, data); err != nil {
-		return fmt.Errorf("storage: write blob %q: %w", name, err)
-	}
-	return nil
+	return writePostgresBlob(parent, p.blobDB(name), name, data)
 }
 
 // CreateBlobIfAbsent implements the optional storage.BlobCreator capability
@@ -896,50 +938,7 @@ func (p *postgresProvider) CompareAndSwapBlob(name string, expected, replacement
 // CompareAndSwapBlobContext is CompareAndSwapBlob that stops when ctx ends or
 // the blob operation bound passes.
 func (p *postgresProvider) CompareAndSwapBlobContext(parent context.Context, name string, expected, replacement []byte) (bool, error) {
-	ctx, cancel := blobOperationContext(parent)
-	defer cancel()
-	table := blobTable(name)
-	if expected == nil {
-		if replacement == nil {
-			return false, nil
-		}
-		query := fmt.Sprintf(`
-			INSERT INTO %s (name, data, updated_at)
-			VALUES ($1, $2, NOW())
-			ON CONFLICT (name) DO NOTHING
-		`, table)
-		result, err := p.blobDB(name).ExecContext(ctx, query, name, replacement)
-		if err != nil {
-			return false, fmt.Errorf("storage: compare-and-swap blob %q: %w", name, err)
-		}
-		rows, err := result.RowsAffected()
-		return rows == 1, err
-	}
-	if replacement == nil {
-		query := fmt.Sprintf(`DELETE FROM %s WHERE name = $1 AND data = $2`, table)
-		result, err := p.blobDB(name).ExecContext(ctx, query, name, expected)
-		if err != nil {
-			return false, fmt.Errorf("storage: compare-and-swap blob %q: %w", name, err)
-		}
-		rows, err := result.RowsAffected()
-		if err != nil {
-			return false, fmt.Errorf("storage: compare-and-swap blob %q rows: %w", name, err)
-		}
-		return rows == 1, nil
-	}
-	query := fmt.Sprintf(`
-		UPDATE %s SET data = $3, updated_at = NOW()
-		WHERE name = $1 AND data = $2
-	`, table)
-	result, err := p.blobDB(name).ExecContext(ctx, query, name, expected, replacement)
-	if err != nil {
-		return false, fmt.Errorf("storage: compare-and-swap blob %q: %w", name, err)
-	}
-	rows, err := result.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("storage: compare-and-swap blob %q rows: %w", name, err)
-	}
-	return rows == 1, nil
+	return compareAndSwapPostgresBlob(parent, p.blobDB(name), name, expected, replacement)
 }
 
 // ListBlobs returns every blob whose name begins with prefix. A model-state
@@ -1034,8 +1033,9 @@ func escapeLike(s string) string {
 // column.
 // ---------------------------------------------------------------------------
 
-// incidentColumns is the SELECT list every incident read uses. The two array
-// columns are wrapped in to_jsonb(...) so the pgx stdlib driver returns them as
+// incidentColumns is the SELECT list of the one read that returns an
+// incident's content, GetIncident. Reads of several rows select
+// incidentListColumns. The two array columns are wrapped in to_jsonb(...) so the pgx stdlib driver returns them as
 // JSON bytes we unmarshal into []string (the driver otherwise surfaces a
 // TEXT[] as its raw Postgres text form). Content is already JSONB. The order
 // here MUST match the Scan order in scanIncidentRow.
@@ -1048,7 +1048,7 @@ const incidentColumns = `id, created_at, acked_at, org_id, team_id, title,
 	to_jsonb(assigned_member_ids) AS assigned_member_ids,
 	detection_fingerprint, detection_episode_id, occurrence_count,
 	detection_first_seen, detection_last_seen,
-	highest_observed_severity, highest_notified_severity`
+	highest_observed_severity, highest_notified_severity, notify_notes`
 
 // rowScanner is satisfied by both *sql.Row and *sql.Rows, so scanIncidentRow
 // serves the single-row GetIncident path and the multi-row list/search paths
@@ -1075,7 +1075,11 @@ func textArrayParam(s []string) any {
 	if len(s) == 0 {
 		return nil
 	}
-	return s
+	texts := make([]string, len(s))
+	for i, text := range s {
+		texts[i] = storable(text)
+	}
+	return texts
 }
 
 // marshalIncidentContent renders the Content map for the JSONB column. An
@@ -1088,7 +1092,7 @@ func marshalIncidentContent(m map[string]interface{}) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return b, nil
+	return withoutZeros(b), nil
 }
 
 // jsonStringSlice decodes a to_jsonb(TEXT[]) column back into a string slice.
@@ -1118,22 +1122,29 @@ func unmarshalIncidentContent(raw []byte) (map[string]interface{}, error) {
 }
 
 func (p *postgresProvider) SaveIncident(rec *IncidentRecord) error {
+	return p.incidentWrite(context.Background(), func(ctx context.Context) error {
+		_, err := writeIncident(ctx, p.db, rec, replaceIncident)
+		return err
+	})
+}
+
+// writeIncident adds rec on db, which may be a transaction, and returns how
+// many rows changed. onConflict says what happens to an incident with its ID.
+func writeIncident(ctx context.Context, db interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}, rec *IncidentRecord, onConflict string) (int64, error) {
 	if rec == nil || rec.ID == "" {
-		return fmt.Errorf("storage: SaveIncident: missing id")
+		return 0, errMissingIncidentID
 	}
 	rec.OrgID = NormalizeOrgID(rec.OrgID)
 	rec.Service = rec.ServiceLabel()
+	rec.Title = rec.titleLabel()
+	rec.cleanTexts()
 	content, err := marshalIncidentContent(rec.Content)
 	if err != nil {
-		return fmt.Errorf("storage: marshal incident content: %w", err)
+		return 0, fmt.Errorf("storage: marshal incident content: %w", err)
 	}
-	release := p.holdIncidentWrite()
-	defer release()
-	// Full-column upsert: this is the one incident write path (create, resolve,
-	// and ack all funnel through it), so every column is (re)written from the
-	// record ON CONFLICT and the row never drifts. Origin is persisted as the
-	// EffectiveOrigin so a legacy-derived origin is stamped explicitly.
-	_, err = p.db.Exec(`
+	res, err := db.ExecContext(ctx, `
 		INSERT INTO vs_incidents (
 			id, created_at, acked_at, org_id, team_id, title, source, service,
 			origin, resolved, channels_enabled, channels_notified,
@@ -1141,14 +1152,42 @@ func (p *postgresProvider) SaveIncident(rec *IncidentRecord) error {
 			resolved_at, content, assigned_team_id, assigned_member_ids,
 			detection_fingerprint, detection_episode_id, occurrence_count,
 			detection_first_seen, detection_last_seen,
-			highest_observed_severity, highest_notified_severity
+			highest_observed_severity, highest_notified_severity,
+			severity, verdict, notify_notes
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7, $8,
 			$9, $10, $11, $12,
 			$13, $14, $15, $16,
 			$17, $18, $19, $20,
-			NULLIF($21, ''), NULLIF($22, ''), $23, $24, $25, $26, $27
+			NULLIF($21, ''), NULLIF($22, ''), $23, $24, $25, $26, $27, $28, $29, $30
 		)
+		`+onConflict,
+		rec.ID, rec.CreatedAt.UTC(), utcPtr(rec.AckedAt), rec.OrgID, rec.TeamID,
+		rec.Title, rec.Source, rec.Service, rec.EffectiveOrigin(), rec.Resolved,
+		textArrayParam(rec.ChannelsEnabled), textArrayParam(rec.ChannelsNotified),
+		rec.OnCallTriggered, rec.OnCallError, rec.NotifyStatus, rec.NotifyError,
+		utcPtr(rec.ResolvedAt), content, rec.AssignedTeamID,
+		textArrayParam(rec.AssignedMemberIDs),
+		rec.DetectionFingerprint, rec.DetectionEpisodeID, rec.OccurrenceCount,
+		utcPtr(rec.DetectionFirstSeen), utcPtr(rec.DetectionLastSeen),
+		rec.HighestObservedSeverity, rec.HighestNotifiedSeverity,
+		storable(listedSeverity(rec)), storable(listedVerdict(rec)), notesParam(rec.NotifyNotes),
+	)
+	if err != nil {
+		return 0, fmt.Errorf("storage: save incident: %w", err)
+	}
+	// The database keeps incident history unbounded; retention is a
+	// deliberate policy applied through the storage.Lifecycle purge
+	// primitive rather than an implicit drop on every save.
+	return res.RowsAffected()
+}
+
+// What writeIncident does with an incident that is stored already: leave it, or
+// write every column from the record again, so the row never drifts. Origin is
+// persisted as the EffectiveOrigin so a legacy-derived origin is stamped.
+const (
+	keepIncident    = `ON CONFLICT (id) DO NOTHING`
+	replaceIncident = `
 		ON CONFLICT (id) DO UPDATE SET
 			created_at          = EXCLUDED.created_at,
 			acked_at            = EXCLUDED.acked_at,
@@ -1171,6 +1210,8 @@ func (p *postgresProvider) SaveIncident(rec *IncidentRecord) error {
 				THEN vs_incidents.notify_status ELSE EXCLUDED.notify_status END,
 			notify_error        = CASE WHEN vs_incidents.detection_episode_id = EXCLUDED.detection_episode_id
 				THEN vs_incidents.notify_error ELSE EXCLUDED.notify_error END,
+			notify_notes        = CASE WHEN vs_incidents.detection_episode_id = EXCLUDED.detection_episode_id
+				THEN vs_incidents.notify_notes ELSE EXCLUDED.notify_notes END,
 			resolved_at         = EXCLUDED.resolved_at,
 			content             = CASE
 				WHEN vs_incidents.detection_episode_id = EXCLUDED.detection_episode_id
@@ -1178,6 +1219,10 @@ func (p *postgresProvider) SaveIncident(rec *IncidentRecord) error {
 					to_jsonb(GREATEST(COALESCE(vs_incidents.occurrence_count, 0), COALESCE(EXCLUDED.occurrence_count, 0))), true)
 				ELSE EXCLUDED.content
 			END,
+			severity            = CASE WHEN vs_incidents.detection_episode_id = EXCLUDED.detection_episode_id
+				THEN COALESCE(vs_incidents.severity, NULLIF(EXCLUDED.severity, '')) ELSE EXCLUDED.severity END,
+			verdict             = CASE WHEN vs_incidents.detection_episode_id = EXCLUDED.detection_episode_id
+				THEN COALESCE(vs_incidents.verdict, NULLIF(EXCLUDED.verdict, '')) ELSE EXCLUDED.verdict END,
 			assigned_team_id    = EXCLUDED.assigned_team_id,
 			assigned_member_ids = EXCLUDED.assigned_member_ids,
 			detection_fingerprint = EXCLUDED.detection_fingerprint,
@@ -1200,26 +1245,8 @@ func (p *postgresProvider) SaveIncident(rec *IncidentRecord) error {
 				WHEN vs_incidents.detection_episode_id = EXCLUDED.detection_episode_id AND
 					(CASE vs_incidents.highest_notified_severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END) >
 					(CASE EXCLUDED.highest_notified_severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END)
-				THEN vs_incidents.highest_notified_severity ELSE EXCLUDED.highest_notified_severity END
-	`,
-		rec.ID, rec.CreatedAt.UTC(), utcPtr(rec.AckedAt), rec.OrgID, rec.TeamID,
-		rec.Title, rec.Source, rec.Service, rec.EffectiveOrigin(), rec.Resolved,
-		textArrayParam(rec.ChannelsEnabled), textArrayParam(rec.ChannelsNotified),
-		rec.OnCallTriggered, rec.OnCallError, rec.NotifyStatus, rec.NotifyError,
-		utcPtr(rec.ResolvedAt), content, rec.AssignedTeamID,
-		textArrayParam(rec.AssignedMemberIDs),
-		rec.DetectionFingerprint, rec.DetectionEpisodeID, rec.OccurrenceCount,
-		utcPtr(rec.DetectionFirstSeen), utcPtr(rec.DetectionLastSeen),
-		rec.HighestObservedSeverity, rec.HighestNotifiedSeverity,
-	)
-	if err != nil {
-		return fmt.Errorf("storage: save incident: %w", err)
-	}
-	// The database keeps incident history unbounded; retention is a
-	// deliberate policy applied through the storage.Lifecycle purge
-	// primitive rather than an implicit drop on every save.
-	return nil
-}
+				THEN vs_incidents.highest_notified_severity ELSE EXCLUDED.highest_notified_severity END`
+)
 
 func (p *postgresProvider) SaveDetectionIncident(rec *IncidentRecord) error {
 	if rec == nil || rec.ID == "" {
@@ -1227,13 +1254,14 @@ func (p *postgresProvider) SaveDetectionIncident(rec *IncidentRecord) error {
 	}
 	rec.OrgID = NormalizeOrgID(rec.OrgID)
 	rec.Service = rec.ServiceLabel()
+	rec.Title = rec.titleLabel()
+	rec.cleanTexts()
 	content, err := marshalIncidentContent(rec.Content)
 	if err != nil {
 		return fmt.Errorf("storage: marshal detection incident content: %w", err)
 	}
-	release := p.holdIncidentWrite()
-	defer release()
-	_, err = p.db.Exec(`
+	return p.incidentWrite(context.Background(), func(ctx context.Context) error {
+		_, err := p.db.ExecContext(ctx, `
 		INSERT INTO vs_incidents (
 			id, created_at, acked_at, org_id, team_id, title, source, service,
 			origin, resolved, channels_enabled, channels_notified,
@@ -1241,12 +1269,13 @@ func (p *postgresProvider) SaveDetectionIncident(rec *IncidentRecord) error {
 			resolved_at, content, assigned_team_id, assigned_member_ids,
 			detection_fingerprint, detection_episode_id, occurrence_count,
 			detection_first_seen, detection_last_seen,
-			highest_observed_severity, highest_notified_severity
+			highest_observed_severity, highest_notified_severity,
+			severity, verdict, notify_notes
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7, $8,
 			$9, $10, $11, $12, $13, $14, $15, $16,
 			$17, $18, $19, $20, NULLIF($21, ''), NULLIF($22, ''), $23,
-			$24, $25, $26, $27
+			$24, $25, $26, $27, $28, $29, $30
 		)
 		ON CONFLICT (id) DO UPDATE SET
 			title = EXCLUDED.title,
@@ -1259,6 +1288,7 @@ func (p *postgresProvider) SaveDetectionIncident(rec *IncidentRecord) error {
 			oncall_error = CASE WHEN EXCLUDED.notify_status = '' THEN vs_incidents.oncall_error ELSE EXCLUDED.oncall_error END,
 			notify_status = CASE WHEN EXCLUDED.notify_status = '' THEN vs_incidents.notify_status ELSE EXCLUDED.notify_status END,
 			notify_error = CASE WHEN EXCLUDED.notify_status = '' THEN vs_incidents.notify_error ELSE EXCLUDED.notify_error END,
+			notify_notes = CASE WHEN EXCLUDED.notify_status = '' THEN vs_incidents.notify_notes ELSE EXCLUDED.notify_notes END,
 			content = COALESCE(vs_incidents.content, '{}'::jsonb) || COALESCE(EXCLUDED.content, '{}'::jsonb) ||
 				CASE GREATEST(
 					CASE vs_incidents.highest_observed_severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END,
@@ -1272,6 +1302,15 @@ func (p *postgresProvider) SaveDetectionIncident(rec *IncidentRecord) error {
 					WHEN 1 THEN jsonb_build_object('Severity', 'low')
 					ELSE '{}'::jsonb
 				END,
+			severity = CASE GREATEST(
+					CASE vs_incidents.highest_observed_severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END,
+					CASE vs_incidents.highest_notified_severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END,
+					CASE EXCLUDED.highest_observed_severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END,
+					CASE EXCLUDED.highest_notified_severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END
+				)
+				WHEN 4 THEN 'critical' WHEN 3 THEN 'high' WHEN 2 THEN 'medium' WHEN 1 THEN 'low'
+				ELSE COALESCE(NULLIF(EXCLUDED.severity, ''), vs_incidents.severity) END,
+			verdict = COALESCE(NULLIF(EXCLUDED.verdict, ''), vs_incidents.verdict),
 			detection_fingerprint = EXCLUDED.detection_fingerprint,
 			detection_episode_id = EXCLUDED.detection_episode_id,
 			occurrence_count = GREATEST(COALESCE(vs_incidents.occurrence_count, 0), COALESCE(EXCLUDED.occurrence_count, 0)),
@@ -1286,38 +1325,31 @@ func (p *postgresProvider) SaveDetectionIncident(rec *IncidentRecord) error {
 					(CASE EXCLUDED.highest_notified_severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END)
 				THEN vs_incidents.highest_notified_severity ELSE EXCLUDED.highest_notified_severity END
 	`, rec.ID, rec.CreatedAt.UTC(), utcPtr(rec.AckedAt), rec.OrgID, rec.TeamID,
-		rec.Title, rec.Source, rec.Service, rec.EffectiveOrigin(), rec.Resolved,
-		textArrayParam(rec.ChannelsEnabled), textArrayParam(rec.ChannelsNotified),
-		rec.OnCallTriggered, rec.OnCallError, rec.NotifyStatus, rec.NotifyError,
-		utcPtr(rec.ResolvedAt), content, rec.AssignedTeamID, textArrayParam(rec.AssignedMemberIDs),
-		rec.DetectionFingerprint, rec.DetectionEpisodeID, rec.OccurrenceCount,
-		utcPtr(rec.DetectionFirstSeen), utcPtr(rec.DetectionLastSeen),
-		rec.HighestObservedSeverity, rec.HighestNotifiedSeverity)
-	if err != nil {
-		return fmt.Errorf("storage: save detection incident: %w", err)
-	}
-	return nil
+			rec.Title, rec.Source, rec.Service, rec.EffectiveOrigin(), rec.Resolved,
+			textArrayParam(rec.ChannelsEnabled), textArrayParam(rec.ChannelsNotified),
+			rec.OnCallTriggered, rec.OnCallError, rec.NotifyStatus, rec.NotifyError,
+			utcPtr(rec.ResolvedAt), content, rec.AssignedTeamID, textArrayParam(rec.AssignedMemberIDs),
+			rec.DetectionFingerprint, rec.DetectionEpisodeID, rec.OccurrenceCount,
+			utcPtr(rec.DetectionFirstSeen), utcPtr(rec.DetectionLastSeen),
+			rec.HighestObservedSeverity, rec.HighestNotifiedSeverity,
+			storable(listedSeverity(rec)), storable(listedVerdict(rec)), notesParam(rec.NotifyNotes))
+		if err != nil {
+			return fmt.Errorf("storage: save detection incident: %w", err)
+		}
+		return nil
+	})
 }
 
 func (p *postgresProvider) UpdateIncidentAck(id string, ackedAt time.Time) error {
-	t := ackedAt.UTC()
-	release := p.holdIncidentWrite()
-	defer release()
-	res, err := p.db.Exec(
-		`UPDATE vs_incidents SET acked_at = $2 WHERE id = $1`, id, t,
-	)
-	if err != nil {
-		return fmt.Errorf("storage: ack update: %w", err)
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return p.urgent(context.Background(), func(ctx context.Context, db *sql.DB) error {
+		return changeOneIncident(ctx, db, "ack update", `UPDATE vs_incidents SET acked_at = COALESCE(acked_at, $2) WHERE id = $1`, id, ackedAt.UTC())
+	})
 }
 
 func (p *postgresProvider) GetIncident(id string) (*IncidentRecord, error) {
-	row := p.db.QueryRow(
+	ctx, cancel := context.WithTimeout(context.Background(), IncidentCallTimeout)
+	defer cancel()
+	row := p.db.QueryRowContext(ctx,
 		`SELECT `+incidentColumns+` FROM vs_incidents WHERE id = $1`, id,
 	)
 	rec, err := scanIncidentRow(row)
@@ -1337,22 +1369,22 @@ func (p *postgresProvider) ListIncidents(limit int) ([]*IncidentRecord, error) {
 	)
 	if limit > 0 {
 		rows, err = p.db.Query(
-			`SELECT `+incidentColumns+` FROM vs_incidents ORDER BY created_at DESC LIMIT $1`, limit,
+			`SELECT `+incidentListColumns+` FROM vs_incidents ORDER BY created_at DESC LIMIT $1`, limit,
 		)
 	} else {
 		rows, err = p.db.Query(
-			`SELECT ` + incidentColumns + ` FROM vs_incidents ORDER BY created_at DESC`,
+			`SELECT ` + incidentListColumns + ` FROM vs_incidents ORDER BY created_at DESC`,
 		)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("storage: list incidents: %w", err)
 	}
 	defer rows.Close()
-	return scanIncidentRows(rows)
+	return scanListedIncidents(rows)
 }
 
 func (p *postgresProvider) listIncidentsForScope(scope tenancy.OrgScope, limit int) ([]*IncidentRecord, error) {
-	base := `SELECT ` + incidentColumns + ` FROM vs_incidents
+	base := `SELECT ` + incidentListColumns + ` FROM vs_incidents
 		WHERE org_id = ANY($1) ORDER BY created_at DESC`
 	var (
 		rows *sql.Rows
@@ -1367,7 +1399,7 @@ func (p *postgresProvider) listIncidentsForScope(scope tenancy.OrgScope, limit i
 		return nil, fmt.Errorf("storage: list scoped incidents: %w", err)
 	}
 	defer rows.Close()
-	return scanIncidentRows(rows)
+	return scanListedIncidents(rows)
 }
 
 // ListIncidentsInRange returns the default organization window.
@@ -1382,7 +1414,7 @@ func (p *postgresProvider) ListIncidentsInRangeForScope(scope tenancy.OrgScope, 
 	if !end.IsZero() {
 		upperBound = end.UTC()
 	}
-	rows, err := p.db.Query(`SELECT `+incidentColumns+` FROM vs_incidents
+	rows, err := p.db.Query(`SELECT `+incidentListColumns+` FROM vs_incidents
 		WHERE org_id = ANY($1) AND created_at >= $2
 		  AND ($3::timestamptz IS NULL OR created_at < $3)
 		ORDER BY created_at DESC
@@ -1391,7 +1423,7 @@ func (p *postgresProvider) ListIncidentsInRangeForScope(scope tenancy.OrgScope, 
 		return nil, fmt.Errorf("storage: list incidents in scoped range: %w", err)
 	}
 	defer rows.Close()
-	return scanIncidentRows(rows)
+	return scanListedIncidents(rows)
 }
 
 // scanIncidentRow reads one row selected via incidentColumns into an
@@ -1423,6 +1455,7 @@ func scanIncidentRow(sc rowScanner) (*IncidentRecord, error) {
 		detectionLastSeen    sql.NullTime
 		highestObserved      sql.NullString
 		highestNotified      sql.NullString
+		notifyNotes          []byte
 	)
 	if err := sc.Scan(
 		&rec.ID, &rec.CreatedAt, &ackedAt, &rec.OrgID, &teamID, &title,
@@ -1431,7 +1464,7 @@ func scanIncidentRow(sc rowScanner) (*IncidentRecord, error) {
 		&oncallTrig, &oncallErr, &notifyStat, &notifyErr,
 		&resolvedAt, &content, &assignTeam, &assignedIDs,
 		&detectionFingerprint, &detectionEpisodeID, &occurrenceCount,
-		&detectionFirstSeen, &detectionLastSeen, &highestObserved, &highestNotified,
+		&detectionFirstSeen, &detectionLastSeen, &highestObserved, &highestNotified, &notifyNotes,
 	); err != nil {
 		return nil, err
 	}
@@ -1453,6 +1486,11 @@ func scanIncidentRow(sc rowScanner) (*IncidentRecord, error) {
 	rec.OnCallError = oncallErr.String
 	rec.NotifyStatus = notifyStat.String
 	rec.NotifyError = notifyErr.String
+	if len(notifyNotes) > 0 {
+		if err := json.Unmarshal(notifyNotes, &rec.NotifyNotes); err != nil {
+			return nil, fmt.Errorf("storage: read the notes of an incident: %w", err)
+		}
+	}
 	rec.AssignedTeamID = assignTeam.String
 	rec.DetectionFingerprint = detectionFingerprint.String
 	rec.DetectionEpisodeID = detectionEpisodeID.String
@@ -1482,18 +1520,6 @@ func scanIncidentRow(sc rowScanner) (*IncidentRecord, error) {
 		return nil, fmt.Errorf("decode content: %w", err)
 	}
 	return &rec, nil
-}
-
-func scanIncidentRows(rows *sql.Rows) ([]*IncidentRecord, error) {
-	var out []*IncidentRecord
-	for rows.Next() {
-		rec, err := scanIncidentRow(rows)
-		if err != nil {
-			return nil, fmt.Errorf("storage: scan incident row: %w", err)
-		}
-		out = append(out, rec)
-	}
-	return out, rows.Err()
 }
 
 // CountIncidents implements the optional storage.IncidentPager capability:
@@ -1562,23 +1588,18 @@ func (p *postgresProvider) CountIncidentsByServiceSince(orgID, service string, s
 // CountIncidentsByServiceSinceForScope counts a logical service across the scope.
 func (p *postgresProvider) CountIncidentsByServiceSinceForScope(scope tenancy.OrgScope, service string, since time.Time) (int, map[string]int, error) {
 	const q = `
-		SELECT COALESCE(severity, ''), COUNT(*)
-		FROM (
-			SELECT COALESCE(
-				jsonb_path_query_first(content, '$.keyvalue() ? (@.key like_regex "^(Severity|severity|level|priority)$" flag "i").value') #>> '{}',
-				jsonb_path_query_first(content, '$.keyvalue() ? (@.key like_regex "^(labels|commonLabels)$" flag "i").value.keyvalue() ? (@.key like_regex "^(Severity|severity|level|priority)$" flag "i").value', '{}', true) #>> '{}',
-				jsonb_path_query_first(content, '$ ? ((@.keyvalue() ? (@.key like_regex "^alerts$" flag "i")).value.type() == "array" && (!exists(@.keyvalue() ? (@.key like_regex "^commonLabels$" flag "i" && @.value.type() == "object")) || (@.keyvalue() ? (@.key like_regex "^alerts$" flag "i")).value.size() == 1)).keyvalue() ? (@.key like_regex "^alerts$" flag "i").value[0] ? (@.type() == "object").keyvalue() ? (@.key like_regex "^labels$" flag "i").value.keyvalue() ? (@.key like_regex "^(Severity|severity|level|priority)$" flag "i").value', '{}', true) #>> '{}',
-				jsonb_path_query_first(content, '$.keyvalue() ? (@.key like_regex "^Trigger$" flag "i").value.keyvalue() ? (@.key like_regex "^Dimensions$" flag "i").value[*] ? (@.keyvalue() ? (@.key like_regex "^Name$" flag "i").value like_regex "^(Severity|severity|level|priority)$" flag "i").keyvalue() ? (@.key like_regex "^Value$" flag "i").value', '{}', true) #>> '{}'
-			) AS severity
-			FROM vs_incidents
-			WHERE org_id = ANY($1) AND service = $2 AND created_at >= $3
-		) scoped
-		GROUP BY severity`
+		SELECT COALESCE(severity, ''), COUNT(*), (SUM(COUNT(*)) OVER ())::bigint
+		FROM vs_incidents
+		WHERE org_id = ANY($1) AND service = $2 AND created_at >= $3
+		GROUP BY COALESCE(severity, '')
+		ORDER BY COUNT(*) DESC, COALESCE(severity, '')
+		LIMIT $4`
 	var count int
 	var severities map[string]int
 	err := p.withCountDeadline(context.Background(), "count incidents by service since", func(ctx context.Context, tx *sql.Tx) error {
 		count, severities = 0, make(map[string]int)
-		rows, err := tx.QueryContext(ctx, q, scope.OrgIDs(), service, since.UTC())
+		counted := 0
+		rows, err := tx.QueryContext(ctx, q, scope.OrgIDs(), service, since.UTC(), maxCountedSeverities)
 		if err != nil {
 			return err
 		}
@@ -1586,11 +1607,15 @@ func (p *postgresProvider) CountIncidentsByServiceSinceForScope(scope tenancy.Or
 		for rows.Next() {
 			var severity string
 			var n int
-			if err := rows.Scan(&severity, &n); err != nil {
+			if err := rows.Scan(&severity, &n, &count); err != nil {
 				return fmt.Errorf("scan service severity count: %w", err)
 			}
 			severities[severity] += n
-			count += n
+			counted += n
+		}
+		if counted < count {
+			// Severities past the limit are no known band.
+			severities[""] += count - counted
 		}
 		return rows.Err()
 	})
@@ -1657,7 +1682,7 @@ func (p *postgresProvider) ListIncidentsByServiceSinceForScope(scope tenancy.Org
 		limit = DefaultIncidentPageSize
 	}
 	rows, err := p.db.Query(`
-		SELECT `+incidentColumns+` FROM vs_incidents
+		SELECT `+incidentListColumns+` FROM vs_incidents
 		WHERE org_id = ANY($1) AND service = $2 AND created_at >= $3
 		ORDER BY created_at DESC
 		LIMIT $4`, scope.OrgIDs(), service, since.UTC(), limit)
@@ -1665,7 +1690,7 @@ func (p *postgresProvider) ListIncidentsByServiceSinceForScope(scope tenancy.Org
 		return nil, fmt.Errorf("storage: list incidents by service since: %w", err)
 	}
 	defer rows.Close()
-	recs, err := scanIncidentRows(rows)
+	recs, err := scanListedIncidents(rows)
 	if err != nil {
 		return nil, err
 	}
@@ -1702,11 +1727,11 @@ func (p *postgresProvider) ListIncidentsPageForScopeContext(ctx context.Context,
 	if offset < 0 {
 		offset = 0
 	}
-	q := `SELECT ` + incidentColumns + ` FROM vs_incidents WHERE org_id = ANY($1) ORDER BY created_at DESC LIMIT $2 OFFSET $3`
+	q := `SELECT ` + incidentListColumns + ` FROM vs_incidents WHERE org_id = ANY($1) ORDER BY created_at DESC LIMIT $2 OFFSET $3`
 	args := []any{scope.OrgIDs(), limit, offset}
 	if origin == OriginAIDetect || origin == OriginWebhook {
 		q = `
-			SELECT ` + incidentColumns + ` FROM vs_incidents
+			SELECT ` + incidentListColumns + ` FROM vs_incidents
 			WHERE org_id = ANY($1) AND origin = $2
 			ORDER BY created_at DESC
 			LIMIT $3 OFFSET $4`
@@ -1719,7 +1744,7 @@ func (p *postgresProvider) ListIncidentsPageForScopeContext(ctx context.Context,
 			return err
 		}
 		defer rows.Close()
-		out, err = scanIncidentRows(rows)
+		out, err = scanListedIncidents(rows)
 		return err
 	})
 	if err != nil {
@@ -1757,9 +1782,9 @@ func (p *postgresProvider) SaveAnalysis(rec *AnalysisRecord) error {
 
 func (p *postgresProvider) GetAnalysis(id string) (*AnalysisRecord, error) {
 	var raw []byte
-	err := p.db.QueryRow(
-		`SELECT data FROM vs_analyses WHERE id = $1`, id,
-	).Scan(&raw)
+	err := p.withListDeadline(context.Background(), "get analysis", func(ctx context.Context, tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT data FROM vs_analyses WHERE id = $1`, id).Scan(&raw)
+	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -1774,31 +1799,29 @@ func (p *postgresProvider) GetAnalysis(id string) (*AnalysisRecord, error) {
 }
 
 func (p *postgresProvider) ListAnalysesByIncident(incidentID string, limit int) ([]*AnalysisRecord, error) {
-	var (
-		rows *sql.Rows
-		err  error
-	)
+	query, args := `SELECT data FROM vs_analyses WHERE incident_id = $1 ORDER BY requested_at DESC`, []any{incidentID}
 	if limit > 0 {
-		rows, err = p.db.Query(
-			`SELECT data FROM vs_analyses
-			 WHERE incident_id = $1
-			 ORDER BY requested_at DESC
-			 LIMIT $2`,
-			incidentID, limit,
-		)
-	} else {
-		rows, err = p.db.Query(
-			`SELECT data FROM vs_analyses
-			 WHERE incident_id = $1
-			 ORDER BY requested_at DESC`,
-			incidentID,
-		)
+		query, args = query+` LIMIT $2`, append(args, limit)
 	}
+	return p.readAnalyses("list analyses by incident", query, args...)
+}
+
+// readAnalyses ends in the database at the list limit, so a page that waits for
+// a slow or locked table does not keep its connection and memory.
+func (p *postgresProvider) readAnalyses(what, query string, args ...any) (recs []*AnalysisRecord, err error) {
+	err = p.withListDeadline(context.Background(), what, func(ctx context.Context, tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		recs, err = scanAnalysisRows(rows)
+		return err
+	})
 	if err != nil {
-		return nil, fmt.Errorf("storage: list analyses by incident: %w", err)
+		return nil, err
 	}
-	defer rows.Close()
-	return scanAnalysisRows(rows)
+	return recs, nil
 }
 
 func (p *postgresProvider) ListAnalyses(limit int) ([]*AnalysisRecord, error) {
@@ -1852,11 +1875,11 @@ func (p *postgresProvider) CountAnalyses() (int, error) {
 // CountAnalysesForScope counts analysis records whose embedded org belongs to scope.
 func (p *postgresProvider) CountAnalysesForScope(scope tenancy.OrgScope) (int, error) {
 	var n int
-	if err := p.db.QueryRow(`SELECT COUNT(*) FROM vs_analyses
-		WHERE COALESCE(NULLIF(data->>'org_id', ''), 'default') = ANY($1)`, scope.OrgIDs()).Scan(&n); err != nil {
-		return 0, fmt.Errorf("storage: count analyses: %w", err)
-	}
-	return n, nil
+	err := p.withListDeadline(context.Background(), "count analyses", func(ctx context.Context, tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM vs_analyses
+			WHERE COALESCE(NULLIF(data->>'org_id', ''), 'default') = ANY($1)`, scope.OrgIDs()).Scan(&n)
+	})
+	return n, err
 }
 
 // ListAnalysesPage implements the optional storage.AnalysisPager capability:
@@ -1875,17 +1898,12 @@ func (p *postgresProvider) ListAnalysesPageForScope(scope tenancy.OrgScope, offs
 	if offset < 0 {
 		offset = 0
 	}
-	rows, err := p.db.Query(
+	return p.readAnalyses("list analyses page",
 		`SELECT data FROM vs_analyses
 		 WHERE COALESCE(NULLIF(data->>'org_id', ''), 'default') = ANY($1)
 		 ORDER BY requested_at DESC LIMIT $2 OFFSET $3`,
 		scope.OrgIDs(), limit, offset,
 	)
-	if err != nil {
-		return nil, fmt.Errorf("storage: list analyses page: %w", err)
-	}
-	defer rows.Close()
-	return scanAnalysisRows(rows)
 }
 
 // SearchAnalysesPageForScope returns an exact filtered total and one bounded,
@@ -1977,7 +1995,7 @@ func (p *postgresProvider) SearchIncidentsForScope(scope tenancy.OrgScope, query
 	}
 	pattern := "%" + escapeLikePattern(query) + "%"
 	base := `
-		SELECT ` + incidentColumns + ` FROM vs_incidents
+		SELECT ` + incidentListColumns + ` FROM vs_incidents
 		WHERE org_id = ANY($1) AND (` + scopedSearchIncidentsWhereSQL + `)
 		ORDER BY created_at DESC`
 	var (
@@ -1993,13 +2011,24 @@ func (p *postgresProvider) SearchIncidentsForScope(scope tenancy.OrgScope, query
 		return nil, fmt.Errorf("storage: search incidents: %w", err)
 	}
 	defer rows.Close()
-	return scanIncidentRows(rows)
+	return scanListedIncidents(rows)
 }
 
+// scopedSearchIncidentsWhereSQL looks in what ShownIncident shows. The content
+// column also holds the acknowledge link, and a search that looked there would
+// tell the link piece by piece. A row whose content does not match is done after
+// that. A match without a quote or an escape lies between two quotes, so when the
+// link does not have it, the rest does. Only the others are written out again
+// without the link. It is one comparison, because the planner expects fewer rows
+// from two and then sorts the whole table for a page.
 const scopedSearchIncidentsWhereSQL = `title      ILIKE $2 ESCAPE '\'
 		   OR service    ILIKE $2 ESCAPE '\'
 		   OR source     ILIKE $2 ESCAPE '\'
-		   OR content::text ILIKE $2 ESCAPE '\'`
+		   OR (CASE WHEN (content::text ILIKE $2 ESCAPE '\') IS NOT TRUE THEN NULL
+		            WHEN strpos($2, '"') = 0 AND strpos($2, '\') = 0
+		             AND ('"` + ackLinkField + `": ' || coalesce((content->'` + ackLinkField + `')::text, '')) NOT ILIKE $2 ESCAPE '\' THEN $2
+		            WHEN content ? '` + ackLinkField + `' THEN (content - '` + ackLinkField + `')::text
+		            ELSE content::text END) ILIKE $2 ESCAPE '\'`
 
 func escapeLikePattern(value string) string {
 	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(value)
@@ -2117,7 +2146,7 @@ func (p *postgresProvider) SearchIncidentsPageForScopeContext(ctx context.Contex
 		SELECT %[2]s FROM vs_incidents
 		WHERE org_id = ANY($1) AND (%[1]s)
 		ORDER BY created_at DESC
-		LIMIT $3 OFFSET $4`, scopedSearchIncidentsWhereSQL, incidentColumns)
+		LIMIT $3 OFFSET $4`, scopedSearchIncidentsWhereSQL, incidentListColumns)
 	args := []any{scope.OrgIDs(), pattern, limit, offset}
 	if origin == OriginAIDetect || origin == OriginWebhook {
 		q = fmt.Sprintf(`
@@ -2126,7 +2155,7 @@ func (p *postgresProvider) SearchIncidentsPageForScopeContext(ctx context.Contex
 			  AND (%[1]s)
 			  AND origin = $3
 			ORDER BY created_at DESC
-			LIMIT $4 OFFSET $5`, scopedSearchIncidentsWhereSQL, incidentColumns)
+			LIMIT $4 OFFSET $5`, scopedSearchIncidentsWhereSQL, incidentListColumns)
 		args = []any{scope.OrgIDs(), pattern, origin, limit, offset}
 	}
 	var out []*IncidentRecord
@@ -2136,7 +2165,7 @@ func (p *postgresProvider) SearchIncidentsPageForScopeContext(ctx context.Contex
 			return err
 		}
 		defer rows.Close()
-		out, err = scanIncidentRows(rows)
+		out, err = scanListedIncidents(rows)
 		return err
 	})
 	if err != nil {
@@ -2187,6 +2216,9 @@ func (p *postgresProvider) Close() error {
 	if p.historyDB != nil {
 		readErr = p.historyDB.Close()
 	}
+	if p.deliveryDB != nil {
+		readErr = errors.Join(readErr, p.deliveryDB.Close())
+	}
 	return errors.Join(readErr, p.closeHistorySaveDB(), p.db.Close())
 }
 
@@ -2220,8 +2252,8 @@ func (p *postgresProvider) PurgeOlderThan(domain string, cutoff time.Time) (int,
 	switch domain {
 	case DomainIncidents:
 		release := p.holdIncidentWrite()
+		defer release()
 		res, err := p.db.Exec(`DELETE FROM vs_incidents WHERE created_at < $1`, cut)
-		release()
 		if err != nil {
 			return 0, fmt.Errorf("storage: purge incidents: %w", err)
 		}
@@ -2260,16 +2292,12 @@ func (p *postgresProvider) DeleteByID(domain, id string) error {
 	switch domain {
 	case DomainIncidents:
 		release := p.holdIncidentWrite()
+		defer release()
 		res, err = p.db.Exec(`DELETE FROM vs_incidents WHERE id = $1`, id)
-		release()
 	case DomainAnalyses:
 		res, err = p.db.Exec(`DELETE FROM vs_analyses WHERE id = $1`, id)
 	case DomainBlobs:
-		// The table is chosen from the fixed allowlist by name, so it is
-		// safe to interpolate; the name itself is bound as a parameter.
-		res, err = p.db.Exec(
-			fmt.Sprintf(`DELETE FROM %s WHERE name = $1`, blobTable(id)), id,
-		)
+		return deletePostgresBlob(context.Background(), p.db, id)
 	default:
 		return ErrUnknownDomain
 	}

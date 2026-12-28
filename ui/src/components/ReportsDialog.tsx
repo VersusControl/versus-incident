@@ -14,10 +14,12 @@ import {
   summarizeReportOutcome,
   type ReportWindow,
 } from "@/lib/reportAnalytics";
+import { usePermission } from "@/lib/usePermission";
 import { Modal } from "./Modal";
 import { ChannelIcon } from "./ChannelIcon";
 import { ErrorBox, Spinner } from "./feedback";
 import { useToast } from "./toastContext";
+import { errorSentence } from "@/lib/plainText";
 
 // ReportsButton renders the incidents-analytics "Report" action for the
 // Incidents page. It is window-scoped (not per-incident) and spans BOTH
@@ -25,6 +27,7 @@ import { useToast } from "./toastContext";
 // feature disabled — the UI never guesses, it reads the capabilities probe.
 export function ReportsButton({ className }: { className?: string }) {
   const [open, setOpen] = useState(false);
+  const canSend = usePermission("runtime:manage");
   const cap = useQuery({
     queryKey: ["capabilities"],
     queryFn: api.capabilities,
@@ -39,21 +42,28 @@ export function ReportsButton({ className }: { className?: string }) {
         className={clsx("btn", className)}
         onClick={() => setOpen(true)}
         aria-label="Generate an incidents analytics report"
-        title="Render a shareable incidents-analytics dashboard for a window and send it to a channel"
+        title={
+          canSend
+            ? "Render a shareable incidents-analytics dashboard for a window and send it to a channel"
+            : "Render an incidents-analytics dashboard for a window"
+        }
       >
         <BarChart3 size={12} />
         Report
       </button>
-      {open && <ReportsDialog cap={cap.data} onClose={() => setOpen(false)} />}
+      {open && <ReportsDialog cap={cap.data} canSend={canSend} onClose={() => setOpen(false)} />}
     </>
   );
 }
 
 function ReportsDialog({
   cap,
+  canSend,
   onClose,
 }: {
   cap: Capabilities | undefined;
+  // canSend is false for a user who may look at the report but not send it.
+  canSend: boolean;
   onClose: () => void;
 }) {
   const toast = useToast();
@@ -95,7 +105,7 @@ function ReportsDialog({
       toast.push({
         tone: "error",
         title: "Report failed",
-        description: err instanceof Error ? err.message : String(err),
+        description: errorSentence(err),
       });
     },
   });
@@ -107,24 +117,30 @@ function ReportsDialog({
       closeDisabled={send.isPending}
       size="lg"
       footer={
-        <>
-          <button className="btn" onClick={onClose} disabled={send.isPending}>
-            Cancel
+        !canSend ? (
+          <button className="btn" onClick={onClose}>
+            Close
           </button>
-          <button
-            className="btn btn-primary"
-            onClick={() => send.mutate()}
-            disabled={send.isPending || !hasChannel || !channel}
-          >
-            {send.isPending ? (
-              <>
-                <Spinner /> Sending…
-              </>
-            ) : (
-              "Send"
-            )}
-          </button>
-        </>
+        ) : (
+          <>
+            <button className="btn" onClick={onClose} disabled={send.isPending}>
+              Cancel
+            </button>
+            <button
+              className="btn btn-primary"
+              onClick={() => send.mutate()}
+              disabled={send.isPending || !hasChannel || !channel}
+            >
+              {send.isPending ? (
+                <>
+                  <Spinner /> Sending…
+                </>
+              ) : (
+                "Send"
+              )}
+            </button>
+          </>
+        )
       }
     >
       <div className="space-y-4">
@@ -170,7 +186,7 @@ function ReportsDialog({
         </div>
 
         {/* Channel picker / no-channel degrade */}
-        {hasChannel ? (
+        {!canSend ? null : hasChannel ? (
           <div>
             <label className="field-label" htmlFor="report-channel">
               Channel
@@ -203,7 +219,7 @@ function ReportsDialog({
           </p>
         )}
 
-        {disabledHint && (
+        {canSend && disabledHint && (
           <p
             data-testid="report-configured-disabled-hint"
             className="flex items-start gap-1.5 text-2xs text-ink-400"

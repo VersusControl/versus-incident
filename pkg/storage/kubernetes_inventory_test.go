@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -248,11 +249,12 @@ func TestKubernetesInventoryPurgesRemovedRowsAndSendsOldReadersToAFullRead(t *te
 
 // A reader running beside a publisher only ever sees whole generations: every
 // row it reads was written by the publish its head names or an earlier one, and
-// no row of a later publish.
+// no row of a later publish. The publisher keeps going until the reader has
+// seen the generation change several times, so the two always run side by side.
 func TestKubernetesInventoryReadersNeverSeeAMixOfGenerations(t *testing.T) {
 	inventoryBackends(t, func(t *testing.T, provider storage.Provider) {
 		fixture := newInventoryFixture(t, provider)
-		const objects, publishes = 40, 30
+		const objects, publishes, changes = 40, 30, 5
 		rows := func(generation int) []storage.KubernetesInventoryRow {
 			out := make([]storage.KubernetesInventoryRow, 0, objects)
 			for i := range objects {
@@ -263,11 +265,17 @@ func TestKubernetesInventoryReadersNeverSeeAMixOfGenerations(t *testing.T) {
 		fixture.mustPublish(0, "g1", time.Hour, rows(1)...)
 		var wait sync.WaitGroup
 		done := make(chan struct{})
+		stop := sync.OnceFunc(func() {
+			close(done)
+			wait.Wait()
+		})
+		defer stop()
 		failures := make(chan string, 1)
-		reads := 0
+		var changesSeen atomic.Int64
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
+			lastSeq := int64(0)
 			for {
 				select {
 				case <-done:
@@ -279,7 +287,6 @@ func TestKubernetesInventoryReadersNeverSeeAMixOfGenerations(t *testing.T) {
 					failures <- fmt.Sprintf("read: found=%v err=%v", found, err)
 					return
 				}
-				reads++
 				want := []byte(strconv.FormatInt(read.Head.Seq, 10))
 				if len(read.Rows) != objects {
 					failures <- fmt.Sprintf("seq %d read %d rows", read.Head.Seq, len(read.Rows))
@@ -291,20 +298,27 @@ func TestKubernetesInventoryReadersNeverSeeAMixOfGenerations(t *testing.T) {
 						return
 					}
 				}
+				if lastSeq != 0 && read.Head.Seq != lastSeq {
+					changesSeen.Add(1)
+				}
+				lastSeq = read.Head.Seq
 			}
 		}()
-		for generation := 2; generation <= publishes; generation++ {
-			fixture.mustPublish(int64(generation-1), "g"+strconv.Itoa(generation), time.Hour, rows(generation)...)
-		}
-		close(done)
-		wait.Wait()
+		generation := 1
+		storage.Eventually(t, "the reader seeing the generation change", func() bool {
+			// The lease is renewed as its owner would, so it outlives a slow run.
+			fixture.lease("owner", time.Minute)
+			for range publishes {
+				generation++
+				fixture.mustPublish(int64(generation-1), "g"+strconv.Itoa(generation), time.Hour, rows(generation)...)
+			}
+			return changesSeen.Load() >= changes || len(failures) > 0
+		})
+		stop()
 		select {
 		case failure := <-failures:
 			t.Fatal(failure)
 		default:
-		}
-		if reads == 0 {
-			t.Fatal("the reader never read")
 		}
 	})
 }

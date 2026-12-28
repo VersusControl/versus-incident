@@ -71,7 +71,7 @@ func TestKubernetesProductionSurfaceIsReadOnly(t *testing.T) {
 					return true
 				})
 			}
-			if !ok || function.Name.Name != "Register" || function.Recv == nil || len(function.Recv.List) != 1 {
+			if !ok || (function.Name.Name != "Register" && function.Name.Name != "registerLearningRoutes") || function.Recv == nil || len(function.Recv.List) != 1 {
 				continue
 			}
 			receiver, ok := function.Recv.List[0].Type.(*ast.StarExpr)
@@ -84,7 +84,7 @@ func TestKubernetesProductionSurfaceIsReadOnly(t *testing.T) {
 			}
 			ast.Inspect(function.Body, func(node ast.Node) bool {
 				call, ok := node.(*ast.CallExpr)
-				if ok && allowedLocalSettingsRoute(name, call) {
+				if ok && (allowedLocalSettingsRoute(name, call) || allowedLearningRebuildRoute(name, function.Name.Name, call)) {
 					start, end := positions.Position(call.Pos()).Offset, positions.Position(call.End()).Offset
 					surface = strings.ReplaceAll(surface, string(content[start:end]), "")
 				}
@@ -368,6 +368,105 @@ func TestLocalSettingsRouteExceptionsStayNarrow(t *testing.T) {
 		}
 		if allowedLocalSettingsRoute("client.go", call) {
 			t.Error("exception escaped its controller")
+		}
+	}
+}
+
+// allowedLearningRebuildRoute admits the two learning baseline rebuild routes.
+// They write a rebuild request record to storage through the learning view and
+// never send a write to a Kubernetes cluster. The match is exact: the owning
+// file and registering function, the method and route, the gateway guard, the
+// rebuild permission step and the handler.
+func allowedLearningRebuildRoute(name, function string, call *ast.CallExpr) bool {
+	if filepath.Clean(name) != filepath.Join("..", "controllers", "kubernetes_learning.go") || function != "registerLearningRoutes" || len(call.Args) != 4 {
+		return false
+	}
+	selector, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || selector.Sel.Name != "Post" {
+		return false
+	}
+	receiver, ok := selector.X.(*ast.Ident)
+	if !ok || receiver.Name != "router" {
+		return false
+	}
+	path, ok := call.Args[0].(*ast.BasicLit)
+	if !ok || path.Kind != token.STRING {
+		return false
+	}
+	route, err := strconv.Unquote(path.Value)
+	if err != nil {
+		return false
+	}
+	step, handler := "", ""
+	switch route {
+	case "/admin/kubernetes/learning/rebuild":
+		step, handler = "rebuildStepPreview", "learningRebuildPreview"
+	case "/admin/kubernetes/learning/rebuild/:id/apply":
+		step, handler = "rebuildStepApply", "learningRebuildApply"
+	default:
+		return false
+	}
+	guard, ok := call.Args[1].(*ast.Ident)
+	if !ok || guard.Name != "adminGatewayGuard" {
+		return false
+	}
+	permission, ok := call.Args[2].(*ast.CallExpr)
+	if !ok || len(permission.Args) != 1 || !controllerMethod(permission.Fun, "requireLearningRebuild") {
+		return false
+	}
+	stepArgument, ok := permission.Args[0].(*ast.Ident)
+	if !ok || stepArgument.Name != step {
+		return false
+	}
+	return controllerMethod(call.Args[3], handler)
+}
+
+// controllerMethod reports whether expression is controller.<method>.
+func controllerMethod(expression ast.Expr, method string) bool {
+	selector, ok := expression.(*ast.SelectorExpr)
+	if !ok || selector.Sel.Name != method {
+		return false
+	}
+	owner, ok := selector.X.(*ast.Ident)
+	return ok && owner.Name == "controller"
+}
+
+func TestLearningRebuildRouteExceptionsStayNarrow(t *testing.T) {
+	learningFile := filepath.Join("..", "controllers", "kubernetes_learning.go")
+	for _, test := range []struct {
+		expression string
+		allowed    bool
+	}{
+		{`router.Post("/admin/kubernetes/learning/rebuild", adminGatewayGuard, controller.requireLearningRebuild(rebuildStepPreview), controller.learningRebuildPreview)`, true},
+		{`router.Post("/admin/kubernetes/learning/rebuild/:id/apply", adminGatewayGuard, controller.requireLearningRebuild(rebuildStepApply), controller.learningRebuildApply)`, true},
+		{`router.Delete("/admin/kubernetes/learning/rebuild", adminGatewayGuard, controller.requireLearningRebuild(rebuildStepPreview), controller.learningRebuildPreview)`, false},
+		{`router.Put("/admin/kubernetes/learning/rebuild", adminGatewayGuard, controller.requireLearningRebuild(rebuildStepPreview), controller.learningRebuildPreview)`, false},
+		{`router.Put("/admin/kubernetes/learning/rebuild/:id/apply", adminGatewayGuard, controller.requireLearningRebuild(rebuildStepApply), controller.learningRebuildApply)`, false},
+		{`router.Delete("/admin/kubernetes/learning/rebuild/:id/apply", adminGatewayGuard, controller.requireLearningRebuild(rebuildStepApply), controller.learningRebuildApply)`, false},
+		{`router.Post("/admin/kubernetes/learning/rebuild/:id", adminGatewayGuard, controller.requireLearningRebuild(rebuildStepStatus), controller.learningRebuildStatus)`, false},
+		{`router.Post("/admin/kubernetes/pods", adminGatewayGuard, controller.requireLearningRebuild(rebuildStepPreview), controller.learningRebuildPreview)`, false},
+		{`router.Post("/admin/kubernetes/learning/rebuild", adminGatewayGuard, controller.requireLearningRebuild(rebuildStepPreview), controller.learningRebuildApply)`, false},
+		{`router.Post("/admin/kubernetes/learning/rebuild/:id/apply", adminGatewayGuard, controller.requireLearningRebuild(rebuildStepApply), controller.restartPod)`, false},
+		{`router.Post("/admin/kubernetes/learning/rebuild/:id/apply", adminGatewayGuard, controller.requireLearningRebuild(rebuildStepPreview), controller.learningRebuildApply)`, false},
+		{`router.Post("/admin/kubernetes/learning/rebuild", adminGatewayGuard, controller.requireLearningView, controller.learningRebuildPreview)`, false},
+		{`router.Post("/admin/kubernetes/learning/rebuild", controller.requireLearningRebuild(rebuildStepPreview), controller.learningRebuildPreview)`, false},
+		{`router.Post("/admin/kubernetes/learning/rebuild", otherGuard, controller.requireLearningRebuild(rebuildStepPreview), controller.learningRebuildPreview)`, false},
+		{`client.Post("/admin/kubernetes/learning/rebuild", adminGatewayGuard, controller.requireLearningRebuild(rebuildStepPreview), controller.learningRebuildPreview)`, false},
+		{`router.Post("/admin/kubernetes/learning/rebuild", adminGatewayGuard, controller.requireLearningRebuild(rebuildStepPreview), other.learningRebuildPreview)`, false},
+	} {
+		expression, err := parser.ParseExpr(test.expression)
+		if err != nil {
+			t.Fatal(err)
+		}
+		call := expression.(*ast.CallExpr)
+		if got := allowedLearningRebuildRoute(learningFile, "registerLearningRoutes", call); got != test.allowed {
+			t.Errorf("%s allowed=%v", test.expression, got)
+		}
+		if allowedLearningRebuildRoute(filepath.Join("..", "controllers", "kubernetes_admin.go"), "registerLearningRoutes", call) || allowedLearningRebuildRoute("client.go", "registerLearningRoutes", call) {
+			t.Error("learning rebuild exception escaped its controller file")
+		}
+		if allowedLearningRebuildRoute(learningFile, "Register", call) {
+			t.Error("learning rebuild exception escaped its registering function")
 		}
 	}
 }

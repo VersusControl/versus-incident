@@ -2,6 +2,7 @@ package signalsources
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/core"
+	"github.com/VersusControl/versus-incident/pkg/redisconn"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -211,6 +213,11 @@ func (d *TailDedup) Load(ctx context.Context) error {
 		return nil
 	}
 	stored, err := d.backend.LoadDedup(ctx, d.source)
+	if errors.Is(err, redisconn.ErrUnavailable) {
+		// The Redis connection logs its own outage. The set stays in memory
+		// and the next Load asks again.
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -291,7 +298,11 @@ func (d *TailDedup) Commit(ctx context.Context) error {
 		d.unsaved = make(map[string]time.Time)
 		return nil
 	}
-	if err := d.backend.SaveDedup(ctx, d.source, d.unsaved, d.floor, d.max); err != nil {
+	err := d.backend.SaveDedup(ctx, d.source, d.unsaved, d.floor, d.max)
+	if errors.Is(err, redisconn.ErrUnavailable) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
 	d.unsaved = make(map[string]time.Time)

@@ -121,7 +121,7 @@ describe("Unsaved changes cue", () => {
 
   it("spike baseline: clears after a save", async () => {
     wrap(<SpikeSettingsControl />);
-    fireEvent.change(await screen.findByLabelText("Default baseline mode"), { target: { value: "average" } });
+    fireEvent.change(await screen.findByLabelText("Compare log volume with"), { target: { value: "average" } });
     expect(cue()).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(api.updateSpikeSettings).toHaveBeenCalledWith({ baseline_mode: "average" }));
@@ -183,7 +183,7 @@ describe("Save response is the new baseline", () => {
   it("spike baseline: the field shows what the server kept and the cue clears", async () => {
     vi.mocked(api.updateSpikeSettings).mockResolvedValue({ baseline_mode: "default" });
     wrap(<SpikeSettingsControl />);
-    const select = (await screen.findByLabelText("Default baseline mode")) as HTMLSelectElement;
+    const select = (await screen.findByLabelText("Compare log volume with")) as HTMLSelectElement;
     fireEvent.change(select, { target: { value: "average" } });
     expect(cue()).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
@@ -239,7 +239,7 @@ describe("Conflict strip", () => {
     wrap(<ServiceHealthSettingsControl />);
     fireEvent.change((await screen.findAllByRole("spinbutton"))[0], { target: { value: "90" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    expect((await screen.findByRole("alert")).textContent).toContain("storage down");
+    expect((await screen.findByRole("alert")).textContent).toContain("Storage down");
     expect(screen.queryByTestId("settings-conflict")).toBeNull();
   });
 
@@ -313,7 +313,7 @@ describe("Gating", () => {
     const nav = screen.getByRole("navigation", { name: "Admin sections" });
     expect(within(nav).getAllByLabelText("Enterprise")).toHaveLength(6);
     // The top bar says Enterprise once; the section header carries no pill.
-    expect(screen.getByRole("heading", { level: 2, name: "Runtime mode" })).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 2, name: "Agent mode" })).toBeTruthy();
     expect(screen.queryByText("Enterprise", { selector: ".pill" })).toBeNull();
   });
 });
@@ -345,7 +345,7 @@ describe("Read-only section frame", () => {
     await screen.findByRole("region", { name: "PagerDuty" });
     const cards = screen.getAllByRole("region");
     const section = screen.getByRole("region", { name: "On-call" });
-    expect(within(section).getByText("Configured in YAML")).toBeTruthy();
+    expect(within(section).getByText("Set in the config file")).toBeTruthy();
     const footnote = within(section).getByText("config/config.yaml");
     const last = cards[cards.length - 1];
     expect(last.compareDocumentPosition(footnote) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -360,6 +360,6 @@ describe("Read-only section frame", () => {
     wrap(<SettingsPage />, "/settings?section=count-window");
     await screen.findByLabelText(/count incidents from/i);
     expect(screen.queryByText("config/config.yaml")).toBeNull();
-    expect(screen.queryByText("Configured in YAML")).toBeNull();
+    expect(screen.queryByText("Set in the config file")).toBeNull();
   });
 });

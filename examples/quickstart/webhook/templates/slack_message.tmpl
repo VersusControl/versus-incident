@@ -1,16 +1,38 @@
 {{/*
-  Quickstart Slack template for Alertmanager webhooks.
+  Quickstart Slack template. The first part is for Alertmanager webhooks, the
+  second for alerts of any other sender.
 
   The incoming JSON body is the template data: .status, .alerts,
   .commonLabels and so on. Edit this file and send the alert again; Versus
   reads the template on every alert, so no restart is needed.
+
+  Put escapeSlack before every field you add, codeSpan too between backticks,
+  and slackURL before an address. They keep the text of an alert from turning
+  into a link or a mention.
 */}}
+{{- $status := upper (alertStatus .) -}}
 {{- $icon := "🔥" -}}
-{{- if eq .status "resolved" }}{{ $icon = "✅" }}{{ end -}}
-{{ $icon }} *{{ upper .status }}* · {{ .commonLabels.alertname }} ({{ len .alerts }} alert{{ if gt (len .alerts) 1 }}s{{ end }})
-{{ range .alerts -}}
-• *{{ upper (toString (default .labels.severity "none")) }}* on `{{ default .labels.instance "unknown" }}`: {{ .annotations.summary }}
-{{- if .annotations.description }}
-  _{{ .annotations.description }}_
+{{- if eq $status "RESOLVED" }}{{ $icon = "✅" }}{{ end -}}
+{{- $name := or (fields .commonLabels).alertname (describeAlert .).Title "Alert" -}}
+{{- $count := len (describeAlerts .) -}}
+{{- if and .receiver .alerts }}{{ $count = len .alerts }}{{ end -}}
+{{- /* Alerts with names of their own each show it. */ -}}
+{{- $each := and (gt $count 1) (not (fields .commonLabels).alertname) -}}
+{{ $icon }} *{{ $status }}: {{ escapeSlack $name }}* ({{ $count }} alert{{ if ne $count 1 }}s{{ end }})
+{{ if and .receiver .alerts -}}
+{{ range alertEntries .alerts -}}
+{{ $labels := fields (fields .).labels -}}
+{{ $annotations := fields (fields .).annotations -}}
+*{{ escapeSlack (upper (toString (default $labels.severity "none"))) }}*{{ if or $each (ne (toString $labels.alertname) (toString $name)) }} {{ escapeSlack $labels.alertname }}{{ end }} on `{{ escapeSlack (codeSpan (default $labels.instance "unknown")) }}`: {{ escapeSlack $annotations.summary }}
+{{- if $annotations.description }}
+  _{{ escapeSlack $annotations.description }}_
 {{- end }}
+{{ end -}}
+{{ else -}}
+{{ range describeEach . -}}
+*{{ escapeSlack (upper (or .Severity "none")) }}*{{ if or $each (ne .Title (toString $name)) }} {{ escapeSlack .Title }}{{ end }} on `{{ escapeSlack (codeSpan (or .Resource .Service "unknown")) }}`: {{ escapeSlack (or .Text .Logs "No description.") }}
+{{ end -}}
+{{ end -}}
+{{ if slackURL .AckURL }}<{{ slackURL .AckURL }}|Acknowledge>
+{{ else if .AckURL }}Acknowledge: {{ escapeSlack .AckURL }}
 {{ end -}}

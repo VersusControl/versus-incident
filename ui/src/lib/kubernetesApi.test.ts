@@ -91,7 +91,7 @@ describe("Kubernetes resource API", () => {
 
   it("hands an expired caller page link back to the pager instead of reading page 1 under it", async () => {
     const fetch = vi.spyOn(globalThis, "fetch")
-      .mockResolvedValueOnce(new Response(JSON.stringify({ error: "The list changed since this page was loaded.", code: "cursor_expired" }), { status: 400 }));
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: "This list changed since you opened it. since this page was loaded.", code: "cursor_expired" }), { status: 400 }));
     await expect(createKubernetesApi("west").kubernetesChanges({ since: "2020-01-01T00:00:00Z", namespace: "shop", cursor: "expired", type: "deleted" })).rejects.toMatchObject({ status: 400 });
     expect(fetch).toHaveBeenCalledTimes(1);
   });
@@ -99,7 +99,7 @@ describe("Kubernetes resource API", () => {
   it("restarts a link it followed past empty pages from page 1 once, keeping the exact query", async () => {
     const fetch = vi.spyOn(globalThis, "fetch")
       .mockResolvedValueOnce(new Response(JSON.stringify({ items: [], next: "skipped" })))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ error: "The list changed since this page was loaded.", code: "cursor_expired" }), { status: 400 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: "This list changed since you opened it. since this page was loaded.", code: "cursor_expired" }), { status: 400 }))
       .mockResolvedValueOnce(new Response(JSON.stringify({ items: [{ id: "retained" }] })));
     const result = await createKubernetesApi("west").kubernetesChanges({ since: "2020-01-01T00:00:00Z", namespace: "shop", type: "deleted" });
     expect(result.items).toEqual([{ id: "retained" }]);
@@ -126,7 +126,7 @@ describe("Kubernetes resource API", () => {
     expect(fetch).toHaveBeenCalledTimes(16);
     expect(result.next).toBe("cursor-16");
     fetch.mockReset().mockImplementation(async () => new Response(JSON.stringify({ items: [], next: "repeated" })));
-    await expect(api.kubernetesChanges()).rejects.toThrow("History continuation did not advance");
+    await expect(api.kubernetesChanges()).rejects.toThrow("The next page of history could not be read");
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
@@ -154,13 +154,26 @@ describe("Kubernetes resource API", () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(() => Promise.resolve(new Response("{}")));
     const client = createKubernetesApi("east");
     const fields = { namespace: "namespace", pod: "pod", container: "container" };
-    const input = { learning: { logs: true, metrics: false, traces: false, scope: { include: ["shop"], exclude: [] } }, break_logs: { linked_source: "loki-prod", fields: { loki: fields, elasticsearch: fields, cloudwatchlogs: fields, graylog: fields, splunk: fields, signoz: fields } }, can_write: true, sources: [], detected: {} };
+    const input = { learning: { logs: true, events: true, metrics: false, traces: false, scope: { include: ["shop"], exclude: [] } }, break_logs: { linked_source: "loki-prod", fields: { loki: fields, elasticsearch: fields, cloudwatchlogs: fields, graylog: fields, splunk: fields, signoz: fields } }, can_write: true, sources: [], detected: {} };
     await client.kubernetesAgentSettings();
-    await client.kubernetesSaveAgentSettings(input);
+    await client.kubernetesSaveAgentSettings({ learning: input.learning });
+    await client.kubernetesSaveAgentSettings({ break_logs: input.break_logs });
     await client.kubernetesTestLink("loki-prod", fields);
     for (const [url] of fetchMock.mock.calls) expect(new URL(String(url), "http://localhost").searchParams.get("cluster")).toBe("east");
-    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({ learning: input.learning, break_logs: input.break_logs });
-    expect(JSON.parse(String(fetchMock.mock.calls[2][1]?.body))).toEqual({ source: "loki-prod", fields });
+    // Each save carries only its own section; the server keeps the other.
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({ learning: input.learning });
+    expect(JSON.parse(String(fetchMock.mock.calls[2][1]?.body))).toEqual({ break_logs: input.break_logs });
+    expect(JSON.parse(String(fetchMock.mock.calls[3][1]?.body))).toEqual({ source: "loki-prod", fields });
+  });
+  it("always sends the Events switch on an Agent settings save, as false when the settings read had none", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(() => Promise.resolve(new Response("{}")));
+    const client = createKubernetesApi("east");
+    const learning = { logs: true, metrics: true, traces: false, scope: { include: [], exclude: [] } };
+    await client.kubernetesSaveAgentSettings({ learning: { ...learning, events: true } });
+    await client.kubernetesSaveAgentSettings({ learning: { ...learning, events: false } });
+    await client.kubernetesSaveAgentSettings({ learning } as unknown as Parameters<typeof client.kubernetesSaveAgentSettings>[0]);
+    const sent = fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).learning.events);
+    expect(sent).toEqual([true, false, false]);
   });
 
   it("preserves break-log filters, deleted Pod names and opaque paging within the cluster", async () => {
@@ -277,7 +290,7 @@ describe("Kubernetes resource API", () => {
 
   it("never exposes upstream HTTP bodies as Pod stream errors", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("private upstream credentials", { status: 403 }));
-    await expect(api.kubernetesPodLogStream("payments", "checkout", {}, vi.fn(), new AbortController().signal)).rejects.toThrow("Pod log stream failed (HTTP 403).");
+    await expect(api.kubernetesPodLogStream("payments", "checkout", {}, vi.fn(), new AbortController().signal)).rejects.toThrow("Pod logs could not be opened. Your role doesn't allow this.");
   });
 
   it("reads JSON checkpoints on every event without using SSE ids and defaults missing uncertainty to false", async () => {
@@ -301,7 +314,7 @@ describe("Kubernetes resource API", () => {
     'event: heartbeat\ndata: invalid-json\n\n',
   ])("rejects malformed Pod stream events", async (body) => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(body, { headers: { "Content-Type": "text/event-stream" } }));
-    await expect(api.kubernetesPodLogStream("shop", "api", {}, vi.fn(), new AbortController().signal)).rejects.toThrow(/Invalid Pod log/);
+    await expect(api.kubernetesPodLogStream("shop", "api", {}, vi.fn(), new AbortController().signal)).rejects.toThrow(/The log data could not be read/);
   });
 
   it("passes abort failures through without exposing a body", async () => {

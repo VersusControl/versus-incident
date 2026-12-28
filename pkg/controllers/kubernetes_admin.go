@@ -16,6 +16,7 @@ import (
 	kubernetesindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
 	"github.com/VersusControl/versus-incident/pkg/logging"
 	"github.com/VersusControl/versus-incident/pkg/middleware"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 
 	"github.com/gofiber/fiber/v2"
 )
@@ -26,6 +27,15 @@ const kubernetesServiceContextKey = "versus.kubernetes.service"
 type KubernetesAdminController struct {
 	resolve  func(string, string) (*kubernetes.Service, error)
 	registry *kubernetes.ServiceRegistry
+	// learning overrides the installed learning view; nil uses
+	// kubernetes.CurrentLearningView.
+	learning func() kubernetes.LearningView
+	// rebuildTimeout bounds one call into the learning rebuilder; zero uses
+	// learningRebuildTimeout.
+	rebuildTimeout time.Duration
+	// now is the clock the rebuild window is checked against; nil uses
+	// time.Now.
+	now func() time.Time
 }
 
 func NewKubernetesAdminController(service *kubernetes.Service) *KubernetesAdminController {
@@ -53,6 +63,7 @@ func (controller *KubernetesAdminController) Register(router fiber.Router) {
 	// local state recorded before the fault. It is registered ahead of the strict
 	// chain below, which keeps its exact behaviour for every other route.
 	router.Get("/admin/kubernetes/sync", auditKubernetesSettings, adminGatewayGuard, controller.requireReportPermission, controller.requireSyncHealthView, controller.syncHealth)
+	controller.registerLearningRoutes(router)
 	group := router.Group("/admin/kubernetes", auditKubernetesSettings, adminGatewayGuard, controller.requirePermission)
 	group.Get("/clusters", controller.clusters)
 	group.Use(controller.requireInfrastructureView)
@@ -199,7 +210,7 @@ func (controller *KubernetesAdminController) commitStream(ctx *fiber.Ctx) error 
 	ctx.Set(fiber.HeaderContentType, "text/event-stream")
 	ctx.Set(fiber.HeaderCacheControl, "no-cache, no-store")
 	ctx.Set("X-Accel-Buffering", "no")
-	ctx.Context().SetBodyStreamWriter(func(writer *bufio.Writer) {
+	ctx.Context().SetBodyStreamWriter(safego.Stream("kubernetes update stream", func(writer *bufio.Writer) {
 		defer unsubscribe()
 		write := func(event string, value any, id uint64) bool {
 			raw, err := json.Marshal(value)
@@ -257,7 +268,7 @@ func (controller *KubernetesAdminController) commitStream(ctx *fiber.Ctx) error 
 				}
 			}
 		}
-	})
+	}))
 	return nil
 }
 
@@ -503,7 +514,7 @@ func (controller *KubernetesAdminController) stream(ctx *fiber.Ctx) error {
 	ctx.Set(fiber.HeaderCacheControl, "no-cache")
 	ctx.Set(fiber.HeaderConnection, "keep-alive")
 	ctx.Set("X-Accel-Buffering", "no")
-	ctx.Context().SetBodyStreamWriter(func(writer *bufio.Writer) {
+	ctx.Context().SetBodyStreamWriter(safego.Stream("kubernetes inventory stream", func(writer *bufio.Writer) {
 		defer unsubscribe()
 		heartbeat := time.NewTicker(15 * time.Second)
 		defer heartbeat.Stop()
@@ -555,7 +566,7 @@ func (controller *KubernetesAdminController) stream(ctx *fiber.Ctx) error {
 				}
 			}
 		}
-	})
+	}))
 	return nil
 }
 

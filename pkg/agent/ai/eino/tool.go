@@ -12,6 +12,7 @@ import (
 	"github.com/eino-contrib/jsonschema"
 
 	"github.com/VersusControl/versus-incident/pkg/core"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 )
 
 // NewTool adapts a core.Tool to Eino's invokable tool contract.
@@ -71,9 +72,19 @@ func marshalToolError(code core.ToolErrorCode, message string) string {
 	return string(encoded)
 }
 
+// call runs the tool. One that panics fails like any other failing tool, so
+// the model gets an answer and the run goes on.
+func (adapter *invokableTool) call(ctx context.Context, args json.RawMessage) (result *core.ToolResult, err error) {
+	err = safego.Call("agent tool "+adapter.impl.Name(), func() (err error) {
+		result, err = adapter.impl.Invoke(ctx, args)
+		return err
+	})
+	return result, err
+}
+
 func (adapter *invokableTool) invoke(ctx context.Context, args json.RawMessage) (*core.ToolResult, error) {
 	if adapter.timeout <= 0 {
-		result, err := adapter.impl.Invoke(ctx, args)
+		result, err := adapter.call(ctx, args)
 		if err != nil && ctx.Err() != nil {
 			return nil, adapter.contextError(ctx.Err())
 		}
@@ -91,10 +102,10 @@ func (adapter *invokableTool) invoke(ctx context.Context, args json.RawMessage) 
 		ctxErr error
 	}
 	done := make(chan invocation, 1)
-	go func() {
-		result, err := adapter.impl.Invoke(timedCtx, args)
+	safego.Go("agent tool call", func() {
+		result, err := adapter.call(timedCtx, args)
 		done <- invocation{result: result, err: err, ctxErr: timedCtx.Err()}
-	}()
+	})
 
 	select {
 	case <-timedCtx.Done():

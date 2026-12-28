@@ -176,8 +176,6 @@ func TestAnomalyDetectionNeighboursStayStrict(t *testing.T) {
 			`connectors.kubernetes.clusters[0]: unknown key "anomaly"`},
 		{"other connector-level key in multiple mode", "connectors:\n  kubernetes:\n    multiple: true\n    anomaly_detection: {}\n    endpoint: https://one.example\n    clusters:\n      - cluster_id: prod\n",
 			"connectors.kubernetes: configure each cluster under clusters"},
-		{"block that is not a mapping", "connectors:\n  kubernetes:\n    anomaly_detection: [enabled]\n",
-			"connectors.kubernetes.anomaly_detection: invalid value"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := loadConfigFromPath(writeConfig(t, test.content, ""))
@@ -202,9 +200,10 @@ func TestAnomalyDetectionKeyInToolsFileIsRejected(t *testing.T) {
 	}
 }
 
-// Every mapping in the block, at any depth, must have text keys; the first
-// offending key is named by its path.
-func TestAnomalyDetectionNonTextKeysAreRejectedAtEveryLevel(t *testing.T) {
+// A block with a number or boolean key at any depth is kept as an unreadable
+// block, named by the path of the first offending key, and the load goes on.
+// Quoting the key makes it an ordinary block.
+func TestAnomalyDetectionNonTextKeysMakeTheBlockUnreadable(t *testing.T) {
 	for _, test := range []struct {
 		name, block, want string
 	}{
@@ -214,14 +213,23 @@ func TestAnomalyDetectionNonTextKeysAreRejectedAtEveryLevel(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			content := "connectors:\n  kubernetes:\n    endpoint: https://single.example\n    anomaly_detection: " + test.block + "\n"
-			if _, err := loadConfigFromPath(writeConfig(t, content, "")); err == nil || err.Error() != test.want {
-				t.Fatalf("error = %v, want %s", err, test.want)
+			loaded, err := loadConfigFromPath(writeConfig(t, content, ""))
+			if err != nil {
+				t.Fatalf("load stopped on an unreadable block: %v", err)
+			}
+			kubernetes := loaded.Connectors.Kubernetes
+			if kubernetes.AnomalyDetection != nil || kubernetes.AnomalyDetectionInvalid == nil || kubernetes.AnomalyDetectionInvalid.Reason != test.want {
+				t.Fatalf("block = %#v, invalid = %#v; want reason %s", kubernetes.AnomalyDetection, kubernetes.AnomalyDetectionInvalid, test.want)
 			}
 		})
 	}
 	quoted := "connectors:\n  kubernetes:\n    endpoint: https://single.example\n    anomaly_detection: {codes: {\"500\": page}}\n"
-	if _, err := loadConfigFromPath(writeConfig(t, quoted, "")); err != nil {
+	loaded, err := loadConfigFromPath(writeConfig(t, quoted, ""))
+	if err != nil {
 		t.Fatalf("quoted keys rejected: %v", err)
+	}
+	if loaded.Connectors.Kubernetes.AnomalyDetectionInvalid != nil || loaded.Connectors.Kubernetes.AnomalyDetection == nil {
+		t.Fatalf("quoted keys made the block unreadable: %#v", loaded.Connectors.Kubernetes)
 	}
 }
 

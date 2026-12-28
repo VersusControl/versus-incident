@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="390" viewBox="0 0 760 390" style="max-width:100%;height:auto" role="img" aria-label="On the left, your logs: a stream of thousands of repeating lines, declined cards and cart reads, with one new checkout error hidden among them, payment processor acme-pay did not answer within 30s; on the right, what Versus tells you: the repeating lines grouped into two known patterns that stay quiet, and one incident, Anomaly: checkout-api, with a WARN severity, open status and the alert sent">
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="390" viewBox="0 0 760 390" style="max-width:100%;height:auto" role="img" aria-label="On the left, your logs: a stream of thousands of repeating lines, declined cards and cart reads, with one new checkout error hidden among them, payment processor acme-pay did not answer within 30s; on the right, what Versus tells you: the repeating lines grouped into two known patterns that stay quiet, and one incident, New log message in checkout-api, with a WARN severity, open status and the alert sent">
   <title>The SRE Agent finds the one new line</title>
   <desc>Left: a noisy log stream of repeating declined card and cart read lines with one new acme-pay timeout hidden in it; right: the repeats grouped as known patterns that stay quiet, and one open incident for checkout-api</desc>
   <defs>
@@ -68,7 +68,7 @@
   <text x="508" y="299" class="f11 nm mid">open</text>
   <use href="#i-bell" x="624" y="287" width="16" height="16" color="#12222F"/>
   <text x="710" y="299" class="f11 b nm end">alert sent</text>
-  <text x="430" y="322" class="f14 b nm">Anomaly: checkout-api</text>
+  <text x="430" y="322" class="f14 b nm">New log message in checkout-api</text>
   <text x="430" y="340" class="c f11">acme-pay did not answer within 30s</text>
 
   <!-- flow -->

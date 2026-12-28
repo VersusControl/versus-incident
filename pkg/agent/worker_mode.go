@@ -6,6 +6,7 @@ import (
 
 	einowrap "github.com/VersusControl/versus-incident/pkg/agent/ai/eino"
 	"github.com/VersusControl/versus-incident/pkg/config"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 )
 
 // agentName returns the agent identifier passed to the mode resolver.
@@ -57,12 +58,29 @@ func (w *Worker) effectiveAIEnabled(ctx context.Context) bool {
 // per-org resolver to answer.
 func EffectiveAIEnabled(ctx context.Context, ai config.AgentAIConfig) bool {
 	if r := aiSettingsResolver(); r != nil {
-		if enabled, ok := r.EffectiveEnabled(ctx); ok {
+		var enabled, ok bool
+		// The alert that asks goes out without AI when the answer panics.
+		if err := safego.Call("AI settings", func() error {
+			enabled, ok = r.EffectiveEnabled(ctx)
+			return nil
+		}); err != nil {
+			return false
+		}
+		if ok {
 			return enabled
 		}
 		return staticAIEnabled(ai)
 	}
 	return !ai.Enable || aiCredentialUsable(ai)
+}
+
+// AIOn is whether AI is in force, for a page that shows it. Unlike
+// EffectiveAIEnabled it is false for an AI that the config file leaves off.
+func AIOn(ctx context.Context, ai config.AgentAIConfig) bool {
+	if aiSettingsResolver() == nil {
+		return staticAIEnabled(ai)
+	}
+	return EffectiveAIEnabled(ctx, ai)
 }
 
 // staticAIEnabled is the config-only answer to "may the agent call the AI".

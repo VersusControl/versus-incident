@@ -1,9 +1,9 @@
-// agentAI — pure, DOM-free decision logic shared by the Enterprise AI-settings
-// control and the mode control's detect cross-wire.
+// agentAI — pure, DOM-free decision logic for the Enterprise AI-settings
+// control.
 //
 // Everything here is intentionally side-effect-free so it can be unit-tested in
-// the node vitest env (the UI has no jsdom/testing-library). The components are
-// thin shells over these helpers.
+// the node vitest env (the UI has no jsdom/testing-library). The component is
+// a thin shell over these helpers.
 
 import { ApiError, type AISettingsView } from "@/lib/api";
 
@@ -38,26 +38,10 @@ export function extractRemedy(err: unknown): string {
   return "";
 }
 
-// DETECT_AI_DISABLED_FALLBACK matches the server remedy for the detect guard
-// (pkg/runtimemode), used only if the wire body omits it. Detect needs AI
-// enabled AND an API key, so the fallback covers both.
-export const DETECT_AI_DISABLED_FALLBACK =
-  "Enable AI and set an API key in Admin → AI settings, then arm detect.";
-
-// detectAiDisabledRemedy returns the remedy copy when a mode PUT was blocked by
-// the detect AI-guard (422 with code "ai_disabled"), else null. Used by the
-// mode control to surface the remedy INLINE on the detect path instead of a
-// generic error toast.
-export function detectAiDisabledRemedy(err: unknown): string | null {
-  if (!(err instanceof ApiError) || err.status !== 422) return null;
-  if (extractCode(err) !== "ai_disabled") return null;
-  return extractRemedy(err) || DETECT_AI_DISABLED_FALLBACK;
-}
-
 // NO_ENCRYPTION_KEY_FALLBACK is shown when the server omits a remedy on the
 // no_encryption_key denial.
 export const NO_ENCRYPTION_KEY_FALLBACK =
-  "The server has no master key configured (VERSUS_ENTERPRISE_SECRET_KEY is unset), so the API key cannot be stored. Set it on the server and retry.";
+  "Set VERSUS_ENTERPRISE_SECRET_KEY on the server so Versus can store the API key safely, then try again.";
 
 // noEncryptionKeyMessage returns the actionable server-not-configured message
 // when a key write was refused (422 with code "no_encryption_key"), else null.
@@ -108,7 +92,7 @@ export function providerKeyNotice(
       requireKey: false,
       tone: "info",
       message:
-        "To use the provider from YAML, use Revert to YAML floor below. Saving this override will keep its current provider.",
+        "To use the provider from the config file, choose Use config file below. Saving here keeps the current provider.",
     };
   }
   // A blank provider remains an explicit preserve operation at the API
@@ -123,7 +107,7 @@ export function providerKeyNotice(
       requireKey: false,
       tone: "warn",
       message:
-        "Saving will switch the model provider to ollama and clear the stored runtime API key.",
+        "Saving will switch the model provider to Ollama and delete the saved API key.",
     };
   }
   if (keyEntered) {
@@ -165,7 +149,7 @@ export function endpointKeyNotice(
     return {
       show: true,
       requireKey: false,
-      message: "Saving will use the native ollama endpoint and clear the stored runtime API key.",
+      message: "Saving will use the Ollama address and delete the saved API key.",
     };
   }
   if (keyEntered) {
@@ -186,17 +170,40 @@ export function endpointKeyNotice(
 
 export function effectiveAITransportLabel(baseURL: string, provider: string): string {
   if (baseURL.trim()) return "OpenAI-compatible (custom endpoint)";
-  return provider.trim() || "config default";
+  return provider.trim() || "the provider in the config file";
 }
 
 export function projectAISettingsProvider(
-  view: Pick<AISettingsView, "provider" | "base_url">,
+  view: Pick<AISettingsView, "provider" | "base_url"> & Partial<Pick<AISettingsView, "yaml_provider">>,
 ): string {
-  return view.base_url.trim() ? "custom" : view.provider.trim() || "openai";
+  return view.base_url.trim() ? "custom" : view.provider.trim() || view.yaml_provider?.trim() || "openai";
 }
 
+type ConfigFileAI = Partial<Pick<AISettingsView, "yaml_provider" | "yaml_base_url" | "yaml_usable">>;
+
+/** Whether requests go where the config file sends them and need no key entered here. */
+export function usesConfigFileAI(view: Pick<AISettingsView, "provider" | "base_url" | "key_set"> & ConfigFileAI): boolean {
+  return Boolean(view.yaml_usable) && !view.key_set && sameAsConfigFile(view, view.base_url.trim() ? "openai" : view.provider.trim() || (view.yaml_provider ?? ""), view.base_url);
+}
+
+function sameAsConfigFile(file: ConfigFileAI, provider: string, baseURL: string): boolean {
+  const address = (file.yaml_base_url ?? "").trim();
+  return baseURL.trim() === address && provider === (address ? "openai" : (file.yaml_provider ?? "").trim());
+}
+
+/** Shown at the key field when the server refuses a save without a key. */
+export function keyRequiredMessage(err: unknown): string | null {
+  return extractCode(err) === "provider_key_required" ? "The saved key can't be used here. Enter the API key for this provider, then save." : null;
+}
+
+/**
+ * What a save sends. With AI off a save always goes through: when the edits
+ * need a key that was not entered, only the switch is sent, and the provider,
+ * address and key in use stay as they are (`keepsRest`). Settings that repeat
+ * a usable config file need no key either, and only the switch is sent.
+ */
 export function buildAISettingsSave(
-  view: Pick<AISettingsView, "provider" | "base_url" | "source" | "key_set">,
+  view: Pick<AISettingsView, "provider" | "base_url" | "source" | "key_set"> & ConfigFileAI & Partial<Pick<AISettingsView, "problem">>,
   enabled: boolean,
   selectedProvider: string,
   keyInput: string,
@@ -206,6 +213,16 @@ export function buildAISettingsSave(
   const provider = custom ? "openai" : selectedProvider;
   const selectedBaseURL = custom ? baseURL.trim() : "";
   const apiKey = keyInput.trim();
+  const none = { show: false, requireKey: false, message: "" };
+  const switchOnly = {
+    input: { enabled, provider: "", apiKey: "", baseURL: undefined },
+    providerNotice: { ...none, tone: "info" as const },
+    endpointNotice: none,
+    requireKey: false,
+    customEndpointMissing: false,
+  };
+  const fileChosen = Boolean(view.yaml_usable) && sameAsConfigFile(view, provider, selectedBaseURL);
+  if (!apiKey && fileChosen && usesConfigFileAI(view)) return { ...switchOnly, keepsRest: false };
   const providerNotice = providerKeyNotice(
     view.base_url.trim() ? "openai" : view.source === "override" ? view.provider : "",
     provider,
@@ -224,11 +241,32 @@ export function buildAISettingsSave(
         provider,
         apiKey.length > 0,
       );
+  const customEndpointMissing = custom && !selectedBaseURL;
+  if (!enabled && (providerNotice.requireKey || endpointNotice.requireKey || customEndpointMissing)) {
+    // Damaged settings hold nothing to keep, so the choice made here is saved.
+    if (view.problem === "damaged" && !customEndpointMissing) return { ...switchOnly, input: { enabled, provider, apiKey, baseURL: selectedBaseURL }, keepsRest: false };
+    return { ...switchOnly, keepsRest: view.problem !== "damaged" };
+  }
+  if (enabled && fileChosen && view.source === "override" && (providerNotice.requireKey || endpointNotice.requireKey)) {
+    return {
+      ...switchOnly,
+      input: { enabled, provider, apiKey, baseURL: selectedBaseURL },
+      providerNotice: {
+        show: true,
+        requireKey: true,
+        tone: "warn" as const,
+        message: "To go back to the AI in the config file, choose Use config file below. To use another key, enter it here.",
+      },
+      requireKey: true,
+      keepsRest: false,
+    };
+  }
   return {
-    input: { enabled, provider, apiKey, baseURL: selectedBaseURL },
+    input: { enabled, provider, apiKey, baseURL: selectedBaseURL as string | undefined },
     providerNotice,
     endpointNotice,
     requireKey: providerNotice.requireKey || endpointNotice.requireKey,
-    customEndpointMissing: custom && !selectedBaseURL,
+    customEndpointMissing,
+    keepsRest: false,
   };
 }

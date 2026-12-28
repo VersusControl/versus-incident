@@ -176,7 +176,17 @@ The feed is built to degrade cleanly, never to block an analysis:
 ## Running with Docker
 
 Mount `tools.yaml` next to `config.yaml`, pass the token as an
-environment variable, and mount any SSH key the feed needs:
+environment variable, and mount any SSH key the feed needs.
+
+On Linux, first make a copy of the key that Versus can read. In the
+container, Versus runs as user `65532`:
+
+```bash
+mkdir -p keys
+sudo install -o 65532 -g 65532 -m 0400 ~/.ssh/web_deploy keys/web_deploy
+```
+
+On macOS and Windows, a plain copy is enough.
 
 ```bash
 docker run -d --name versus-incident \
@@ -187,7 +197,7 @@ docker run -d --name versus-incident \
   -e AGENT_AI_API_KEY=sk-... \
   -e GIT_TOKEN=ghp_xxxxxxxxxxxx \
   -v ./config:/app/config \
-  -v ~/.ssh/web_deploy:/keys/web_deploy:ro \
+  -v ./keys/web_deploy:/keys/web_deploy:ro \
   ghcr.io/versuscontrol/versus-incident:latest
 ```
 

@@ -102,8 +102,10 @@ tools:
   # SECURITY: embedding a query is an external trust boundary, identical to
   # the chat-completion call. The query is scrubbed through the same redactor
   # (redaction.* in config.yaml) BEFORE it is embedded. To keep embeddings
-  # fully inside your own network, set agent.ai.provider to ollama (or gemini)
-  # — the embedder selects its backend from the same provider as the chat path.
+  # fully inside your own network, set agent.ai.provider to ollama, or point
+  # agent.ai.base_url at a server in your own network. The embedder uses the
+  # same provider and address as the chat path. Every other provider, Gemini
+  # included, is a cloud service.
   find_runbook:
     embedding_model: ""      # e.g. "text-embedding-3-small"; empty = tool omitted
 

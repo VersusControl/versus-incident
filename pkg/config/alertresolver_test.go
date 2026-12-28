@@ -1,10 +1,16 @@
 package config
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
+	"os"
+	"strings"
 	"testing"
 )
+
+const panicValue = "token=resolver-secret"
 
 // stubAlertResolver is a fake AlertConfigResolver that overlays only the
 // channels named in `set`, so a test can prove partial override, clearing,
@@ -24,7 +30,7 @@ type stubAlertResolver struct {
 func (s *stubAlertResolver) ResolveAlert(_ context.Context, base *AlertConfig) bool {
 	s.calls++
 	if s.panics {
-		panic(errors.New("boom"))
+		panic(errors.New(panicValue))
 	}
 	if s.slackToken != "" {
 		base.Slack.Enable = true
@@ -51,6 +57,8 @@ func baseConfig(t *testing.T) {
 				Enable:    true,
 				Token:     "yaml-slack-token",
 				ChannelID: "C-YAML",
+
+				OtherChannelIDs: []string{"C-PERINCIDENT"},
 			},
 			Telegram: TelegramConfig{
 				Enable:   false,
@@ -193,10 +201,16 @@ func TestGetConfigForAlert_ResolverPanic_FailsSafeToYAML(t *testing.T) {
 	baseConfig(t)
 	SetAlertConfigResolver(&stubAlertResolver{slackToken: "runtime-slack", panics: true})
 	t.Cleanup(func() { SetAlertConfigResolver(nil) })
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 
 	got := GetConfigForAlert(context.Background(), nil) // must not panic
 	if got.Alert.Slack.Token != "yaml-slack-token" {
 		t.Fatalf("after resolver panic: Slack token = %q, want YAML floor (fail-safe)", got.Alert.Slack.Token)
+	}
+	if text := out.String(); strings.Contains(text, panicValue) {
+		t.Fatalf("the log holds the value of the panic: %s", text)
 	}
 	if got.Alert.Telegram.BotToken != "yaml-telegram-token" {
 		t.Fatalf("after resolver panic: Telegram token = %q, want YAML floor", got.Alert.Telegram.BotToken)

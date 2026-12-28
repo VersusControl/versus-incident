@@ -1,0 +1,5 @@
+# The learning worker with the OSS image.
+-f
+values/learning-worker.yaml
+--set
+image.repository=ghcr.io/versuscontrol/versus-incident

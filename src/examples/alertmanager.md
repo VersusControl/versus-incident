@@ -27,6 +27,20 @@ receivers:
     #     insecure_skip_verify: true  # For self-signed certificates
 ```
 
+If Versus asks senders for a
+[token](../configuration/configuration.md#ask-senders-for-a-token), add it:
+
+```yaml
+receivers:
+- name: 'versus-incident'
+  webhook_configs:
+  - url: 'http://versus-host:3000/api/incidents'
+    http_config:
+      authorization:
+        type: Bearer
+        credentials: '<your alert token>'
+```
+
 For example, alert rules:
 
 ```yaml
@@ -111,33 +125,43 @@ Create Slack and Telegram templates.
 
 `config/slack_message.tmpl`:
 ```
-🔥 *{{ .commonLabels.severity | upper }} Alert: {{ .commonLabels.alertname }}*
+{{- $labels := fields .commonLabels -}}
+🔥 *{{ escapeSlack (upper (toString (or $labels.severity "unknown"))) }} Alert: {{ escapeSlack $labels.alertname }}*
 
-🌐 *Instance*: `{{ .commonLabels.instance }}`  
-🚨 *Status*: `{{ .status }}`
+🌐 *Instance*: `{{ escapeSlack (codeSpan $labels.instance) }}`
+🚨 *Status*: `{{ escapeSlack (codeSpan .status) }}`
 
-{{ range .alerts }}
-📝 {{ .annotations.description }}  
-⏰ *Firing since*: {{ .startsAt | formatTime }}
+{{ range alertEntries .alerts }}
+📝 {{ escapeSlack (fields .annotations).description }}
+{{- with .startsAt }}
+⏰ *Firing since*: {{ formatTime (toString .) }}
+{{- end }}
 {{ end }}
-
-🔗 *Dashboard*: <{{ .externalURL }}|Investigate>
+{{ with slackURL .externalURL }}
+🔗 *Dashboard*: <{{ . }}|Investigate>
+{{ end }}
 ```
 
 `telegram_message.tmpl`:
 ```
-🚩 <b>{{ .commonLabels.alertname }}</b>
+{{- $labels := fields .commonLabels -}}
+🚩 <b>{{ escapeHTML (or $labels.alertname "Alert") }}</b>
 
-{{ range .alerts }}
-🕒 {{ .startsAt | formatTime }}
-{{ .annotations.summary }}
+{{ range alertEntries .alerts }}
+{{- with .startsAt }}
+🕒 {{ formatTime (toString .) }}
+{{- end }}
+{{ escapeHTML (or (fields .annotations).summary "No summary.") }}
 {{ end }}
 
 <pre>
-Status: {{ .status }}
-Severity: {{ .commonLabels.severity }}
+Status: {{ escapeHTML (or .status "unknown") }}
+Severity: {{ escapeHTML (or $labels.severity "unknown") }}
 </pre>
 ```
+
+Escape alert text with `escapeSlack` in Slack and `escapeHTML` in Telegram, so it
+shows as text in the message.
 
 Run Versus:
 
@@ -203,10 +227,20 @@ Final Result:
 *One incident, a different template for each channel.*
 
 ## Advanced: Dynamic Channel Routing
-Override Slack channels per alert using query parameters:
+To send some alerts to another Slack channel, use this URL in the Alertmanager
+receiver for those alerts:
 
-```bash
-POST http://versus-host:3000/api/incidents?slack_channel_id=EMERGENCY-CHANNEL
+```text
+http://versus-host:3000/api/incidents?slack_channel_id=C0EMERGENCY
+```
+
+For more safety, allow only the channels you list and the default one, in the
+Versus `config.yaml`:
+
+```yaml
+alert:
+  slack:
+    other_channel_ids: ["C0EMERGENCY"]
 ```
 
 ## Troubleshooting Tips

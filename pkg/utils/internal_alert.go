@@ -26,3 +26,17 @@ func IsInternalAlert(content map[string]interface{}) bool {
 	_, ok := content[internalAlertKey].(internalAlertMark)
 	return ok
 }
+
+// RestoreInternalAlert gives content that was read from the storage of Versus
+// its mark back, which the storage keeps as a plain true.
+//
+// Call it only for an incident whose record, not its content, shows that Versus
+// made it: its origin is OriginAIDetect and it names the detection episode that
+// it came from. The true in the content proves nothing by itself, because a
+// sender can write one. The intake drops the field from alerts that come from
+// outside, but an incident from before it did so may still hold one.
+func RestoreInternalAlert(content map[string]interface{}) {
+	if stored, _ := content[internalAlertKey].(bool); stored {
+		MarkInternalAlert(content)
+	}
+}

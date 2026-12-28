@@ -1,7 +1,7 @@
 package services
 
 import (
-	"os"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -13,10 +13,7 @@ import (
 // Independent emitters share real durable episode claims. Capture ownership
 // and downstream delivery receipts are separate live acceptance requirements.
 func TestPostgresKubernetesIssueConcurrentEmissionClaims(t *testing.T) {
-	dsn := os.Getenv("TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("TEST_POSTGRES_DSN required")
-	}
+	dsn := isolatedPostgresDSN(t)
 	provider, err := storage.NewPostgres(storage.PostgresOptions{DSN: dsn})
 	if err != nil {
 		t.Fatal("open dedicated Postgres database failed")
@@ -27,9 +24,12 @@ func TestPostgresKubernetesIssueConcurrentEmissionClaims(t *testing.T) {
 	SetStorage(provider)
 	SetEmitInterceptor(nil)
 	t.Cleanup(func() { SetStorage(previous); SetEmitInterceptor(nil) })
+	// The cluster and root are new on every run, so a database an earlier
+	// run or another package's tests wrote to holds no episode of them.
+	run := strconv.FormatInt(time.Now().UnixNano(), 36)
 	alert := kubernetes.IssueAlert{
-		Cluster: "acceptance", Namespace: "shop", WorkloadKind: "Deployment",
-		Workload: "checkout", RootUID: "checkout-root", Rule: "pod.crash_loop",
+		Cluster: "acceptance-" + run, Namespace: "shop", WorkloadKind: "Deployment",
+		Workload: "checkout", RootUID: "checkout-root-" + run, Rule: "pod.crash_loop",
 		RuleLabel: "Crash looping", Severity: "warning", BrokeAt: time.Now().UTC(),
 	}
 	var incidentID string

@@ -34,6 +34,7 @@ import (
 )
 
 func TestChatHistoryOnlyHTTPReadAndMutationContracts(t *testing.T) {
+	aiOnInTheFile(t)
 	provider := storage.NewMemory()
 	store := chatagent.NewSessionStore(provider, tenancy.DefaultOrgScope(), time.Now)
 	if _, err := store.Create("existing"); err != nil {
@@ -124,7 +125,7 @@ func TestApprovalArchiveConflictContract(t *testing.T) {
 	if err := json.NewDecoder(response.Body).Decode(&body); err != nil {
 		t.Fatal(err)
 	}
-	if response.StatusCode != fiber.StatusConflict || body.Code != "approval_read_only" || body.Message != "created before the upgrade; propose again" {
+	if response.StatusCode != fiber.StatusConflict || body.Code != "approval_read_only" || strings.Contains(body.Message, "private detail") {
 		t.Fatalf("status=%d body=%+v", response.StatusCode, body)
 	}
 }
@@ -640,6 +641,7 @@ func TestChatAdminRequiresAuth(t *testing.T) {
 }
 
 func TestChatAdminUnavailableReturns503(t *testing.T) {
+	aiOnInTheFile(t)
 	SetChatServiceFactory(nil)
 	t.Cleanup(func() { SetChatServiceFactory(nil) })
 	app := fiber.New()

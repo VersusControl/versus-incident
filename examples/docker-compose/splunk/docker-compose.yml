@@ -131,11 +131,20 @@ services:
       - ./config:/app/config:ro
       - versus-data:/app/data
     restart: unless-stopped
+
+  # The Versus image has no shell or tools, so this container checks its health.
+  versus-health:
+    image: alpine:3.25
+    command: ["sleep", "infinity"]
+    init: true
+    depends_on:
+      - versus
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/healthz"]
+      test: ["CMD", "wget", "-qO-", "http://versus:3000/healthz"]
       interval: 10s
       timeout: 3s
       retries: 5
+    restart: unless-stopped
 
 volumes:
   redis-data:

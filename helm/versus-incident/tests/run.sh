@@ -230,6 +230,14 @@ if [ "$fail" -ne 0 ]; then
   exit 1
 fi
 
+# Structural checks of the learning-worker Deployment (pod parity with the
+# main pod, ServiceAccount, reader binding and NetworkPolicy options).
+echo
+echo "==> learning-worker structural checks"
+if ! "$SCRIPT_DIR/learning-worker.sh"; then
+  exit 1
+fi
+
 # Chart <-> application checks that need Go: the rendered config files are
 # loaded through the real config loader, their key set is compared with
 # pkg/config/default_config.yaml, and the rendered reader role is compared with
@@ -237,7 +245,7 @@ fi
 if command -v go >/dev/null 2>&1; then
   echo
   echo "==> rendered chart through the Go config loader and RBAC checks (go test)"
-  if ! (cd "$CHART_DIR/../.." && VERSUS_CHART_RENDERS="$RENDER_DIR" go test ./pkg/config/ ./pkg/kubernetes/ -run 'TestHelm|ReaderRole|SecretGrant' -count=1); then
+  if ! (cd "$CHART_DIR/../.." && VERSUS_CHART_RENDERS="$RENDER_DIR" go test ./pkg/config/ ./pkg/kubernetes/ -run 'TestHelm|ReaderRole|SecretGrant|KubernetesReaderRBAC' -count=1); then
     exit 1
   fi
 else

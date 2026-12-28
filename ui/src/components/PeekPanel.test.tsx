@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { useState } from "react";
 import { afterEach, describe, expect, it } from "vitest";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { CoverageMarker } from "./CoverageMarker";
 import { PeekPanel } from "./PeekPanel";
 import { isTabbableCandidate } from "./peekPanelFocus";
 
@@ -99,6 +100,39 @@ describe("PeekPanel", () => {
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(page.closest("[inert]")).toBeNull();
+  });
+
+  it("closes an open warning popover first on Escape, then the panel", () => {
+    function PopoverHarness() {
+      const [open, setOpen] = useState(true);
+      return <PeekPanel open={open} onClose={() => setOpen(false)} title="Pod" appearance="resource"><CoverageMarker reasons={["History gap"]} /></PeekPanel>;
+    }
+    render(<PopoverHarness />);
+    const marker = screen.getByRole("button", { name: "Incomplete data" });
+    act(() => marker.focus());
+    expect(screen.getByRole("region", { name: "Resource coverage details" })).toBeTruthy();
+
+    fireEvent.keyDown(marker, { key: "Escape" });
+    expect(screen.queryByRole("region", { name: "Resource coverage details" })).toBeNull();
+    expect(screen.getByRole("dialog", { name: "Details panel" })).toBeTruthy();
+    expect(document.activeElement).toBe(marker);
+
+    fireEvent.keyDown(marker, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("closes on Escape when a popover on the page behind it was left open", () => {
+    function BehindHarness() {
+      const [open, setOpen] = useState(false);
+      return <><main><CoverageMarker reasons={["History gap"]} /><button type="button" onClick={() => setOpen(true)}>Open pod</button></main>
+        <PeekPanel open={open} onClose={() => setOpen(false)} title="Pod">Details</PeekPanel></>;
+    }
+    render(<BehindHarness />);
+    fireEvent.mouseEnter(screen.getByRole("button", { name: "Incomplete data" }));
+    expect(screen.getByRole("region", { name: "Resource coverage details" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Open pod" }));
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("restores each sibling's original inert state after close", () => {

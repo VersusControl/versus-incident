@@ -89,10 +89,23 @@ var (
 // none, so the worker and transport use the static ai config unchanged.
 // This is the entry point the enterprise hooks.Register attaches to (mirror
 // of SetModeResolver). Call at boot, before the worker starts.
+//
+// The resolver's enable answer also holds for every request to a model or an
+// embedding provider, whichever agent makes it.
 func SetAISettingsResolver(r AISettingsResolver) {
 	aiSettingsMu.Lock()
 	defer aiSettingsMu.Unlock()
 	aiSettingsResolverSlot = r
+	if r == nil {
+		einowrap.SetSwitch(nil)
+		einowrap.SetOffText(nil)
+		return
+	}
+	einowrap.SetOffText(HowToTurnOnAI)
+	einowrap.SetSwitch(func(ctx context.Context) bool {
+		enabled, ok := r.EffectiveEnabled(ctx)
+		return enabled || !ok
+	})
 }
 
 // aiSettingsResolver returns the registered resolver, or nil when none is
@@ -126,6 +139,53 @@ func AIContextScope(ctx context.Context) (tenancy.OrgScope, bool) {
 	}
 	scope, ok := ctx.Value(aiScopeContextKey{}).(tenancy.OrgScope)
 	return scope.Normalized(), ok
+}
+
+// AITurnOnHelper is an optional capability of a registered resolver: it says,
+// in full sentences for the user, why AI is off and how to turn it on. Empty
+// means that the config file is the place.
+type AITurnOnHelper interface {
+	HowToTurnOnAI() string
+}
+
+// AITurnOnSwitch is an optional capability of a registered resolver: it says
+// whether AI is off only because of what is saved, and an admin can turn it on
+// again in Admin > AI provider.
+type AITurnOnSwitch interface {
+	CanTurnOnAI() bool
+}
+
+// CanTurnOnAI reports whether the AI that is off can be turned on in the UI
+// although this deployment has no AI settings there.
+func CanTurnOnAI() bool {
+	s, ok := aiSettingsResolver().(AITurnOnSwitch)
+	return ok && s.CanTurnOnAI()
+}
+
+// Where AI is set up, for a user who finds it off.
+const (
+	aiOffInConfig = "AI is off, or it has no API key. Set agent.ai.enable to true and agent.ai.api_key to your AI provider's key in config.yaml, then restart Versus."
+	aiOffInAdmin  = "AI is off, or its API key can't be used. Turn AI on and check the key in Admin > AI provider."
+)
+
+// HowToTurnOnAI says why AI is off and where this deployment turns it on.
+func HowToTurnOnAI() string {
+	r := aiSettingsResolver()
+	if help := ownTurnOnHelp(); help != "" {
+		return help
+	}
+	if _, helps := r.(AITurnOnHelper); r == nil || helps {
+		return aiOffInConfig
+	}
+	return aiOffInAdmin
+}
+
+// ownTurnOnHelp is what the registered resolver says itself, or "".
+func ownTurnOnHelp() string {
+	if helper, ok := aiSettingsResolver().(AITurnOnHelper); ok {
+		return helper.HowToTurnOnAI()
+	}
+	return ""
 }
 
 // orgAISettingsGetter is the optional capability a registered

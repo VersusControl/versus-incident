@@ -44,6 +44,21 @@ gke:
 {{- end }}
 {{- end -}}
 
+{{/*
+The anomaly_detection block of the connector or of one cluster, or nothing when
+it is unset or empty. The map is passed through as written, so a new setting
+needs no chart change. Takes a dict: value, and path for the error text.
+*/}}
+{{- define "versus-incident.anomalyDetection" -}}
+{{- if not (kindIs "invalid" .value) -}}
+{{- if not (kindIs "map" .value) }}{{ fail (printf "%s must be a map of settings, for example {alert_layers: [version, baseline]}" .path) }}{{ end -}}
+{{- if .value -}}
+anomaly_detection:
+  {{- toYaml .value | nindent 2 }}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "versus-incident.clusterConnector" -}}
 {{- if and .changeCapture (not (has .changeCapture (list "continuous" "demand"))) }}{{ fail "connectors.kubernetes.changeCapture must be continuous or demand" }}{{ end -}}
 {{- $id := .clusterId | default .clusterID -}}
@@ -68,6 +83,9 @@ endpoint_cidrs: {{ .endpointCIDRs | default list | toJson }}
 {{- include "versus-incident.validateExcludeResources" (.excludeResources | default list) }}
 exclude_resources: {{ .excludeResources | default list | toJson }}
 namespaces: {{ .namespaces | default list | toJson }}
+{{- with include "versus-incident.anomalyDetection" (dict "value" .anomalyDetection "path" (printf "connectors.kubernetes.clusters (%s): anomalyDetection" $id)) }}
+{{ . }}
+{{- end }}
 auth:
   {{- include "versus-incident.connectorAuth" (dict "auth" $auth "prefix" $prefix) | nindent 2 }}
 {{- $actions := .actions | default dict }}

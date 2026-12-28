@@ -1,5 +1,4 @@
 import { useState } from "react";
-import { useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
 import {
@@ -8,7 +7,6 @@ import {
   GraduationCap,
   Loader2,
   Radar,
-  Sparkles,
   type LucideIcon,
 } from "lucide-react";
 import {
@@ -18,15 +16,16 @@ import {
   type AgentModeView,
 } from "@/lib/api";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
+import { CoverageMarker } from "@/components/CoverageMarker";
 import { AdminAccessNotice } from "@/components/AdminAccessNotice";
 import { EnterpriseLockedBody } from "@/components/EnterpriseLocked";
 import { CardPad, SettingsCard } from "@/components/settings/SettingsCard";
 import { FormRow } from "@/components/settings/FormControls";
 import { useEffectiveRole } from "@/lib/useEffectiveRole";
 import { adminGateState } from "@/lib/role";
-import { detectAiDisabledRemedy } from "@/lib/agentAI";
 import { useToast } from "@/components/toastContext";
 import { agentModeTone } from "@/lib/statusChipTone";
+import { errorSentence } from "@/lib/plainText";
 
 // AgentModeControl — the operator surface for the Enterprise runtime
 // mode-override. It reads /enterprise/api/agent/mode on mount, shows the
@@ -35,7 +34,7 @@ import { agentModeTone } from "@/lib/statusChipTone";
 // Unlike the read-only learned-signals views (gateway secret), every request
 // here rides the SSO session cookie and is authorized by the caller's RBAC
 // role (runtime:manage, held by admin/owner).
-// Arming `detect` opens real incidents / on-call pages, so it is privileged.
+// Turning on `detect` opens real incidents / on-call pages, so it is privileged.
 //
 // The surface is gated on the caller's effective role (useEffectiveRole):
 //   not enterprise        → locked Enterprise upsell (no control)
@@ -50,15 +49,19 @@ const MODES: Array<{ value: AgentMode; label: string; icon: LucideIcon }> = [
 ];
 
 const MODE_BLURB: Record<AgentMode, string> = {
-  training: "Observes only — learns baselines, never alerts.",
-  shadow: "Classifies and logs would-have-alerted events, but stays silent.",
-  detect: "Calls the AI SRE and opens real incidents / on-call pages.",
+  training: "Observes only — learns what is normal, never alerts.",
+  shadow: "Records what would have alerted, and sends nothing.",
+  detect: "Opens real incidents and alerts your team, with or without AI.",
 };
+
+/** The mode name as shown everywhere: Training, Shadow or Detect. */
+function agentModeLabel(mode: AgentMode): string {
+  return MODES.find((m) => m.value === mode)?.label ?? mode;
+}
 
 export function AgentModeControl() {
   const qc = useQueryClient();
   const toast = useToast();
-  const navigate = useNavigate();
   const access = useEffectiveRole();
   const gate = adminGateState({
     loading: access.loading,
@@ -99,19 +102,15 @@ export function AgentModeControl() {
       api.setAgentMode(vars.mode, vars.confirm),
     onSuccess: (_data, vars) => {
       toast.push({
-        title: `Mode set to ${vars.mode}`,
+        title: `Mode set to ${agentModeLabel(vars.mode)}`,
         tone: vars.mode === "detect" ? "info" : "ok",
       });
       refreshAuthoritative();
     },
     onError: (err) => {
-      // The detect AI-guard (422 ai_disabled) is NOT a generic failure — it is
-      // an actionable block surfaced inline on the detect confirm path (see the
-      // ConfirmDialog below), so suppress the error toast for it.
-      if (detectAiDisabledRemedy(err)) return;
       toast.push({
         title: "Couldn't change mode",
-        description: err instanceof Error ? err.message : String(err),
+        description: errorSentence(err),
         tone: "error",
       });
     },
@@ -166,7 +165,7 @@ export function AgentModeControl() {
         <ModeNote>
           <div role="status" className="flex items-center gap-2 text-xs text-ink-400">
             <Loader2 size={14} className="animate-spin" aria-hidden />
-            Reading runtime mode…
+            Loading the agent mode…
           </div>
         </ModeNote>
       </ModeShell>
@@ -181,9 +180,7 @@ export function AgentModeControl() {
         <div className="flex items-center justify-between gap-3 text-xs">
           <span className="flex items-center gap-1.5 text-sev-critical">
             <AlertCircle size={13} />
-            {mode.error instanceof Error
-              ? mode.error.message
-              : "Couldn't read runtime mode."}
+            {errorSentence(mode.error, "Couldn't load the agent mode.")}
           </span>
           <button className="btn" onClick={() => mode.refetch()}>
             Retry
@@ -196,9 +193,6 @@ export function AgentModeControl() {
 
   const view = mode.data;
   const busy = setMode.isPending;
-  // When the last detect PUT was blocked by the AI-guard (422 ai_disabled),
-  // this carries the server remedy to surface inline on the confirm path.
-  const detectRemedy = detectAiDisabledRemedy(setMode.error);
 
   const choose = (next: AgentMode) => {
     if (next === view.effective) return;
@@ -213,17 +207,12 @@ export function AgentModeControl() {
     <ModeShell
       meta={
         <>
-          <span className="text-2xs uppercase tracking-wider text-ink-300">Effective</span>
+          <span className="text-2xs uppercase tracking-wider text-ink-300">Current mode</span>
           <ModeBadge mode={view.effective} large />
         </>
       }
-      footer={
-        <p className="border-t border-ink-500/40 px-4 py-3 text-2xs text-ink-400">
-          Detect calls the AI SRE and opens real incidents and on-call pages
-        </p>
-      }
     >
-      <FormRow label="Runtime mode" labelId="agent-mode-label" help="Applies at once, Detect asks first">
+      <FormRow label="Agent mode" labelId="agent-mode-label" help="Applies at once, Detect asks first">
         <div role="group" aria-labelledby="agent-mode-label" className="flex flex-wrap gap-2">
           {MODES.map((m) => {
             const active = view.effective === m.value;
@@ -249,12 +238,12 @@ export function AgentModeControl() {
 
       {pendingDetect && (
         <ConfirmDialog
-          title="Arm detect mode?"
+          title="Turn on Detect mode?"
           tone="danger"
-          confirmLabel="Arm detect"
+          confirmLabel="Turn on Detect"
           cancelLabel="Cancel"
           busy={setMode.isPending}
-          error={detectRemedy ? null : setMode.error instanceof Error ? setMode.error : null}
+          error={setMode.error instanceof Error ? setMode.error : null}
           onClose={() => {
             if (!setMode.isPending) {
               setPendingDetect(false);
@@ -268,49 +257,37 @@ export function AgentModeControl() {
             );
           }}
           message={
-            detectRemedy ? (
-              <div className="flex items-start gap-3 rounded-control border border-sev-warn/40 bg-sev-warn/10 p-3">
-                <Sparkles
-                  size={16}
-                  className="mt-0.5 shrink-0 text-sev-warn"
-                  aria-hidden
-                />
-                <div className="space-y-1.5">
-                  <p className="font-medium text-ink-100">
-                    AI is off — detect is blocked
-                  </p>
-                  <p className="text-ink-300">{detectRemedy}</p>
-                  <button
-                    type="button"
-                    className="text-xs text-link hover:underline"
-                    onClick={() => {
-                      setPendingDetect(false);
-                      setMode.reset();
-                      navigate({ search: "?section=ai" });
-                    }}
-                  >
-                    Go to AI settings
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-2">
-                <p>
-                  <strong className="text-ink-100">Detect</strong> calls the AI
-                  SRE and opens <strong className="text-ink-100">real
-                  incidents and on-call pages</strong>. This is not a drill —
-                  operators will be paged for what the agent flags.
-                </p>
-                <p>
-                  Confirm only if you intend to arm live alerting now. You can
-                  switch back to training or shadow at any time.
-                </p>
-              </div>
-            )
+            <div className="space-y-2">
+              <p>
+                <strong className="text-ink-100">Detect opens real incidents</strong> and
+                sends them to your channels. High and critical ones also page
+                your on-call, if on-call is turned on.
+              </p>
+              <p>
+                With an AI key, the AI writes the summary, severity and next
+                steps. Without one, alerts use a standard text.
+              </p>
+              <p>You can switch back to Training or Shadow at any time.</p>
+            </div>
           }
         />
       )}
     </ModeShell>
+  );
+}
+
+/** The warning of Admin > Agent mode, for the top bar. It shows what the control read and never reads itself. */
+export function AgentModeWarning() {
+  const mode = useQuery<AgentModeView>({ queryKey: ["agent-mode"], queryFn: api.getAgentMode, enabled: false });
+  if (!mode.isSuccess || !mode.data.unreadable) return null;
+  return (
+    <CoverageMarker
+      label={<span className="sr-only">Agent mode warning</span>}
+      heading={null}
+      regionLabel="Agent mode warning details"
+      listLabel="Agent mode warnings"
+      reasons={["The saved mode can't be read right now, so the agent stays in the mode shown here. Check that the storage is reachable. If it is, choose the mode again."]}
+    />
   );
 }
 
@@ -319,12 +296,10 @@ export function AgentModeControl() {
 function ModeShell({
   children,
   meta,
-  footer,
   muted,
 }: {
   children: React.ReactNode;
   meta?: React.ReactNode;
-  footer?: React.ReactNode;
   muted?: boolean;
 }) {
   return (
@@ -333,7 +308,6 @@ function ModeShell({
       title="Agent mode"
       description="What the agent does with the signals it reads"
       meta={meta}
-      footer={footer}
       muted={muted}
     >
       {children}
@@ -360,7 +334,7 @@ export function ModeBadge({ mode, large }: { mode: AgentMode; large?: boolean })
       )}
     >
       <Icon size={large ? 13 : 11} aria-hidden />
-      {mode}
+      {agentModeLabel(mode)}
     </span>
   );
 }
@@ -372,9 +346,8 @@ function LockedCard() {
   return (
     <ModeShell muted>
       <ModeNote>
-      <EnterpriseLockedBody as="h4" title="Runtime mode control is an Enterprise capability">
-        Switch the agent between training, shadow and detect at runtime —
-        without editing YAML or restarting — and revert instantly. Available on
+      <EnterpriseLockedBody as="h4" title="Changing the agent mode here is an Enterprise capability">
+        Switch the agent between training, shadow and detect here, without a restart. Available on
         Versus Enterprise.
       </EnterpriseLockedBody>
       </ModeNote>

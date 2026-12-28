@@ -177,7 +177,7 @@ services:
 
   # One-shot: create SigNoz's first admin account and mint the query API key.
   # SigNoz generates the key value, so it cannot be a compose default — it is
-  # written to a shared volume and read by the versus entrypoint below.
+  # written to a shared volume and read by versus-config below.
   signoz-bootstrap:
     image: python:${PYTHON_TAG:-3.12-alpine}
     container_name: versus-ent-signoz-bootstrap
@@ -197,6 +197,35 @@ services:
       - signoz-bootstrap:/bootstrap
     restart: "no"
 
+  # One-shot: puts the bootstrapped key into a copy of the config folder, which
+  # Versus mounts. With SIGNOZ_API_KEY set, the config is copied unchanged and
+  # Versus reads the key from its environment.
+  versus-config:
+    image: alpine:3.25
+    depends_on:
+      signoz-bootstrap:
+        condition: service_completed_successfully
+    environment:
+      SIGNOZ_API_KEY: ${SIGNOZ_API_KEY:-}
+    command:
+      - sh
+      - -c
+      - |
+        set -eu
+        cp -R /config/. /versus-config/
+        cp /config/agent_sources.signoz.yaml /versus-config/agent_sources.yaml
+        if [ -z "$$SIGNOZ_API_KEY" ]; then
+          key="$$(cat /bootstrap/signoz-api-key)"
+          sed -i "s|\$${SIGNOZ_API_KEY}|$$key|" /versus-config/agent_sources.yaml
+        fi
+        chown -R 65532:65532 /versus-config
+        chmod 0400 /versus-config/agent_sources.yaml
+    volumes:
+      - ./config:/config:ro
+      - signoz-bootstrap:/bootstrap:ro
+      - versus-config:/versus-config
+    restart: "no"
+
   versus:
     depends_on:
       redis:
@@ -205,26 +234,14 @@ services:
         condition: service_healthy
       otel-collector:
         condition: service_healthy
-      signoz-bootstrap:
+      versus-config:
         condition: service_completed_successfully
     environment:
       SIGNOZ_ADDRESS: ${SIGNOZ_READ_ADDRESS:-http://signoz:8080}
       SIGNOZ_API_KEY: ${SIGNOZ_API_KEY:-}
-    # Fall back to the bootstrapped key when the operator did not supply one.
-    # The override replaces the image CMD, so the enterprise binary path is
-    # named here explicitly.
-    entrypoint: ["/bin/sh", "-c"]
-    command:
-      - |
-        if [ -z "$${SIGNOZ_API_KEY}" ] && [ -f /bootstrap/signoz-api-key ]; then
-          SIGNOZ_API_KEY="$$(cat /bootstrap/signoz-api-key)"
-          export SIGNOZ_API_KEY
-        fi
-        exec /app/enterprise
-    volumes:
-      - ./config:/app/config:ro
-      - ./config/agent_sources.signoz.yaml:/app/config/agent_sources.yaml:ro
-      - signoz-bootstrap:/bootstrap:ro
+    # Replaces the base file's config mounts.
+    volumes: !override
+      - versus-config:/app/config:ro
       - versus-data:/app/data
 
 volumes:
@@ -233,3 +250,4 @@ volumes:
   zookeeper-data:
   signoz-data:
   signoz-bootstrap:
+  versus-config:

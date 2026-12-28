@@ -51,11 +51,11 @@ Versus reads them.
 Patterns learned from Loki appear in **Agent Learning → Logs**, grouped by
 service.
 
-![Agent Learning → Logs: log templates learned from a Loki source, grouped by service, each with its count, normal rate and a known verdict](../../docs/images/quickstart-sre-patterns-dark.png)
+![Agent Learning → Logs: log patterns learned from a Loki source, grouped by service, each with its count, usual rate and the verdict Known](../../docs/images/quickstart-sre-patterns-dark.png)
 
 An incident from this source shows `via loki:<source name>` under its title.
 
-![The incident page for Anomaly: checkout-api, raised via loki:quickstart-loki, with a summary, three sample payment processor error lines and suggested next steps](../../docs/images/quickstart-sre-incident-dark.png)
+![The incident page for New log message in checkout-api, raised via loki:quickstart-loki, with a summary, three sample payment processor error lines and suggested next steps](../../docs/images/quickstart-sre-incident-dark.png)
 
 ## Permissions
 

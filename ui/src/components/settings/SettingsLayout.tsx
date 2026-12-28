@@ -69,6 +69,8 @@ interface SettingsLayoutProps {
   // lockedEnterprise marks Enterprise sections with a lock in the nav.
   lockedEnterprise?: boolean;
   renderSection: (id: string) => React.ReactNode;
+  // sectionWarning is the warning icon of a section, for the top bar.
+  sectionWarning?: (id: string) => React.ReactNode;
 }
 
 // SettingsLayout shows one section at a time, selected from a grouped section
@@ -82,6 +84,7 @@ export function SettingsLayout({
   headerActions,
   lockedEnterprise = false,
   renderSection,
+  sectionWarning,
 }: SettingsLayoutProps) {
   const [params] = useSearchParams();
   const location = useLocation();
@@ -114,7 +117,7 @@ export function SettingsLayout({
 
   return (
     <>
-      <TopBar title={title} subtitle={subtitle} actions={headerActions} />
+      <TopBar title={title} subtitle={subtitle} actions={headerActions} warning={sectionWarning?.(active.id)} />
       <main className="flex-1 overflow-auto">
         <div className="mx-auto grid w-full max-w-6xl gap-5 p-4 sm:p-6 lg:grid-cols-[13rem_minmax(0,1fr)] lg:gap-10">
           <div className="lg:hidden">
@@ -206,7 +209,7 @@ export function SettingsLayout({
                   {active.readOnly && (
                     <span className="pill">
                       <Lock size={10} aria-hidden />
-                      Configured in YAML
+                      Set in the config file
                     </span>
                   )}
                 </div>

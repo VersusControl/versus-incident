@@ -1,0 +1,5 @@
+# A history type the worker does not know.
+-f
+values/learning-worker.yaml
+--set
+learningWorker.history.type=gcs

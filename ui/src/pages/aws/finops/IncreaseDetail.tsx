@@ -634,9 +634,12 @@ export function IncreaseDetailPage() {
                   {(v.history ?? []).length > 0 && (
                     <ul className="mt-3 space-y-1 border-t border-ink-500/40 pt-2 text-2xs text-ink-300">
                       {(v.history ?? []).map((e) => (
-                        <li key={`${e.at}-${e.to}`}>
-                          {fmtStamp(e.at)} · {e.by}: {STATUS_WORDS[e.to] ?? e.to}
-                          {e.reason ? ` (${e.reason}${e.until ? `, until ${fmtDay(e.until)}` : ""})` : ""}
+                        <li key={`${e.at}-${e.to}`} className="flex flex-wrap gap-x-3">
+                          <span>{fmtStamp(e.at)}</span>
+                          <span>
+                            {e.by}: {STATUS_WORDS[e.to] ?? e.to}
+                            {e.reason ? ` (${e.reason}${e.until ? `, until ${fmtDay(e.until)}` : ""})` : ""}
+                          </span>
                         </li>
                       ))}
                     </ul>

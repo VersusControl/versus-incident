@@ -24,6 +24,7 @@ storage:
   type: file              # file | postgres  (env: STORAGE_TYPE)
   file:
     max_incidents: 1000   # rolling cap on persisted incidents
+    max_history_bytes: 50331648 # 48 MiB; the oldest incidents are dropped above it
 
   # Postgres backend — activate with STORAGE_TYPE=postgres
   # postgres:
@@ -39,11 +40,18 @@ proxy:
 
 alert:
   debug_body: true  # Default value, will be overridden by DEBUG_BODY env var
+  send_timeout: 10s # Longest one send to a channel or on-call provider may take (1s to 14s)
+  max_request_bytes: 1048576 # Largest alert request after unpacking gzip (65536 to 4194304)
+  max_alerts_per_request: 500 # Most alerts in one request when it is an array (1 to 5000)
+  max_waiting_alerts: 100000 # Stored alerts that may wait to be sent (100 to 1000000)
+  max_waiting_alerts_per_source: 10000 # The same for one sender
+  tokens: ${ALERT_TOKENS} # Token that senders must include; empty means none
 
   slack:
     enable: false  # Default value, will be overridden by SLACK_ENABLE env var
     token: ${SLACK_TOKEN}            # From environment
     channel_id: ${SLACK_CHANNEL_ID}  # From environment
+    other_channel_ids: ${SLACK_OTHER_CHANNEL_IDS} # Optional: allow only these channels and the default in alert URLs
     template_path: "config/slack_message.tmpl"
     message_properties:
       button_text: "Acknowledge Alert" # Custom text for the acknowledgment button
@@ -54,6 +62,7 @@ alert:
     enable: false  # Default value, will be overridden by TELEGRAM_ENABLE env var
     bot_token: ${TELEGRAM_BOT_TOKEN} # From environment
     chat_id: ${TELEGRAM_CHAT_ID} # From environment
+    other_chat_ids: ${TELEGRAM_OTHER_CHAT_IDS} # Optional: allow only these chats and the default in alert URLs
     template_path: "config/telegram_message.tmpl"
     use_proxy: false # Set to true to use the global proxy block above
 
@@ -63,8 +72,10 @@ alert:
     bot_token: ${VIBER_BOT_TOKEN} # From environment (token for bot or channel)
     # Channel API (recommended for incident management)
     channel_id: ${VIBER_CHANNEL_ID} # From environment (required for channel API)
+    other_channel_ids: ${VIBER_OTHER_CHANNEL_IDS} # Optional: allow only these channels and the default in alert URLs
     # Bot API (for individual user notifications)
     user_id: ${VIBER_USER_ID} # From environment (required for bot API)
+    other_user_ids: ${VIBER_OTHER_USER_IDS} # Optional: allow only these users and the default in alert URLs
     template_path: "config/viber_message.tmpl"
     use_proxy: false
 
@@ -75,6 +86,7 @@ alert:
     username: ${SMTP_USERNAME} # From environment
     password: ${SMTP_PASSWORD} # From environment
     to: ${EMAIL_TO} # From environment
+    other_recipients: ${EMAIL_OTHER_RECIPIENTS} # Optional: allow only these addresses and the default in alert URLs
     subject: ${EMAIL_SUBJECT} # From environment
     template_path: "config/email_message.tmpl"
 
@@ -107,19 +119,6 @@ queue:
     # Options If you want to automatically create an sns subscription
     https_endpoint_subscription: ${SNS_HTTPS_ENDPOINT_SUBSCRIPTION} # If the user configures an HTTPS endpoint, then an SNS subscription will be automatically created, e.g. https://your-domain.com
     topic_arn: ${SNS_TOPIC_ARN} # Required when sns.enable is true
-
-  # AWS SQS
-  sqs:
-    enable: false
-    queue_url: ${SQS_QUEUE_URL}
-
-  # GCP Pub Sub (config stub — not yet implemented)
-  pubsub:
-    enable: false
-
-  # Azure Service Bus (config stub — not yet implemented)
-  azbus:
-    enable: false
 
 oncall:
   ### Enable overriding using query parameters
@@ -252,7 +251,7 @@ agent:
       - name: 5xx-burst
         pattern: "HTTP/[0-9.]+\\s+5\\d\\d"
 
-  # AI analyzer — used in detect mode to assess unknown/spiking patterns.
+  # AI (optional): alert summaries, analysis, chat and runbook search.
   ai:
     enable: false                     # master switch (env: AGENT_AI_ENABLE)
     api_key: ${AGENT_AI_API_KEY}
@@ -322,14 +321,66 @@ keeps direct request TLS and Host behavior.
 | `STORAGE_TYPE` | Storage backend for incidents and agent state. One of `file` (default) or `postgres`. |
 | `POSTGRES_DSN` | Postgres connection string — **required when `STORAGE_TYPE=postgres`**. e.g. `postgres://versus:your_strong_password@host:5432/versus_incident?sslmode=require`. Keep the password out of source control — set the DSN via env only. |
 
+With file storage, Versus keeps up to 48 MiB of incidents and drops the oldest
+first. To keep more, raise `max_history_bytes` in `config.yaml` together with
+the memory of the container.
+
 > Using the PostgreSQL backend? See [PostgreSQL storage backend](/configuration/postgres-storage) for how to provision the database and role.
+
+### Alert requests
+
+These settings in `config.yaml` limit what a sender can post to
+`/api/incidents`. The defaults fit most setups.
+
+| Setting under `alert` | Default | What it does |
+|---|---|---|
+| `send_timeout` | `10s` | Longest time one send to a channel or on-call provider may take, `1s` to `14s`. |
+| `max_request_bytes` | `1048576` | Largest request after unpacking gzip, `65536` to `4194304`. A larger one answers `413`. |
+| `max_alerts_per_request` | `500` | Most alerts in one request when it is an array, `1` to `5000`. More answer `413`. |
+| `max_waiting_alerts` | `100000` | Stored alerts that may wait to be sent, `100` to `1000000`. Over it, senders get `503` and should try again. |
+| `max_waiting_alerts_per_source` | `10000` | The same for one sender. Senders behind one proxy or ingress count as one, so raise it when many share it. |
+
+Versus also limits the number of headers, cookies and query parameters of a
+request. The log names the limit when a request goes over one.
+
+With a memory limit of 512 MiB, Versus accepts about 740 connections at the same
+time. To accept more, raise the memory limit: from about 700 MiB it accepts
+2,000, the most it can.
+
+#### Ask senders for a token
+
+Without a token, anyone who can reach Versus can send alerts. To allow only
+your own senders:
+
+1. Create a token:
+
+   ```bash
+   openssl rand -hex 32
+   ```
+
+2. Add it to every sender as a header, in one of these forms:
+
+   ```text
+   Authorization: Bearer <token>
+   X-Alert-Token: <token>
+   ```
+
+3. Set `ALERT_TOKENS` to the token and restart Versus.
+
+A request without the token now answers `401`. Amazon SNS needs no token:
+Versus checks the signature of its messages.
+
+To change the token without losing alerts, set the new and the old one,
+separated by a comma. Update your senders, then remove the old one. A token has
+16 to 512 characters.
 
 ### Slack Configuration
 | Variable          | Description |
 |------------------|-------------|
 | `SLACK_ENABLE`   | Set to `true` to enable Slack notifications. |
 | `SLACK_TOKEN`    | The authentication token for your Slack bot. |
-| `SLACK_CHANNEL_ID` | The ID of the Slack channel where alerts will be sent. **Can be overridden per request using the `slack_channel_id` query parameter.** |
+| `SLACK_CHANNEL_ID` | The ID of the Slack channel where alerts will be sent. A request can pick another one with `slack_channel_id`. |
+| `SLACK_OTHER_CHANNEL_IDS` | Optional. When set, an alert URL can pick only these and the default. Separate them with commas. |
 
 Slack also supports interactive acknowledgment buttons that can be configured using the following properties in the `config.yaml` file:
 
@@ -353,7 +404,8 @@ These properties allow you to:
 |----------------------|-------------|
 | `TELEGRAM_ENABLE`    | Set to `true` to enable Telegram notifications. |
 | `TELEGRAM_BOT_TOKEN` | The authentication token for your Telegram bot. |
-| `TELEGRAM_CHAT_ID`   | The chat ID where alerts will be sent. **Can be overridden per request using the `telegram_chat_id` query parameter.** |
+| `TELEGRAM_CHAT_ID`   | The chat ID where alerts will be sent. A request can pick another one with `telegram_chat_id`. |
+| `TELEGRAM_OTHER_CHAT_IDS` | Optional. When set, an alert URL can pick only these and the default. Separate them with commas. |
 
 ### Viber Configuration
 
@@ -380,8 +432,10 @@ Viber supports two types of API integrations:
 | `VIBER_ENABLE`     | Set to `true` to enable Viber notifications. |
 | `VIBER_BOT_TOKEN`  | The authentication token for your Viber bot or channel. |
 | `VIBER_API_TYPE`   | API type: `"channel"` (default) for team notifications or `"bot"` for individual messaging. |
-| `VIBER_CHANNEL_ID` | The channel ID where alerts will be posted (required for channel API). **Can be overridden per request using the `viber_channel_id` query parameter.** |
-| `VIBER_USER_ID`    | The user ID where alerts will be sent (required for bot API). **Can be overridden per request using the `viber_user_id` query parameter.** |
+| `VIBER_CHANNEL_ID` | The channel ID where alerts will be posted (required for channel API). A request can pick another one with `viber_channel_id`. |
+| `VIBER_OTHER_CHANNEL_IDS` | Optional. When set, an alert URL can pick only these and the default. Separate them with commas. |
+| `VIBER_USER_ID`    | The user ID where alerts will be sent (required for bot API). A request can pick another one with `viber_user_id`. |
+| `VIBER_OTHER_USER_IDS` | Optional. When set, an alert URL can pick only these and the default. Separate them with commas. |
 
 ### Email Configuration
 | Variable          | Description |
@@ -391,7 +445,8 @@ Viber supports two types of API integrations:
 | `SMTP_PORT`      | The SMTP server port (e.g., 587 for TLS). |
 | `SMTP_USERNAME`  | The username/email for SMTP authentication. |
 | `SMTP_PASSWORD`  | The password or app-specific password for SMTP authentication. |
-| `EMAIL_TO`       | The recipient email address(es) for incident notifications. Can be multiple addresses separated by commas. **Can be overridden per request using the `email_to` query parameter.** |
+| `EMAIL_TO`       | The recipient email address(es) for incident notifications. Can be multiple addresses separated by commas. A request can pick another one with `email_to`. |
+| `EMAIL_OTHER_RECIPIENTS` | Optional. When set, an alert URL can pick only these and the default. Separate them with commas. |
 | `EMAIL_SUBJECT`  | The subject line for email notifications. **Can be overridden per request using the `email_subject` query parameter.** |
 
 ### Microsoft Teams Configuration
@@ -438,8 +493,6 @@ This automatic detection provides backward compatibility while supporting newer 
 | `SNS_ENABLE`             | Set to `true` to enable receive Alert Messages from SNS. |
 | `SNS_HTTPS_ENDPOINT_SUBSCRIPTION`             | This specifies the HTTPS endpoint to which SNS sends messages. When an HTTPS endpoint is configured, an SNS subscription is automatically created. If no endpoint is configured, you must create the SNS subscription manually using the CLI or AWS Console. E.g. `https://your-domain.com`. |
 | `SNS_TOPIC_ARN`             | **Required when `SNS_ENABLE` is `true`** — Versus will not start without it. AWS ARN of the SNS topic to subscribe to. The `/sns` endpoint is unauthenticated and reachable by anyone, and a valid AWS signature only proves a message came from *some* SNS topic; the ARN is what binds the endpoint to yours. Messages from any other topic are refused. |
-| `SQS_ENABLE`             | Set to `true` to enable receive Alert Messages from AWS SQS. |
-| `SQS_QUEUE_URL`             | URL of the AWS SQS queue to receive messages from. |
 
 ### On-Call Configuration
 | Variable                          | Description |
@@ -552,9 +605,9 @@ stays on unless you set `REDIS_TLS=false`.
 | `AGENT_ENABLE`            | Set to `true` to start the AI agent worker. When `false` (default) no agent goroutines, files, or Redis keys are created. |
 | `AGENT_MODE`              | Worker mode: `training` (observe and learn only), `shadow` (classify and log "would-have-alerted" events), or `detect` (classify + emit). |
 | `AGENT_SOURCES_PATH`      | Path to the YAML file listing the agent's log sources. Resolved relative to the main config file. Default `./agent_sources.yaml`. |
-| `AGENT_NEW_SERVICE_GRACE` | Duration a newly discovered service stays in implicit training before detect-mode AI analysis begins (e.g. `30m`). `0` disables the grace window. |
+| `AGENT_NEW_SERVICE_GRACE` | Duration a newly discovered service stays in implicit training before detect raises incidents for it (e.g. `30m`). `0` disables the grace window. |
 | `AGENT_SERVICE_PATTERNS`  | Comma-separated list of regexes used to extract the service name from each log line. Each pattern must contain at least one capture group. Overrides the YAML list when set. |
-| `AGENT_AI_ENABLE`         | Set to `true` to call the configured LLM in detect mode. When `false`, detect mode classifies but never calls the model (dry-run). |
+| `AGENT_AI_ENABLE`         | Set to `true` to turn on AI for alert summaries, analysis, chat and runbook search. When `false`, nothing is sent to the AI provider. Detect still raises incidents, with a templated summary. |
 | `AGENT_AI_API_KEY`        | Bearer token sent in the `Authorization` header when calling the LLM. |
 | `AGENT_AI_MODEL`          | Model identifier, e.g. `gpt-4o-mini`. |
 
@@ -566,7 +619,29 @@ stays on unless you set `REDIS_TLS=false`.
 Ensure these environment variables are properly set before running the application.
 
 ## Dynamic Configuration with Query Parameters
-We provide a way to overwrite configuration values using query parameters, allowing you to send alerts to different channels and customize notification behavior on a per-request basis.
+Add query parameters to the alert URL to send one alert to another recipient, or
+to change its on-call settings.
+
+A request can pick any channel, chat, user or address. To allow only some of
+them, list them in `config.yaml`:
+
+```yaml
+alert:
+  slack:
+    other_channel_ids: ["C01DB2ISSUES"]
+  telegram:
+    other_chat_ids: ["-1001234567890"]
+  viber:
+    other_channel_ids: ["01234567890A="]
+    other_user_ids: ["01234567890A="]
+  email:
+    other_recipients: ["network-team@yourdomain.com"]
+```
+
+Each list limits only its own setting, and your default is always allowed. For any
+other value, the alert goes to your default recipient and the incident says
+which setting to change. Without a default recipient, that channel doesn't
+get the alert.
 
 | Query Parameter          | Description |
 |------------------|-------------|
@@ -579,7 +654,7 @@ We provide a way to overwrite configuration values using query parameters, allow
 | `msteams_other_power_url`   | Overrides the default Microsoft Teams Power Automate flow by specifying an alternative key (e.g., qc, ops, dev). Use: `/api/incidents?msteams_other_power_url=qc`. |
 | `lark_other_webhook_url`   | Overrides the default Lark webhook URL by specifying an alternative key (e.g., dev, prod). Use: `/api/incidents?lark_other_webhook_url=dev`. |
 | `oncall_enable`          | Set to `true` or `false` to enable or disable on-call for a specific alert. Use: `/api/incidents?oncall_enable=false`. |
-| `oncall_wait_minutes`    | Set the number of minutes to wait for acknowledgment before triggering on-call. Set to `0` to trigger immediately. Use: `/api/incidents?oncall_wait_minutes=0`. |
+| `oncall_wait_minutes`    | Set the number of minutes to wait for acknowledgment before triggering on-call. Set to `0` to trigger immediately, at most `1440`. Use: `/api/incidents?oncall_wait_minutes=0`. |
 | `awsim_other_response_plan` | Overrides the default AWS Incident Manager response plan ARN by specifying an alternative key (e.g., prod, dev, staging). Use: `/api/incidents?awsim_other_response_plan=prod`. |
 | `pagerduty_other_routing_key` | Overrides the default PagerDuty routing key by specifying an alternative key (e.g., infra, app, db). Use: `/api/incidents?pagerduty_other_routing_key=infra`. |
 
@@ -820,7 +895,8 @@ This will:
 
 Versus can subscribe to an SNS topic and treat each message as an incoming
 incident. This is useful for CloudWatch Alarms which can publish to SNS on
-state changes.
+state changes. For alerts in an SQS queue, publish them to the SNS topic or send
+them to `POST /api/incidents`.
 
 ```bash
 docker run -d \
@@ -869,10 +945,9 @@ port: 3000
 gateway_secret: ${GATEWAY_SECRET}
 
 # Storage backend for the pattern catalog, shadow log, and incident
-# history. Only `file` is implemented today; `redis` and `database`
-# are config stubs.
+# history: `file` or `postgres`.
 storage:
-  type: file              # file | redis | database (env: STORAGE_TYPE)
+  type: file              # file | postgres (env: STORAGE_TYPE)
   file:
     max_incidents: 1000   # rolling cap on persisted incidents
 

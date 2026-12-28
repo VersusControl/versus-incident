@@ -8,7 +8,10 @@ import {
 import { Link, useSearchParams } from "react-router-dom";
 import { Loader2, Plus, Trash2, Eye } from "lucide-react";
 import { api, type ServiceInfo } from "@/lib/api";
-import { fmtAbs, fmtRel } from "@/lib/format";
+import { displayService } from "@/lib/format";
+import { firstSeen, isServerName, serviceInWords, serviceMatches, traceQueryService, unnamedService } from "@/lib/serviceNames";
+import { NoServiceHelp, TraceQueryHelp } from "@/components/NoServiceHelp";
+import { GracePill } from "@/components/GracePill";
 import { TopBar } from "@/components/TopBar";
 import { Pill } from "@/components/Pill";
 import { InfoHint } from "@/components/InfoHint";
@@ -27,6 +30,7 @@ import { TextInputModal } from "@/components/TextInputModal";
 import { Pagination } from "@/components/Pagination";
 import { PeekPanel, PeekField } from "@/components/PeekPanel";
 import { usePagination } from "@/lib/pagination";
+import { usePermission } from "@/lib/usePermission";
 import { useToast } from "@/components/toastContext";
 import { useServiceIntelQuery } from "@/lib/useServiceIntelQuery";
 import { countWindowLabel } from "@/lib/countWindow";
@@ -53,8 +57,10 @@ import {
   graceRemainingLabel,
   type GraceAction,
 } from "@/lib/serviceGrace";
+import { errorSentence } from "@/lib/plainText";
 
 export function ServicesPage() {
+  const canManage = usePermission("runtime:manage");
   const qc = useQueryClient();
   const toast = useToast();
   const refresh = useAutoRefresh();
@@ -132,8 +138,8 @@ export function ServicesPage() {
         tone: "ok",
         title:
           action === "end"
-            ? `Grace ended for ${name}`
-            : `Grace restarted for ${name}`,
+            ? `Grace ended for ${serviceInWords(name)}`
+            : `Grace restarted for ${serviceInWords(name)}`,
       });
     },
     onError: (err, vars) => {
@@ -141,9 +147,9 @@ export function ServicesPage() {
         tone: "error",
         title:
           vars.action === "end"
-            ? `Couldn't end grace for ${vars.name}`
-            : `Couldn't restart grace for ${vars.name}`,
-        description: err.message,
+            ? `Couldn't end grace for ${serviceInWords(vars.name)}`
+            : `Couldn't restart grace for ${serviceInWords(vars.name)}`,
+        description: errorSentence(err),
         action: { label: "Retry", onClick: () => control.mutate(vars) },
       });
     },
@@ -169,7 +175,7 @@ export function ServicesPage() {
       toast.push({
         tone: "error",
         title: "Couldn't create service",
-        description: err.message,
+        description: errorSentence(err),
       }),
   });
 
@@ -186,7 +192,7 @@ export function ServicesPage() {
         title: `Renamed to "${v.to}"`,
         description:
           res.overrides_repointed > 0
-            ? `${res.overrides_repointed} override rule(s) repointed`
+            ? `${res.overrides_repointed} ${res.overrides_repointed === 1 ? "rule now points" : "rules now point"} to the new name`
             : undefined,
       });
     },
@@ -194,7 +200,7 @@ export function ServicesPage() {
       toast.push({
         tone: "error",
         title: "Couldn't rename service",
-        description: err.message,
+        description: errorSentence(err),
       }),
   });
 
@@ -211,7 +217,7 @@ export function ServicesPage() {
         title: "Couldn't delete service",
         // The 409 "override rules target it" message is surfaced verbatim so the
         // operator knows to clear the overrides first.
-        description: err.message,
+        description: errorSentence(err),
       }),
   });
 
@@ -226,15 +232,15 @@ export function ServicesPage() {
       setConfirmClear(false);
       toast.push({
         tone: "ok",
-        title: "Discovered services cleared",
-        description: `${res.services} services removed — the agent re-discovers services from scratch`,
+        title: "Services cleared",
+        description: `${res.services.toLocaleString("en-US")} ${res.services === 1 ? "service" : "services"} removed. The agent re-discovers services from scratch.`,
       });
     },
     onError: (err) =>
       toast.push({
         tone: "error",
-        title: "Clear all services failed",
-        description: err.message,
+        title: "Couldn't clear the services",
+        description: errorSentence(err),
         action: { label: "Retry", onClick: () => clearServices.mutate() },
       }),
   });
@@ -245,7 +251,7 @@ export function ServicesPage() {
   const sorted = entries.sort(([a], [b]) => a.localeCompare(b));
   const needle = q.trim().toLowerCase();
   const filtered = needle
-    ? sorted.filter(([name]) => name.toLowerCase().includes(needle))
+    ? sorted.filter(([name]) => serviceMatches(name, needle))
     : sorted;
 
   // ----- Active | Ignored scope --------------------------------------
@@ -380,32 +386,35 @@ export function ServicesPage() {
     renameService.isPending ||
     deleteService.isPending;
 
-  // Columns: checkbox + Service + First seen + Origin + Status + Grace + Action.
-  const cols = 7;
+  // Columns: Action + Service + First seen + Origin + Status + Grace, and the
+  // checkbox for a user who may act on the selection.
+  const cols = canManage ? 7 : 6;
 
   return (
     <>
       <TopBar
         title="Services"
-        subtitle={total != null ? `${total.toLocaleString()} discovered` : undefined}
+        subtitle={total != null ? `${total.toLocaleString()} ${total === 1 ? "service" : "services"}` : undefined}
         actions={
-          <div className="flex flex-wrap items-center justify-end gap-2">
-            <button
-              className="btn btn-primary"
-              onClick={() => setShowAdd(true)}
-            >
-              <Plus size={12} />
-              Add service
-            </button>
-            <button
-              className="btn btn-danger"
-              disabled={clearServices.isPending || entries.length === 0}
-              onClick={() => setConfirmClear(true)}
-            >
-              <Trash2 size={12} />
-              Clear all services
-            </button>
-          </div>
+          canManage ? (
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <button
+                className="btn btn-primary"
+                onClick={() => setShowAdd(true)}
+              >
+                <Plus size={12} />
+                Add service
+              </button>
+              <button
+                className="btn btn-danger"
+                disabled={clearServices.isPending || entries.length === 0}
+                onClick={() => setConfirmClear(true)}
+              >
+                <Trash2 size={12} />
+                Clear all services
+              </button>
+            </div>
+          ) : undefined
         }
       />
 
@@ -433,7 +442,7 @@ export function ServicesPage() {
               value={q}
               onChange={setQ}
               className="w-full max-w-md sm:w-auto sm:flex-1"
-              placeholder="Search service…"
+              placeholder="Search by service name"
             />
           }
           actions={<AutoRefreshControl state={refresh} />}
@@ -452,7 +461,7 @@ export function ServicesPage() {
 
         {(!isError || data) && (
           <div className="card overflow-hidden">
-            {bulk.count > 0 && (
+            {canManage && bulk.count > 0 && (
               <BulkActionBar
                 count={bulk.count}
                 actions={bulkActions}
@@ -465,12 +474,14 @@ export function ServicesPage() {
               <table className="ddt">
                 <thead>
                   <tr>
-                    <th className="w-8">
-                      <SelectAllCheckbox
-                        state={bulk.headerState}
-                        onChange={bulk.toggleAll}
-                      />
-                    </th>
+                    {canManage && (
+                      <th className="w-8">
+                        <SelectAllCheckbox
+                          state={bulk.headerState}
+                          onChange={bulk.toggleAll}
+                        />
+                      </th>
+                    )}
                     <th className="w-12 text-right">
                       <span className="sr-only">Action</span>
                     </th>
@@ -484,17 +495,15 @@ export function ServicesPage() {
                     <th className="w-32">
                       Status
                       <InfoHint
-                        label="About grace and service status"
-                        text="When the agent first sees a brand-new service it opens a grace window (set by agent.new_service_grace, default 30m). During grace the service's signals are learned but not alerted on — so a new service can't page you before the agent knows what's normal for it. 'In grace' means it is still inside that window; 'tracked' means it has passed grace and is being detected on. This is the SAME status the service detail page shows. To change grace, select one or more services and use the action bar."
-                        example="A service first seen at 10:00 with a 30m grace shows 'in grace' with ~20m remaining at 10:10, then 'tracked' after 10:30."
+                        label="About the status"
+                        text={`Grace is a quiet time for a new service: the agent learns what's normal for it and sends no alerts about it. In grace: the quiet time is still running. Tracked: it's over, so the service can raise alerts when the agent is in Detect mode. Settings > Agent > Runtime shows how long grace lasts.${canManage ? " To end or restart it, select the service and use the buttons above the table." : ""}`}
                       />
                     </th>
                     <th className="w-28 whitespace-nowrap">
-                      Grace
+                      Grace left
                       <InfoHint
-                        label="About the Grace column"
-                        text="How much of the new-service grace window is left. It shows the remaining time while the service is in grace, or '—' once it is tracked (grace has ended or was never open)."
-                        example="'12m30s' means detection starts in about 12 and a half minutes; '—' means the service is already being detected on."
+                        label="About the grace left"
+                        text="How long until the service can raise alerts. Empty once grace is over."
                       />
                     </th>
                   </tr>
@@ -506,13 +515,13 @@ export function ServicesPage() {
                       <td colSpan={cols}>
                         {entries.length === 0 ? (
                           <EmptyState
-                            title="No services discovered yet."
-                            hint="Service detection runs on every signal that matches `agent.service_patterns`."
+                            title="No services found yet"
+                            hint="A service appears here once the agent finds its name in a log line."
                           />
                         ) : scope === "ignored" ? (
                           <EmptyState
                             title="No services are ignored"
-                            hint="Select one or more services and choose ‘Ignore learning’ and it moves here, held out of learning until you resume it."
+                            hint="To stop the agent learning a service, select it and choose Ignore learning. It stays here until you choose Resume learning."
                           />
                         ) : (
                           <EmptyState
@@ -524,49 +533,41 @@ export function ServicesPage() {
                     </tr>
                   )}
                   {pg.pageItems.map(([name, info]) => {
-                      const isUnknown = name === "_unknown";
+                      const isUnnamed = isServerName(name);
+                      const first = firstSeen(info.first_seen);
                       return (
                         <tr key={name}>
-                          <td className="w-8">
-                            <RowSelectCheckbox
-                              checked={bulk.isSelected(name)}
-                              onChange={() => bulk.toggle(name)}
-                              label={`Select service ${name}`}
-                            />
-                          </td>
+                          {canManage && (
+                            <td className="w-8">
+                              <RowSelectCheckbox
+                                checked={bulk.isSelected(name)}
+                                onChange={() => bulk.toggle(name)}
+                                label={isUnnamed ? `Select ${serviceInWords(name)}` : `Select service ${name}`}
+                              />
+                            </td>
+                          )}
                           <td>
                             <div className="flex items-center justify-end gap-1">
-                              {isUnknown ? (
-                                <span className="text-ink-600">—</span>
-                              ) : (
-                                <button
-                                  type="button"
-                                  className="btn p-1"
-                                  aria-label={`View service ${name}`}
-                                  title="View details"
-                                  onClick={() => setPeekName(name)}
-                                >
-                                  <Eye size={14} aria-hidden />
-                                </button>
-                              )}
+                              <button
+                                type="button"
+                                className="btn p-1"
+                                aria-label={isUnnamed ? `View ${serviceInWords(name)}` : `View service ${name}`}
+                                title="View details"
+                                onClick={() => setPeekName(name)}
+                              >
+                                <Eye size={14} aria-hidden />
+                              </button>
                             </div>
                           </td>
-                          <td className="font-mono">
-                            {name}
-                            {isUnknown && (
-                              <Pill tone="warn" className="ml-2">
-                                fallback
-                              </Pill>
-                            )}
+                          <td className={isUnnamed ? "text-ink-300" : "font-mono"}>
+                            {displayService(name)}
                           </td>
                           <td
                             className="text-2xs text-ink-300"
-                            title={fmtAbs(info.first_seen)}
+                            title={first.title}
                           >
-                            {fmtAbs(info.first_seen)}{" "}
-                            <span className="text-ink-400">
-                              ({fmtRel(info.first_seen)})
-                            </span>
+                            {first.when}{" "}
+                            {first.ago && <span className="text-ink-400">({first.ago})</span>}
                           </td>
                           <td>
                             {/* Origin: whether this service was auto-discovered
@@ -582,11 +583,7 @@ export function ServicesPage() {
                             {/* Status: the SAME server-computed grace status the
                                 service detail page shows (in_grace), so the list
                                 and detail never disagree. */}
-                            {info.in_grace ? (
-                              <Pill tone="warn">in grace</Pill>
-                            ) : (
-                              <Pill tone="good">tracked</Pill>
-                            )}
+                            <GracePill inGrace={info.in_grace} />
                           </td>
                           <td className="tabular-nums text-2xs text-ink-300">
                             {graceRemainingLabel(
@@ -647,8 +644,8 @@ export function ServicesPage() {
 
       {confirmBulkDelete && (
         <ConfirmDialog
-          title={`Delete ${confirmBulkDelete.length} manual service${confirmBulkDelete.length > 1 ? "s" : ""}`}
-          message="This deletes the selected manually-created service(s). Auto-discovered services and learned patterns are untouched. A service still targeted by an override rule can't be deleted until that override is cleared."
+          title={`Delete ${confirmBulkDelete.length} ${confirmBulkDelete.length === 1 ? "service" : "services"}`}
+          message="Services the agent found itself and learned patterns stay. A service that patterns were assigned to can't be deleted until those patterns are moved to another service."
           confirmLabel="Delete"
           tone="danger"
           busy={deleteService.isPending}
@@ -678,8 +675,8 @@ export function ServicesPage() {
 
       {confirmClear && (
         <ConfirmDialog
-          title="Clear all discovered services"
-          message="This removes ALL discovered and manually-created services, so the agent re-discovers services from scratch on the next tick. Learned log patterns are left untouched. This cannot be undone."
+          title="Clear all services"
+          message="This deletes every service, including the ones you added. The agent finds services again from the logs it reads next, and their grace starts over. Learned log patterns stay. You can't undo this."
           confirmLabel="Clear all services"
           tone="danger"
           busy={clearServices.isPending}
@@ -693,7 +690,7 @@ export function ServicesPage() {
         <PeekPanel
           open
           onClose={() => setPeekName(null)}
-          title={<span className="font-mono">{peekName}</span>}
+          title={<span className={isServerName(peekName) ? undefined : "font-mono"}>{displayService(peekName)}</span>}
           footer={
             <Link
               to={`/agent/services/${encodeURIComponent(peekName)}`}
@@ -711,31 +708,32 @@ export function ServicesPage() {
               ) : (
                 <Pill>Auto</Pill>
               )}
-              {peekInfo.in_grace ? (
-                <Pill tone="warn">in grace</Pill>
-              ) : (
-                <Pill tone="good">tracked</Pill>
-              )}
+              <GracePill inGrace={peekInfo.in_grace} />
             </div>
+
+            {peekName === unnamedService && <NoServiceHelp />}
+            {peekName === traceQueryService && <TraceQueryHelp />}
 
             <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
               <PeekField label="First seen">
-                <span title={fmtAbs(peekInfo.first_seen)}>
-                  {fmtRel(peekInfo.first_seen)}
+                <span title={firstSeen(peekInfo.first_seen).title ?? firstSeen(peekInfo.first_seen).when}>
+                  {firstSeen(peekInfo.first_seen).ago ?? firstSeen(peekInfo.first_seen).when}
                 </span>
               </PeekField>
-              <PeekField label="Grace remaining">
-                {graceRemainingLabel(
-                  peekInfo.in_grace,
-                  peekInfo.grace_seconds_remaining,
-                )}
-              </PeekField>
+              {peekInfo.in_grace && (
+                <PeekField label="Grace left">
+                  {graceRemainingLabel(
+                    peekInfo.in_grace,
+                    peekInfo.grace_seconds_remaining,
+                  )}
+                </PeekField>
+              )}
               <PeekField label="Log patterns">
                 {peekDetail.isLoading ? (
                   <span className="text-ink-400">…</span>
                 ) : (
                   <span className="tabular-nums">
-                    {peekDetail.data?.counts.patterns ?? "—"}
+                    {peekDetail.data?.counts.patterns.toLocaleString("en-US") ?? "—"}
                   </span>
                 )}
               </PeekField>
@@ -746,7 +744,7 @@ export function ServicesPage() {
                   <span className="text-ink-400">…</span>
                 ) : (
                   <span className="tabular-nums">
-                    {peekDetail.data?.counts.incidents ?? "—"}
+                    {peekDetail.data?.counts.incidents.toLocaleString("en-US") ?? "—"}
                   </span>
                 )}
               </PeekField>
@@ -768,8 +766,8 @@ export function ServicesPage() {
 
             {peekDetail.isError && (
               <p className="text-2xs text-ink-400">
-                Couldn't load pattern and incident counts — open the full page
-                for details.
+                Couldn't load the pattern and incident counts. Open the full page
+                to try again.
               </p>
             )}
           </div>

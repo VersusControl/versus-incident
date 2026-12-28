@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { ApiError } from "./api";
-import { clockLabel, datedClock, notToday } from "./kubernetesClock";
+import { clockLabel, dateTimeLabel, datedClock, fullClock, notToday } from "./kubernetesClock";
 import { refreshFailureLabel } from "./kubernetesLiveFailure";
 
 // The reader is in UTC+7, so a UTC timestamp from late afternoon is already
@@ -14,7 +14,7 @@ const now = Date.parse("2026-11-24T19:45:00Z"); // 02:45 on Nov 25 in UTC+7
 // Expected dates come from the same locale the code formats with, so the
 // tests hold under any LANG.
 const day = (iso: string, year = false) => new Date(iso).toLocaleDateString([], { month: "short", day: "numeric", ...(year ? { year: "numeric" } : {}) });
-const hm = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+const hm = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 
 describe("dated clock times", () => {
   it("runs in the reader's time zone", () => {
@@ -26,7 +26,16 @@ describe("dated clock times", () => {
     expect(datedClock("2026-11-24T19:00:00Z", undefined, now)).toBe(hm("2026-11-24T19:00:00Z"));
     // 16:59 UTC on Nov 24 is 23:59 on Nov 24 for the reader: yesterday.
     expect(datedClock("2026-11-24T16:59:00Z", undefined, now)).toBe(`${day("2026-11-24T16:59:00Z")}, ${hm("2026-11-24T16:59:00Z")}`);
-    expect(datedClock("2025-11-21T08:36:45Z", { hour12: false }, now)).toBe(`${day("2025-11-21T08:36:45Z", true)}, ${new Date("2025-11-21T08:36:45Z").toLocaleTimeString([], { hour12: false })}`);
+    expect(datedClock("2025-11-21T08:36:45Z", { hourCycle: "h23" }, now)).toBe(`${day("2025-11-21T08:36:45Z", true)}, ${new Date("2025-11-21T08:36:45Z").toLocaleTimeString([], { hourCycle: "h23" })}`);
+  });
+
+  it("writes every time on a 24-hour clock, midnight included", () => {
+    const local = (hour: number) => new Date(2026, 10, 25, hour, 1, 23).getTime();
+    for (const [hour, text] of [[0, "00:01"], [14, "14:01"]] as const) {
+      expect(datedClock(local(hour), undefined, local(20))).toBe(text);
+      expect(datedClock(local(hour), fullClock, local(20))).toBe(`${text}:23`);
+      expect(dateTimeLabel(local(hour))).toContain(`${text}:23`);
+    }
   });
 
   it("answers no time for a value that is not one", () => {
@@ -52,7 +61,7 @@ describe("refresh failure wording", () => {
 
   it("tells the reader to try again after a server timeout, with the server's retry time first", () => {
     const error = new ApiError(504, "timed out", { code: "server_timeout" });
-    expect(refreshFailureLabel(error, now - 60_000, 30_000, now)).toBe(`The server timed out — try again in 30s; showing data as of ${new Date(now - 60_000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`);
+    expect(refreshFailureLabel(error, now - 60_000, 30_000, now)).toBe(`The server timed out — try again in 30s; showing data as of ${new Date(now - 60_000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })}`);
     error.retryAfterMs = 5_000;
     expect(refreshFailureLabel(error, now - 60_000, 30_000, now)).toMatch(/^The server timed out — try again in 5s; showing data as of /);
   });

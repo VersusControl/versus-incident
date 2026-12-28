@@ -28,11 +28,18 @@ proxy:
 
 alert:
   debug_body: false
+  send_timeout: 10s
+  max_request_bytes: 1048576
+  max_alerts_per_request: 500
+  max_waiting_alerts: 100000
+  max_waiting_alerts_per_source: 10000
+  tokens: ${ALERT_TOKENS}
 
   slack:
     enable: false
     token: ${SLACK_TOKEN}
     channel_id: ${SLACK_CHANNEL_ID}
+    other_channel_ids: ${SLACK_OTHER_CHANNEL_IDS} # Optional. When set, a request may pick only these besides the default
     template_path: "config/slack_message.tmpl"
     kubernetes_issue_template_path: ""
     message_properties:
@@ -44,6 +51,7 @@ alert:
     enable: false
     bot_token: ${TELEGRAM_BOT_TOKEN}
     chat_id: ${TELEGRAM_CHAT_ID}
+    other_chat_ids: ${TELEGRAM_OTHER_CHAT_IDS} # Optional. When set, a request may pick only these besides the default
     template_path: "config/telegram_message.tmpl"
     kubernetes_issue_template_path: ""
     use_proxy: false
@@ -53,7 +61,9 @@ alert:
     api_type: ${VIBER_API_TYPE}
     bot_token: ${VIBER_BOT_TOKEN}
     user_id: ${VIBER_USER_ID}
+    other_user_ids: ${VIBER_OTHER_USER_IDS} # Optional. When set, a request may pick only these besides the default
     channel_id: ${VIBER_CHANNEL_ID}
+    other_channel_ids: ${VIBER_OTHER_CHANNEL_IDS} # Optional. When set, a request may pick only these besides the default
     template_path: "config/viber_message.tmpl"
     kubernetes_issue_template_path: ""
     use_proxy: false
@@ -65,6 +75,7 @@ alert:
     username: ${SMTP_USERNAME}
     password: ${SMTP_PASSWORD}
     to: ${EMAIL_TO}
+    other_recipients: ${EMAIL_OTHER_RECIPIENTS} # Optional. When set, a request may pick only these besides the default
     subject: ${EMAIL_SUBJECT}
     template_path: "config/email_message.tmpl"
     kubernetes_issue_template_path: ""
@@ -156,6 +167,7 @@ storage:
   type: file
   file:
     max_incidents: 1000
+    max_history_bytes: 50331648
   postgres:
     max_open_conns: 20
     history_read_concurrency: 8

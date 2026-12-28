@@ -1,0 +1,2 @@
+# EXPECT_FAIL
+needs the Enterprise image, but image.repository="ghcr.io/versuscontrol/versus-incident" is the OSS image\. Set image.repository=

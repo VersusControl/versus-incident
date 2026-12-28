@@ -7,6 +7,7 @@ import (
 	"time"
 
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 )
 
 const (
@@ -292,6 +293,8 @@ func syncFailureClass(err error) string {
 	var throttled *ErrThrottled
 	class := "unavailable"
 	switch {
+	case errors.Is(err, safego.ErrPanic):
+		class = classInternalError
 	case IsCredentialProofFailure(err):
 		// The credential may be fine: the proof that vouches for its renewal
 		// could not be completed, never a rejected credential.

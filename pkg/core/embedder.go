@@ -1,6 +1,9 @@
 package core
 
-import "context"
+import (
+	"context"
+	"errors"
+)
 
 // Embedder is the leaf-level contract for turning text into vector
 // embeddings. It is the single embeddings seam every RAG-bearing agent
@@ -20,3 +23,7 @@ type Embedder interface {
 	// empty input yields an empty (non-nil) slice and a nil error.
 	Embed(ctx context.Context, texts []string) ([][]float32, error)
 }
+
+// ErrAIOff says that AI is off, so a request to a model or an embedding
+// provider was not sent.
+var ErrAIOff = errors.New("AI is off, so nothing was sent to a model")

@@ -91,8 +91,8 @@ describe("ServiceTopologyStrip", () => {
   it.each([
     ["not_configured", "No service dependencies are configured."],
     ["no_data", "No service dependency data is available."],
-    ["restricted", "Service topology is unavailable for this session."],
-    ["error", "Service topology is currently unavailable."],
+    ["restricted", "Your role does not allow the service map. Ask an admin for access."],
+    ["error", "Could not load the service map. Try again."],
   ] as const)("renders an honest %s empty state", async (availability, copy) => {
     vi.mocked(api.getServiceTopology).mockResolvedValue(graph({ availability, provenance: [], nodes: [], edges: [] }));
     renderStrip();
@@ -133,18 +133,18 @@ describe("ServiceTopologyStrip", () => {
       nodes: [...graph().nodes, { service: "worker" }],
     }));
     renderStrip();
-    const unmatchedNode = await screen.findByRole("button", { name: "worker, No health snapshot" });
+    const unmatchedNode = await screen.findByRole("button", { name: "worker, No health data" });
     const status = screen.getByTestId("service-topology-announcement");
     vi.useFakeTimers();
 
     fireEvent.click(unmatchedNode);
     await act(() => vi.advanceTimersByTimeAsync(0));
-    expect(status.textContent).toBe("worker is not represented in the current health snapshot.");
+    expect(status.textContent).toBe("worker has no health data right now.");
 
     fireEvent.click(unmatchedNode);
     expect(status.textContent).toBe("");
     await act(() => vi.advanceTimersByTimeAsync(0));
-    expect(status.textContent).toBe("worker is not represented in the current health snapshot.");
+    expect(status.textContent).toBe("worker has no health data right now.");
     await act(() => vi.advanceTimersByTimeAsync(5_000));
     expect(status.textContent).toBe("");
   });
@@ -192,8 +192,8 @@ describe("ServiceTopologyStrip", () => {
     const { client } = renderStrip();
 
     expect(await screen.findByRole("listitem", { name: "web depends on db" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "worker, No health snapshot" }));
-    expect(await screen.findByText("worker is not represented in the current health snapshot.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "worker, No health data" }));
+    expect(await screen.findByText("worker has no health data right now.")).toBeTruthy();
     expect(screen.queryByText("Configured")).toBeNull();
     expect(screen.getByText("2 services and 3 relationships omitted.")).toBeTruthy();
 
@@ -214,7 +214,7 @@ describe("ServiceTopologyStrip", () => {
 
   it("does not expose authorization error details", () => {
     const message = topologyErrorCopy(new ApiError(403, "private tenant policy"));
-    expect(message).toBe("Service topology is unavailable for this session.");
+    expect(message).toBe("Your role does not allow the service map. Ask an admin for access.");
     expect(message).not.toContain("private tenant policy");
   });
 });

@@ -15,51 +15,70 @@ import (
 // application timestamp: its first word, an nginx "[level]", or a Python
 // logging " - name - LEVEL - " field. Last it reads a logfmt "level=" or
 // "lvl=" key on a line made of key=value pairs. A line with no recognisable
-// level is "info". It runs once per shown line, so it scans by hand instead
-// of using regular expressions.
+// level is "info"; LevelOf tells that apart from a line that says info. It
+// runs once per shown line, so it scans by hand instead of using regular
+// expressions.
 func Level(text string) string {
-	trimmed := strings.TrimLeftFunc(text, unicode.IsSpace)
-	if strings.HasPrefix(trimmed, "{") {
-		// Words inside a JSON line belong to its values, so only the JSON
-		// fields decide its level.
-		if level := jsonLevel(trimmed); level != "" {
-			return level
-		}
-		return "info"
-	}
-	if level := klogLevel(trimmed); level != "" {
-		return level
-	}
-	if level := normalizeLevel(firstToken(trimmed)); level != "" {
-		return level
-	}
-	if rest, slashDate, ok := skipTimestamp(trimmed); ok {
-		if level := normalizeLevel(firstToken(rest)); level != "" {
-			return level
-		}
-		if slashDate {
-			if level := nginxLevel(rest); level != "" {
-				return level
-			}
-		}
-		if level := pythonLevel(rest); level != "" {
-			return level
-		}
-		if level := logfmtLevel(rest); level != "" {
-			return level
-		}
-	}
-	if level := logfmtLevel(trimmed); level != "" {
+	if level, found := LevelOf(text); found {
 		return level
 	}
 	return "info"
 }
 
+// LevelOf is Level that also reports whether the line carries a level it
+// recognises. found is false, and level empty, for a line with no
+// recognisable level, such as plain text or a cut JSON line with no complete
+// level pair in the part that arrived; Level calls such a line "info".
+func LevelOf(text string) (level string, found bool) {
+	trimmed := strings.TrimLeftFunc(text, unicode.IsSpace)
+	if strings.HasPrefix(trimmed, "{") {
+		// Words inside a JSON line belong to its values, so only the JSON
+		// fields decide its level.
+		return foundLevel(jsonLevel(trimmed))
+	}
+	if level := klogLevel(trimmed); level != "" {
+		return level, true
+	}
+	if level := normalizeLevel(firstToken(trimmed)); level != "" {
+		return level, true
+	}
+	if rest, slashDate, ok := skipTimestamp(trimmed); ok {
+		if level := normalizeLevel(firstToken(rest)); level != "" {
+			return level, true
+		}
+		if slashDate {
+			if level := nginxLevel(rest); level != "" {
+				return level, true
+			}
+		}
+		if level := pythonLevel(rest); level != "" {
+			return level, true
+		}
+		if level := logfmtLevel(rest); level != "" {
+			return level, true
+		}
+	}
+	return foundLevel(logfmtLevel(trimmed))
+}
+
+// foundLevel reports a level reader's answer, empty meaning none found.
+func foundLevel(level string) (string, bool) {
+	return level, level != ""
+}
+
+// jsonLevel reads the level of a JSON object line. A line that does not
+// parse, such as one cut at the line limit, is read from the pairs complete
+// in its prefix.
 func jsonLevel(text string) string {
 	var object map[string]any
 	if json.Unmarshal([]byte(text), &object) != nil {
-		return ""
+		return objectLevel(jsonPrefixPairs(text))
 	}
+	return objectLevel(object)
+}
+
+// objectLevel reads the level fields of a decoded JSON object.
+func objectLevel(object map[string]any) string {
 	for _, key := range []string{"level", "severity"} {
 		if value, ok := object[key].(string); ok {
 			if level := normalizeLevel(value); level != "" {
@@ -390,4 +409,146 @@ func normalizeLevel(value string) string {
 		return "debug"
 	}
 	return ""
+}
+
+// jsonPrefixScanLimit bounds how much of a JSON line that does not parse is
+// scanned for its level fields: the most one shown line holds.
+const jsonPrefixScanLimit = 16 << 10
+
+// jsonNested stands for an object or array value in a JSON prefix; only its
+// presence is read.
+type jsonNested struct{}
+
+// jsonPrefixPairs reads the top-level pairs of a JSON object that does not
+// parse, from the start of text. A pair is taken only when its key, its value
+// and the comma after it are all inside the prefix, so a pair the cut split,
+// or one that ends exactly at the cut, is left out; the scan stops at the
+// first pair that is not complete or not valid. Strings and nested values
+// are skipped whole, so a key written inside a value is never read. The scan
+// is one pass over at most jsonPrefixScanLimit bytes.
+func jsonPrefixPairs(text string) map[string]any {
+	if len(text) > jsonPrefixScanLimit {
+		text = text[:jsonPrefixScanLimit]
+	}
+	object := map[string]any{}
+	if !strings.HasPrefix(text, "{") {
+		return object
+	}
+	i := 1
+	for {
+		i = skipJSONSpace(text, i)
+		if i >= len(text) || text[i] != '"' {
+			return object
+		}
+		key, next, ok := jsonPrefixString(text, i)
+		if !ok {
+			return object
+		}
+		i = skipJSONSpace(text, next)
+		if i >= len(text) || text[i] != ':' {
+			return object
+		}
+		value, next, ok := jsonPrefixValue(text, skipJSONSpace(text, i+1))
+		if !ok {
+			return object
+		}
+		i = skipJSONSpace(text, next)
+		if i >= len(text) || text[i] != ',' {
+			return object
+		}
+		object[key] = value
+		i++
+	}
+}
+
+func skipJSONSpace(text string, i int) int {
+	for i < len(text) && (text[i] == ' ' || text[i] == '\t' || text[i] == '\n' || text[i] == '\r') {
+		i++
+	}
+	return i
+}
+
+// jsonPrefixString reads the string starting at text[i], a quote, and
+// returns its value and the index after its closing quote; ok is false when
+// the string does not end inside text or is not valid.
+func jsonPrefixString(text string, i int) (string, int, bool) {
+	escaped := false
+	for j := i + 1; j < len(text); j++ {
+		switch c := text[j]; {
+		case c == '\\':
+			escaped = true
+			j++
+		case c == '"':
+			raw := text[i : j+1]
+			if !escaped {
+				return raw[1 : len(raw)-1], j + 1, true
+			}
+			var value string
+			if json.Unmarshal([]byte(raw), &value) != nil {
+				return "", 0, false
+			}
+			return value, j + 1, true
+		case c < 0x20:
+			return "", 0, false
+		}
+	}
+	return "", 0, false
+}
+
+// jsonPrefixValue reads the value starting at text[i] and returns it, as the
+// full parser would for a string, number, true, false or null, or jsonNested
+// for an object or array, with the index after it.
+func jsonPrefixValue(text string, i int) (any, int, bool) {
+	if i >= len(text) {
+		return nil, 0, false
+	}
+	switch c := text[i]; {
+	case c == '"':
+		return jsonPrefixString(text, i)
+	case c == '{' || c == '[':
+		return jsonPrefixNested(text, i)
+	case c == '-' || isDigit(c):
+		j := i + 1
+		for j < len(text) && (isDigit(text[j]) || text[j] == '.' || text[j] == 'e' || text[j] == 'E' || text[j] == '+' || text[j] == '-') {
+			j++
+		}
+		number, err := strconv.ParseFloat(text[i:j], 64)
+		if err != nil {
+			return nil, 0, false
+		}
+		return number, j, true
+	}
+	switch rest := text[i:]; {
+	case strings.HasPrefix(rest, "true"):
+		return true, i + 4, true
+	case strings.HasPrefix(rest, "false"):
+		return false, i + 5, true
+	case strings.HasPrefix(rest, "null"):
+		return nil, i + 4, true
+	}
+	return nil, 0, false
+}
+
+// jsonPrefixNested skips the object or array starting at text[i], strings
+// inside it whole, and reports whether it ends inside text.
+func jsonPrefixNested(text string, i int) (any, int, bool) {
+	depth := 0
+	for j := i; j < len(text); j++ {
+		switch text[j] {
+		case '"':
+			_, next, ok := jsonPrefixString(text, j)
+			if !ok {
+				return nil, 0, false
+			}
+			j = next - 1
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+			if depth == 0 {
+				return jsonNested{}, j + 1, true
+			}
+		}
+	}
+	return nil, 0, false
 }

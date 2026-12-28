@@ -477,3 +477,118 @@ func TestNoStoredInventoryRowCarriesACapture(t *testing.T) {
 		}
 	})
 }
+
+// Every row the encoder writes decodes through the exported reader: record
+// rows give back the records of the generation, other rows are skipped, and
+// each row has its own ID.
+func TestInventoryRecordRowDecodesEveryEncodedRow(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	generation := richGeneration(now)
+	encoded, err := encodeInventoryGeneration(&generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]kubeindex.Record{}
+	for i, key := range uniqueKeys(generation.View.Records, recordKey) {
+		want[InventoryRowID(storage.KubernetesInventoryRow{Part: inventoryPartRecord, Key: key})] = generation.View.Records[i]
+	}
+	for namespace, snapshot := range generation.Namespaces {
+		for i, key := range uniqueKeys(snapshot.Records, recordKey) {
+			want[InventoryRowID(storage.KubernetesInventoryRow{Part: inventoryPartNamespaceRecord, Scope: storedKey(namespace), Key: key})] = snapshot.Records[i]
+		}
+	}
+	got := map[string]kubeindex.Record{}
+	ids := map[string]bool{}
+	others := map[int16]int{}
+	for id, data := range encoded.rows {
+		row := storage.KubernetesInventoryRow{Part: id.part, Scope: id.scope, Key: id.key, Data: data}
+		rowID := InventoryRowID(row)
+		if ids[rowID] {
+			t.Fatalf("two rows share ID %q", rowID)
+		}
+		ids[rowID] = true
+		record, isRecord, err := InventoryRecordRow(row)
+		if err != nil {
+			t.Fatalf("row %d/%s/%s: %v", id.part, id.scope, id.key, err)
+		}
+		if !isRecord {
+			if record.UID != "" || record.Kind != "" {
+				t.Fatalf("row %d/%s returned a record while not a record row", id.part, id.scope)
+			}
+			others[id.part]++
+			continue
+		}
+		got[rowID] = record
+	}
+	if others[inventoryPartResource] == 0 || others[inventoryPartSection] == 0 {
+		t.Fatalf("expected resource and section rows to be skipped, skipped %v", others)
+	}
+	if len(got) != len(want) || len(got) < 8 {
+		t.Fatalf("decoded %d records, want %d", len(got), len(want))
+	}
+	for rowID, record := range want {
+		left, _ := json.Marshal(got[rowID])
+		right, _ := json.Marshal(record)
+		if !bytes.Equal(left, right) {
+			t.Fatalf("row %q decoded as %s, want %s", rowID, left, right)
+		}
+	}
+}
+
+// A removal row of a record part is a record row with nothing to decode, and
+// keeps the ID of the row it removes.
+func TestInventoryRecordRowRemoval(t *testing.T) {
+	for _, part := range []int16{inventoryPartRecord, inventoryPartNamespaceRecord} {
+		row := storage.KubernetesInventoryRow{Part: part, Scope: "team", Key: "uid-t"}
+		record, isRecord, err := InventoryRecordRow(row)
+		if err != nil || !isRecord || record.UID != "" {
+			t.Fatalf("part %d removal: record=%+v isRecord=%v err=%v", part, record, isRecord, err)
+		}
+		written := row
+		written.Data = []byte(`{"kind":"Pod","uid":"uid-t"}`)
+		if InventoryRowID(row) != InventoryRowID(written) {
+			t.Fatalf("part %d removal ID %q differs from the written row's %q", part, InventoryRowID(row), InventoryRowID(written))
+		}
+	}
+}
+
+// Rows that are not records are skipped even when their data is not a record,
+// and a record row whose data does not decode is an error.
+func TestInventoryRecordRowRejectsCorruptRecords(t *testing.T) {
+	for _, row := range []storage.KubernetesInventoryRow{
+		{Part: inventoryPartSection, Scope: inventorySectionUsage, Data: []byte("not json")},
+		{Part: inventoryPartResource, Scope: "example.io~v1~widgets", Key: "w1", Data: []byte(`{"kind":"Widget"}`)},
+		{Part: 9, Scope: "future", Data: []byte("{}")},
+	} {
+		if _, isRecord, err := InventoryRecordRow(row); isRecord || err != nil {
+			t.Fatalf("part %d: isRecord=%v err=%v", row.Part, isRecord, err)
+		}
+	}
+	for _, part := range []int16{inventoryPartRecord, inventoryPartNamespaceRecord} {
+		for _, data := range []string{"{not json", `"a string"`, `{"kind":7}`} {
+			_, isRecord, err := InventoryRecordRow(storage.KubernetesInventoryRow{Part: part, Key: "k", Data: []byte(data)})
+			if err == nil || !isRecord {
+				t.Fatalf("part %d data %s: isRecord=%v err=%v", part, data, isRecord, err)
+			}
+		}
+	}
+}
+
+// Rows that differ only in where the separator falls have different IDs.
+func TestInventoryRowIDKeepsPartsApart(t *testing.T) {
+	rows := []storage.KubernetesInventoryRow{
+		{Part: 0, Scope: "", Key: "ab"},
+		{Part: 0, Scope: "a", Key: "b"},
+		{Part: 0, Scope: "ab", Key: ""},
+		{Part: 1, Scope: "", Key: "ab"},
+		{Part: 10, Scope: "", Key: "ab"},
+	}
+	seen := map[string]bool{}
+	for _, row := range rows {
+		id := InventoryRowID(row)
+		if seen[id] {
+			t.Fatalf("row %+v shares ID %q", row, id)
+		}
+		seen[id] = true
+	}
+}

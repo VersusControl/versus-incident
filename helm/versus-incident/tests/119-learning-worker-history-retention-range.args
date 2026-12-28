@@ -1,0 +1,7 @@
+# Retention under one day.
+-f
+values/learning-worker.yaml
+-f
+values/learning-worker-history-aws.yaml
+--set
+learningWorker.history.retention=12h

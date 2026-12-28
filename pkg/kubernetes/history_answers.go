@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/logging"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 )
 
@@ -89,14 +90,14 @@ func (service *Service) historyGeneration(ctx context.Context) (uint64, uint64) 
 	// out and never holds the inventory answer.
 	type generation struct{ revision, sequence uint64 }
 	done := make(chan generation, 1)
-	go func() {
+	safego.Go("kubernetes history read", func() {
 		view, err := service.readHistoryView(read)
 		if err != nil {
 			done <- generation{}
 			return
 		}
 		done <- generation{view.revision(), view.sequence()}
-	}()
+	})
 	select {
 	case stamped := <-done:
 		return stamped.revision, stamped.sequence
@@ -121,11 +122,11 @@ func (service *Service) earlyHistoryView(ctx context.Context) (*historyView, err
 		err  error
 	}
 	done := make(chan outcome, 1)
-	go func() {
+	safego.Go("kubernetes history read", func() {
 		defer cancel()
 		view, err := service.readHistoryView(read)
 		done <- outcome{view, err}
-	}()
+	})
 	select {
 	case result := <-done:
 		if result.err == nil {
@@ -149,7 +150,8 @@ func (service *Service) earlyHistoryView(ctx context.Context) (*historyView, err
 
 // readHistoryView reads the committed checkpoint once, under the same scope
 // and principal checks every persisted history read makes.
-func (service *Service) readHistoryView(ctx context.Context) (historyView, error) {
+func (service *Service) readHistoryView(ctx context.Context) (view historyView, err error) {
+	defer safego.Catch("kubernetes history read", &err)
 	ctx, cancel := context.WithTimeout(ctx, persistedHistoryReadTimeout)
 	defer cancel()
 	scope, checkpoint, err := service.persistedHistoryScope(ctx)

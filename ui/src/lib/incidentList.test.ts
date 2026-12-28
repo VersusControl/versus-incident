@@ -69,6 +69,11 @@ describe("filterIncidentsByText", () => {
     expect(filterIncidentsByText(list, "   ", false)).toBe(list);
   });
 
+  it("finds a service the agent could not name by the words shown", () => {
+    const rows = [inc({ id: "a1", service: "_unknown" }), inc({ id: "b2", service: "" })];
+    expect(filterIncidentsByText(rows, "no service", false).map((i) => i.id)).toEqual(["a1"]);
+  });
+
   it("matches id, title and service case-insensitively", () => {
     expect(filterIncidentsByText(list, "checkout", false)).toHaveLength(1);
     expect(filterIncidentsByText(list, "BILLING", false)).toHaveLength(1);

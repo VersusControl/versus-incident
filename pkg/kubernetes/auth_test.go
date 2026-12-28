@@ -934,13 +934,8 @@ func TestProjectedRotationCanceledDiscoveryPreservesCapture(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- service.validateCredential(ctx) }()
-	select {
-	case <-started:
-		cancel()
-	case <-time.After(time.Second):
-		cancel()
-		t.Fatal("discovery did not start")
-	}
+	waitFor(t, started, "discovery of the rotated token starting")
+	cancel()
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled verification error = %v", err)
 	}
@@ -998,40 +993,35 @@ func TestProjectedCaptureTransientRenewalPreservesOwnerUntilExpiry(t *testing.T)
 			service.SetChangeStorage(storage.NewMemory())
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			loop := &captureLoop{ctx: ctx, cancel: cancel, done: make(chan struct{}), owner: "capture-owner", leaseTTL: 500 * time.Millisecond, renewInterval: 20 * time.Millisecond, next: map[string]time.Time{}, success: map[string]time.Time{}, gapFrom: map[string]time.Time{}, status: CaptureStatus{Mode: "continuous", Behind: true}}
+			// The recovering owner keeps a lease that outlasts the test, so its
+			// "still owned" check proves the transient failure kept the owner, not
+			// that the check beat a short lease on a slow runner. The expiring
+			// owner gets a short lease and the test waits for it to end.
+			leaseTTL := 500 * time.Millisecond
+			if recoverVerification {
+				leaseTTL = scaledTimeout(hangGuard)
+			}
+			loop := &captureLoop{ctx: ctx, cancel: cancel, done: make(chan struct{}), owner: "capture-owner", leaseTTL: leaseTTL, renewInterval: 20 * time.Millisecond, next: map[string]time.Time{}, success: map[string]time.Time{}, gapFrom: map[string]time.Time{}, status: CaptureStatus{Mode: "continuous", Behind: true}}
 			for kind := range captureCadences {
 				loop.next[kind] = time.Now().Add(time.Hour)
 			}
 			service.changes.captures[service.indexScope()] = loop
 			go service.capture(loop)
 			t.Cleanup(service.StopCapture)
-			ready := time.NewTicker(time.Millisecond)
-			defer ready.Stop()
-			deadline := time.NewTimer(2 * time.Second)
-			defer deadline.Stop()
 			var owned context.Context
-			for owned == nil {
+			for wait := polling(t, "capture acquiring the lease"); ; wait.next() {
 				loop.mu.Lock()
 				owned = loop.ownedContext
 				loop.mu.Unlock()
 				if owned != nil {
 					break
 				}
-				select {
-				case <-ready.C:
-				case <-deadline.C:
-					t.Fatal("capture never acquired lease")
-				}
 			}
 			if err := os.WriteFile(config.TokenFile, []byte(sign("rotated", nil)), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			unavailable.Store(true)
-			select {
-			case <-started:
-			case <-deadline.C:
-				t.Fatal("renewal did not verify rotated token")
-			}
+			waitFor(t, started, "renewal verifying the rotated token")
 			if recoverVerification {
 				unavailable.Store(false)
 				if err := service.validateCredential(t.Context()); err != nil {
@@ -1044,11 +1034,7 @@ func TestProjectedCaptureTransientRenewalPreservesOwnerUntilExpiry(t *testing.T)
 					t.Fatal("transient renewal churned owner")
 				}
 			} else {
-				select {
-				case <-owned.Done():
-				case <-deadline.C:
-					t.Fatal("capture continued past unextended lease expiry")
-				}
+				waitFor(t, owned.Done(), "capture ending at the unextended lease expiry")
 				if err := service.changeStore().Commit(nil, nil, nil, "capture-owner", time.Now().UTC()); !errors.Is(err, kubechanges.ErrLeaseLost) {
 					t.Fatalf("expired owner not fenced: %v", err)
 				}
@@ -1322,25 +1308,37 @@ func TestRegistryBlockedProjectedVerificationKeepsOtherClusterResponsive(t *test
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
+	// A failed wait still releases the blocked handler before the server closes.
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	go func() { _, resolveErr := registry.ResolveCluster("org", "slow"); done <- resolveErr }()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		close(release)
-		t.Fatal("projected JWKS verification did not block")
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	waitFor(t, started, "projected JWKS verification blocking")
+	// Nothing releases the slow cluster until the fast one resolves, so a
+	// fast cluster stuck behind it runs into this hang guard and fails; the
+	// 200ms budget is a latency goal checked only on a measured run.
+	ctx, cancel := context.WithTimeout(t.Context(), scaledTimeout(hangGuard))
 	defer cancel()
 	before := time.Now()
 	_, resolveErr := registry.resolveCluster(ctx, "org", "fast", nil)
-	close(release)
+	elapsed := time.Since(before)
+	select {
+	case err := <-done:
+		// The slow cluster is held until unblock, so it can only have finished
+		// by giving up, which means the fast cluster waited behind it.
+		t.Fatalf("other cluster resolved only after the blocked one gave up: %v", err)
+	default:
+	}
+	unblock()
 	if resolveErr != nil {
 		t.Fatalf("blocked JWKS stopped another cluster: %v", resolveErr)
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("blocked_tls_jwks=true other_cluster_resolution=%s bound=200ms", time.Since(before))
+	if measureLatency() && elapsed > 200*time.Millisecond {
+		t.Fatalf("other cluster resolution took %s while JWKS was blocked; budget 200ms", elapsed)
+	}
+	t.Logf("blocked_tls_jwks=true other_cluster_resolution=%s bound=200ms", elapsed)
 }
 
 func TestProjectedPositiveFreshnessBound(t *testing.T) {
@@ -1567,16 +1565,14 @@ func TestProjectedLateVerificationCannotResurrectRejectedCache(t *testing.T) {
 	verifier.until = time.Now().Add(-time.Second)
 	blocked.Store(true)
 	done := make(chan error, 1)
+	// A failed wait still releases the blocked handler before the server closes.
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	go func() { _, err := verifier.verify(t.Context(), token); done <- err }()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		close(release)
-		t.Fatal("verification did not start")
-	}
+	waitFor(t, started, "late verification starting")
 	var output any
 	err = client.GetJSON(t.Context(), "/api/v1/pods", &output)
-	close(release)
+	unblock()
 	if !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("API rejection missing: %v", err)
 	}

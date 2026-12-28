@@ -239,6 +239,17 @@ gateway_secret
 {{- end -}}
 
 {{/*
+Alert tokens as one text. The value may be written as a text or as a list.
+*/}}
+{{- define "versus-incident.alertTokens" -}}
+{{- if kindIs "slice" .Values.alert.tokens -}}
+{{- join "," .Values.alert.tokens -}}
+{{- else -}}
+{{- .Values.alert.tokens | toString -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Base64 sign-in secret for the chart-managed Secret. A user-set gatewaySecret
 wins. Otherwise the value already stored in the release's Secret is reused, so
 upgrades keep the same secret; a first install generates 32 random bytes,

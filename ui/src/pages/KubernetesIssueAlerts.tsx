@@ -4,6 +4,7 @@ import { Bell, ExternalLink, Settings } from "lucide-react";
 import type { KubernetesIssueAlertsInput, KubernetesIssueAlertsSettings } from "@/lib/api";
 import { useKubernetesCluster, useKubernetesQuery } from "@/lib/useKubernetesCluster";
 import { useToast } from "@/components/toastContext";
+import { errorSentence } from "@/lib/plainText";
 
 export function KubernetesIssueAlerts() {
   const { client, key } = useKubernetesCluster();
@@ -31,7 +32,7 @@ export function KubernetesIssueAlerts() {
     },
     onError: (error, _input, context) => {
       if (context?.previous) queryClient.setQueryData(queryKey, context.previous);
-      push({ tone: "error", title: "Couldn't save issue alerts.", description: error.message });
+      push({ tone: "error", title: "Couldn't save issue alerts.", description: errorSentence(error) });
     },
     onSettled: () => {
       saving.current = false;
@@ -47,7 +48,7 @@ export function KubernetesIssueAlerts() {
 
   if (query.isError) return (
     <div role="status" className="flex flex-wrap items-center gap-2 border-b border-ink-700 p-3 text-xs text-ink-300">
-      Issue alert settings are unavailable.
+      Could not load the alert settings.
       <button type="button" className="btn" onClick={() => void query.refetch()}>Retry alert settings</button>
     </div>
   );
@@ -90,10 +91,10 @@ export function KubernetesIssueAlerts() {
       <div id={descriptionId} className="space-y-1 text-2xs text-ink-300">
         {settings.enabled && <p>{settings.level === "critical" ? "Critical sends critical issues only" : "Warning sends warning and critical issues"}</p>}
         {!settings.can_write && <p>Ask an admin to change alerts</p>}
-        {settings.reason === "demand_capture" && <p>Alerts need continuous change capture</p>}
-        {!settings.available && settings.reason !== "demand_capture" && <p>Issue alerts are unavailable for this cluster</p>}
+        {settings.reason === "demand_capture" && <p>To use alerts, set history capture to continuous</p>}
+        {!settings.available && settings.reason !== "demand_capture" && <p>Issue alerts are off for this cluster</p>}
         {!settings.channels_enabled && <p>No alert channel is on</p>}
-        {!settings.links_ready && <p>Set public_host to add Timeline and DevOps Agent links on Alerts</p>}
+        {!settings.links_ready && <p>To add links to alerts, set this server's public address in the Versus config</p>}
       </div>
       <div className="flex flex-wrap items-center gap-2 text-2xs text-ink-300">
         <span>Sends through your alert channels</span>

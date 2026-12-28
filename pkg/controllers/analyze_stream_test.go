@@ -467,8 +467,8 @@ func TestAnalyzeStream_RunFailureIsTerminalFailure(t *testing.T) {
 	if term.event != core.AnalyzeEventRunFailed {
 		t.Fatalf("terminal event = %q, want run_failed:\n%s", term.event, raw)
 	}
-	if term.data.Error != "model refused" {
-		t.Fatalf("terminal error = %q, want the run error verbatim", term.data.Error)
+	if want := analysisFailure(errors.New("model refused")); term.data.Error != want || strings.Contains(raw, "model refused") {
+		t.Fatalf("terminal error = %q, want %q without the raw cause", term.data.Error, want)
 	}
 	if strings.HasPrefix(term.data.Error, "save:") {
 		t.Fatalf("a run failure was reported as a save failure: %q", term.data.Error)
@@ -480,7 +480,7 @@ func TestAnalyzeStream_RunFailureIsTerminalFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed run was not persisted: %v", err)
 	}
-	if rec.Status != "error" || rec.Error != "model refused" {
+	if rec.Status != "error" || rec.Error != term.data.Error {
 		t.Fatalf("persisted record does not record the failure: %+v", rec)
 	}
 }
@@ -567,7 +567,7 @@ func TestAnalyzeStream_UnavailableWhenUnconfigured(t *testing.T) {
 	if strings.HasPrefix(res.contentType, "text/event-stream") {
 		t.Fatalf("a refusal was sent as an event stream")
 	}
-	if !strings.Contains(body, "analyze agent not enabled") {
+	if !strings.Contains(body, "analysis_disabled") {
 		t.Fatalf("body = %q, want the reason for the refusal", body)
 	}
 }

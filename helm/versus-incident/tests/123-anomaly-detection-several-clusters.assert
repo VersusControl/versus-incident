@@ -1,0 +1,4 @@
+^        anomaly_detection:$
+^            anomaly_detection:$
+^                max_patterns: 100000$
+!anomalyDetection

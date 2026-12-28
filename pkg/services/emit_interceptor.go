@@ -17,11 +17,11 @@ package services
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"log"
 	"strings"
 	"sync/atomic"
 
 	"github.com/VersusControl/versus-incident/pkg/core"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
@@ -56,45 +56,76 @@ type EmitDecision struct {
 	DivertChannels  []string
 	DeliveryHandled bool
 	DeliveryError   error
+	// OnResult, when set, is called at most once for an alert that is sent, when
+	// all its channels are done. That can take more than an hour when one asks for
+	// pauses or its settings can't be read. It runs on its own goroutine and
+	// possibly at the same time as for other alerts. It is
+	// not called when another process finishes the alert or this one ends, and
+	// results are dropped when it is too slow for them.
+	OnResult func(EmitResult)
+
+	// factBytes is the memory of the facts that wait for the result.
+	factBytes int64
 }
 
 // EmitInterceptor decides what happens to a finding before it becomes an
 // incident. It is ctx-less like CreateIncident; the fingerprint is derived from
-// the already-redacted content map. OSS ships none (community no-op).
+// the content map, which has an alert of another tool as its sender wrote it; only
+// alerts that Versus makes itself are redacted. OSS ships none (community no-op).
 type EmitInterceptor func(content map[string]interface{}, teamID string) EmitDecision
 
-// emitInterceptorSlot holds the registered interceptor. It uses atomic.Value so
-// a boot-time registration is safely visible to request goroutines without a
-// data race.
-var emitInterceptorSlot atomic.Value // EmitInterceptor
+// emitInterceptorSlot holds the registered interceptor, or a nil one after it was
+// cleared. That can happen while requests read it, so it is only ever changed
+// with Store.
+var emitInterceptorSlot atomic.Pointer[EmitAttemptInterceptor]
 
 // SetEmitInterceptor registers the interceptor consulted for every emitted
 // finding. OSS ships none (the slot is a no-op). Passing nil clears it (back to
 // the community no-op). Last registration wins. Call at boot.
 func SetEmitInterceptor(i EmitInterceptor) {
 	if i == nil {
-		emitInterceptorSlot = atomic.Value{}
+		SetEmitAttemptInterceptor(nil)
 		return
 	}
-	emitInterceptorSlot.Store(i)
+	SetEmitAttemptInterceptor(i)
 }
+
+// SetEmitAttemptInterceptor is SetEmitInterceptor for an interceptor that gets
+// the targets of an alert. It may implement EmitUnaskedObserver.
+func SetEmitAttemptInterceptor(i EmitAttemptInterceptor) {
+	if i == nil {
+		emitInterceptorSlot.Store(nil)
+		return
+	}
+	emitInterceptorSlot.Store(&i)
+}
+
+func emitInterceptor() EmitAttemptInterceptor {
+	if i := emitInterceptorSlot.Load(); i != nil {
+		return *i
+	}
+	return nil
+}
+
+// hasEmitInterceptor reports whether one is registered.
+func hasEmitInterceptor() bool { return emitInterceptor() != nil }
 
 // resolveEmitDecision consults the registered interceptor for a finding. With
 // no interceptor registered (community mode) the verdict is always EmitProceed.
 // A panic in the interceptor is recovered and treated as EmitProceed — a noisy
 // interceptor must never drop a page (fail-open).
-func resolveEmitDecision(content map[string]interface{}, teamID string) (d EmitDecision) {
-	i, _ := emitInterceptorSlot.Load().(EmitInterceptor)
+func resolveEmitDecision(attempt EmitAttempt) (d EmitDecision) {
+	i := emitInterceptor()
 	if i == nil {
 		return EmitDecision{Action: EmitProceed}
 	}
-	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("incident: emit interceptor panicked, failing open (page): %v", r)
-			d = EmitDecision{Action: EmitProceed}
-		}
-	}()
-	return i(content, teamID)
+	if err := safego.Call("incident: deciding whether to hold an alert back", func() error {
+		d = i.DecideAttempt(attempt)
+		return nil
+	}); err != nil {
+		return EmitDecision{Action: EmitProceed}
+	}
+	return d
 }
 
 // applyEmitRouting selects which providers a decision fans out to. EmitDivert
@@ -124,9 +155,9 @@ func filterProvidersByChannel(providers []core.AlertProvider, names []string) []
 	return out
 }
 
-// EmitFingerprint builds a stable, redaction-safe dedup key from an
-// already-redacted content map: Source + ServiceName/Service + PatternID +
-// Severity. When PatternID is absent (e.g. a webhook incident) it falls back to
+// EmitFingerprint builds a stable, redaction-safe dedup key from a content map,
+// which is redacted only for alerts that Versus makes itself: Source +
+// ServiceName/Service + PatternID + Severity. When PatternID is absent (e.g. a webhook incident) it falls back to
 // a normalized-title hash so distinct titles still separate. All four
 // components are read through the shared extraction, so a payload is grouped on
 // the same values it is displayed under, and all four come off ONE folded view

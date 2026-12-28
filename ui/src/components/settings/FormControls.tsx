@@ -97,6 +97,14 @@ const TRACK_OFF = "bg-surface-sunken ring-ink-400";
 const TRACK_ON = "bg-accent-bright ring-accent-bright";
 const THUMB =
   "pointer-events-none absolute left-0.5 top-0.5 size-4 rounded-full bg-white shadow-card transition-transform";
+// A disabled switch keeps its fill and dims: on stays the accent colour, off
+// stays grey, so the two can be told apart in both themes. Both variants dim
+// by the same amounts. The peer forms are written out in full because Tailwind
+// only emits class names it finds as literal text.
+const TRACK_DISABLED = "opacity-50";
+const THUMB_DISABLED = "opacity-70";
+const PEER_TRACK_DISABLED = "peer-disabled:opacity-50";
+const PEER_THUMB_DISABLED = "peer-disabled:opacity-70";
 
 // Switch is an on/off control. By default it is a native checkbox with
 // role="switch", so forms, tests and assistive tech read .checked and the
@@ -111,6 +119,7 @@ export function Switch({
   label,
   testId,
   button = false,
+  describedBy,
 }: {
   id?: string;
   checked: boolean;
@@ -120,6 +129,8 @@ export function Switch({
   label?: string;
   testId?: string;
   button?: boolean;
+  // describedBy names the elements that say why the switch is locked.
+  describedBy?: string;
 }) {
   if (button) {
     return (
@@ -129,6 +140,7 @@ export function Switch({
         role="switch"
         aria-checked={checked}
         aria-label={label}
+        aria-describedby={describedBy}
         data-testid={testId}
         disabled={disabled}
         onClick={() => onChange(!checked)}
@@ -137,19 +149,20 @@ export function Switch({
         <span
           aria-hidden="true"
           data-switch-track={checked ? "on" : "off"}
-          className={`${TRACK} ${checked ? TRACK_ON : TRACK_OFF} ${disabled ? "opacity-70" : ""}`}
+          className={clsx(TRACK, checked ? TRACK_ON : TRACK_OFF, disabled && TRACK_DISABLED)}
         />
-        <span aria-hidden="true" className={`${THUMB} ${checked ? "translate-x-4" : ""}`} />
+        <span aria-hidden="true" className={clsx(THUMB, checked && "translate-x-4", disabled && THUMB_DISABLED)} />
       </button>
     );
   }
   return (
-    <span className="relative inline-flex h-5 w-9 shrink-0 align-middle">
+    <span className="relative inline-flex h-5 w-9 shrink-0 align-middle has-[:disabled]:cursor-not-allowed">
       <input
         id={id}
         type="checkbox"
         role="switch"
         aria-label={label}
+        aria-describedby={describedBy}
         data-testid={testId}
         checked={checked}
         disabled={disabled}
@@ -158,9 +171,9 @@ export function Switch({
       />
       <span
         aria-hidden="true"
-        className={`${TRACK} ${TRACK_OFF} peer-checked:bg-accent-bright peer-checked:ring-accent-bright peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-link peer-disabled:ring-ink-500 peer-disabled:peer-checked:bg-ink-500`}
+        className={`${TRACK} ${TRACK_OFF} peer-checked:bg-accent-bright peer-checked:ring-accent-bright peer-focus-visible:outline peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-link ${PEER_TRACK_DISABLED}`}
       />
-      <span aria-hidden="true" className={`${THUMB} peer-checked:translate-x-4`} />
+      <span aria-hidden="true" className={`${THUMB} peer-checked:translate-x-4 ${PEER_THUMB_DISABLED}`} />
     </span>
   );
 }

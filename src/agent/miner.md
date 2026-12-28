@@ -9,7 +9,7 @@ Raw logs are almost all unique — every line has a different timestamp, ID, or 
 - How a raw line turns into a template.
 - What the agent treats as a "variable".
 - The three tuning knobs and when to touch them.
-- Why "Clear all" resets the miner too.
+- How to start grouping again from zero.
 
 ## How grouping works
 
@@ -82,13 +82,9 @@ agent:
 | Lines that are clearly the same show up as several patterns | **Lower** `similarity_threshold` (e.g. `0.3`). |
 | Unrelated lines get merged into one pattern | **Raise** `similarity_threshold` (e.g. `0.5`). |
 
-## Why "Clear all" resets the miner
+## Start grouping again
 
-The miner keeps its learned templates **in memory**, separate from the on-disk [catalog](./catalog.md). That split matters when you reset.
-
-The catalog's **Clear all** action wipes every stored pattern *and* calls the miner's reset, which throws away its whole template tree and starts empty. Both are needed for a true fresh start: if only the catalog were cleared, the miner would still recognize recurring lines as already-seen (reporting them as *not new*), and the catalog would never truly relearn from zero. Clearing both means the next line the agent reads is genuinely treated as brand new.
-
-Your tuning (`similarity_threshold`, `tree_depth`, `max_children`) is preserved across a reset — only the learned templates are dropped.
+Click **Clear all patterns** on **Agent Learning → Logs**. The agent forgets every pattern and groups the next lines from zero, so do this after you change the settings above and restart Versus. Your settings stay as they are.
 
 <!-- Visual Designer prompt: a "before/after" grouping graphic — on the left, five slightly-different raw log lines (varying IDs/durations highlighted); an arrow labelled "Miner" pointing right to a single template card reading "user_id = <*> login ok in <*>" with a small "p-9c2f01…" id chip. Keep it clean and monospace, matching the docsify Warp-style theme. -->
 

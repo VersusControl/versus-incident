@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cleanup, render } from "@testing-library/react";
@@ -175,5 +175,19 @@ describe("small text contrast", () => {
       const value = ratio(theme[colourOf(chip.className)], theme["surface-sunken"]);
       expect({ bucket: chip.dataset.bucket, clears: value >= 4.5 }).toEqual({ bucket: chip.dataset.bucket, clears: true });
     }
+  });
+});
+
+// ink-500 and darker are for borders and fills: as text they stay under 2.5:1.
+describe("text in a border colour", () => {
+  const src = join(dirname(fileURLToPath(import.meta.url)), "..");
+  // An icon on its own light tile, a separator, a chart legend square, chevrons their stylesheet colours, and a disabled button.
+  const allowed = ["components/ChannelIcon.tsx", "components/settings/ReadOnlyValues.tsx", "pages/kubernetes-resource-detail/Events.tsx", "pages/KubernetesPage.tsx", "pages/ChatPage.tsx"];
+
+  it("is used by no other component", () => {
+    const found = readdirSync(src, { recursive: true, encoding: "utf8" })
+      .map((file) => file.replaceAll("\\", "/"))
+      .filter((file) => file.endsWith(".tsx") && !file.includes(".test.") && /\btext-ink-(?:[5-9]00|950)\b/.test(readFileSync(join(src, file), "utf8")));
+    expect(found.filter((file) => !allowed.includes(file))).toEqual([]);
   });
 });

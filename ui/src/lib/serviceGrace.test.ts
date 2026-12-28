@@ -46,18 +46,20 @@ describe("graceActionsForSelection", () => {
 
 describe("graceRemainingLabel (Grace column)", () => {
   it("shows the remaining window while in grace", () => {
-    // 1800s = 30 minutes → formatDuration renders m/ss.
-    expect(graceRemainingLabel(true, 1800)).toBe("30m00s");
+    expect(graceRemainingLabel(true, 1800)).toBe("30 min");
+    expect(graceRemainingLabel(true, 86_399)).toBe("23 h 59 min");
+    expect(graceRemainingLabel(true, 86_400)).toBe("24 h");
+    expect(graceRemainingLabel(true, 40)).toBe("Less than 1 min");
   });
 
-  it("shows an em dash '—' once tracked (not in grace)", () => {
-    expect(graceRemainingLabel(false, 0)).toBe("—");
+  it("shows nothing once tracked (not in grace)", () => {
+    expect(graceRemainingLabel(false, 0)).toBe("");
     // Even if the server sent a stale positive remaining, "not in grace" wins.
-    expect(graceRemainingLabel(false, 999)).toBe("—");
+    expect(graceRemainingLabel(false, 999)).toBe("");
   });
 
   it("never renders a negative remaining while in grace", () => {
     // A just-expired-but-still-flagged edge clamps to 0, never a negative time.
-    expect(graceRemainingLabel(true, -5)).toBe("0ms");
+    expect(graceRemainingLabel(true, -5)).toBe("Less than 1 min");
   });
 });

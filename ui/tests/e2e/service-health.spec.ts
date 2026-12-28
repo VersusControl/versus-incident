@@ -280,7 +280,7 @@ test("Now pulse activity is compact, navigable, and responsive", async ({ page }
   await openAuthenticated(page, "/now");
   const pulse = page.getByRole("region", { name: "Agent pulse" });
   await expect(pulse.getByRole("heading", { name: "Signal activity" })).toBeVisible();
-  await expect(pulse.getByText("Current catalog · recorded events")).toBeVisible();
+  await expect(pulse.getByText("What the agent has learned and recorded")).toBeVisible();
   await expect(pulse.getByRole("link", { name: "Agent overview" })).toHaveAttribute("href", "/agent");
   await expect(pulse.getByRole("link", { name: "Logs 124 patterns" })).toHaveAttribute("href", "/agent/logs");
   await expect(pulse.getByRole("link", { name: "Metrics 48 signals 36 ready" })).toHaveAttribute("href", "/agent/metrics");
@@ -288,7 +288,7 @@ test("Now pulse activity is compact, navigable, and responsive", async ({ page }
   await expect(pulse.getByRole("link", { name: "Shadow 28 events" })).toHaveAttribute("href", "/agent/decisions?tab=shadow");
   await expect(pulse.getByRole("link", { name: "Detect 42 events" })).toHaveAttribute("href", "/agent/decisions?tab=detect");
   expect(await pulse.locator("div.grid").first().evaluate((element) => getComputedStyle(element).gridTemplateColumns.split(" ").length)).toBe(5);
-  await expect(pulse.getByText("Runtime mode", { exact: true })).toHaveCount(0);
+  await expect(pulse.getByText("Agent mode", { exact: true })).toHaveCount(0);
   await expect(pulse.getByText("Configured AI model", { exact: true })).toHaveCount(0);
   await expect(pulse.getByText("team-models/production-reasoning-model-with-extended-version-2026-10", { exact: true })).toHaveCount(0);
   await pulse.scrollIntoViewIfNeeded();
@@ -449,7 +449,7 @@ test("live OSS evidence supports mode, facet, domain drill-down, and service nav
   await expect(page.getByRole("heading", { name: "Service Heatmap", exact: true })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Service dependencies" })).toBeVisible();
   await expect(page.getByRole("button", { name: "catalog, Normal" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "payments-database-with-a-long-production-name, No health snapshot" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "payments-database-with-a-long-production-name, No health data" })).toBeVisible();
   await expect(page.getByText("Impact based on combined evidence")).toHaveCount(0);
   await expect(page.getByText("Patterns + incidents")).toHaveCount(0);
   await page.getByRole("heading", { name: "Service Heatmap", exact: true }).scrollIntoViewIfNeeded();
@@ -554,7 +554,7 @@ test("partial topology scrolls on mobile and supports keyboard activation", asyn
   const strip = page.getByTestId("service-topology-strip");
   await expect(strip).toBeVisible();
   await expect(strip).toHaveAttribute("aria-label", /scroll horizontally/);
-  await expect(page.getByText("Partial coverage")).toBeVisible();
+  await expect(page.getByText("Some data is missing")).toBeVisible();
   await expect(page.getByTestId("service-topology-omitted")).toHaveText("2 services and 3 relationships omitted.");
   expect(await strip.evaluate((element) => element.scrollWidth > element.clientWidth)).toBe(true);
   await strip.evaluate((element) => { element.scrollLeft = element.scrollWidth; });
@@ -568,10 +568,10 @@ test("partial topology scrolls on mobile and supports keyboard activation", asyn
   await page.keyboard.press("Escape");
   await expect(matched).toBeFocused();
 
-  const unmatched = page.getByRole("button", { name: "worker-without-a-current-health-snapshot, No health snapshot" });
+  const unmatched = page.getByRole("button", { name: "worker-without-a-current-health-snapshot, No health data" });
   await unmatched.focus();
   await page.keyboard.press("Enter");
-  await expect(page.getByTestId("service-topology-announcement")).toHaveText("worker-without-a-current-health-snapshot is not represented in the current health snapshot.");
+  await expect(page.getByTestId("service-topology-announcement")).toHaveText("worker-without-a-current-health-snapshot has no health data right now.");
   await page.screenshot({ path: path.join(screenshotDir, "topology-partial-mobile.png"), fullPage: true });
 });
 
@@ -597,15 +597,15 @@ for (const status of [401, 403]) test(`topology refetch fails closed after a ${s
   await expect(page.getByText("Configured")).toHaveCount(0);
   await expect(page.getByTestId("service-topology-omitted")).toHaveText("2 services and 3 relationships omitted.");
   if (status === 403) {
-    await page.getByRole("button", { name: "worker-without-a-current-health-snapshot, No health snapshot" }).press("Enter");
-    await expect(page.getByTestId("service-topology-announcement")).toHaveText("worker-without-a-current-health-snapshot is not represented in the current health snapshot.");
+    await page.getByRole("button", { name: "worker-without-a-current-health-snapshot, No health data" }).press("Enter");
+    await expect(page.getByTestId("service-topology-announcement")).toHaveText("worker-without-a-current-health-snapshot has no health data right now.");
   }
 
   state.topologyStatus = status;
   await page.waitForTimeout(15_100);
   await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
 
-  await expect(page.getByRole("alert")).toHaveText("Service topology is unavailable for this session.");
+  await expect(page.getByRole("alert")).toHaveText("Your role does not allow the service map. Ask an admin for access.");
   await expect(page.getByTestId("service-topology-strip")).toHaveCount(0);
   await expect(page.getByText("Configured")).toHaveCount(0);
   await expect(page.getByTestId("service-topology-omitted")).toHaveCount(0);
@@ -638,7 +638,7 @@ test("initial restricted and not-configured topology states remain honest", asyn
   const state = await installApi(page, liveSnapshot());
   state.topologyStatus = 403;
   await openAuthenticated(page, "/agent?view=services");
-  await expect(page.getByRole("alert")).toHaveText("Service topology is unavailable for this session.");
+  await expect(page.getByRole("alert")).toHaveText("Your role does not allow the service map. Ask an admin for access.");
   await expect(page.getByRole("button", { name: "Retry" })).toHaveCount(0);
   await expect(page.getByText("private topology policy")).toHaveCount(0);
 
@@ -816,8 +816,8 @@ for (const theme of ["light", "dark"] as const) for (const width of [1440, 390])
     await openAuthenticated(page, "/agent?view=services");
     const panel = page.getByRole("tabpanel");
     await expect(panel.getByRole("heading", { name: "Service Heatmap", exact: true })).toBeVisible();
-    await expect(panel.getByText("Incomplete data", { exact: true })).toBeVisible();
-    await expect(panel.getByRole("button", { name: tileName("Unattributed") })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Incomplete data", exact: true })).toBeVisible();
+    await expect(panel.getByRole("button", { name: tileName("No service found") })).toBeVisible();
     await expect(panel.getByText("_unknown", { exact: true })).toHaveCount(0);
     // Hover deepens the tile tint, the lowest contrast its labels get.
     await panel.getByRole("button", { name: tileName("checkout-service-with-a-long-production-name") }).hover();

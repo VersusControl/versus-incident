@@ -1,4 +1,5 @@
 import type { KubernetesChangesPage, KubernetesIssue } from "@/lib/api";
+import { readableLabel } from "@/lib/plainText";
 
 type Evidence = NonNullable<KubernetesIssue["evidence"]>;
 type Termination = NonNullable<Evidence["terminations"]>[number];
@@ -37,6 +38,24 @@ export function changePageCount(page: Pick<KubernetesChangesPage, "count_unknown
   return { count, text: overviewCount(count, capped) };
 }
 export const counted = (count: number, noun: string, capped = false) => `${historyCount(count, capped)} ${noun}${count === 1 ? "" : pluralSuffix(noun)}`;
+/** What an issue is, from its rule. Kubernetes' own names stay where they are what an operator searches for. */
+const ruleNames: Record<string, string> = {
+  "pod.crash_loop": "CrashLoopBackOff", "pod.image_pull": "ImagePullBackOff", "pod.config_error": "Container config error", "pod.evicted": "Evicted",
+  "pod.unschedulable": "Unschedulable", "pod.failed": "Pod failed", "pod.pending": "Pod waiting to start", "workload.rollout_stalled": "Rollout is stuck",
+  "workload.unavailable": "Pods unavailable", "job.failed": "Job failed", "node.not_ready": "Node not ready", "node.pressure": "Node is low on resources",
+  "event.warning": "Warning events", "container.termination": "Container stopped",
+};
+export const ruleText = (rule: string) => Object.hasOwn(ruleNames, rule) ? ruleNames[rule] : readableLabel(rule);
+/** The same with the reason Kubernetes gives, for a tooltip. */
+export const ruleDetail = (rule: string) => rule === "workload.rollout_stalled" ? `${ruleText(rule)}. Kubernetes reports ProgressDeadlineExceeded.` : ruleText(rule);
+
+/** What a recorded change is, for one that lists no fields. */
+export function changeText(type: string): string {
+  return type === "warning_burst" ? "more warning events than usual" : type === "config_ref_changed" ? "uses a different ConfigMap or Secret" : type === "rollout_stalled" ? "rollout is stuck" : type.replaceAll("_", " ");
+}
+
+/** Restart counts are kept by Kubernetes from the creation of each Pod, not for the time shown. */
+export const restartsText = (count: number, podCount = 1) => `${counted(count, "restart")} since the ${podCount === 1 ? "Pod was" : "Pods were"} created`;
 const pods = (count: number) => `on ${counted(count, "pod")}`;
 const hintLabels: Record<string, string> = { not_executable: "not executable", not_found: "command not found" };
 
@@ -47,12 +66,12 @@ export function terminationKey(item: Termination): string {
 export function terminationDescription(item: Termination, includeExit = false): string {
   const exit = includeExit || item.reason !== "OOMKilled" ? ` exit ${item.exit_code}` : "";
   const signal = item.signal ? ` signal ${item.signal}` : "";
-  const hint = !item.signal && item.exit_hint ? ` (exit hint: ${hintLabels[item.exit_hint] ?? item.exit_hint})` : "";
+  const hint = !item.signal && item.exit_hint ? ` (${hintLabels[item.exit_hint] ?? (/_/.test(item.exit_hint) ? readableLabel(item.exit_hint).toLowerCase() : item.exit_hint)})` : "";
   return `${item.init ? "Init " : ""}${item.reason}${exit}${signal}${hint} ${pods(item.count)}`;
 }
 
 export function crashDetail(item: Termination): string {
-  const restarts = item.restarts === undefined ? "" : `, ${counted(item.restarts, "lifetime restart")}`;
+  const restarts = item.restarts === undefined ? "" : `, ${restartsText(item.restarts, item.count)}`;
   return `Crash: ${terminationDescription(item, true)}${restarts} (last occurrence)`;
 }
 

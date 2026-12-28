@@ -59,7 +59,7 @@ describe("Cluster sync health", () => {
     expect(health.problems[0]).toEqual({
       kind: "Node",
       error: "record_rejected",
-      reason: "some objects could not be indexed, everything else is current",
+      reason: "Some objects could not be read. Everything else is up to date.",
       skipped: 3,
       records: 12,
       since: "2026-10-26T08:30:00Z",
@@ -98,8 +98,8 @@ describe("Cluster sync health", () => {
     expect(health.state).toBe("failed");
     expect(health.kinds).toEqual(["Node", "Secret"]);
     expect(health.problems.map((problem) => [problem.kind, problem.reason, problem.skipped])).toEqual([
-      ["Node", "some objects could not be indexed, everything else is current", 3],
-      ["Secret", "permission denied", 0],
+      ["Node", "Some objects could not be read. Everything else is up to date.", 3],
+      ["Secret", "The connector has no permission to read this.", 0],
     ]);
     expect(health.loading).toEqual([]);
   });
@@ -127,7 +127,7 @@ describe("Cluster sync health", () => {
     expect(health.problems).toEqual([{
       kind: "Pod",
       error: "unavailable",
-      reason: "it holds only part of what the cluster returned",
+      reason: "Only part of what the cluster returned could be read.",
       skipped: 0,
       records: 50,
       since: "2026-10-26T08:30:00Z",
@@ -149,51 +149,51 @@ describe("Cluster sync health", () => {
 
   it("words an unreachable identity proof as a reachability fault, not a bad credential", () => {
     const unreachable = kindFailureReason({ error: "proof_unreachable" });
-    expect(unreachable).toBe("can't reach the cloud identity service to confirm this cluster's credential; check outbound access to the provider's sign-in or token-info host");
+    expect(unreachable).toBe("Versus can't reach the cloud sign-in service to confirm the cluster credentials. Check the outbound network access.");
     expect(unreachable).not.toMatch(/rotat|rejected/i);
-    expect(kindFailureReason({ error: "proof_host_not_allowed" })).toBe("the cloud identity service host is not on the allowed list for this cloud");
+    expect(kindFailureReason({ error: "proof_host_not_allowed" })).toBe("The cloud sign-in address is not one Versus trusts for this cloud. Check the connector's cloud setting.");
   });
 
-  it("words proof keys on a host outside the allowed list as a host setting, not outbound access", () => {
+  it("words proof keys on a host outside the trusts for this cloud as a host setting, not outbound access", () => {
     const notAllowed = kindFailureReason({ error: "proof_host_not_allowed" });
-    expect(notAllowed).toMatch(/allowed list/);
+    expect(notAllowed).toMatch(/trusts for this cloud/);
     expect(notAllowed).not.toMatch(/outbound access|server clock|rotat|rejected/i);
     expect(notAllowed).not.toBe(kindFailureReason({ error: "proof_unreachable" }));
   });
 
   it("words a proof the identity service refused as a clock or review problem, not a network one", () => {
     const unavailable = kindFailureReason({ error: "proof_unavailable" });
-    expect(unavailable).toBe("the cloud identity service couldn't confirm this cluster's credential yet; check the server clock and the identity review permission");
+    expect(unavailable).toBe("The cloud sign-in service couldn't confirm the cluster credentials. Check the server clock and the connector's permissions.");
     expect(unavailable).toMatch(/server clock/);
     expect(unavailable).not.toMatch(/outbound access|rotat|rejected/i);
     expect(unavailable).not.toBe(kindFailureReason({ error: "proof_unreachable" }));
   });
 
-  it("words an unreachable cloud token endpoint as a reachability fault, not a bad credential", () => {
+  it("words an unreachable cloud cloud sign-in service as a reachability fault, not a bad credential", () => {
     const unreachable = kindFailureReason({ error: "token_endpoint_unreachable" });
-    expect(unreachable).toMatch(/token endpoint/);
-    expect(unreachable).toMatch(/keeps retrying/);
+    expect(unreachable).toMatch(/cloud sign-in service/);
+    expect(unreachable).toMatch(/keeps trying/);
     expect(unreachable).not.toMatch(/rotat|rejected/i);
     expect(unreachable).not.toBe(kindFailureReason({ error: "unauthorized" }));
   });
 
   it("words every failure class for an operator", () => {
-    expect(kindFailureReason({ error: "record_rejected" })).toBe("some objects could not be indexed, everything else is current");
-    expect(kindFailureReason({ error: "record_limit" })).toBe("too many objects for the safety limit");
-    expect(kindFailureReason({ error: "storage_unavailable" })).toBe("the history database is unavailable, so the latest read could not be saved");
-    expect(kindFailureReason({ error: "storage_rejected" })).toBe("the history database refused to save the latest read");
-    expect(kindFailureReason({ error: "incomplete_pages" })).toBe("the listing could not be paged through");
-    expect(kindFailureReason({ error: "commit_conflict" })).toBe("credentials rotated mid-sync, retrying");
-    expect(kindFailureReason({ error: "forbidden" })).toBe("permission denied");
-    expect(kindFailureReason({ error: "unauthorized" })).toBe("cluster credentials are unavailable or rejected");
-    expect(kindFailureReason({ error: "timeout" })).toBe("the cluster is slow or rate-limiting reads");
-    expect(kindFailureReason({ error: "throttled" })).toBe("the cluster is slow or rate-limiting reads");
-    expect(kindFailureReason({ error: "unavailable" })).toBe("the cluster read failed");
-    expect(kindFailureReason({ error: "budget_exhausted" })).toBe("the read budget for this sync ran out");
-    expect(kindFailureReason({ error: "namespace_scope" })).toBe("readable only in some namespaces");
-    expect(kindFailureReason({ error: "unsupported" })).toBe("the cluster does not support this read");
-    expect(kindFailureReason({ error: "not_a_class_this_build_knows" })).toBe("the last sync attempt at this resource type failed");
-    expect(kindFailureReason({})).toBe("the last sync attempt at this resource type failed");
+    expect(kindFailureReason({ error: "record_rejected" })).toBe("Some objects could not be read. Everything else is up to date.");
+    expect(kindFailureReason({ error: "record_limit" })).toBe("There are too many objects to read them all.");
+    expect(kindFailureReason({ error: "storage_unavailable" })).toBe("The history database did not answer, so the latest data could not be saved.");
+    expect(kindFailureReason({ error: "storage_rejected" })).toBe("The history database refused to save the latest data.");
+    expect(kindFailureReason({ error: "incomplete_pages" })).toBe("The cluster did not return the full list.");
+    expect(kindFailureReason({ error: "commit_conflict" })).toBe("The cluster credentials changed during the sync. Versus is trying again.");
+    expect(kindFailureReason({ error: "forbidden" })).toBe("The connector has no permission to read this.");
+    expect(kindFailureReason({ error: "unauthorized" })).toBe("The cluster credentials are missing or were rejected.");
+    expect(kindFailureReason({ error: "timeout" })).toBe("The cluster is slow to answer or is limiting reads.");
+    expect(kindFailureReason({ error: "throttled" })).toBe("The cluster is slow to answer or is limiting reads.");
+    expect(kindFailureReason({ error: "unavailable" })).toBe("The cluster could not be read.");
+    expect(kindFailureReason({ error: "budget_exhausted" })).toBe("This sync ran out of time. The rest is read in the next one.");
+    expect(kindFailureReason({ error: "namespace_scope" })).toBe("The connector can read this only in some namespaces.");
+    expect(kindFailureReason({ error: "unsupported" })).toBe("The cluster does not offer this data.");
+    expect(kindFailureReason({ error: "not_a_class_this_build_knows" })).toBe("The last read of this resource type failed. Versus tries again on the next sync.");
+    expect(kindFailureReason({})).toBe("The last read of this resource type failed. Versus tries again on the next sync.");
   });
 
   it("treats an errored, a partial, or a classed partial kind as unusable, and nothing else", () => {
@@ -248,7 +248,7 @@ describe("Cluster sync health", () => {
   it("names the four classified states with one set of words", () => {
     expect(syncHealthStateLabel("ready")).toBe("Ready");
     expect(syncHealthStateLabel("preparing")).toBe("Preparing");
-    expect(syncHealthStateLabel("degraded")).toBe("Degraded");
+    expect(syncHealthStateLabel("degraded")).toBe("Incomplete");
     expect(syncHealthStateLabel("failed")).toBe("Failed");
   });
 
@@ -331,8 +331,8 @@ describe("Cluster sync health", () => {
     expect(health.problems).toEqual([]);
     expect(health.kinds).toEqual([]);
     expect(health.unreadable).toEqual([
-      { kind: "Secret", error: "forbidden", reason: "permission denied" },
-      { kind: "ServiceAccount", error: "forbidden", reason: "permission denied" },
+      { kind: "Secret", error: "forbidden", reason: "The connector has no permission to read this." },
+      { kind: "ServiceAccount", error: "forbidden", reason: "The connector has no permission to read this." },
     ]);
   });
 
@@ -347,7 +347,7 @@ describe("Cluster sync health", () => {
     });
     expect(health.state).toBe("failed");
     expect(health.kinds).toEqual(["Pod"]);
-    expect(health.problems.map((problem) => problem.reason)).toEqual(["the cluster is slow or rate-limiting reads"]);
+    expect(health.problems.map((problem) => problem.reason)).toEqual(["The cluster is slow to answer or is limiting reads."]);
     expect(health.unreadable.map((entry) => entry.kind)).toEqual(["Secret"]);
   });
 
@@ -442,7 +442,7 @@ describe("Cluster sync health", () => {
     const health = reportSyncHealth({ state: "syncing", age_s: 4, partial: false, kinds: { Pod: pending, Node: kind() }, total_kinds: 2, ready_kinds: 1, failing_kinds: 0, pending_kinds: 1, truncated: false });
     expect(health.state).toBe("preparing");
     expect(health.problems).toEqual([]);
-    expect(kindFailureReason({ error: "authority_pending" })).toBe("checking access to this resource type after a permission change");
+    expect(kindFailureReason({ error: "authority_pending" })).toBe("Permissions changed, so access is being checked again.");
   });
 
   it("still reports a real failure on another kind while one kind waits on an authority check", () => {
@@ -451,7 +451,7 @@ describe("Cluster sync health", () => {
     const health = reportSyncHealth({ state: "syncing", age_s: 4, partial: true, kinds: { Pod: pending, Secret: dropped }, total_kinds: 2, ready_kinds: 0, failing_kinds: 1, pending_kinds: 1, truncated: false });
     expect(health.state).toBe("degraded");
     expect(health.kinds).toEqual(["Secret"]);
-    expect(health.problems[0]).toMatchObject({ kind: "Secret", error: "record_rejected", reason: "some objects could not be indexed, everything else is current" });
+    expect(health.problems[0]).toMatchObject({ kind: "Secret", error: "record_rejected", reason: "Some objects could not be read. Everything else is up to date." });
   });
 });
 
@@ -470,7 +470,7 @@ describe("History save delay notice", () => {
 
   // Local noon on the saved day, so the fixed clock never crosses midnight in any time zone.
   const localNoon = (iso: string, days = 0) => { const day = new Date(iso); return new Date(day.getFullYear(), day.getMonth(), day.getDate() + days, 12).getTime(); };
-  const time = new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const time = new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 
   it("labels a save time from today in local hours and minutes only", () => {
     const delay = historySaveDelay(save(at));

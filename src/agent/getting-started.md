@@ -22,12 +22,12 @@ By the end you'll have:
 
 ## 1. Make a working folder
 
-Create a folder to hold the agent's settings, source list, and saved
-data. Anything in here is yours — the agent only reads from
-`/app/config` and writes to `/app/data` inside the container.
+Create a folder to hold the agent's settings, source list, and logs.
+Anything in here is yours — the agent only reads it. What the agent
+learns is saved in a Docker volume.
 
 ```bash
-mkdir -p versus-agent/{config,data,logs}
+mkdir -p versus-agent/{config,logs}
 cd versus-agent
 ```
 
@@ -38,7 +38,6 @@ versus-agent/
 ├── config/
 │   ├── config.yaml          # main settings (step 2)
 │   └── agent_sources.yaml   # list of log sources (step 3)
-├── data/                    # agent state is saved here
 └── logs/                    # the file the agent will read
 ```
 
@@ -116,15 +115,16 @@ sources:
     enable: true
     file:
       path: /app/logs/my-app.log
+      cursor_path: /app/data/my-app.cursor   # where Versus saves how far it has read
       format: text             # "text" or "json"
       from_beginning: true     # read the whole file on first start
 ```
 
 ## 4. Run with Docker
 
-Mount four things from your machine: the two config files, the data
-folder (so the learned catalog survives restarts), and the logs folder
-(so the agent can read your application's log file).
+Mount the two config files and the logs folder from your machine, so the
+agent can read your application's log file. The `versus-data` volume keeps
+the learned catalog across restarts.
 
 > **Reminder.** The agent is **off by default**. Nothing in this
 > guide happens until you set `AGENT_ENABLE=true`.
@@ -134,7 +134,7 @@ docker run -d \
   --name versus-agent \
   -p 3000:3000 \
   -v "$PWD/config:/app/config:ro" \
-  -v "$PWD/data:/app/data" \
+  -v versus-data:/app/data \
   -v "$PWD/logs:/app/logs:ro" \
   -e AGENT_ENABLE=true \
   -e AGENT_MODE=training \
@@ -222,9 +222,9 @@ sidebar:
 
 - **Status** — a summary of the catalog: how many patterns the
   agent has learned and whether it's still growing.
-- **Patterns** — every learned pattern, sorted by how often it has
-  been seen. Click any row to open its detail view (template,
-  first/last seen, sighting count, and the labels you add).
+- **Agent Learning → Logs** — every learned pattern, grouped by
+  service. Open one to see its full text, first and last seen
+  times, count, and the tags you add.
 
 ## 7. Switch to your real log file
 
@@ -233,14 +233,16 @@ one:
 
 1. Stop the agent: `docker stop versus-agent`.
 2. Edit `config/agent_sources.yaml` so `file.path` points at your
-   application's log file (mount it read-only into `/app/logs`).
-3. (Optional) Clear the learned catalog from the **Patterns** page
-   in the UI so the agent starts fresh.
-4. Start the agent again.
+   application's log file (mount it read-only into `/app/logs`). User
+   `65532`, which Versus runs as, must be able to read the file.
+3. Start the agent again.
+4. (Optional) Click **Clear all patterns** on **Agent Learning →
+   Logs** to drop what it learned from the test file.
 
 After a few days in training, when the new-pattern rate has
 flattened, switch `AGENT_MODE` to `shadow` and review the
-"would-have-alerted" entries on the **Shadow** page for one release
+"would-have-alerted" entries under **AI → Decisions**, on the
+**Shadow** tab, for one release
 cycle before going to `detect`. See
 [Shadow Mode](./shadow-mode.md) for the review steps.
 
@@ -258,10 +260,9 @@ No. Training only watches. The agent learns templates and saves
 them to the catalog. No Slack, no email, no on-call.
 
 **Q: Where can I see what the agent has learned?**
-Open the **Patterns** page in the UI. Each entry shows the
-pattern ID, the template the agent learned, when it was first and
-last seen, how many times it has been seen, an average rate, the
-filter rule that matched it, and any labels you add.
+Open **Agent Learning → Logs**. Each pattern shows how many times
+it has been seen, when it was last seen, its usual rate and its
+verdict. Open one for its rule, tags and an example log line.
 
 **Q: What if my log file rotates?**
 The file reader notices rotation by comparing the file's current
@@ -284,11 +285,10 @@ Three ways, easiest first:
 1. Make `agent.regex.default_pattern` stricter (or set it to empty
    and only use named rules) so noisy lines never reach the
    grouper.
-2. Delete bad patterns one by one from the **Patterns** page in
-   the UI.
-3. Wipe and start over: stop the agent, clear all patterns from
-   the **Patterns** page, and restart. You'll lose your training
-   history.
+2. Delete bad patterns one by one: open the pattern from **Agent
+   Learning → Logs** and click **Delete**.
+3. Start over: click **Clear all patterns** on the same page.
+   You'll lose your training history.
 
 **Q: Can I run multiple agents against the same Redis?**
 Yes, as long as the source `name`s are different (bookmark keys

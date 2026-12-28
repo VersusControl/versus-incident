@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"sync"
+
+	"github.com/VersusControl/versus-incident/pkg/safego"
 )
 
 // -----------------------------------------------------------------------------
@@ -91,8 +93,10 @@ func serviceOverride() ServiceOverride {
 // manual override wins over regex detection identically for all three source
 // types. A nil resolver (no override wired) returns in.Service — one nil-check,
 // no allocation. A resolver that returns ("", true) or a blank service is
-// ignored (never blanks a real attribution).
-func ResolveServiceOverride(ctx context.Context, in ServiceOverrideInput) string {
+// ignored (never blanks a real attribution), and so is one that panics.
+func ResolveServiceOverride(ctx context.Context, in ServiceOverrideInput) (service string) {
+	service = in.Service
+	defer safego.Recover("agent service override")
 	if r := serviceOverride(); r != nil {
 		if svc, ok := r.ResolveService(ctx, in); ok && svc != "" {
 			return svc

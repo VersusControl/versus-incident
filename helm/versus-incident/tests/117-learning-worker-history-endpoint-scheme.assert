@@ -1,0 +1,2 @@
+# EXPECT_FAIL
+learningWorker\.history\.s3\.endpoint must be an http or https URL

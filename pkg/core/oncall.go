@@ -2,12 +2,15 @@ package core
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"log"
+	"log/slog"
 	"sync"
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/config"
+	"github.com/VersusControl/versus-incident/pkg/logging"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/VersusControl/versus-incident/pkg/utils"
 	"github.com/aws/aws-sdk-go-v2/service/ssmincidents"
 	"github.com/redis/go-redis/v9"
@@ -21,10 +24,66 @@ type OnCallProvider interface {
 // Function that will be implemented in the common package to avoid circular imports
 var CreateOnCallProvider func(cfg *config.Config, awsClient *ssmincidents.Client) (OnCallProvider, error)
 
-// OnCallWorkflow coordinates on-call escalation with a single provider
+// OnCallWorkflow pages through a single provider. The waits for an
+// acknowledgement are kept with the incidents (storage.PendingDeliveryStore).
 type OnCallWorkflow struct {
 	provider    OnCallProvider
 	redisClient redis.UniversalClient
+	// sendTimeout bounds each provider call; zero means
+	// config.DefaultSendTimeout.
+	sendTimeout time.Duration
+	// marking bounds the writes of marks that run at the same time.
+	marking chan struct{}
+}
+
+const (
+	// markLimit bounds one write of marks.
+	markLimit = 3 * time.Second
+	// markMargin is how long a mark outlives the wait.
+	markMargin = 3 * time.Hour
+)
+
+var markWarnings logging.Throttle
+
+// MarkWaiting notes in Redis that incidents wait for an acknowledgement.
+// Versions up to 1.4 take one only for an incident with this mark, so during a
+// rolling update it works on every replica. Nothing else reads it: without
+// Redis on-call works the same. It does not wait for the write.
+func (w *OnCallWorkflow) MarkWaiting(ids []string, wait time.Duration) {
+	w.mark("mark incidents that wait", func(ctx context.Context) error {
+		_, err := w.redisClient.Pipelined(ctx, func(pipe redis.Pipeliner) error {
+			for _, id := range ids {
+				pipe.Set(ctx, id, "pending", wait+markMargin)
+			}
+			return nil
+		})
+		return err
+	})
+}
+
+// ClearWaiting removes the mark of an acknowledged incident, so a replica with
+// an earlier version does not page for it either.
+func (w *OnCallWorkflow) ClearWaiting(id string) {
+	w.mark("clear the mark of an incident", func(ctx context.Context) error { return w.redisClient.Del(ctx, id).Err() })
+}
+
+func (w *OnCallWorkflow) mark(what string, write func(context.Context) error) {
+	if w == nil || w.redisClient == nil {
+		return
+	}
+	select {
+	case w.marking <- struct{}{}:
+	default:
+		return
+	}
+	safego.Go("on-call: "+what, func() {
+		defer func() { <-w.marking }()
+		ctx, cancel := context.WithTimeout(context.Background(), markLimit)
+		defer cancel()
+		if err := write(ctx); err != nil {
+			markWarnings.Fail(slog.LevelDebug, what, "redis", "on-call: could not %s in Redis: %s", what, utils.SafeErrorText(err))
+		}
+	})
 }
 
 // Global instance for singleton access
@@ -33,43 +92,9 @@ var (
 	once           sync.Once
 )
 
-// onCallWaitUnit is the unit of OnCallConfig.WaitMinutes. Tests shorten it.
-var onCallWaitUnit = time.Minute
-
-// DelayedOnCallRecorder receives the outcome of an escalation that fired after
-// the acknowledgement wait: nil when the provider accepted it, else the
-// provider's error. The caller of Start has already returned by then, so this
-// is the only way the result reaches the stored incident.
-type DelayedOnCallRecorder func(incidentID string, err error)
-
-var (
-	delayedOnCallMu       sync.Mutex
-	delayedOnCallRecorder DelayedOnCallRecorder
-)
-
-// SetDelayedOnCallRecorder registers the recorder for delayed escalation
-// outcomes. Last call wins; nil clears it.
-func SetDelayedOnCallRecorder(r DelayedOnCallRecorder) {
-	delayedOnCallMu.Lock()
-	defer delayedOnCallMu.Unlock()
-	delayedOnCallRecorder = r
-}
-
-func recordDelayedOnCall(incidentID string, err error) {
-	delayedOnCallMu.Lock()
-	r := delayedOnCallRecorder
-	delayedOnCallMu.Unlock()
-	if r != nil {
-		r(incidentID, err)
-	}
-}
-
 // NewOnCallWorkflow creates a new on-call workflow with the given provider
 func NewOnCallWorkflow(redisClient redis.UniversalClient, provider OnCallProvider) *OnCallWorkflow {
-	return &OnCallWorkflow{
-		provider:    provider,
-		redisClient: redisClient,
-	}
+	return &OnCallWorkflow{provider: provider, redisClient: redisClient, marking: make(chan struct{}, 8)}
 }
 
 // InitOnCallWorkflow initializes the global singleton instance
@@ -80,11 +105,12 @@ func InitOnCallWorkflow(awsClient *ssmincidents.Client, redisClient redis.Univer
 
 		provider, err := CreateOnCallProvider(cfg, awsClient)
 		if err != nil {
-			log.Printf("Warning: Failed to create on-call provider: %v", err)
+			log.Printf("on-call: nobody can be paged, because the on-call provider could not be set up; check the oncall settings: %s", utils.SafeErrorText(err))
 			provider = nil // No provider
 		}
 
 		onCallWorkflow = NewOnCallWorkflow(redisClient, provider)
+		onCallWorkflow.sendTimeout = cfg.Alert.SendLimit()
 		log.Println("On-call workflow initialized")
 	})
 }
@@ -114,100 +140,30 @@ func SetOnCallWorkflow(w *OnCallWorkflow) {
 	onCallWorkflow = w
 }
 
-// triggerProvider triggers the on-call provider
-func (w *OnCallWorkflow) triggerProvider(ctx context.Context, incidentID string, cfg *config.OnCallConfig) error {
-	if err := w.provider.TriggerOnCall(ctx, incidentID, cfg); err != nil {
-		// Provider errors can carry a credential in the request URL; redact
-		// before the error is stored on the incident, returned or logged.
-		return utils.SafeError(err)
-	}
-	return nil
-}
+// ErrNoProvider says that nobody can be paged until a restart.
+var ErrNoProvider = errors.New("Versus could not set up the on-call provider when it started. Check the on-call settings and restart it")
 
-// Start initiates the on-call workflow for an incident
-func (w *OnCallWorkflow) Start(incidentID string, oc config.OnCallConfig) error {
-	return w.StartContext(context.Background(), incidentID, oc)
-}
+// HasProvider reports whether there is anything to page through.
+func (w *OnCallWorkflow) HasProvider() bool { return w != nil && w.provider != nil }
 
-// StartContext bounds initial delivery and queue admission by the caller's budget.
-// Once admitted, a delayed escalation outlives the request that queued it.
-func (w *OnCallWorkflow) StartContext(ctx context.Context, incidentID string, oc config.OnCallConfig) error {
+// Page pages on-call for an incident now, under the send limit.
+func (w *OnCallWorkflow) Page(ctx context.Context, incidentID string, oc config.OnCallConfig) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if w == nil || w.redisClient == nil {
-		return fmt.Errorf("the on-call workflow hasn't been properly initialized")
+	if !w.HasProvider() {
+		return ErrNoProvider
 	}
-
-	if w.provider == nil {
-		return fmt.Errorf("no on-call provider available")
+	limit := w.sendTimeout
+	if limit <= 0 {
+		limit = config.DefaultSendTimeout
 	}
-
-	// If WaitMinutes is 0, trigger immediately
-	if oc.WaitMinutes == 0 {
-		return w.triggerProvider(ctx, incidentID, &oc)
-	}
-
-	// Store incident in Redis with expiration time
-	expiration := time.Duration(oc.WaitMinutes)*onCallWaitUnit + 1*time.Minute
-
-	if err := w.redisClient.Set(ctx, incidentID, "pending", expiration).Err(); err != nil {
-		return fmt.Errorf("failed to store incident %s in Redis: %v", incidentID, err)
-	}
-
-	log.Printf("Incident %s queued with %d minute wait period", incidentID, oc.WaitMinutes)
-
-	// Start timer to check for acknowledgment
-	go func() {
-		ctx := context.Background()
-		<-time.After(time.Duration(oc.WaitMinutes) * onCallWaitUnit)
-
-		// Check if incident is still pending
-		exists, err := w.redisClient.Exists(ctx, incidentID).Result()
-		if err != nil {
-			log.Printf("Failed to check incident %s in Redis: %v", incidentID, err)
-			return
-		}
-
-		if exists == 1 {
-			// If still pending, trigger on-call and write the outcome back to
-			// the incident: intake already answered "escalation queued", so a
-			// provider refusal would otherwise only reach the process log.
-			err := w.triggerProvider(ctx, incidentID, &oc)
-			if err != nil {
-				log.Printf("Failed to trigger provider: %v", err)
-			}
-			recordDelayedOnCall(incidentID, err)
-
-			// Remove from Redis
-			if err := w.redisClient.Del(ctx, incidentID).Err(); err != nil {
-				log.Printf("Failed to delete incident %s from Redis: %v", incidentID, err)
-			}
-		}
-	}()
-
-	return nil
-}
-
-// Ack acknowledges an incident to prevent escalation
-func (w *OnCallWorkflow) Ack(incidentID string) error {
-	if w == nil || w.redisClient == nil {
-		return fmt.Errorf("the on-call workflow hasn't been properly initialized")
-	}
-
-	// Delete incident from Redis to prevent escalation
-	ctx := context.Background()
-	exists, _ := w.redisClient.Exists(ctx, incidentID).Result()
-
-	if exists == 1 {
-		if err := w.redisClient.Del(ctx, incidentID).Err(); err != nil {
-			return fmt.Errorf("failed to acknowledge incident %s: %v", incidentID, err)
-		}
-		return nil
-	}
-
-	return fmt.Errorf("incident does not exist or was already acknowledged")
+	// Provider errors can carry a credential in the request URL; redact
+	// before the error is stored on the incident, returned or logged.
+	return utils.SafeError(callWithin(ctx, limit, "the on-call provider", func(ctx context.Context) error {
+		return w.provider.TriggerOnCall(ctx, incidentID, &oc)
+	}))
 }

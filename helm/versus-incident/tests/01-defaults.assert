@@ -3,6 +3,12 @@ gateway_secret: \$\{GATEWAY_SECRET\}
 !gateway_secret: ""
 gateway_secret: "[A-Za-z0-9+/]{80,}={0,2}"
 storage:
+max_history_bytes: 50331648$
+send_timeout: "10s"
+max_request_bytes: 1048576$
+max_alerts_per_request: 500$
+max_waiting_alerts: 100000$
+max_waiting_alerts_per_source: 10000$
 - name: STORAGE_TYPE
 mountPath: /app/data
 emptyDir: \{\}
@@ -11,3 +17,6 @@ emptyDir: \{\}
 !AGENT_AI_ENABLE
 !STORAGE_FILE_DATA_DIR
 !kind: PersistentVolumeClaim
+!- name: ALERT_TOKENS
+!alert_tokens:
+other_channel_ids: \[\]

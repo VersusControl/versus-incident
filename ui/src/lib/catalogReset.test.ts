@@ -59,7 +59,7 @@ describe("api client: flush + combined reset removed, scoped clears added", () =
   });
 });
 
-describe("PatternsPage: no flush control, patterns-only Clear all logs", () => {
+describe("PatternsPage: no flush control, patterns-only Clear all patterns", () => {
   it("drops every flush reference", () => {
     expect(patternsPage.includes("flush")).toBe(false);
     expect(patternsPage.includes("Flush")).toBe(false);
@@ -70,9 +70,9 @@ describe("PatternsPage: no flush control, patterns-only Clear all logs", () => {
     expect(patternsPage.includes("resetCatalog")).toBe(false);
   });
 
-  it("wires Clear all logs through api.clearPatterns", () => {
+  it("wires Clear all patterns through api.clearPatterns", () => {
     expect(patternsPage.includes("api.clearPatterns")).toBe(true);
-    expect(patternsPage.includes("Clear all logs")).toBe(true);
+    expect(patternsPage.includes("Clear all patterns")).toBe(true);
   });
 
   it("confirms the wipe with a danger-toned dialog and log-scoped copy", () => {

@@ -4,7 +4,7 @@ import { ArrowUpRight, CheckCircle2, ChevronDown, CircleHelp, LayoutGrid, List, 
 import type { ServiceHealthAvailability, ServiceHealthService, ServiceHealthSignalEvidence, ServiceHealthSnapshot } from "@/lib/api";
 import { fmtAbs } from "@/lib/format";
 import { PeekField, PeekPanel } from "@/components/PeekPanel";
-import { healthDataLabel, healthMeasureLabel, healthReasonLabel, serviceDisplayName } from "@/lib/serviceHealthPresentation";
+import { healthDataLabel, healthMeasureLabel, healthReasonLabel, isLogGap, serviceDisplayName } from "@/lib/serviceHealthPresentation";
 import "./ServiceHeatmap.css";
 
 type EvidenceMode = "combined" | "logs" | "incidents" | "latency" | "request_error_ratio" | "throughput" | "regression";
@@ -225,7 +225,7 @@ function EvidenceRows({ evidence }: { evidence: ServiceHealthSignalEvidence[] })
       <dl className="grid grid-cols-2 gap-x-5 gap-y-3 pb-4 text-sm sm:grid-cols-3">
         {item.availability.state !== "ready" && <PeekField label="State">{healthReasonLabel(item.availability.reason_code, item.availability.state)}</PeekField>}
         <PeekField label="Operation">{item.operation || "Service-wide"}</PeekField>
-        <PeekField label="Observed">{validTime(item.observed_at) ? fmtAbs(item.observed_at) : "Not observed"}</PeekField>
+        <PeekField label="Observed">{validTime(item.observed_at) ? fmtAbs(item.observed_at) : "No data"}</PeekField>
         <PeekField label="Signal">{item.signal_ref || "Not provided"}</PeekField>
         <PeekField label="Fresh until">{validTime(item.fresh_until) ? fmtAbs(item.fresh_until!) : "Not provided"}</PeekField>
         {item.provenance && <PeekField label="Measurement">{sourceLabel(item.provenance)}</PeekField>}
@@ -300,7 +300,7 @@ function ServiceHealthDetail({ service, snapshot }: { service: ServiceHealthServ
         <summary className="cursor-pointer text-sm font-medium text-ink-200">Measurement diagnostics</summary>
         <dl className="mt-4 grid grid-cols-2 gap-4 text-sm sm:grid-cols-3">
           <PeekField label="Data used">{healthDataLabel(service.assessment_basis)}</PeekField>
-          <PeekField label="Last log received">{validTime(service.logs.latest_observation) ? fmtAbs(service.logs.latest_observation!) : "Not observed"}</PeekField>
+          <PeekField label="Last log received">{validTime(service.logs.latest_observation) ? fmtAbs(service.logs.latest_observation!) : "No data"}</PeekField>
           {service.assessment && <PeekField label="Assessment">{healthReasonLabel(assessmentAvailability.reason_code, assessmentAvailability.state)}</PeekField>}
           {service.assessment && <PeekField label="Assessed">{validTime(service.assessment.assessed_at) ? fmtAbs(service.assessment.assessed_at) : "Not assessed"}</PeekField>}
         </dl>
@@ -320,7 +320,7 @@ function ServiceHealthDetail({ service, snapshot }: { service: ServiceHealthServ
         <PeekField label="New">{logValue(service, service.logs.new_patterns)}</PeekField>
         <PeekField label="Unrecognized">{logValue(service, service.logs.unknown_patterns)}</PeekField>
         <PeekField label="Spikes">{logValue(service, service.logs.spiking_patterns)}</PeekField>
-        <PeekField label="Latest">{validTime(service.logs.latest_observation) ? fmtAbs(service.logs.latest_observation!) : "Not observed"}</PeekField>
+        <PeekField label="Latest">{validTime(service.logs.latest_observation) ? fmtAbs(service.logs.latest_observation!) : "No data"}</PeekField>
       </dl>
     </section>}
   </div>;
@@ -354,6 +354,8 @@ function coverageLabel(service: ServiceHealthService): string | null {
   if (state === "ready" && measured(service)) {
     return service.logs.estimated ? "Estimated counts" : null;
   }
+  // The page's warning icon says this once; the service's own panel says it for the service.
+  if (isLogGap(service.availability.logs?.reason_code) && measured(service)) return null;
   return healthReasonLabel(service.availability.logs?.reason_code, state);
 }
 
@@ -467,7 +469,7 @@ export function ServiceHealthExplorer({
             className={`heatmap-service ${view === "list" ? "heatmap-service-row" : ""}`}>
             <div className="min-w-0"><div className="mb-2 flex items-center justify-between gap-2"><Impact service={service} /><ArrowUpRight size={14} className="shrink-0 text-ink-400" aria-hidden /></div>
               <h4 className="break-words text-sm font-semibold text-ink-50 [overflow-wrap:anywhere]">{serviceDisplayName(service.service)}</h4>
-              {(mode === "combined" || mode === "logs") && service.availability.logs?.state !== "ready" && <p className="mt-1 text-2xs text-ink-200">{coverageLabel(service)}</p>}
+              {(mode === "combined" || mode === "logs") && service.availability.logs?.state !== "ready" && coverageLabel(service) && <p className="mt-1 text-2xs text-ink-200">{coverageLabel(service)}</p>}
             </div>
             <EvidenceValues service={service} snapshot={snapshot} mode={mode} />
           </button>)}

@@ -32,11 +32,11 @@ func RegisterGatewaySessionRoutes(router fiber.Router) {
 
 func createGatewaySession(c *fiber.Ctx) error {
 	if !middleware.GatewayAuthEnabled() {
-		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "unauthorized"})
+		return refusal{fiber.StatusUnauthorized, "gateway_sign_in_off", "Signing in with the gateway secret is off here. Use another way to sign in."}.send(c)
 	}
 	secret := config.GetConfig().GatewaySecret
 	if secret == "" || !secureEqual(c.Get("X-Gateway-Secret"), secret) {
-		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "unauthorized"})
+		return refusal{fiber.StatusUnauthorized, "unauthorized", "This gateway secret is not correct. Check it, then try again."}.send(c)
 	}
 
 	now := time.Now()
@@ -57,7 +57,7 @@ func deleteGatewaySession(c *fiber.Ctx) error {
 	secret := config.GetConfig().GatewaySecret
 	if token := c.Cookies(gatewaySessionCookieName); token != "" && validGatewaySession(token, secret, time.Now()) {
 		if !requestHasSameOrigin(c) {
-			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "invalid request origin"})
+			return answerOtherOrigin.send(c)
 		}
 	}
 	c.Cookie(&fiber.Cookie{

@@ -20,7 +20,7 @@ export const ADMIN_SECTIONS: readonly SettingsSectionDef[] = [
   {
     id: "mode",
     group: "Runtime",
-    label: "Runtime mode",
+    label: "Agent mode",
     description: "Choose whether the agent learns, observes, or alerts.",
     enterprise: true,
   },
@@ -35,7 +35,7 @@ export const ADMIN_SECTIONS: readonly SettingsSectionDef[] = [
     id: "channels",
     group: "Notifications",
     label: "Channels",
-    description: "Runtime credentials and delivery for each notification channel.",
+    description: "Credentials and delivery for each notification channel.",
     enterprise: true,
   },
   {
@@ -141,15 +141,15 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
     id: "agent-patterns",
     group: "Agent",
     label: "Pattern learning",
-    description: "Catalog, miner, pre-filter rules, and service detection.",
+    description: "Pattern grouping, log line filter and service detection.",
     readOnly: true,
     docsUrl: AGENT_CONFIG_DOCS,
   },
   {
     id: "spike",
     group: "Agent",
-    label: "Spike baseline",
-    description: "The baseline volume spikes are scored against.",
+    label: "Spikes",
+    description: "What the agent compares log volume with.",
   },
   {
     id: "reports",

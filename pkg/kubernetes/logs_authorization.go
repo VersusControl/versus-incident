@@ -3,6 +3,8 @@ package kubernetes
 import (
 	"context"
 	"time"
+
+	"github.com/VersusControl/versus-incident/pkg/safego"
 )
 
 type logStreamAuthorizationKey struct{}
@@ -35,8 +37,10 @@ func logStreamAuthorizationContext(parent context.Context) (context.Context, fun
 		return ctx, cancel, nil
 	}
 	done := make(chan struct{})
-	go func() {
+	safego.Go("kubernetes log access check", func() {
 		defer close(done)
+		// Access that is no longer checked ends the stream.
+		defer cancel()
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {
@@ -50,7 +54,7 @@ func logStreamAuthorizationContext(parent context.Context) (context.Context, fun
 				}
 			}
 		}
-	}()
+	})
 	return ctx, func() { cancel(); <-done }, nil
 }
 
@@ -68,8 +72,10 @@ func (service *Service) logStreamAccessContext(parent context.Context) (context.
 	}
 	ctx, cancel := context.WithCancel(authorized)
 	done := make(chan struct{})
-	go func() {
+	safego.Go("kubernetes log access check", func() {
 		defer close(done)
+		// Access that is no longer checked ends the stream.
+		defer cancel()
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {
@@ -86,6 +92,6 @@ func (service *Service) logStreamAccessContext(parent context.Context) (context.
 				}
 			}
 		}
-	}()
+	})
 	return ctx, func() { cancel(); <-done; stopAuthorization() }, nil
 }

@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="350" viewBox="0 0 760 350" style="max-width:100%;height:auto" role="img" aria-label="On the left, three raw checkout-api lines, payment declined for order 81723, 81731 and 81802 with card_expired, at three different times, with the time and the order ID highlighted as the only parts that change; on the right, the Agent Learning Logs rows built from them: after these three lines the pattern payment declined for order star (card_expired) has a count of 3 and the verdict Still learning 3 of 100; after a day of training the same pattern has a count of 129,600, a normal rate of about one and a half per second, and the verdict Known">
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="350" viewBox="0 0 760 350" style="max-width:100%;height:auto" role="img" aria-label="On the left, three raw checkout-api lines, payment declined for order 81723, 81731 and 81802 with card_expired, at three different times, with the time and the order ID highlighted as the only parts that change; on the right, the Agent Learning Logs rows built from them: after these three lines the pattern payment declined for order star (card_expired) has a count of 3 and the verdict Still learning, seen 3 of 100 times; after a day of training the same pattern has a count of 129,600, a usual rate of about one and a half per second, and the verdict Known">
   <title>Training turns repeating lines into patterns</title>
-  <desc>Left: three raw checkout-api lines that differ only by order ID and time; right: the Logs page row for the learned pattern, first Still learning with a count of 3, then Known after a day with a normal rate of about one and a half per second</desc>
+  <desc>Left: three raw checkout-api lines that differ only by order ID and time; right: the Logs page row for the learned pattern, first Still learning with a count of 3, then Known after a day with a usual rate of about one and a half per second</desc>
   <defs>
     <style>
       text{font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;fill:#000000}
@@ -21,7 +21,7 @@
   <rect width="760" height="350" fill="#FFFFFF"/>
 
   <text x="24" y="40" class="pt">Training turns repeating lines into patterns</text>
-  <text x="24" y="64" class="f13 sec">Lines that differ only by an ID or a time become one pattern with a normal rate</text>
+  <text x="24" y="64" class="f13 sec">Lines that differ only by an ID or a time become one pattern with a usual rate</text>
 
   <!-- panels -->
   <rect x="20" y="84" width="340" height="246" rx="12" fill="#F2F5F8"/>
@@ -51,11 +51,12 @@
   <text x="416" y="132" class="f12 sec">After these 3 lines</text>
   <rect x="416" y="142" width="308" height="66" rx="10" fill="#FFFFFF" stroke="#C3CED8"/>
   <text x="428" y="162" class="f12 b nm">checkout-api</text>
-  <rect x="562" y="149" width="150" height="18" rx="9" fill="#F2F5F8" stroke="#9AA9B6"/>
-  <text x="637" y="162" class="f11 nm mid">Still learning 3 / 100</text>
+  <rect x="622" y="149" width="90" height="18" rx="9" fill="#F2F5F8" stroke="#9AA9B6"/>
+  <text x="667" y="162" class="f11 nm mid">Still learning</text>
   <rect class="hl" x="588" y="173" width="22" height="12" rx="2"/>
   <text x="428" y="182" class="c f10">payment declined for order &lt;*&gt; (card_expired)</text>
   <text x="428" y="200" class="f11 sec">Count 3</text>
+  <text x="540" y="200" class="f11 sec">Seen 3 of 100 times</text>
 
   <text x="416" y="230" class="f12 sec">After a day of training</text>
   <rect x="416" y="240" width="308" height="66" rx="10" fill="#FFFFFF" stroke="#12222F" stroke-width="1.5"/>
@@ -65,7 +66,7 @@
   <rect class="hl" x="588" y="271" width="22" height="12" rx="2"/>
   <text x="428" y="280" class="c f10">payment declined for order &lt;*&gt; (card_expired)</text>
   <text x="428" y="298" class="f11 sec">Count 129,600</text>
-  <text x="540" y="298" class="f11 b nm">Normal ≈ 1.5/s</text>
+  <text x="540" y="298" class="f11 b nm">Usual rate ≈ 1.5/s</text>
 
   <!-- flow -->
   <path class="flow" d="M366 207H393" marker-end="url(#a)"/>

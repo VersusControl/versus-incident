@@ -47,6 +47,7 @@ import { buildLogsBulkActions } from "@/lib/bulkSelect";
 import { useBulkSelection } from "@/lib/useBulkSelection";
 import { Pagination } from "@/components/Pagination";
 import { usePagination } from "@/lib/pagination";
+import { usePermission } from "@/lib/usePermission";
 import { SortHeader } from "@/components/SortHeader";
 import { nextSort, sortSignature, type SortState } from "@/lib/sortRows";
 import { useToast } from "@/components/toastContext";
@@ -63,6 +64,8 @@ import { useFacetFilters } from "@/lib/useFacetFilters";
 import { GROUP_BY_SERVICE, GROUP_PARAM } from "@/lib/serviceGroups";
 import { useServiceGrouping } from "@/lib/useServiceGrouping";
 import { scrollRailMask, useScrollEdges } from "@/lib/useScrollRail";
+import { errorSentence } from "@/lib/plainText";
+import { rateLabel } from "@/lib/usualRates";
 
 const LOG_FACETS: readonly FacetDef<Pattern>[] = [
   { id: "service", label: "Service", values: (p) => p.service ?? "", format: displayService },
@@ -71,7 +74,8 @@ const LOG_FACETS: readonly FacetDef<Pattern>[] = [
   { id: "tag", label: "Tag", values: (p) => p.tags ?? [] },
 ];
 
-const logService = (p: Pattern) => p.service ?? "";
+// Patterns without a service share one group, however the server marks them.
+const logService = (p: Pattern) => (p.service === "_unknown" ? "" : p.service ?? "");
 
 // The list is paged on the server, so both sortable columns sort the whole set
 // there; the browser keeps the order it receives.
@@ -123,8 +127,8 @@ type VerdictVars = { id: string; verdict: string };
 // and skips the rest, so a healthy service can read logs and learn nothing.
 function noPatternsHint(pattern: string): string {
   const which = pattern
-    ? `the learning pattern ${pattern} (agent.regex.default_pattern)`
-    : "the learning pattern (agent.regex.default_pattern)";
+    ? `the log line filter ${pattern}`
+    : "the log line filter in Agent settings";
   return `The agent learns only log lines that match ${which}; other lines are read and skipped. If logs are flowing but nothing appears, they may not match it.`;
 }
 
@@ -190,6 +194,7 @@ export function PatternsPage() {
   }, [patternsQ.data]);
   const total = patternsQ.data?.pages[0]?.total;
 
+  const canManage = usePermission("runtime:manage");
   const [q, setQ] = useState("");
   const [peekId, setPeekId] = useState<string | null>(null);
   // Bulk reassign: the selected pattern ids captured when "Assign to service"
@@ -243,7 +248,7 @@ export function PatternsPage() {
       toast.push({
         tone: "error",
         title: "Verdict update failed",
-        description: err.message,
+        description: errorSentence(err),
         action: { label: "Retry", onClick: () => verdictMutation.mutate(vars) },
       });
     },
@@ -284,15 +289,15 @@ export function PatternsPage() {
       setConfirmReset(false);
       toast.push({
         tone: "ok",
-        title: "Learned log patterns cleared",
-        description: `${res.patterns} patterns removed — the agent relearns log patterns from scratch`,
+        title: "Log patterns cleared",
+        description: `${res.patterns.toLocaleString("en-US")} ${res.patterns === 1 ? "pattern" : "patterns"} removed. The agent relearns log patterns from scratch.`,
       });
     },
     onError: (err) => {
       toast.push({
         tone: "error",
-        title: "Clear all logs failed",
-        description: err.message,
+        title: "Clear all patterns failed",
+        description: errorSentence(err),
         action: { label: "Retry", onClick: () => reset.mutate() },
       });
     },
@@ -372,7 +377,10 @@ export function PatternsPage() {
   // verdict, ungated) + Ignore/Resume (gated on the exclude surface) +
   // Assign-to-service (always — log attribution override is OSS). Selection
   // resets on verdict / scope / search / PAGE change.
-  const bulkActions = buildLogsBulkActions({ scope, excludeVisible: excl.visible });
+  // A user who may not change patterns gets no actions, so no checkboxes.
+  const bulkActions = canManage
+    ? buildLogsBulkActions({ scope, excludeVisible: excl.visible })
+    : [];
   const bulkEnabled = bulkActions.length > 0;
   const pageKeys = useMemo(() => visibleRows.map((p) => p.id), [visibleRows]);
   const bulk = useBulkSelection(
@@ -416,7 +424,7 @@ export function PatternsPage() {
     extra: (key, index) => {
       const row = visibleRows[index];
       if (!row) return false;
-      if (key === "K") {
+      if (key === "K" && canManage) {
         verdictMutation.mutate({ id: row.id, verdict: "known" });
         return true;
       }
@@ -447,16 +455,18 @@ export function PatternsPage() {
     <>
       <TopBar
         title="What the agent knows right now"
-        subtitle={total != null ? `${total.toLocaleString()} log templates learned` : "The agent learns recurring message templates from your logs so it can spot new or unusual ones."}
+        subtitle={total != null ? `${total.toLocaleString()} log patterns learned` : "The agent learns the messages that repeat in your logs, so it can find new and unusual ones."}
         actions={
-          <button
-            className="btn btn-danger"
-            disabled={reset.isPending || !data?.length}
-            onClick={() => setConfirmReset(true)}
-          >
-            <Trash2 size={12} />
-            Clear all logs
-          </button>
+          canManage ? (
+            <button
+              className="btn btn-danger"
+              disabled={reset.isPending || !data?.length}
+              onClick={() => setConfirmReset(true)}
+            >
+              <Trash2 size={12} />
+              Clear all patterns
+            </button>
+          ) : undefined
         }
       />
 
@@ -484,7 +494,7 @@ export function PatternsPage() {
                 value={q}
                 onChange={setQ}
                 className="w-full max-w-md sm:w-auto sm:flex-1"
-                placeholder="Search template, service, id, or rule…"
+                placeholder="Search by pattern, service, ID or rule"
               />
               <FilterPanel
                 facets={facetViews(data ?? [], LOG_FACETS, facets.selection)}
@@ -542,7 +552,7 @@ export function PatternsPage() {
             error={error}
             onRetry={() => refetch()}
             retrying={isRefetching}
-            context="Couldn't load the pattern catalog"
+            context="Couldn't load the log patterns"
           />
         ) : (
           <div className="card overflow-hidden">
@@ -587,11 +597,11 @@ export function PatternsPage() {
                     </th>
                     <th className="w-36">Service</th>
                     <th className="whitespace-nowrap">
-                      Template
+                      Pattern
                       <InfoHint
-                        label="About the Template"
-                        text="A recurring log message the agent has learned. The parts that change from line to line — numbers, IDs, timestamps — are blanked out, so many similar lines group into one template instead of thousands of separate messages."
-                        example="The lines 'user 8471 login failed' and 'user 22 login failed' both become the template 'user <*> login failed'."
+                        label="About the pattern"
+                        text="A log message that repeats. The parts that change from line to line, such as numbers, IDs and times, show as <*>, so similar lines count as one pattern."
+                        example="The lines 'user 8471 login failed' and 'user 22 login failed' both count as the pattern 'user <*> login failed'."
                       />
                     </th>
                     <SortHeader
@@ -600,9 +610,8 @@ export function PatternsPage() {
                       label="Count"
                       hint={
                         <InfoHint
-                          label="About the Count"
-                          text="The total number of times the agent has seen this exact message shape since it started learning — a running lifetime total, not a per-check number."
-                          example="12,480 means this template has matched 12,480 log lines so far."
+                          label="About the count"
+                          text="How many log lines matched this pattern since the agent first saw it."
                         />
                       }
                       {...sortHeaderProps("count")}
@@ -612,26 +621,25 @@ export function PatternsPage() {
                       label="Last seen"
                       hint={
                         <InfoHint
-                          label="About the Last seen"
+                          label="About last seen"
                           text="When the agent last matched a log line to this pattern."
                         />
                       }
                       {...sortHeaderProps("last_seen")}
                     />
                     <th className="w-24 whitespace-nowrap text-right">
-                      Normal
+                      Usual rate
                       <InfoHint
-                        label="About the Normal"
-                        text="How often this message normally appears, as a per-second rate the agent learns from history (so it stays the same no matter how often the agent polls). 'Normal' is a small range, not an exact number. A tick that runs far above this learned range — several standard deviations — gets flagged as a possible spike."
-                        example="'payment failed' normally runs ~1.3/s; if it suddenly jumps to ~40/s, that's many standard deviations above normal and the agent flags it as a spike."
+                        label="About the usual rate"
+                        text="How many log lines per second normally match this pattern. A much higher rate counts as a spike."
+                        example="'payment failed' normally appears about 1.3 times per second. A jump to 40 per second is a spike."
                       />
                     </th>
                     <th className="w-24 whitespace-nowrap">
                       Verdict
                       <InfoHint
-                        label="About the Verdict"
-                        text="The agent's current label for this template. 'Still learning' = not reviewed yet, the agent is still working out what's normal — the count next to it (e.g. 40 / 100) shows how close it is to being treated as known automatically. 'Known' = an operator marked it as normal, so it won't raise an alert. 'Spike' = it recently showed up far more often than its usual range."
-                        example="A login-error template shows 'Still learning 40 / 100' — 40 of the ~100 sightings it needs; once you're sure it's harmless you mark it 'Known' and it stops alerting, but if it later floods in it flips to 'Spike'."
+                        label="About the verdict"
+                        text="Still learning: the agent has not seen this message often enough to call it normal, so it counts as new. Known: it's normal, because the agent saw it often enough or a person marked it. Only a surge can raise an alert. Spike: a person marked it as a spike."
                       />
                     </th>
                   </tr>
@@ -654,10 +662,10 @@ export function PatternsPage() {
                         ) : scope === "ignored" ? (
                           <EmptyState
                             title="No patterns ignored"
-                            hint="Select a noisy pattern and choose Ignore from the action bar and it moves here, held out of learning until you resume it."
+                            hint="To stop the agent learning a noisy pattern, select it and choose Ignore. It stays here until you choose Resume."
                           />
                         ) : verdictFilter === "uncurated" && !q.trim() ? (
-                          <EmptyState title="No patterns still learning — the catalog is fully labeled." />
+                          <EmptyState title="No patterns are still learning." />
                         ) : (
                           <EmptyState
                             title="No patterns match your filters"
@@ -714,7 +722,7 @@ export function PatternsPage() {
                         </div>
                       </td>
                       <td className="text-right tabular-nums text-ink-100">
-                        {p.count}
+                        {p.count.toLocaleString("en-US")}
                       </td>
                       <td
                         className="whitespace-nowrap text-ink-300"
@@ -723,38 +731,20 @@ export function PatternsPage() {
                         {fmtRel(p.last_seen)}
                       </td>
                       <td className="text-right tabular-nums text-ink-300">
-                        ≈ {p.baseline_frequency.toFixed(1)}/s
+                        {rateLabel(p.baseline_frequency)}
                       </td>
                       <td>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-col items-start gap-0.5 whitespace-nowrap">
                           <VerdictPill verdict={p.verdict} />
                           {p.verdict === "" &&
                             p.readiness &&
                             !p.readiness.ready &&
                             p.readiness.needed > 0 && (
                               <span
-                                className="inline-flex items-center gap-1.5"
-                                title={`Seen ${p.readiness.seen} of ${p.readiness.needed} sightings needed before the agent treats this pattern as known`}
+                                className="text-2xs tabular-nums text-ink-300"
+                                title={`After ${p.readiness.needed.toLocaleString("en-US")} matching log lines, the agent counts this pattern as normal and marks it Known. From then on, only a surge can raise an alert.`}
                               >
-                                <span
-                                  className="h-1 w-12 overflow-hidden rounded-full bg-ink-700"
-                                  role="progressbar"
-                                  aria-valuenow={p.readiness.seen}
-                                  aria-valuemin={0}
-                                  aria-valuemax={p.readiness.needed}
-                                >
-                                  <span
-                                    className="block h-full rounded-full bg-accent transition-[width]"
-                                    style={{
-                                      width: `${Math.min(100, Math.round((p.readiness.seen / p.readiness.needed) * 100))}%`,
-                                    }}
-                                  />
-                                </span>
-                                <span className="text-2xs tabular-nums text-ink-400">
-                                  {p.readiness.seen}
-                                  <span className="text-ink-600">/</span>
-                                  {p.readiness.needed}
-                                </span>
+                                Seen {p.readiness.seen.toLocaleString("en-US")} of {p.readiness.needed.toLocaleString("en-US")} times
                               </span>
                             )}
                         </div>
@@ -816,7 +806,6 @@ export function PatternsPage() {
           <div className="space-y-4">
             <div className="flex items-center gap-2">
               <VerdictPill verdict={peek.verdict} />
-              <span className="text-2xs text-ink-400">{peek.rule_name || "no rule"}</span>
             </div>
 
             <pre className="whitespace-pre-wrap break-words rounded-md border border-ink-600 bg-surface-sunken p-3 font-mono text-2xs leading-relaxed text-ink-100">
@@ -825,11 +814,13 @@ export function PatternsPage() {
 
             <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
               <PeekFact label="Count">
-                <span className="tabular-nums">{peek.count}</span>
+                <span className="tabular-nums">{peek.count.toLocaleString("en-US")}</span>
               </PeekFact>
-              <PeekFact label="To known">
-                <ReadinessProgress readiness={peek.readiness} />
-              </PeekFact>
+              {peek.readiness && !peek.readiness.ready && (
+                <PeekFact label="Learning progress">
+                  <ReadinessProgress readiness={peek.readiness} />
+                </PeekFact>
+              )}
               <PeekFact label="First seen">
                 <span title={fmtAbs(peek.first_seen)}>
                   {fmtRel(peek.first_seen)}
@@ -841,7 +832,7 @@ export function PatternsPage() {
                 </span>
               </PeekFact>
               <PeekFact label="Service">{displayService(peek.service)}</PeekFact>
-              <PeekFact label="Rule">{peek.rule_name || "—"}</PeekFact>
+              <PeekFact label="Rule">{peek.rule_name || "No rule"}</PeekFact>
               <PeekFact label="Source">{peek.source || "—"}</PeekFact>
               <PeekFact label="Tags">
                 {peek.tags && peek.tags.length > 0 ? (
@@ -863,7 +854,7 @@ export function PatternsPage() {
                 What's normal
               </div>
               {peekDetail.isLoading ? (
-                <p className="text-2xs text-ink-400">Loading baselines…</p>
+                <p className="text-2xs text-ink-400">Loading the usual rate…</p>
               ) : (
                 <PatternBaselines
                   frequency={
@@ -872,6 +863,7 @@ export function PatternsPage() {
                   variance={detail?.baseline_variance ?? peek.baseline_variance}
                   avg={detail?.baseline_avg ?? peek.baseline_avg}
                   seasonal={detail?.seasonal ?? peek.seasonal}
+                  ownMode={detail?.spike_baseline_mode ?? peek.spike_baseline_mode}
                 />
               )}
             </div>
@@ -891,37 +883,39 @@ export function PatternsPage() {
               )}
             </div>
 
-            <div className="flex flex-wrap gap-2 border-t border-ink-600 pt-3">
-              <button
-                aria-label={`Mark pattern ${peek.id} as known`}
-                className="btn"
-                disabled={peek.verdict === "known"}
-                onClick={() =>
-                  verdictMutation.mutate({ id: peek.id, verdict: "known" })
-                }
-              >
-                <Check size={12} /> Mark known
-              </button>
-              <button
-                aria-label={`Clear verdict for pattern ${peek.id}`}
-                className="btn"
-                disabled={peek.verdict === ""}
-                onClick={() =>
-                  verdictMutation.mutate({ id: peek.id, verdict: "" })
-                }
-              >
-                Clear verdict
-              </button>
-            </div>
+            {canManage && (
+              <div className="flex flex-wrap gap-2 border-t border-ink-600 pt-3">
+                <button
+                  aria-label={`Mark pattern ${peek.id} as known`}
+                  className="btn"
+                  disabled={peek.verdict === "known"}
+                  onClick={() =>
+                    verdictMutation.mutate({ id: peek.id, verdict: "known" })
+                  }
+                >
+                  <Check size={12} /> Mark known
+                </button>
+                <button
+                  aria-label={`Clear verdict for pattern ${peek.id}`}
+                  className="btn"
+                  disabled={peek.verdict === ""}
+                  onClick={() =>
+                    verdictMutation.mutate({ id: peek.id, verdict: "" })
+                  }
+                >
+                  Clear verdict
+                </button>
+              </div>
+            )}
           </div>
         </PeekPanel>
       )}
 
       {confirmReset && (
         <ConfirmDialog
-          title="Clear all learned log patterns"
-          message="This removes ALL learned log patterns and resets the miner, so the agent relearns log patterns from scratch on the next tick. Discovered services are left untouched. This cannot be undone."
-          confirmLabel="Clear all logs"
+          title="Clear all log patterns"
+          message="This deletes every log pattern, and the agent learns them again from the start. Services stay. You can't undo this."
+          confirmLabel="Clear all patterns"
           tone="danger"
           busy={reset.isPending}
           error={reset.error}

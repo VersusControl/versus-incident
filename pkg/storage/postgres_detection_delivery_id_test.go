@@ -109,6 +109,8 @@ type fakeDetectionRow struct {
 	pendingExpires                                           time.Time
 	completed, outcome                                       string
 	handledCount                                             int64
+	// resolved is what the linked incident's resolved column reads.
+	resolved bool
 
 	mu    sync.Mutex
 	execs []fakeDetectionExec
@@ -173,9 +175,9 @@ func (c *fakeDetectionConn) Prepare(string) (driver.Stmt, error) {
 	return nil, errors.New("fake detection database: prepared statements are not supported")
 }
 func (c *fakeDetectionConn) Close() error              { return nil }
-func (c *fakeDetectionConn) Begin() (driver.Tx, error) { return fakeDetectionTx{}, nil }
+func (c *fakeDetectionConn) Begin() (driver.Tx, error) { return fakeDetectionTx{row: c.row}, nil }
 func (c *fakeDetectionConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
-	return fakeDetectionTx{}, nil
+	return fakeDetectionTx{row: c.row}, nil
 }
 
 func (c *fakeDetectionConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
@@ -197,15 +199,24 @@ func (c *fakeDetectionConn) QueryContext(_ context.Context, query string, args [
 	case strings.Contains(query, "FROM vs_detection_episodes WHERE org_id = $1 AND episode_id = $2 FOR UPDATE"):
 		return &fakeDetectionRows{rows: [][]driver.Value{c.row.values("fingerprint")}}, nil
 	case strings.Contains(query, "SELECT resolved FROM vs_incidents"):
-		return &fakeDetectionRows{rows: [][]driver.Value{{false}}}, nil
+		return &fakeDetectionRows{rows: [][]driver.Value{{c.row.resolved}}}, nil
 	}
 	return &fakeDetectionRows{}, nil
 }
 
-type fakeDetectionTx struct{}
+// fakeDetectionTx records the end of each transaction as an exec named
+// COMMIT or ROLLBACK, in order with the statements.
+type fakeDetectionTx struct{ row *fakeDetectionRow }
 
-func (fakeDetectionTx) Commit() error   { return nil }
-func (fakeDetectionTx) Rollback() error { return nil }
+func (tx fakeDetectionTx) Commit() error   { return tx.end("COMMIT") }
+func (tx fakeDetectionTx) Rollback() error { return tx.end("ROLLBACK") }
+
+func (tx fakeDetectionTx) end(query string) error {
+	tx.row.mu.Lock()
+	tx.row.execs = append(tx.row.execs, fakeDetectionExec{query: query})
+	tx.row.mu.Unlock()
+	return nil
+}
 
 type fakeDetectionRows struct {
 	rows [][]driver.Value

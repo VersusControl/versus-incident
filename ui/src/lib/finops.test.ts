@@ -202,6 +202,11 @@ describe("FinOps action failure wording", () => {
     return [info.title, info.detail ?? ""];
   };
 
+  it("reads the code field when the answer's text is a sentence", () => {
+    const answer = new ApiError(400, "This table can't be exported.", { error: "This table can't be exported.", code: "bad_query" });
+    expect(finopsErrorFrom(answer, "local")).toEqual({ title: "Can't show this view", detail: "Reload the page." });
+  });
+
   it("words every drill-down code, falling back to the AWS table", () => {
     expect(words("paid_request_cap_reached", "aws")).toEqual(["Daily AWS request limit reached", "Try again tomorrow."]);
     expect(words("reserved_for_scheduled_refresh", "aws")).toEqual(["Requests kept for the daily refresh", "Try again after it runs."]);

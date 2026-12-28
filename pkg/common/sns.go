@@ -27,7 +27,8 @@ func NewSNSListener(cfg c.SNSConfig, endpointURL string, autoCreateSubscription 
 
 func (l *SNSListener) StartListening(handler func(content *map[string]interface{}) error) error {
 	if l.autoCreateSubscription {
-		ctx := context.Background()
+		ctx, cancel := context.WithTimeout(context.Background(), subscribeTimeout)
+		defer cancel()
 		awsCfg, err := config.LoadDefaultConfig(ctx)
 		if err != nil {
 			return fmt.Errorf("failed to load AWS config: %w", err)

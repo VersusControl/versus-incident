@@ -3,9 +3,12 @@ import { useNavigate, useParams, Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Trash2 } from "lucide-react";
 import { api } from "@/lib/api";
-import { fmtAbs, fmtRel } from "@/lib/format";
+import { displayService, fmtAbs, fmtRel } from "@/lib/format";
+import { usePermission } from "@/lib/usePermission";
+import { ReadOnlyPill } from "@/components/settings/ReadOnlyValues";
 import { TopBar } from "@/components/TopBar";
 import { Pill, VerdictPill } from "@/components/Pill";
+import { verdictLabel } from "@/lib/decisionLabels";
 import { ReadinessProgress } from "@/components/ReadinessProgress";
 import { PatternBaselines } from "@/components/PatternBaselines";
 import { ErrorBox } from "@/components/feedback";
@@ -13,6 +16,7 @@ import { SkCard } from "@/components/Skeleton";
 import { RetryableError } from "@/components/RetryableError";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useToast } from "@/components/toastContext";
+import { errorSentence } from "@/lib/plainText";
 
 const BUILTIN_VERDICTS = ["", "known", "spike"];
 
@@ -21,6 +25,7 @@ export function PatternDetailPage() {
   const nav = useNavigate();
   const qc = useQueryClient();
   const toast = useToast();
+  const canManage = usePermission("runtime:manage");
 
   const { data, isLoading, isError, error, refetch, isRefetching } = useQuery({
     queryKey: ["pattern", id],
@@ -55,14 +60,14 @@ export function PatternDetailPage() {
       toast.push({
         tone: "ok",
         title: "Pattern updated",
-        description: `Verdict ${verdict || "(none)"} saved`,
+        description: `Verdict: ${verdictLabel(verdict)}`,
       });
     },
     onError: (err) => {
       toast.push({
         tone: "error",
         title: "Update failed",
-        description: err.message,
+        description: errorSentence(err),
         action: { label: "Retry", onClick: () => update.mutate() },
       });
     },
@@ -79,7 +84,7 @@ export function PatternDetailPage() {
       toast.push({
         tone: "error",
         title: "Delete failed",
-        description: err.message,
+        description: errorSentence(err),
       });
     },
   });
@@ -109,13 +114,13 @@ export function PatternDetailPage() {
       qc.invalidateQueries({ queryKey: ["service-overrides"] });
       qc.invalidateQueries({ queryKey: ["pattern", id] });
       qc.invalidateQueries({ queryKey: ["patterns"] });
-      toast.push({ tone: "ok", title: `Reassigned to "${service}"` });
+      toast.push({ tone: "ok", title: `Service changed to ${service}` });
     },
     onError: (err) =>
       toast.push({
         tone: "error",
-        title: "Couldn't reassign",
-        description: err.message,
+        title: "Couldn't change the service",
+        description: errorSentence(err),
       }),
   });
 
@@ -125,13 +130,13 @@ export function PatternDetailPage() {
       qc.invalidateQueries({ queryKey: ["service-overrides"] });
       qc.invalidateQueries({ queryKey: ["pattern", id] });
       qc.invalidateQueries({ queryKey: ["patterns"] });
-      toast.push({ tone: "ok", title: "Reassignment cleared" });
+      toast.push({ tone: "ok", title: "Service change removed" });
     },
     onError: (err) =>
       toast.push({
         tone: "error",
-        title: "Couldn't clear reassignment",
-        description: err.message,
+        title: "Couldn't remove the service change",
+        description: errorSentence(err),
       }),
   });
 
@@ -172,7 +177,7 @@ export function PatternDetailPage() {
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
             <section className="card lg:col-span-2">
               <div className="card-header">
-                <h2 className="card-title">Template</h2>
+                <h2 className="card-title">Pattern</h2>
                 <VerdictPill verdict={data.verdict} />
               </div>
               <div className="card-body">
@@ -180,14 +185,16 @@ export function PatternDetailPage() {
                   {data.template}
                 </pre>
                 <dl className="mt-4 grid grid-cols-2 gap-x-6 gap-y-2 text-xs sm:grid-cols-3">
-                  <Fact label="Rule" value={data.rule_name || "—"} />
-                  <Fact label="Service" value={data.service || "—"} />
+                  <Fact label="Rule" value={data.rule_name || "No rule"} />
+                  <Fact label="Service" value={displayService(data.service)} />
                   <Fact label="Source" value={data.source} />
-                  <Fact label="Count" value={data.count} />
-                  <Fact
-                    label="To known"
-                    value={<ReadinessProgress readiness={data.readiness} />}
-                  />
+                  <Fact label="Count" value={data.count.toLocaleString("en-US")} />
+                  {data.readiness && !data.readiness.ready && (
+                    <Fact
+                      label="Learning progress"
+                      value={<ReadinessProgress readiness={data.readiness} />}
+                    />
+                  )}
                   <Fact
                     label="First seen"
                     value={
@@ -210,15 +217,12 @@ export function PatternDetailPage() {
                   <div className="mb-2 text-2xs uppercase tracking-wider text-ink-300">
                     What's normal
                   </div>
-                  <p className="mb-3 max-w-2xl text-2xs text-ink-400">
-                    The agent tracks three views of normal for this pattern — the
-                    spike mode decides which one a surge is measured against.
-                  </p>
                   <PatternBaselines
                     frequency={data.baseline_frequency}
                     variance={data.baseline_variance}
                     avg={data.baseline_avg}
                     seasonal={data.seasonal}
+                    ownMode={data.spike_baseline_mode}
                   />
                 </div>
 
@@ -241,117 +245,144 @@ export function PatternDetailPage() {
 
             <section className="card">
               <div className="card-header">
-                <h2 className="card-title">Curate</h2>
+                <h2 className="card-title">Edit pattern</h2>
+                {!canManage && <ReadOnlyPill />}
               </div>
-              <div className="card-body space-y-3">
-                <label className="block">
-                  <div className="mb-1 text-2xs uppercase tracking-wider text-ink-300">
-                    Verdict
-                  </div>
-                  <select
-                    className="input"
-                    value={verdict}
-                    onChange={(e) => setVerdict(e.target.value)}
-                  >
-                    <option value="">(none)</option>
-                    <option value="known">known</option>
-                    <option value="spike">spike</option>
-                    {!BUILTIN_VERDICTS.includes(verdict) && (
-                      <option value={verdict}>{verdict}</option>
-                    )}
-                  </select>
-                </label>
-                <label className="block">
-                  <div className="mb-1 text-2xs uppercase tracking-wider text-ink-300">
-                    Tags
-                  </div>
-                  <input
-                    className="input"
-                    value={tagsText}
-                    onChange={(e) => setTagsText(e.target.value)}
-                    placeholder="comma, separated"
-                  />
-                  {data.tags && data.tags.length > 0 && (
-                    <div className="mt-2 flex flex-wrap gap-1">
-                      {data.tags.map((t) => (
-                        <Pill key={t} tone="accent">
-                          {t}
-                        </Pill>
-                      ))}
+              {canManage ? (
+                <div className="card-body space-y-3">
+                  <label className="block">
+                    <div className="mb-1 text-2xs uppercase tracking-wider text-ink-300">
+                      Verdict
                     </div>
-                  )}
-                </label>
-
-                <div className="border-t border-ink-700 pt-3">
-                  <div className="mb-1 text-2xs uppercase tracking-wider text-ink-300">
-                    Reassign service
-                  </div>
-                  {currentOverride ? (
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-ink-200">
-                      <span>
-                        Overridden to{" "}
-                        <span className="font-mono text-ink-100">
-                          {currentOverride.service}
-                        </span>
-                      </span>
-                      <button
-                        className="btn"
-                        disabled={clearReassign.isPending}
-                        onClick={() =>
-                          clearReassign.mutate(currentOverride.id)
-                        }
-                      >
-                        {clearReassign.isPending ? "Clearing…" : "Clear"}
-                      </button>
+                    <select
+                      className="input"
+                      value={verdict}
+                      onChange={(e) => setVerdict(e.target.value)}
+                    >
+                      <option value="">{verdictLabel("")}</option>
+                      <option value="known">{verdictLabel("known")}</option>
+                      <option value="spike">{verdictLabel("spike")}</option>
+                      {!BUILTIN_VERDICTS.includes(verdict) && (
+                        <option value={verdict}>{verdictLabel(verdict)}</option>
+                      )}
+                    </select>
+                  </label>
+                  <label className="block">
+                    <div className="mb-1 text-2xs uppercase tracking-wider text-ink-300">
+                      Tags
                     </div>
-                  ) : (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <select
-                        className="input"
-                        value={reassignTo}
-                        aria-label="Reassign this pattern to a service"
-                        onChange={(e) => setReassignTo(e.target.value)}
-                      >
-                        <option value="">Select a service…</option>
-                        {serviceNames.map((n) => (
-                          <option key={n} value={n}>
-                            {n}
-                          </option>
+                    <input
+                      className="input"
+                      value={tagsText}
+                      onChange={(e) => setTagsText(e.target.value)}
+                      placeholder="comma, separated"
+                    />
+                    {data.tags && data.tags.length > 0 && (
+                      <div className="mt-2 flex flex-wrap gap-1">
+                        {data.tags.map((t) => (
+                          <Pill key={t} tone="accent">
+                            {t}
+                          </Pill>
                         ))}
-                      </select>
-                      <button
-                        className="btn"
-                        disabled={!reassignTo || reassign.isPending}
-                        onClick={() => reassign.mutate(reassignTo)}
-                      >
-                        {reassign.isPending ? "Saving…" : "Reassign"}
-                      </button>
-                    </div>
-                  )}
-                  <p className="mt-1 text-2xs text-ink-400">
-                    Corrects a mis-detected service for this log pattern. Applied
-                    after auto-detection on future signals.
-                  </p>
-                </div>
+                      </div>
+                    )}
+                  </label>
 
-                <div className="flex flex-wrap gap-2 pt-2">
-                  <button
-                    className="btn btn-primary"
-                    disabled={update.isPending}
-                    onClick={() => update.mutate()}
-                  >
-                    {update.isPending ? "Saving…" : "Save"}
-                  </button>
-                  <button
-                    className="btn btn-danger"
-                    disabled={del.isPending}
-                    onClick={() => setConfirmDelete(true)}
-                  >
-                    <Trash2 size={12} /> Delete
-                  </button>
+                  <div className="border-t border-ink-700 pt-3">
+                    <div className="mb-1 text-2xs uppercase tracking-wider text-ink-300">
+                      Change service
+                    </div>
+                    {currentOverride ? (
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-ink-200">
+                        <span>
+                          Moved to{" "}
+                          <span className="font-mono text-ink-100">
+                            {currentOverride.service}
+                          </span>
+                        </span>
+                        <button
+                          className="btn"
+                          disabled={clearReassign.isPending}
+                          onClick={() =>
+                            clearReassign.mutate(currentOverride.id)
+                          }
+                        >
+                          {clearReassign.isPending ? "Clearing…" : "Clear"}
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <select
+                          className="input"
+                          value={reassignTo}
+                          aria-label="Service for this pattern"
+                          onChange={(e) => setReassignTo(e.target.value)}
+                        >
+                          <option value="">Select a service…</option>
+                          {serviceNames.map((n) => (
+                            <option key={n} value={n}>
+                              {n}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          className="btn"
+                          disabled={!reassignTo || reassign.isPending}
+                          onClick={() => reassign.mutate(reassignTo)}
+                        >
+                          {reassign.isPending ? "Saving…" : "Change"}
+                        </button>
+                      </div>
+                    )}
+                    <p className="mt-1 text-2xs text-ink-400">
+                      If the agent picked the wrong service, choose the right one.
+                      New log lines of this pattern go there too.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap gap-2 pt-2">
+                    <button
+                      className="btn btn-primary"
+                      disabled={update.isPending}
+                      onClick={() => update.mutate()}
+                    >
+                      {update.isPending ? "Saving…" : "Save"}
+                    </button>
+                    <button
+                      className="btn btn-danger"
+                      disabled={del.isPending}
+                      onClick={() => setConfirmDelete(true)}
+                    >
+                      <Trash2 size={12} /> Delete
+                    </button>
+                  </div>
+                  {update.isError && <ErrorBox error={update.error} />}
                 </div>
-                {update.isError && <ErrorBox error={update.error} />}
-              </div>
+              ) : (
+                <dl className="card-body space-y-3">
+                  <Fact label="Verdict" value={verdictLabel(data.verdict)} />
+                  <Fact
+                    label="Tags"
+                    value={
+                      data.tags && data.tags.length > 0 ? (
+                        <span className="flex flex-wrap gap-1">
+                          {data.tags.map((t) => (
+                            <Pill key={t} tone="accent">
+                              {t}
+                            </Pill>
+                          ))}
+                        </span>
+                      ) : (
+                        "—"
+                      )
+                    }
+                  />
+                  <Fact
+                    label="Service changed to"
+                    value={currentOverride?.service ?? "Not changed"}
+                  />
+                </dl>
+              )}
             </section>
           </div>
         )}
@@ -363,7 +394,7 @@ export function PatternDetailPage() {
           message={
             <>
               Delete pattern <span className="font-mono">{id}</span>? The agent
-              may re-learn it from future logs.
+              learns it again if new log lines match it.
             </>
           }
           confirmLabel="Delete"

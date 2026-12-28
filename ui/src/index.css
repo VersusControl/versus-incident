@@ -246,6 +246,10 @@ body {
 }
 
 @layer components {
+  .link {
+    @apply text-link hover:underline;
+  }
+
   /* Card surface — dark migration (audit: every contrast failure was
      measured against the old bg-white cards). */
   .card {
@@ -317,7 +321,7 @@ body {
     @apply border-accent bg-accent text-white hover:border-accent-hover hover:bg-accent-hover;
   }
   .btn-danger {
-    @apply border-sev-critical/40 bg-surface-raised text-sev-critical hover:bg-sev-critical/10;
+    @apply border-sev-critical/40 bg-surface-raised text-sev-critical-text hover:bg-sev-critical/10;
   }
   /* Square, label-free icon button for row actions next to a value or a
      toolbar control. Callers supply the accessible name with aria-label. */

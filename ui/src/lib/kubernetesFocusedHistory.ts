@@ -42,7 +42,7 @@ async function collect<T extends { id: string }, P extends Page<T>>(
       break;
     }
     signal.throwIfAborted();
-    if (page.authority === "denied" || page.authority === "unknown") throw new ApiError(403, "Stored evidence authority is unavailable.", { code: `authority_${page.authority}` });
+    if (page.authority === "denied" || page.authority === "unknown") throw new ApiError(403, "Could not confirm your access to the saved history. Try again.", { code: `authority_${page.authority}` });
     pages.push(page);
     for (const item of page.items) {
       if (items.has(item.id)) continue;

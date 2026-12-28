@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -132,5 +133,55 @@ func TestNewTransportDisablesProxyAndRequiresTLS12(t *testing.T) {
 	client := &http.Client{CheckRedirect: RefuseRedirects}
 	if err := client.CheckRedirect(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
 		t.Fatalf("redirect error = %v", err)
+	}
+}
+
+// A failed name lookup keeps its fixed text, which names neither the
+// resolver nor what it said, and still carries the lookup error, so a caller
+// can tell a name that does not exist from a resolver that is briefly
+// failing. That holds after net/http wraps the dial error.
+func TestGuardedDialKeepsTheLookupErrorBehindAFixedMessage(t *testing.T) {
+	const text = "provider read failed: destination resolution failed"
+	dial := func(context.Context, string, string) (net.Conn, error) {
+		t.Fatal("dialed after a failed lookup")
+		return nil, nil
+	}
+	for name, c := range map[string]struct {
+		lookupErr error
+		notFound  bool
+		temporary bool
+	}{
+		"name not found":   {&net.DNSError{Err: "no such host", Name: "tempo.internal", Server: "10.0.0.2:53", IsNotFound: true}, true, false},
+		"resolver failing": {&net.DNSError{Err: "server misbehaving", Name: "tempo.internal", Server: "10.0.0.2:53", IsTemporary: true}, false, true},
+	} {
+		lookup := func(context.Context, string) ([]net.IPAddr, error) { return nil, c.lookupErr }
+		transport := NewTransport(Policy{})
+		transport.DialContext = guardedDialContext(lookup, dial, Policy{})
+		client := &http.Client{Transport: transport}
+		_, err := client.Get("http://tempo.internal:3200/api/echo")
+		if err == nil {
+			t.Fatalf("%s: the request succeeded", name)
+		}
+		var dns *net.DNSError
+		if !errors.As(err, &dns) || dns.IsNotFound != c.notFound || dns.IsTemporary != c.temporary {
+			t.Fatalf("%s: %v does not carry the lookup error (%+v)", name, err, dns)
+		}
+		for _, leak := range []string{"10.0.0.2", "no such host", "server misbehaving"} {
+			if strings.Contains(err.Error(), leak) {
+				t.Fatalf("%s: %q shows %q", name, err, leak)
+			}
+		}
+		if _, gerr := guardedDialContext(lookup, dial, Policy{})(context.Background(), "tcp", "tempo.internal:3200"); gerr == nil || gerr.Error() != text {
+			t.Fatalf("%s: guard error %v, want %q", name, gerr, text)
+		}
+	}
+
+	// A lookup that returns no address and no error has no lookup error to
+	// carry.
+	empty := func(context.Context, string) ([]net.IPAddr, error) { return nil, nil }
+	_, err := guardedDialContext(empty, dial, Policy{})(context.Background(), "tcp", "tempo.internal:3200")
+	var dns *net.DNSError
+	if err == nil || err.Error() != text || errors.As(err, &dns) {
+		t.Fatalf("empty lookup: %v", err)
 	}
 }

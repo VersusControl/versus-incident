@@ -13,10 +13,15 @@ export function datedClockTime(at: Date, now: number, time: Intl.DateTimeFormatO
   return `${date}, ${clock}`;
 }
 
-/** Hours and minutes in the reader's locale. */
-export const hourMinute: Intl.DateTimeFormatOptions = { hour: "2-digit", minute: "2-digit" };
+/** Hours and minutes on a 24-hour clock. */
+export const hourMinute: Intl.DateTimeFormatOptions = { hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
+
+/** A whole date and time on the same 24-hour clock, for a tooltip or a field that states both: "Dec 24, 2026, 13:56:23". */
+export function dateTimeLabel(value: string | number): string {
+  return new Date(value).toLocaleString([], { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+}
 /** A 24-hour clock with seconds, as break and change times are shown. */
-export const fullClock: Intl.DateTimeFormatOptions = { hour12: false };
+export const fullClock: Intl.DateTimeFormatOptions = { hourCycle: "h23" };
 
 /**
  * `datedClockTime` for a timestamp from the API or a query: an ISO string or

@@ -233,30 +233,34 @@ func (p *fileProvider) evidenceIndex() (*localEvidence, error) {
 		if !isLocalEvidenceKey(key) {
 			continue
 		}
-		path, err := p.blobPath(key)
-		if err != nil {
-			_ = index.db.Close()
-			return nil, err
-		}
-		lock := fileBlobLock(path)
-		lock.Lock()
-		var exists bool
-		err = index.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM evidence_scopes WHERE key=?)`, key).Scan(&exists)
-		if err == nil && !exists {
-			var data []byte
-			data, err = readLegacyLocalEvidence(p.dir, key)
-			if err == nil {
-				_, err = index.swap(context.Background(), key, nil, data, false)
-			}
-		}
-		lock.Unlock()
-		if err != nil {
+		if err := p.importLegacyEvidence(index, key); err != nil {
 			_ = index.db.Close()
 			return nil, err
 		}
 	}
 	p.localEvidence = index
 	return index, nil
+}
+
+// importLegacyEvidence copies the file of key into index, unless that has it.
+func (p *fileProvider) importLegacyEvidence(index *localEvidence, key string) error {
+	path, err := p.blobPath(key)
+	if err != nil {
+		return err
+	}
+	lock := fileBlobLock(path)
+	lock.Lock()
+	defer lock.Unlock()
+	var exists bool
+	if err := index.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM evidence_scopes WHERE key=?)`, key).Scan(&exists); err != nil || exists {
+		return err
+	}
+	data, err := readLegacyLocalEvidence(p.dir, key)
+	if err != nil {
+		return err
+	}
+	_, err = index.swap(context.Background(), key, nil, data, false)
+	return err
 }
 
 func (index *localEvidence) raw(ctx context.Context, key string) ([]byte, error) {

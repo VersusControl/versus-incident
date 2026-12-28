@@ -1,0 +1,7 @@
+# A bucket name over 63 characters.
+-f
+values/learning-worker.yaml
+-f
+values/learning-worker-history-aws.yaml
+--set
+learningWorker.history.s3.bucket=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
