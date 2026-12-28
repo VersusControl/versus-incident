@@ -12,7 +12,7 @@
   - [Issue Detection](/agent/kubernetes/auto-detect-issue)
   - [Agent Learning](/agent/kubernetes/agent-learning)
 
-- AWS
+- AWS Connectors
   - [Overview](/agent/connectors/aws)
   - [Configuration](/agent/aws/configuration)
   - [Estate Overview](/agent/aws/overview)
