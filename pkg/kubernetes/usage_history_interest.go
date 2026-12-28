@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/logging"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 )
 
@@ -81,7 +82,7 @@ func (service *Service) queueUsageInterest(item usageInterest) {
 		}
 		worker = &usageInterestWorker{ctx: ctx, cancel: cancel, done: make(chan struct{}), wake: make(chan struct{}, 1), pending: make(map[string]usageInterest), recent: make(map[string]usageInterest), fetched: make(map[string]time.Time)}
 		state.workers[key] = worker
-		go func() {
+		safego.Go("kubernetes usage history", func() {
 			defer close(worker.done)
 			defer func() {
 				for _, stop := range stops {
@@ -93,8 +94,8 @@ func (service *Service) queueUsageInterest(item usageInterest) {
 				}
 				state.Unlock()
 			}()
-			service.runUsageInterestWorker(worker)
-		}()
+			safego.Loop(worker.ctx, "kubernetes usage history", func() { service.runUsageInterestWorker(worker) })
+		})
 	}
 	worker.mu.Lock()
 	id := item.Namespace + "/" + item.Pod

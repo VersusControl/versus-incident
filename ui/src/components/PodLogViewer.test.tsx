@@ -18,7 +18,7 @@ describe("Pod log viewer", () => {
     expect(group.classList.contains("log-filter-group-workload")).toBe(kind !== "Pod");
     expect(group.firstElementChild?.className).toBe("log-filter-wrap");
     expect(group.lastElementChild?.className).toBe("log-actions");
-    expect(within(group as HTMLElement).getByLabelText("Download scrubbed logs")).toBeTruthy();
+    expect(within(group as HTMLElement).getByLabelText("Download logs")).toBeTruthy();
     expect(within(group as HTMLElement).getByLabelText("Pause logs")).toBeTruthy();
     expect(container.querySelector(".log-levels") !== null).toBe(kind === "Pod");
   });
@@ -62,7 +62,7 @@ describe("Pod log viewer", () => {
     expect(output.textContent).not.toContain("previous_unavailable");
     expect(output.textContent).not.toMatch(/resumed after reconnect|No log lines match|Connecting/);
     expect(output.querySelectorAll("[data-log-key]")).toHaveLength(0);
-    expect((screen.getByLabelText("Download scrubbed logs") as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByLabelText("Download logs") as HTMLButtonElement).disabled).toBe(true);
   });
   it("offers Retry for a stale inventory stop with the backend guidance and no permission advice", async () => {
     vi.useFakeTimers();
@@ -117,10 +117,10 @@ describe("Pod log viewer", () => {
     // A reload is a new read from now, never a resume of the ended one.
     expect(stream.mock.calls[1][2]).toEqual({ container: "app", previous: false, timestamps: false, tail_lines: 200 });
     const output = screen.getByLabelText("Pod log output");
-    const displayedTime = new Date(timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+    const displayedTime = new Date(timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
     expect(output.textContent).toBe(`${displayedTime} first\n${displayedTime} second\n`);
     expect(output.querySelectorAll("time")).toHaveLength(2);
-    expect(output.textContent).not.toMatch(/cannot resume|reconnect|uncertain/);
+    expect(output.textContent).not.toMatch(/some lines may be missing|reconnect|uncertain/);
   });
   it("keeps the compact header to one row and the full header to two", () => {
     vi.spyOn(api, "kubernetesPodLogStream").mockImplementation(async (_namespace, _pod, _options, emit) => emit({ event: "end", text: "", container: "app" }));
@@ -156,7 +156,7 @@ describe("Pod log viewer", () => {
     const levels = within(secondary as HTMLElement).getByRole("group", { name: "Log levels" });
     expect(within(levels).getAllByRole("button").map((button) => button.textContent)).toEqual(["Errors 0", "Warnings 0", "All"]);
     expect(within(secondary as HTMLElement).getByLabelText("Log filter")).toBeTruthy();
-    expect(within(secondary as HTMLElement).getByLabelText("Download scrubbed logs")).toBeTruthy();
+    expect(within(secondary as HTMLElement).getByLabelText("Download logs")).toBeTruthy();
     // No Follow toggle and no container chip row anywhere.
     expect(screen.queryByLabelText("Follow")).toBeNull();
     expect(screen.queryByRole("group", { name: "Log containers" })).toBeNull();
@@ -191,13 +191,13 @@ describe("Pod log viewer", () => {
     expect(output.textContent).toBe("Waiting for the first log line…");
     // Ten seconds of heartbeats with no line is a quiet container.
     await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
-    expect(output.textContent).toBe("No new log lines yet. The container is quiet.");
+    expect(output.textContent).toBe("Waiting for new log lines.");
     act(() => emit({ event: "line", text: "actual", container: "app", cursor: "one" }));
     await act(async () => { await vi.advanceTimersByTimeAsync(50); });
     expect(output.textContent).toBe("No log lines match this filter.");
     fireEvent.click(screen.getByLabelText("Reload logs"));
     act(() => emit({ event: "error", text: "", container: "app", code: "forbidden", message: "Access denied", action: "Check RBAC" }));
-    expect(output.textContent).toContain("Access denied Check RBAC");
+    expect(output.textContent).toContain("Access denied. Check RBAC");
     expect(output.textContent).not.toContain("forbidden");
     expect(screen.queryByRole("alert")).toBeNull();
     expect(document.body.textContent).not.toContain("No log lines in the selected time");
@@ -265,13 +265,13 @@ describe("Pod log viewer", () => {
       const toggle = screen.getByLabelText("Timestamps") as HTMLInputElement;
       if (toggle.checked !== enabled) fireEvent.click(toggle);
       const expected = `${enabled ? `${timestamp} ` : ""}token=[REDACTED] a.b`;
-      const displayed = `${enabled ? `${new Date(timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })} ` : ""}token=[REDACTED] a.b`;
+      const displayed = `${enabled ? `${new Date(timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" })} ` : ""}token=[REDACTED] a.b`;
       expect(screen.getByLabelText("Pod log output").textContent?.trim()).toBe(displayed);
       expect(screen.getByLabelText("Pod log output").querySelectorAll("time")).toHaveLength(enabled ? 1 : 0);
       if (enabled) expect(screen.getByLabelText("Pod log output").querySelector("time")?.title).toBe(timestamp);
-      fireEvent.click(screen.getByLabelText("Copy scrubbed logs"));
+      fireEvent.click(screen.getByLabelText("Copy logs"));
       await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(expected));
-      fireEvent.click(screen.getByLabelText("Download scrubbed logs"));
+      fireEvent.click(screen.getByLabelText("Download logs"));
       const blob = createObjectURL.mock.calls.at(-1)![0];
       const downloaded = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
@@ -296,7 +296,7 @@ describe("Pod log viewer", () => {
     expect(stream).toHaveBeenCalledWith("shop", "api", expect.objectContaining({ tail_lines: 200 }), expect.any(Function), expect.any(AbortSignal));
     expect(stream.mock.calls[0][2]).not.toHaveProperty("since_seconds");
     fireEvent.click(screen.getByLabelText("Previous container logs"));
-    await waitFor(() => expect(screen.getByLabelText("Pod log output").textContent).toContain("no previous container instance"));
+    await waitFor(() => expect(screen.getByLabelText("Pod log output").textContent).toContain("no earlier logs"));
     expect(screen.queryByRole("alert")).toBeNull();
     const calls = stream.mock.calls.length;
     fireEvent.change(screen.getByLabelText("Since window"), { target: { value: "86400" } });
@@ -364,7 +364,7 @@ describe("Pod log viewer", () => {
     // A search reads the whole loaded window; copying keeps every match, not just the rendered rows.
     fireEvent.change(screen.getByLabelText("Log filter"), { target: { value: "tiny 8000" } });
     await waitFor(() => expect(output.querySelectorAll("[data-log-key]")).toHaveLength(1));
-    fireEvent.click(screen.getByLabelText("Copy scrubbed logs"));
+    fireEvent.click(screen.getByLabelText("Copy logs"));
     await waitFor(() => expect(writeText).toHaveBeenCalled());
     expect(String(writeText.mock.calls.at(-1)![0])).toContain("tiny 8000");
     expect(container.querySelector('[role="alert"]')).toBeNull();
@@ -406,14 +406,14 @@ describe("Pod log viewer", () => {
     await waitFor(() => expect(output.querySelectorAll("[data-log-key]")).toHaveLength(1));
     expect(output.textContent).toContain("history 00002");
     fireEvent.change(screen.getByLabelText("Log filter"), { target: { value: "" } });
-    fireEvent.click(screen.getByLabelText("Copy scrubbed logs"));
+    fireEvent.click(screen.getByLabelText("Copy logs"));
     await waitFor(() => expect(writeText).toHaveBeenCalled());
     const copied = String(writeText.mock.calls.at(-1)![0]).split("\n");
     expect(copied).toHaveLength(15_001);
     expect(copied).toContain("history 00002");
     expect(copied).toContain("history 15000");
     expect(copied).toEqual(expect.arrayContaining(["live newest", "live after"]));
-    fireEvent.click(screen.getByLabelText("Download scrubbed logs"));
+    fireEvent.click(screen.getByLabelText("Download logs"));
     const blob = createObjectURL.mock.calls.at(-1)![0];
     const downloaded = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
@@ -493,7 +493,7 @@ describe("Pod log viewer", () => {
     expect(output.textContent).toContain("newest kept");
     // ...and the uncertainty is not a stop: no failure copy, no Unavailable.
     expect(screen.getByLabelText("Log connection status").textContent).not.toBe("Unavailable");
-    expect(output.textContent).not.toContain("Pod log stream stopped");
+    expect(output.textContent).not.toContain("The logs stopped");
     expect(document.querySelector("[data-log-notice]")).toBeNull();
     expect(screen.queryByRole("button", { name: "Retry logs" })).toBeNull();
     // A genuine failure after that still stops the read.
@@ -601,7 +601,7 @@ describe("Pod log viewer", () => {
     render(<PodLogViewer resource={resource} />);
     await act(async () => { await vi.advanceTimersByTimeAsync(11_000); });
     const output = screen.getByLabelText("Pod log output");
-    expect(output.textContent).toBe("No new log lines yet. The container is quiet.");
+    expect(output.textContent).toBe("Waiting for new log lines.");
     fireEvent.click(screen.getByLabelText("Reload logs"));
     await act(async () => { await vi.advanceTimersByTimeAsync(50); });
     expect(output.textContent).toBe("Waiting for the first log line…");
@@ -618,8 +618,8 @@ describe("Pod log viewer", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(50); });
     const status = screen.getByLabelText("Log connection status");
     expect(status.textContent).toBe("Stopped");
-    expect(status.getAttribute("title")).toContain("byte safety limit");
-    expect(screen.getByLabelText("Pod logs").querySelector("p[role='status']")?.textContent).toContain("byte safety limit");
+    expect(status.getAttribute("title")).toContain("Too many logs to show at once");
+    expect(screen.getByLabelText("Pod logs").querySelector("p[role='status']")?.textContent).toContain("Too many logs to show at once");
     // The container is still running, but only a reload starts a new read.
     expect(screen.queryByLabelText("Follow")).toBeNull();
   });
@@ -637,7 +637,7 @@ describe("Pod log viewer", () => {
     expect(perCall.mock.calls.length).toBeLessThan(10);
     perCall.mockRestore();
     const first = output.querySelector("[data-log-key] time")!;
-    expect(first.textContent).toBe(new Date(first.getAttribute("dateTime")!).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }));
+    expect(first.textContent).toBe(new Date(first.getAttribute("dateTime")!).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }));
     const batches = output.querySelectorAll("[data-log-lines]");
     expect(batches).toHaveLength(1);
     expect(batches[0].children).toHaveLength(300);
@@ -704,7 +704,7 @@ describe("Pod log viewer", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(50); });
     const output = screen.getByLabelText("Pod log output");
     expect(screen.getByLabelText("Log connection status").textContent).toBe("Unavailable");
-    expect(output.textContent).toBe("The log request did not name a container this Pod accepts. Pick a container and retry.");
+    expect(output.textContent).toBe("This Pod has no container with that name. Pick a container and retry.");
     expect(output.textContent).not.toContain("invalid_arguments");
   });
 
@@ -746,7 +746,7 @@ describe("Pod log viewer", () => {
     });
     render(<PodLogViewer resource={resource} />);
     await act(async () => { await vi.advanceTimersByTimeAsync(11_000); });
-    expect(screen.getByLabelText("Pod log output").textContent).toBe("No new log lines yet. The container is quiet.");
+    expect(screen.getByLabelText("Pod log output").textContent).toBe("Waiting for new log lines.");
   });
 
   // A reader who scrolls up and then back down is following again. Nothing

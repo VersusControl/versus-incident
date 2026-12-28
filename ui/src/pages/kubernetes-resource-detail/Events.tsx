@@ -68,10 +68,9 @@ export function ResourceEvents({ events }: { events: KubernetesResource[] }) {
   });
   const maximum = Math.max(1, ...bins.map((bin) => bin.normal + bin.warnings));
   return (
-    <section aria-label="Object-scoped events" className="resource-events space-y-3">
+    <section aria-label="Events of this resource" className="resource-events space-y-3">
       <p className="sr-only">
-        Counts are occurrences; histogram buckets use each Event’s last observed
-        time.
+        Each Event is drawn at the time it was last seen.
       </p>
       <div className="flex flex-wrap items-center gap-2">
         {Object.entries(counts).map(([label, count]) => (
@@ -103,7 +102,7 @@ export function ResourceEvents({ events }: { events: KubernetesResource[] }) {
         <div
           className="flex h-20 items-end gap-2"
           role="img"
-          aria-label="Event histogram: warnings red, normal gray"
+          aria-label="Events over time: warnings red, normal gray"
         >
           {bins.map((bin, index) => (
             <div
@@ -123,7 +122,7 @@ export function ResourceEvents({ events }: { events: KubernetesResource[] }) {
           ))}
         </div>
         <div className="mt-2 flex justify-between text-2xs text-ink-400">
-          {[60, 45, 30, 15, 0].map((minutes) => <span key={minutes}>{minutes === 0 ? "now" : new Date(now - minutes * 60000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })}</span>)}
+          {[60, 45, 30, 15, 0].map((minutes) => <span key={minutes}>{minutes === 0 ? "now" : new Date(now - minutes * 60000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })}</span>)}
         </div>
       </figure>
       {!visible.length && (
@@ -158,7 +157,7 @@ export function ResourceEvents({ events }: { events: KubernetesResource[] }) {
               >
                 {detailText(
                   event.summary?.message,
-                  "Event message unavailable",
+                  "No message",
                 )}
               </p>
               <div className="flex flex-wrap gap-x-4 gap-y-1 text-2xs text-ink-400">

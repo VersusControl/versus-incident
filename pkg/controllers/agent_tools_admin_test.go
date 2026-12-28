@@ -362,7 +362,7 @@ func TestAgentToolsetNewerPolicyReturnsAuditedConflict(t *testing.T) {
 		t.Fatalf("status=%v err=%v", response.StatusCode, err)
 	}
 	var body map[string]string
-	if err := json.NewDecoder(response.Body).Decode(&body); err != nil || body["error"] != "a newer toolset policy version exists; retry on an upgraded instance" {
+	if err := json.NewDecoder(response.Body).Decode(&body); err != nil || body["code"] != "newer_version" {
 		t.Fatalf("body=%#v err=%v", body, err)
 	}
 	if len(events) != 1 || events[0].Action != middleware.AuditActionAgentToolsetChanged || events[0].Target != "agent=chat toolset=logs" || events[0].Result != middleware.AdminAuditDenied {
@@ -423,7 +423,7 @@ func TestAgentToolsetUnsatisfiedEnableAndGroupedChildPutReturnConflict(t *testin
 		t.Fatalf("child status=%v err=%v", response.StatusCode, err)
 	}
 	var body map[string]string
-	if err := json.NewDecoder(response.Body).Decode(&body); err != nil || !strings.Contains(body["error"], "kubernetes") {
+	if err := json.NewDecoder(response.Body).Decode(&body); err != nil || body["code"] != "managed_by_toolset" {
 		t.Fatalf("child conflict = %#v, %v", body, err)
 	}
 	if len(*events) != 2 || (*events)[0].Action != middleware.AuditActionAgentToolsetChanged || (*events)[1].Action != middleware.AuditActionAgentToolChanged {

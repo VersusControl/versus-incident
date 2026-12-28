@@ -3,6 +3,8 @@ package breaklogs
 import (
 	"strings"
 	"unicode/utf8"
+
+	"github.com/VersusControl/versus-incident/pkg/redaction"
 )
 
 // IsError reports whether Level reads text as an error line.
@@ -59,23 +61,321 @@ type Joiner struct {
 	// traced once the entry has taken in a stack frame.
 	headError bool
 	traced    bool
+	// inKey is set after a line that opens a PEM private key; key follows
+	// the key's lines, which are dropped rather than joined. It outlives
+	// Flush, so the rest of a key whose lines arrive after the entry was
+	// flushed is still dropped.
+	inKey bool
+	key   redaction.PrivateKeyBody
+	// keyGap counts the lines in a row, since the key's last line, that
+	// were not part of it.
+	keyGap int
+	// encoded follows lines in a row that are base64 only, which a key's
+	// PEM text encoded in base64 and logged one wrapped line at a time is.
+	// lastStart is where the entry's last line starts in entry, and
+	// lastEncoded is set when that line is the run's latest line.
+	encoded     redaction.EncodedKeyStart
+	lastStart   int
+	lastEncoded bool
 }
+
+// maxKeyGap is how many lines in a row that are not part of an open key,
+// such as another goroutine's lines written between the key's lines, leave
+// it open. The line after them closes it.
+const maxKeyGap = 3
 
 // Add takes the next line. When the line starts a new entry, the entry before
 // it is complete and returned with true.
 func (joiner *Joiner) Add(line string) (JoinedEntry, bool) {
 	line = strings.TrimSuffix(line, "\n")
 	line = strings.TrimSuffix(line, "\r")
+	if joiner.inKey {
+		before := joiner.key
+		if joiner.key.Next(keyText(line)) {
+			joiner.keyGap = 0
+			joiner.encoded.Reset()
+			return JoinedEntry{}, false
+		}
+		if joiner.keyGap < maxKeyGap {
+			// Another line between the key's lines: it is kept and the key
+			// stays open for the lines after it. A key whose END line came,
+			// or whose body reached its most lines, takes no more lines.
+			joiner.key = before
+			joiner.keyGap++
+		} else {
+			joiner.inKey = false
+		}
+	}
+	line, inRun, dropped := joiner.noteEncodedKey(line)
+	if dropped {
+		return JoinedEntry{}, false
+	}
 	if joiner.open && joiner.continues(line) {
-		joiner.append(line)
+		joiner.lastEncoded = joiner.append(line) && inRun
+		joiner.noteKey(line)
 		return JoinedEntry{}, false
 	}
 	previous, ok := joiner.Flush()
 	joiner.start(line)
+	joiner.lastEncoded = inRun
+	joiner.noteKey(line)
 	return previous, ok
 }
 
-// Flush returns the open entry, if any, and leaves the joiner empty.
+// noteEncodedKey follows base64-only lines in a row. When, joined, they
+// encode the BEGIN line of a private key, as a PEM file with text before
+// its key does when it is encoded in base64 and each wrapped line is logged
+// on its own, the encoding becomes the private key marker from the line
+// where it starts, and the key's lines after it are dropped as the lines
+// after a BEGIN line are. When the encoding starts on the entry's last line,
+// that line becomes the marker and line is dropped; otherwise line becomes
+// the marker. It returns the line to go on with, whether that line is in
+// the run, and whether it was dropped.
+func (joiner *Joiner) noteEncodedKey(line string) (string, bool, bool) {
+	text := strings.TrimSpace(keyText(line))
+	found, earlier := joiner.encoded.Next(text)
+	if !found {
+		return line, joiner.encoded.Lines() > 0, false
+	}
+	joiner.inKey, joiner.key, joiner.keyGap = true, redaction.PrivateKeyBody{}, 0
+	if earlier && joiner.open && joiner.lastEncoded {
+		entry := joiner.entry.String()
+		last := entry[joiner.lastStart:]
+		joiner.entry.Reset()
+		joiner.entry.WriteString(entry[:joiner.lastStart])
+		joiner.entry.WriteString(markEncoded(last))
+		joiner.lastEncoded = false
+		return line, false, true
+	}
+	return markEncoded(line), false, false
+}
+
+// markEncoded replaces the base64 text at the end of line, after any log
+// prefix and indentation, with the private key marker, or the whole line
+// when its base64 text is not at its end.
+func markEncoded(line string) string {
+	text := strings.TrimSpace(keyText(line))
+	trimmed := strings.TrimRight(line, " \t")
+	if text == "" || !strings.HasSuffix(trimmed, text) {
+		return redaction.PrivateKeyMarker
+	}
+	return trimmed[:len(trimmed)-len(text)] + redaction.PrivateKeyMarker
+}
+
+// noteKey starts dropping lines after a line that opens a PEM private key,
+// its BEGIN line or the marker that line became when it was scrubbed. The
+// key's body lines, indented or not, and its END line belong to the entry
+// but never reach its text, so no part of the key is kept even when the
+// scrub of each line left the body lines alone. The line's message counts
+// too: a marker inside a JSON or quoted logfmt message is followed by the
+// closing quote or the next field, so it ends the message, not the line.
+func (joiner *Joiner) noteKey(line string) {
+	if redaction.OpensPrivateKey(line) || redaction.OpensPrivateKey(keyText(line)) {
+		joiner.inKey, joiner.key, joiner.keyGap = true, redaction.PrivateKeyBody{}, 0
+	}
+}
+
+// keyText is the part of line that may be a line of a private key: the
+// last word of a line that starts with a log prefix, as a key logged one
+// entry per line is ("2026-12-16T10:00:00Z INFO MIIEvQ…"), the message of a
+// JSON or logfmt line or of a Python logging line ("INFO:root:MIIEvQ…"), or
+// else the whole line.
+func keyText(line string) string {
+	if rest, ok := afterLogPrefix(line); ok {
+		return rest
+	}
+	if message, ok := structuredMessage(line); ok {
+		return message
+	}
+	return line
+}
+
+// messageKeys are the field names a structured logger writes its message
+// under.
+var messageKeys = []string{"msg", "message", "log"}
+
+// structuredMessage returns the message of a JSON object line
+// ({"level":"info","msg":"…"}), a logfmt line (level=info msg=… or
+// msg="…") or a Python logging line (INFO:root:…).
+func structuredMessage(line string) (string, bool) {
+	text := strings.TrimSpace(line)
+	if strings.HasPrefix(text, "{") {
+		return jsonMessage(text)
+	}
+	if message, ok := logfmtMessage(text); ok {
+		return message, true
+	}
+	return pythonMessage(text)
+}
+
+// jsonMessage returns the string under a message key of a JSON object line,
+// without a trailing escaped line break.
+func jsonMessage(text string) (string, bool) {
+	for _, key := range messageKeys {
+		at := strings.Index(text, `"`+key+`"`)
+		if at < 0 {
+			continue
+		}
+		rest := strings.TrimLeft(text[at+len(key)+2:], " \t")
+		rest, ok := strings.CutPrefix(rest, ":")
+		if !ok {
+			continue
+		}
+		rest, ok = strings.CutPrefix(strings.TrimLeft(rest, " \t"), `"`)
+		if !ok {
+			continue
+		}
+		message, _, _ := strings.Cut(rest, `"`)
+		message = strings.TrimSuffix(message, `\n`)
+		return strings.TrimSuffix(message, `\r`), true
+	}
+	return "", false
+}
+
+// logfmtMessage returns the value of a msg= or message= pair, quoted or
+// not.
+func logfmtMessage(text string) (string, bool) {
+	for _, key := range messageKeys[:2] {
+		at := strings.Index(text, key+"=")
+		for at > 0 && text[at-1] != ' ' {
+			next := strings.Index(text[at+1:], key+"=")
+			if next < 0 {
+				at = -1
+				break
+			}
+			at += 1 + next
+		}
+		if at < 0 {
+			continue
+		}
+		rest := text[at+len(key)+1:]
+		if quoted, ok := strings.CutPrefix(rest, `"`); ok {
+			message, _, _ := strings.Cut(quoted, `"`)
+			return message, true
+		}
+		message, _, _ := strings.Cut(rest, " ")
+		return message, true
+	}
+	return "", false
+}
+
+// pythonMessage returns the message of a line in Python logging's default
+// format, LEVEL:logger:message.
+func pythonMessage(text string) (string, bool) {
+	level, rest, ok := strings.Cut(text, ":")
+	if !ok {
+		return "", false
+	}
+	switch level {
+	case "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL":
+	default:
+		return "", false
+	}
+	name, message, ok := strings.Cut(rest, ":")
+	if !ok || name == "" || strings.ContainsAny(name, " \t") {
+		return "", false
+	}
+	return message, true
+}
+
+// maxPrefixWords bounds the words between a log prefix's timestamp or level
+// and the last word of the line, as a logger name, a thread and separators.
+const maxPrefixWords = 6
+
+// afterLogPrefix returns the last word of line when the words before it are
+// a log prefix: a klog header or an application timestamp, level words,
+// separators and logger names ("[main]", "tls:", "app.tls"). A message
+// word before the last word, as in "INFO loaded token …", makes it no
+// prefix.
+func afterLogPrefix(line string) (string, bool) {
+	text := strings.TrimLeft(line, " \t")
+	found := false
+	if klogLevel(text) != "" {
+		_, rest, ok := strings.Cut(text, "] ")
+		if !ok {
+			return "", false
+		}
+		text, found = rest, true
+	} else if rest, _, ok := skipTimestamp(text); ok {
+		text, found = rest, true
+	} else if rest, ok := skipClock(text); ok {
+		text, found = rest, true
+	}
+	stamped := found
+	words := strings.Fields(text)
+	if len(words) < 2 && !found || len(words) == 0 || len(words) > maxPrefixWords+1 {
+		return "", false
+	}
+	afterLevel := false
+	for _, word := range words[:len(words)-1] {
+		switch {
+		case normalizeLevel(strings.Trim(word, "[]:")) != "":
+			found, afterLevel = true, true
+			continue
+		case prefixWord(word):
+		case stamped && afterLevel && nameWord(word):
+			// A logger name right after the level, as in
+			// "10:00:00 INFO tls MIIEvQ…".
+		default:
+			return "", false
+		}
+		afterLevel = false
+	}
+	if !found {
+		return "", false
+	}
+	return words[len(words)-1], true
+}
+
+// skipClock skips a time of day with no date, "10:00:00" or
+// "10:00:00.123", and the spaces after it.
+func skipClock(text string) (string, bool) {
+	if len(text) < 9 || !clock(text[:8]) {
+		return "", false
+	}
+	rest := text[8:]
+	if len(rest) > 1 && (rest[0] == '.' || rest[0] == ',') && isDigit(rest[1]) {
+		rest = strings.TrimLeft(rest[1:], "0123456789")
+	}
+	if rest == "" || rest[0] != ' ' && rest[0] != '\t' {
+		return "", false
+	}
+	return rest, true
+}
+
+// nameWord reports a bare logger name: letters, digits, "_" and "-".
+func nameWord(word string) bool {
+	for index := range len(word) {
+		if b := word[index]; !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '-') {
+			return false
+		}
+	}
+	return word != ""
+}
+
+// prefixWord reports a word a log prefix holds besides its timestamp and
+// level: a separator, a bracketed field such as a thread, a name ending
+// with a colon, or a dotted logger name.
+func prefixWord(word string) bool {
+	switch {
+	case word == "-" || word == "|" || word == ":":
+		return true
+	case strings.HasPrefix(word, "[") && strings.HasSuffix(word, "]"), strings.HasSuffix(word, ":"):
+		return true
+	}
+	if !strings.Contains(word, ".") {
+		return false
+	}
+	for index := range len(word) {
+		if b := word[index]; !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '.' || b == '_' || b == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// Flush returns the open entry, if any, and leaves the joiner empty. A
+// private key still open keeps dropping its lines after Flush.
 func (joiner *Joiner) Flush() (JoinedEntry, bool) {
 	if !joiner.open {
 		return JoinedEntry{}, false
@@ -109,6 +409,7 @@ func (joiner *Joiner) start(line string) {
 		line = cutRunes(line, MaxJoinedBytes)
 		joiner.cut = true
 	}
+	joiner.lastStart = joiner.entry.Len()
 	joiner.entry.WriteString(line)
 	joiner.lines = 1
 	joiner.headError = IsError(line)
@@ -123,14 +424,17 @@ func (joiner *Joiner) start(line string) {
 	}
 }
 
-func (joiner *Joiner) append(line string) {
+// append adds line to the entry and reports whether it was kept.
+func (joiner *Joiner) append(line string) bool {
 	if joiner.lines >= MaxJoinedLines || joiner.entry.Len()+1+len(line) > MaxJoinedBytes {
 		joiner.cut = true
-		return
+		return false
 	}
 	joiner.entry.WriteByte('\n')
+	joiner.lastStart = joiner.entry.Len()
 	joiner.entry.WriteString(line)
 	joiner.lines++
+	return true
 }
 
 // continues reports whether line belongs to the open entry, and moves the

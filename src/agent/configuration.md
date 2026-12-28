@@ -13,7 +13,7 @@ Everything lives under the top-level
 # Root-level (NOT under agent:)
 gateway_secret: ${GATEWAY_SECRET}     # shared secret for ALL admin endpoints
 storage:
-  type: file                          # file | redis | database
+  type: file                          # file | postgres
   file:
     max_incidents: 1000
 
@@ -39,7 +39,7 @@ agent:
 | `lookback` | duration | `5m` | How far back a source is read the first time the agent starts it. |
 | `batch_max` | int | `5000` | How many lines the agent processes at a time. Every line read is processed; a larger read is handled in several chunks of this size. |
 | `new_service_grace` | duration | `24h` (`30m` in the Helm chart) | How long a service seen for the first time is learned quietly before it can raise incidents or shadow entries. Env: `AGENT_NEW_SERVICE_GRACE`. |
-| `service_patterns` | regex list | 10 built-in patterns | How the service name is read from a log line; the first match wins. Leave the key out to use the built-in patterns; `[]` turns detection off and every line lands in `_unknown`. Env: `AGENT_SERVICE_PATTERNS` (comma-separated). See [Service Detection](./service-detection.md). |
+| `service_patterns` | regex list | 10 built-in patterns | How the service name is read from a log line; the first match wins. Leave the key out to use the built-in patterns; `[]` turns detection off and every line shows under "No service found". Env: `AGENT_SERVICE_PATTERNS` (comma-separated). See [Service Detection](./service-detection.md). |
 
 ## Modes
 
@@ -233,9 +233,9 @@ temperature at `1` and reject any explicit value.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `enable` | bool | `false` | Turns on the AI SRE (detect triage + analyze). Env: `AGENT_AI_ENABLE`. |
+| `enable` | bool | `false` | Turns on AI for alert summaries, analysis, chat and runbook search. When off, nothing is sent to the AI provider. Env: `AGENT_AI_ENABLE`. |
 | `provider` | string | `openai` | Model backend: `openai`, `deepseek`, `qwen`, `ollama`, `claude`, or `gemini`. An unknown value fails fast (no silent fallback). Env: `AGENT_AI_PROVIDER`. |
-| `base_url` | string | `""` | Custom OpenAI-compatible chat-completions base URL. When nonempty, takes precedence over `provider` for Detect, Chat, and Analyze. Env: `AGENT_AI_BASE_URL`; an empty env value restores provider selection. |
+| `base_url` | string | `""` | Custom OpenAI-compatible chat-completions base URL. When nonempty, takes precedence over `provider` for Detect, Chat, Analyze and runbook search. Env: `AGENT_AI_BASE_URL`; an empty env value restores provider selection. |
 | `api_key` | string | — | API key for the model provider. Env: `AGENT_AI_API_KEY`. |
 | `model` | string | `gpt-5.4-mini` | Shared default model for both tasks. Env: `AGENT_AI_MODEL`. |
 | `max_tokens` | int | `4096` | Longest response the model may write. |

@@ -288,6 +288,60 @@ func TestRefreshCoalescesPollingAndPreservesLastGoodRecords(t *testing.T) {
 	}
 }
 
+// A read that panics is a failed read, and the next one runs: nobody is left
+// waiting for the one that stopped.
+func TestRefreshSurvivesAPanic(t *testing.T) {
+	index := New(10)
+	now := time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
+	if err := index.Refresh(context.Background(), "Pod", 0, now, func(context.Context) ([]Record, bool, error) { panic("boom") }); err == nil {
+		t.Fatal("a read that panicked succeeded")
+	}
+	if status := index.Status(now); status.Kinds["Pod"].State != "error" {
+		t.Fatalf("status = %#v, want an error", status.Kinds["Pod"])
+	}
+	if err := index.Refresh(context.Background(), "Pod", 0, now.Add(time.Minute), func(context.Context) ([]Record, bool, error) {
+		return []Record{pod("uid-a", "a")}, true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if records := index.Snapshot().Records; len(records) != 1 {
+		t.Fatalf("records after the next read = %d, want 1", len(records))
+	}
+}
+
+type panickingClass struct{ error }
+
+func (panickingClass) Class() string { panic("broken class") }
+
+// A failure that can't be recorded still ends its refresh.
+func TestRefreshEndsWhenItsFailureCannotBeRecorded(t *testing.T) {
+	index := New(10)
+	now := time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("the class of the error was not asked for")
+			}
+		}()
+		_ = index.Refresh(context.Background(), "Pod", 0, now, func(context.Context) ([]Record, bool, error) {
+			return nil, false, panickingClass{context.DeadlineExceeded}
+		})
+	}()
+	if !index.mu.TryLock() {
+		t.Fatal("the index stays locked")
+	}
+	running := len(index.refreshes)
+	index.mu.Unlock()
+	if running != 0 {
+		t.Fatalf("%d refreshes in flight, want 0", running)
+	}
+	if err := index.Refresh(context.Background(), "Pod", 0, now.Add(time.Minute), func(context.Context) ([]Record, bool, error) {
+		return []Record{pod("uid-a", "a")}, true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRefreshPartialDoesNotDeleteUnseenRecords(t *testing.T) {
 	index := New(10)
 	now := time.Now().UTC()
@@ -715,5 +769,13 @@ func TestRejectedRecordsKeepTheFirstFailureTime(t *testing.T) {
 	again, _ := index.KindStatus("Pod")
 	if !again.FailingSince.After(first.FailingSince) {
 		t.Fatalf("new failure did not start its own clock: first=%s again=%s", first.FailingSince, again.FailingSince)
+	}
+}
+
+func TestPanickingReadHasItsOwnClass(t *testing.T) {
+	index := New(10)
+	_ = index.Refresh(context.Background(), "Pod", 0, time.Now(), func(context.Context) ([]Record, bool, error) { panic("broken read") })
+	if state, _ := index.KindStatus("Pod"); state.State != "error" || state.Error != "internal_error" {
+		t.Fatalf("status = %+v, want an internal error", state)
 	}
 }

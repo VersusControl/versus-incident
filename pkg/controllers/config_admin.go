@@ -4,6 +4,7 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/agent"
 	"github.com/VersusControl/versus-incident/pkg/config"
 	"github.com/VersusControl/versus-incident/pkg/middleware"
+	"github.com/VersusControl/versus-incident/pkg/tenancy"
 
 	"github.com/gofiber/fiber/v2"
 )
@@ -214,21 +215,28 @@ func (c *ConfigAdminController) incidents(ctx *fiber.Ctx) error {
 		},
 	}
 
+	maxWaiting, maxWaitingPerSource := cfg.WaitingAlertLimits()
 	return ctx.JSON(fiber.Map{
 		"name":        cfg.Name,
 		"host":        cfg.Host,
 		"port":        cfg.Port,
 		"public_host": cfg.PublicHost,
 		"alert": fiber.Map{
-			"debug_body": alert.DebugBody,
-			"channels":   channels,
+			"debug_body":                    alert.DebugBody,
+			"send_timeout":                  alert.SendLimit().String(),
+			"max_request_bytes":             alert.MaxRequestBytes,
+			"max_alerts_per_request":        alert.MaxAlertsPerRequest,
+			"max_waiting_alerts":            maxWaiting,
+			"max_waiting_alerts_per_source": maxWaitingPerSource,
+			"channels":                      channels,
 		},
 		"queue":  queue,
 		"oncall": oncall,
 		"storage": fiber.Map{
 			"type": cfg.Storage.Type,
 			"file": fiber.Map{
-				"max_incidents": cfg.Storage.File.MaxIncidents,
+				"max_incidents":     cfg.Storage.File.MaxIncidents,
+				"max_history_bytes": cfg.Storage.File.MaxHistoryBytes,
 			},
 		},
 	})
@@ -292,7 +300,9 @@ func (c *ConfigAdminController) agent(ctx *fiber.Ctx) error {
 	// override, so reporting the static YAML flag here would show AI off after
 	// an operator switched it on. Community OSS has no resolver, so these are
 	// a.AI.Enable / a.AI.Provider unchanged.
-	effectiveAIEnable, effectiveAIProvider := agent.EffectiveAISettingsForOrg(org, a.AI.Enable, a.AI.Provider)
+	// An AI that is turned on but has no usable key is off: nothing is sent.
+	_, effectiveAIProvider := agent.EffectiveAISettingsForOrg(org, a.AI.Enable, a.AI.Provider)
+	effectiveAIEnable := agent.AIOn(agent.DecorateAIContext(ctx.UserContext(), tenancy.NewOrgScope(org)), a.AI)
 
 	// And the credential: an org whose key lives only in the runtime override
 	// reported api_key:"" from the YAML floor, so the UI claimed no key was
@@ -300,6 +310,13 @@ func (c *ConfigAdminController) agent(ctx *fiber.Ctx) error {
 	// state is reported as a set/unset MARKER only — never the key, never a
 	// masked prefix — resolved through the same seam as the enable flag.
 	effectiveAIKeySet := agent.EffectiveAIKeySetForOrg(org, a.AI.APIKey)
+
+	// Whoever passes the guard of this page passes the one of the request that
+	// turns AI on again.
+	howToTurnOnAI, canTurnOnAI := "", false
+	if !effectiveAIEnable {
+		howToTurnOnAI, canTurnOnAI = agent.HowToTurnOnAI(), agent.CanTurnOnAI()
+	}
 
 	return ctx.JSON(fiber.Map{
 		"enable":            a.Enable,
@@ -334,6 +351,8 @@ func (c *ConfigAdminController) agent(ctx *fiber.Ctx) error {
 		},
 		"ai": fiber.Map{
 			"enable":             effectiveAIEnable,
+			"how_to_turn_on":     howToTurnOnAI, // a sentence for the user, empty while AI is on
+			"can_turn_on":        canTurnOnAI,
 			"provider":           effectiveAIProvider,
 			"model":              a.AI.Model,
 			"temperature":        a.AI.Temperature,

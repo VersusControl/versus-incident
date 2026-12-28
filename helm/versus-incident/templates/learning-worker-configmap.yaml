@@ -1,0 +1,15 @@
+{{- $workersFile := include "versus-incident.learningWorkerFile" . }}
+{{- if $workersFile }}
+# The learning worker's workers.yaml, mounted beside config.yaml in the worker
+# pod only, so the main pod and its config checksum never change with it.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "versus-incident.learningWorkerFullname" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "versus-incident.learningWorkerLabels" . | nindent 4 }}
+data:
+  workers.yaml: |
+    {{- $workersFile | nindent 4 }}
+{{- end }}

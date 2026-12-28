@@ -137,7 +137,7 @@ describe("Basic workload log viewer", () => {
     expect(prefix.className).toContain(podColour(0));
     expect(
       screen.queryByText(
-        /Partial coverage|Streaming .* of|Sources|Snapshot read/,
+        /Some data is missing|Streaming .* of|Sources|Snapshot read/,
       ),
     ).toBeNull();
     expect(screen.queryByRole("alert")).toBeNull();
@@ -478,7 +478,7 @@ describe("Basic workload log viewer", () => {
     expect(screen.getAllByText(/reconnected at/)).toHaveLength(2);
     expect(screen.getByLabelText("Workload live logs").textContent).not.toContain("Unavailable");
     expect(screen.queryByRole("alert")).toBeNull();
-    expect(screen.queryByText(/safety limit|Partial coverage/)).toBeNull();
+    expect(screen.queryByText(/safety limit|Some data is missing/)).toBeNull();
   });
   it("waits for a missing resource identity and does not reconnect revoked access", async () => {
     const stream = vi

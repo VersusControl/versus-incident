@@ -4,6 +4,7 @@
 // pattern). The page slices the filtered list through usePagination at 100/page.
 
 import type { IncidentSummary, OriginCounts } from "./api";
+import { serviceMatches } from "./serviceNames";
 
 export type IncidentStatusFilter = "all" | "open" | "acked" | "resolved";
 
@@ -124,7 +125,7 @@ export function filterIncidentsByText(
   return list.filter(
     (i) =>
       (i.title ?? "").toLowerCase().includes(needle) ||
-      (i.service ?? "").toLowerCase().includes(needle) ||
+      (!!i.service && serviceMatches(i.service, needle)) ||
       i.id.toLowerCase().includes(needle),
   );
 }

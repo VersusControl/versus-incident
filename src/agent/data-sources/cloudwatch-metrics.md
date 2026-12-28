@@ -29,7 +29,7 @@ sources:
       region: us-east-1
 ```
 
-There are no keys in the file. Versus uses the standard AWS credential chain:
+Versus uses the standard AWS credential chain:
 `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`, then
 `~/.aws/credentials` (`AWS_PROFILE`), then IRSA on EKS, then the ECS task role,
 then the EC2 instance profile.
@@ -74,7 +74,7 @@ Metrics with no dimensions are skipped, because they belong to no resource.
 ## What you see in the UI
 
 **Agent Learning → Metrics** lists every metric Versus watches, by service,
-with its source and unit. The **Ready** tab shows metrics whose normal is
+with its normal value and unit. Open a metric to see its source. The **Ready** tab shows metrics whose normal is
 learned; **Still learning** shows the rest. Incidents appear on the
 **Incidents** page and name the source they came from.
 
@@ -115,7 +115,6 @@ large account.
 
 ## Run it against your AWS account
 
-There is no local CloudWatch, so this source has no Docker Compose example.
 Run Versus Enterprise anywhere that can reach AWS, with the source above in
 `config/agent_sources.yaml` and these in the environment:
 

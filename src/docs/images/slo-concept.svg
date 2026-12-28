@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="570" viewBox="0 0 760 570" style="max-width:100%;height:auto" role="img" aria-label="Versus has learned metrics, traces, log patterns and incidents for each service and reviews them every 24 hours by default; on the AI SLIs/SLOs page it proposes an SLI and SLO for payments, marked Adopt first: indicator Payments availability, type availability, target 99%, window 30 days, with the rationale 14 days with no incidents, 99% leaves headroom, and an Adopt button; up to five SLIs per service are proposed; before you adopt, Versus already watches an auto-derived objective and pages on burn; when you click Adopt, your target replaces the derived target and burn alerts page against yours, and Revert to auto-derived goes back; a week later a bad deploy makes 20% of payments fail and the budget burns too fast, so Versus raises one critical, open incident: Error-budget burn on payments, fast window">
-  <title>From learned signals to your own SLO target and a burn alert</title>
-  <desc>Learned signals feed a proposed SLI and SLO for payments; Versus watches an auto-derived objective and pages on burn until you click Adopt, which replaces the derived target with yours, and Revert goes back; when a bad deploy burns the error budget too fast it raises one Error-budget burn incident</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="570" viewBox="0 0 760 570" style="max-width:100%;height:auto" role="img" aria-label="Versus has learned metrics, traces, log patterns and incidents for each service and reviews them every 24 hours by default; on the AI SLIs/SLOs page it proposes an SLI and SLO for payments, marked Adopt first: indicator Payments availability, type availability, target 99%, window 30 days, with the rationale 14 days with no incidents, 99% leaves headroom, and an Adopt button; up to five SLIs per service are proposed; before you adopt, Versus already watches an automatic target and raises incidents based on it; when you click Adopt, your target replaces it and incidents are based on yours, and Use the automatic target goes back; a week later a bad deploy makes 20% of payments fail and the target allows 1%, so Versus raises one critical, open incident: Too many failed requests on payments">
+  <title>From learned signals to your own SLO target and an incident when it is missed</title>
+  <desc>Learned signals feed a proposed SLI and SLO for payments; Versus watches an automatic target and raises incidents based on it until you click Adopt, which replaces it with yours, and Use the automatic target goes back; when a bad deploy makes too many payments fail it raises one incident, Too many failed requests on payments</desc>
   <defs>
     <style>
       text{font-family:'Helvetica Neue',Helvetica,Arial,sans-serif;fill:#000000}
@@ -22,7 +22,7 @@
   <rect width="760" height="570" fill="#FFFFFF"/>
 
   <text x="24" y="40" class="pt">Versus proposes an SLO, you adopt it</text>
-  <text x="24" y="64" class="f13 sec">Versus watches a derived objective, adopting sets your own target</text>
+  <text x="24" y="64" class="f13 sec">Versus watches an automatic target until you adopt your own</text>
 
   <!-- panels and blocks -->
   <rect x="20" y="84" width="196" height="184" rx="12" fill="#F2F5F8"/>
@@ -66,36 +66,36 @@
   <text x="276" y="228" class="f12 sec">Rationale: 14 days with no incidents, 99% leaves headroom</text>
   <text x="276" y="250" class="f12 sec">Up to five SLIs per service</text>
 
-  <!-- auto-derived -->
+  <!-- automatic target -->
   <text x="120" y="346" class="f12 sec mid">Before you adopt</text>
-  <text x="120" y="370" class="f17 b nm mid">Auto-derived</text>
-  <text x="120" y="392" class="f12 nm mid">objective, pages on burn</text>
+  <text x="120" y="370" class="f17 b nm mid">Automatic target</text>
+  <text x="120" y="392" class="f12 nm mid">Raises incidents</text>
 
   <!-- adopted -->
   <text x="620" y="350" class="f17 b nm mid">Adopted</text>
-  <text x="620" y="372" class="f12 nm mid">Replaces the derived target</text>
-  <text x="620" y="390" class="f12 nm mid">Pages on burn against yours</text>
+  <text x="620" y="372" class="f12 nm mid">Replaces the automatic one</text>
+  <text x="620" y="390" class="f12 nm mid">Raises incidents on yours</text>
 
   <!-- bad deploy -->
   <text x="120" y="474" class="f12 sec mid">A week later</text>
   <text x="120" y="498" class="f17 b nm mid">Bad deploy</text>
   <text x="120" y="518" class="f12 nm mid">20% of payments fail</text>
-  <text x="120" y="535" class="f12 nm mid">Budget burns too fast</text>
+  <text x="120" y="535" class="f12 nm mid">Your target allows 1%</text>
 
   <!-- incident -->
   <rect x="514" y="464" width="66" height="18" rx="9" fill="#FDECEC" stroke="#B42318"/>
   <text x="547" y="477" class="f11 b red mid">CRITICAL</text>
   <rect x="588" y="464" width="44" height="18" rx="9" fill="#FFFFFF" stroke="#12222F"/>
   <text x="610" y="477" class="f11 nm mid">open</text>
-  <text x="514" y="506" class="f12 b nm">Error-budget burn on payments</text>
-  <text x="514" y="524" class="f12 nm">(fast window)</text>
+  <text x="514" y="506" class="f12 b nm">Too many failed requests</text>
+  <text x="514" y="524" class="f12 b nm">on payments</text>
 
   <!-- flows -->
   <path class="flow" d="M222 176H253" marker-end="url(#a)"/>
   <path class="flow" d="M694 202V313" marker-end="url(#a)"/>
   <text x="684" y="298" class="f13 b nm end">You click Adopt</text>
   <path class="flow" d="M494 366H227" stroke-dasharray="6 4" marker-end="url(#a)"/>
-  <text x="360" y="356" class="f12 sec mid">Revert to auto-derived</text>
+  <text x="360" y="356" class="f12 sec mid">Use the automatic target</text>
   <path class="flow" d="M620 418V443" marker-end="url(#a)"/>
   <path class="flow" d="M226 500H493" marker-end="url(#a)"/>
 </svg>

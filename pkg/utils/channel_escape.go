@@ -70,10 +70,10 @@ func escapeMarkdownLine(line string) string {
 // needs, and they show as the characters they are.
 const slackFormatting = "*_~`"
 
-// EscapeSlack escapes text for Slack mrkdwn: &, < and > as Slack's own
-// entities (it decodes exactly these three), and the formatting characters
-// kept apart from the words around them.
-func EscapeSlack(text string) string {
+// EscapeSlackPlain escapes text for Slack mrkdwn so none of it is markup:
+// &, < and > as Slack's own entities (it decodes exactly these three), and
+// the formatting characters kept apart from the words around them.
+func EscapeSlackPlain(text string) string {
 	text = escapeAngles(text)
 	if !strings.ContainsAny(text, slackFormatting) {
 		return text
@@ -82,9 +82,9 @@ func EscapeSlack(text string) string {
 	out.Grow(len(text) + 16)
 	for _, r := range text {
 		if strings.ContainsRune(slackFormatting, r) {
-			out.WriteString("​")
+			out.WriteString("\u200b")
 			out.WriteRune(r)
-			out.WriteString("​")
+			out.WriteString("\u200b")
 			continue
 		}
 		out.WriteRune(r)
@@ -150,11 +150,24 @@ func breakBacktickRuns(text string) string {
 // the text is not escaped and copies as typed. The fence is longer than
 // any run of backticks in the text, so the text cannot close it.
 func MarkdownCodeBlock(text string) string {
-	fence := "```"
-	for strings.Contains(text, fence) {
-		fence += "`"
-	}
+	fence := fenceOf('`', text)
 	return fence + "\n" + text + "\n" + fence
+}
+
+// fenceOf is a code fence of at least three marks, one longer than the
+// longest run of mark in text, found in one pass so a long run costs no more
+// than its length.
+func fenceOf(mark byte, text string) string {
+	longest, run := 0, 0
+	for index := 0; index < len(text); index++ {
+		if text[index] != mark {
+			run = 0
+			continue
+		}
+		run++
+		longest = max(longest, run)
+	}
+	return strings.Repeat(string(mark), max(3, longest+1))
 }
 
 // TelegramCode shows text as code in Telegram's HTML parse mode, which
@@ -171,19 +184,24 @@ func EscapeForChannel(channel, text string) string {
 	case ChannelMSTeams, ChannelLark:
 		return EscapeMarkdown(text)
 	case ChannelSlack:
-		return EscapeSlack(text)
+		return EscapeSlackPlain(text)
 	case ChannelTelegram:
 		return EscapeTelegramHTML(text)
 	}
 	return text
 }
 
-// EscapeLark escapes text for a Lark card's Markdown: as for any Markdown
-// channel, and every < is kept from opening a Lark tag, so text such as
-// <at id=all></at> can never become a mention of everyone. The zero-width
-// space it adds does not show.
-func EscapeLark(text string) string {
+// EscapeLarkPlain escapes text for a Lark card's Markdown so none of it is
+// markup: as for any Markdown channel, and every < is kept from opening a
+// Lark tag, so text such as <at id=all></at> can never become a mention of
+// everyone. The zero-width space it adds does not show.
+func EscapeLarkPlain(text string) string {
 	return breakLarkTags(EscapeMarkdown(text))
+}
+
+// breakLarkTags puts a zero-width space after every <.
+func breakLarkTags(text string) string {
+	return strings.ReplaceAll(text, "<", "<\u200b")
 }
 
 // LarkCodeBlock shows a command as a Lark code block that copies as
@@ -196,16 +214,8 @@ func LarkCodeBlock(text string) string {
 	if !strings.Contains(text, "`") {
 		return MarkdownCodeBlock(text)
 	}
-	fence := "~~~"
-	for strings.Contains(text, fence) {
-		fence += "~"
-	}
+	fence := fenceOf('~', text)
 	return fence + "\n" + text + "\n" + fence
-}
-
-// breakLarkTags puts a zero-width space after every <.
-func breakLarkTags(text string) string {
-	return strings.ReplaceAll(text, "<", "<​")
 }
 
 // breakLarkMentions puts a zero-width space after a < that starts a Lark

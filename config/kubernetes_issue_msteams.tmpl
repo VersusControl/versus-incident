@@ -1,18 +1,18 @@
-{{ if eq .Severity "critical" }}🔴{{ else }}🟡{{ end }} **Kubernetes issue** {{ escapeHTML (or .AlertName "Detected issue") }}
+{{ if eq (toString .Severity) "critical" }}🔴{{ else }}🟡{{ end }} **Kubernetes issue** {{ escapeTeams (or .AlertName "Detected issue") }}
 
-**Severity:** {{ escapeHTML (or .KubernetesSeverity .Severity "warning") }}
-**Cluster:** {{ escapeHTML (or .Cluster "") }}
-**Namespace:** {{ escapeHTML (or .Namespace "") }}
-**Workload:** {{ escapeHTML (or .WorkloadKind "") }} {{ escapeHTML (or .Workload "") }}
-**Affected:** {{ escapeHTML (or .Affected "") }}
-**Broke at:** {{ escapeHTML (or .BrokeAt "") }}{{ if .BrokeAgo }}, {{ escapeHTML .BrokeAgo }}{{ end }}
+**Severity:** {{ escapeTeams (or .KubernetesSeverity .Severity "warning") }}
+**Cluster:** {{ escapeTeams (or .Cluster "") }}
+**Namespace:** {{ escapeTeams (or .Namespace "") }}
+**Workload:** {{ escapeTeams (or .WorkloadKind "") }} {{ escapeTeams (or .Workload "") }}
+**Affected:** {{ escapeTeams (or .Affected "") }}
+**Broke at:** {{ escapeTeams (or .BrokeAt "") }}{{ if .BrokeAgo }}, {{ escapeTeams .BrokeAgo }}{{ end }}
 
 **What we saw**
-{{ range .Evidence }}- {{ escapeHTML . }}
+{{ range listOf .Evidence }}- {{ escapeTeams . }}
 {{ end }}{{ if or .Changes .HistoryIncomplete }}
 **Changes before the break**
-{{ range .Changes }}- {{ escapeHTML . }}
+{{ range listOf .Changes }}- {{ escapeTeams . }}
 {{ end }}{{ if .HistoryIncomplete }}Change history is incomplete
-{{ end }}{{ end }}{{ if .AckURL }}[Acknowledge]({{ .AckURL }})
-{{ end }}{{ range .Links }}[{{ escapeHTML .label }}]({{ .url }})
+{{ end }}{{ end }}{{ if .AckURL }}{{ if markdownURL .AckURL }}[Acknowledge]({{ markdownURL .AckURL }}){{ else }}Acknowledge: {{ escapeTeams .AckURL }}{{ end }}
+{{ end }}{{ range alertEntries .Links }}{{ if markdownURL .url }}[{{ escapeTeams .label }}]({{ markdownURL .url }}){{ else }}{{ escapeTeams .label }}: {{ escapeTeams .url }}{{ end }}
 {{ end }}

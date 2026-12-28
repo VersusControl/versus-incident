@@ -10,11 +10,12 @@
 
 {{/* Detect Source System */}}
 {{- $source := "Unknown" -}}
-{{- $rootAnnotations := or .commonAnnotations dict -}}
-{{- $firstAlert := or (index .alerts 0) dict -}}
-{{- $rootK8s := or .kubernetes dict -}}
-{{- $rootEvent := or .event dict -}}
-{{- $rootIssue := or (or .data dict).issue dict -}}
+{{- $rootAnnotations := fields .commonAnnotations -}}
+{{- $entries := alertEntries .alerts -}}
+{{- $firstAlert := fields (index $entries 0) -}}
+{{- $rootK8s := fields .kubernetes -}}
+{{- $rootEvent := fields .event -}}
+{{- $rootIssue := fields (fields .data).issue -}}
 {{- if and .receiver -}}
   {{- if or $rootAnnotations.dashboardURL $firstAlert.dashboardURL -}}
     {{- $source = "Grafana" -}}
@@ -32,22 +33,38 @@
 {{/* Process Alerts */}}
 {{- $alerts := list -}}
 {{- if or (eq $source "Prometheus") (eq $source "Grafana") -}}
-  {{- $alerts = .alerts -}}
+  {{- $alerts = $entries -}}
+  {{- if not $alerts -}}
+    {{- $alerts = list . -}}
+  {{- end -}}
+{{- else if eq $source "Unknown" -}}
+  {{- $alerts = describeEach . -}} {{/* What is known of each alert from any other sender */}}
 {{- else -}}
   {{- $alerts = list . -}} {{/* Treat single payload as one alert */}}
 {{- end -}}
 
+{{- if or (eq $source "Prometheus") (eq $source "Grafana") (eq $source "Unknown") -}}
+  {{- with entriesNote .alerts -}}
+    {{ . }}{{- "\n" -}}
+  {{- end -}}
+{{- end -}}
+
 {{- range $index, $alert := $alerts -}}
-  {{- $labels := or $alert.labels dict -}}
-  {{- $annotations := or $alert.annotations dict -}}
-  {{- $trigger := or $alert.Trigger dict -}}
-  {{- $k8s := or $alert.kubernetes dict -}}
-  {{- $k8sLabels := or $k8s.labels dict -}}
-  {{- $issue := or (or $alert.data dict).issue dict -}}
-  {{- $issueProject := or $issue.project dict -}}
-  {{- $issueMeta := or $issue.metadata dict -}}
-  {{- $event := or $alert.event dict -}}
-  {{- $eventLog := or $event.logentry dict -}}
+  {{- $known := dict -}}
+  {{- if eq $source "Unknown" -}}
+    {{- $known = $alert -}}
+    {{- $alert = dict -}}
+  {{- end -}}
+  {{- $labels := fields $alert.labels -}}
+  {{- $annotations := fields $alert.annotations -}}
+  {{- $trigger := fields $alert.Trigger -}}
+  {{- $k8s := fields $alert.kubernetes -}}
+  {{- $k8sLabels := fields $k8s.labels -}}
+  {{- $issue := fields (fields $alert.data).issue -}}
+  {{- $issueProject := fields $issue.project -}}
+  {{- $issueMeta := fields $issue.metadata -}}
+  {{- $event := fields $alert.event -}}
+  {{- $eventLog := fields $event.logentry -}}
   {{/* Initialize unified alert data structure */}}
   {{- $unified := dict 
     "SourceSystem" $source 
@@ -73,10 +90,12 @@
     {{- $rawSeverity = or $alert.level "info" -}}
   {{- else if eq $source "Sentry" -}}
     {{- $rawSeverity = or $issue.level $event.level "info" -}}
+  {{- else -}}
+    {{- $rawSeverity = or $known.Severity "info" -}}
   {{- end -}}
 
   {{/* Convert severity to standard format */}}
-  {{- $severity := lower $rawSeverity -}}
+  {{- $severity := lower (toString $rawSeverity) -}}
   {{- $mappedSeverity := "INFO" -}}
   {{- if or (eq $severity "critical") (eq $severity "fatal") (eq $severity "alarm") (eq $severity "p1") (eq $severity "1") -}}
     {{- $mappedSeverity = "CRITICAL" -}}
@@ -100,10 +119,12 @@
     {{- $rawStatus = or $alert.level "unknown" -}}
   {{- else if eq $source "Sentry" -}}
     {{- $rawStatus = or $alert.action "unknown" -}}
+  {{- else -}}
+    {{- $rawStatus = $known.Status -}}
   {{- end -}}
 
   {{/* Convert status to standard format */}}
-  {{- $status := lower $rawStatus -}}
+  {{- $status := lower (toString $rawStatus) -}}
   {{- $mappedStatus := "UNKNOWN" -}}
   {{- if or (eq $status "firing") (eq $status "alarm") (eq $status "active") (eq $status "unresolved") (eq $status "created") (eq $status "triggered") -}}
     {{- $mappedStatus = "FIRING" -}}
@@ -146,10 +167,13 @@
     
     {{- if $trigger.Dimensions -}}
       {{- $dimensionsList := list -}}
-      {{- range $dimension := $trigger.Dimensions -}}
+      {{- range $dimension := alertEntries $trigger.Dimensions -}}
         {{- if and $dimension.name $dimension.value -}}
-          {{- $dimensionsList = append $dimensionsList (printf "%s: %s" $dimension.name $dimension.value) -}}
+          {{- $dimensionsList = append $dimensionsList (printf "%v: %v" $dimension.name $dimension.value) -}}
         {{- end -}}
+      {{- end -}}
+      {{- with entriesLeftOut $trigger.Dimensions -}}
+        {{- $dimensionsList = append $dimensionsList (printf "and %d more" .) -}}
       {{- end -}}
       {{- if $dimensionsList -}}
         {{- $formattedDimensions = join (stringSlice $dimensionsList) ", " -}}
@@ -159,9 +183,9 @@
     {{/* Format resource string */}}
     {{- $resource := "N/A" -}}
     {{- if $formattedDimensions -}}
-      {{- $resource = printf "%s/%s (%s)" $metricNamespace $metricName $formattedDimensions -}}
+      {{- $resource = printf "%v/%v (%v)" $metricNamespace $metricName $formattedDimensions -}}
     {{- else -}}
-      {{- $resource = printf "%s/%s" $metricNamespace $metricName -}}
+      {{- $resource = printf "%v/%v" $metricNamespace $metricName -}}
     {{- end -}}
     
     {{/* Extract region code for AWS console link */}}
@@ -210,7 +234,7 @@
       {{- $podName := or $k8s.pod_name "unknown-pod" -}}
       {{- $namespace := or $k8s.namespace_name "unknown-namespace" -}}
       {{- $containerName := or $k8s.container_name "unknown-container" -}}
-      {{- $podResource = printf "pod/%s (container: %s) in namespace %s" $podName $containerName $namespace -}}
+      {{- $podResource = printf "pod/%v (container: %v) in namespace %v" $podName $containerName $namespace -}}
     {{- end -}}
     
     {{/* Format timestamp properly */}}
@@ -233,7 +257,7 @@
       "SourceSystem" $source
       "Severity" $detectedSeverity
       "Status" "FIRING"
-      "Title" (printf "Error in %s" $appName)
+      "Title" (printf "Error in %v" $appName)
       "Resource" $podResource
       "Description" (or $logText "No description.")
       "Timestamp" $timestamp
@@ -254,11 +278,24 @@
       "Severity" $mappedSeverity
       "Status" $mappedStatus
       "Title" (or $issue.title $alert.message $event.title "Sentry Alert") 
-      "Resource" (printf "%s/%s" (or $alert.project_slug $issueProject.slug "unknown") (or $issue.culprit $alert.culprit "N/A")) 
+      "Resource" (printf "%v/%v" (or $alert.project_slug $issueProject.slug "unknown") (or $issue.culprit $alert.culprit "N/A")) 
       "Description" (or $issueMeta.value $eventLog.formatted "No description.") 
       "Timestamp" (or $issue.firstSeen $event.timestamp (now | format "2006-01-02 15:04:05")) 
       "DiagnosticLink" (or $issue.web_url $alert.url "") 
       "RunbookLink" $defaultRunbook
+    -}}
+
+  {{- else -}}
+    {{- $unified = dict 
+      "SourceSystem" (or $.source $.Source "Webhook")
+      "Severity" $mappedSeverity
+      "Status" $mappedStatus
+      "Title" (or $known.Title "Unknown Alert") 
+      "Resource" (or $known.Service $known.Resource "N/A") 
+      "Description" (or $known.Text $known.Logs "No description.") 
+      "Timestamp" (or $known.Time (now | format "2006-01-02 15:04:05")) 
+      "DiagnosticLink" $known.Address
+      "RunbookLink" (or $known.Runbook $defaultRunbook)
     -}}
   {{- end -}}
 
@@ -267,50 +304,59 @@
   {{- $statusIcon := or (index $statusIcons $unified.Status) "ℹ️" -}}
 
   {{- /* Start of message output */ -}}
-  **{{ $statusIcon }} {{ $unified.Status }}: {{ $unified.Title }} ({{ $unified.SourceSystem }})**{{- "\n" -}}
-  **{{ $severityIcon }} Severity:** {{ $unified.Severity }}{{- "\n" -}}
-  **Resource:** {{ $unified.Resource }}{{- "\n" -}}
-  **Description:** {{ $unified.Description }}{{- "\n" -}}
-  **Time:** {{ $unified.Timestamp }}{{- "\n" -}}
+  **{{ $statusIcon }} {{ escapeTeams $unified.Status }}: {{ escapeTeams $unified.Title }} ({{ escapeTeams $unified.SourceSystem }})**{{- "\n" -}}
+  **{{ $severityIcon }} Severity:** {{ escapeTeams $unified.Severity }}{{- "\n" -}}
+  **Resource:** {{ escapeTeams $unified.Resource }}{{- "\n" -}}
+  **Description:** {{ escapeTeams $unified.Description }}{{- "\n" -}}
+  **Time:** {{ escapeTeams $unified.Timestamp }}{{- "\n" -}}
   
   {{- if $unified.AWSAccount -}}
-  **AWS Account:** {{ $unified.AWSAccount }}{{- "\n" -}}
+  **AWS Account:** {{ escapeTeams $unified.AWSAccount }}{{- "\n" -}}
   {{- end -}}
   {{- if $unified.AWSRegion -}}
-  **AWS Region:** {{ $unified.AWSRegion }}{{- "\n" -}}
+  **AWS Region:** {{ escapeTeams $unified.AWSRegion }}{{- "\n" -}}
   {{- end -}}
   
   {{- if and (eq $unified.SourceSystem "Fluent Bit") $unified.K8s -}}
   **Kubernetes Metadata:**{{- "\n" -}}
   {{- if $unified.K8s.Namespace -}}
-  - Namespace: {{ $unified.K8s.Namespace }}{{- "\n" -}}
+  - Namespace: {{ escapeTeams $unified.K8s.Namespace }}{{- "\n" -}}
   {{- end -}}
   {{- if $unified.K8s.PodName -}}
-  - Pod: {{ $unified.K8s.PodName }}{{- "\n" -}}
+  - Pod: {{ escapeTeams $unified.K8s.PodName }}{{- "\n" -}}
   {{- end -}}
   {{- if $unified.K8s.ContainerName -}}
-  - Container: {{ $unified.K8s.ContainerName }}{{- "\n" -}}
+  - Container: {{ escapeTeams $unified.K8s.ContainerName }}{{- "\n" -}}
   {{- end -}}
   {{- if $unified.K8s.Node -}}
-  - Node: {{ $unified.K8s.Node }}{{- "\n" -}}
+  - Node: {{ escapeTeams $unified.K8s.Node }}{{- "\n" -}}
   {{- end -}}
   {{- if $unified.K8s.Labels -}}
   - Labels:
   {{- range $key, $value := $unified.K8s.Labels }}
-    - {{ $key }}: {{ $value }}{{- "\n" -}}
+    - {{ escapeTeams $key }}: {{ escapeTeams $value }}{{- "\n" -}}
   {{- end -}}
   {{- end -}}
   {{- end -}}
   
-  {{- if $unified.RunbookLink -}}
-  **Runbook:** [Link]({{ $unified.RunbookLink }}){{- "\n" -}}
+  {{- if markdownURL $unified.RunbookLink -}}
+  **Runbook:** [Link]({{ markdownURL $unified.RunbookLink }}){{- "\n" -}}
+  {{- else if $unified.RunbookLink -}}
+  **Runbook:** {{ escapeTeams $unified.RunbookLink }}{{- "\n" -}}
   {{- end -}}
-  {{- if $unified.DiagnosticLink -}}
-  **Diagnostics:** [Link]({{ $unified.DiagnosticLink }}){{- "\n" -}}
+  {{- if markdownURL $unified.DiagnosticLink -}}
+  **Diagnostics:** [Link]({{ markdownURL $unified.DiagnosticLink }}){{- "\n" -}}
+  {{- else if $unified.DiagnosticLink -}}
+  **Diagnostics:** {{ escapeTeams $unified.DiagnosticLink }}{{- "\n" -}}
   {{- end -}}
-  {{- if $alert.AckURL -}}
+  {{- /* The link is on the whole message, so it follows the last alert. */ -}}
+  {{- if and $.AckURL (eq (add $index 1) (len $alerts)) -}}
   ----------{{- "\n" -}}
-  [Click here to acknowledge]({{ $alert.AckURL }}){{- "\n" -}}
+  {{- if markdownURL $.AckURL -}}
+  [Click here to acknowledge]({{ markdownURL $.AckURL }}){{- "\n" -}}
+  {{- else -}}
+  Click here to acknowledge: {{ escapeTeams $.AckURL }}{{- "\n" -}}
+  {{- end -}}
   {{- end -}}
   {{- if ne (add $index 1) (len $alerts) -}}
   ---{{- "\n" -}}

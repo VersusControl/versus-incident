@@ -153,6 +153,8 @@ func TestSystemReadsConcurrentClustersKeepTheirOwnScope(t *testing.T) {
 	allowedQuestions := map[string]bool{
 		"prod/metrics/": true, "prod/metrics/shop": true,
 		"staging/metrics/": true, "staging/metrics/payments": true,
+		"prod/events/": true, "prod/events/shop": true,
+		"staging/events/": true, "staging/events/payments": true,
 	}
 	for _, question := range fixture.policy.questions() {
 		if !allowedQuestions[question] {

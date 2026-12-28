@@ -23,6 +23,8 @@ You need a Kubernetes cluster, with `kubectl` pointed at it:
 kubectl get nodes
 ```
 
+Versus needs a memory limit of at least 512 MiB, which the manifests set.
+
 Every setup needs the namespace and a sign-in secret. The manifests do not
 contain the secret, so create it first:
 
@@ -115,9 +117,9 @@ service, each with its count.
   [Regex](/agent/regex).
 - **Which service.** The service name is read from the log line itself, such
   as `service=checkout` or `app=checkout`, not from the Loki stream label in
-  your `query`. Lines without one are grouped under `—`.
+  your `query`. Lines without one are grouped under "No service found".
 
-![Agent Learning → Logs during training: learned log templates grouped by service, each with its count and a known verdict](../docs/images/quickstart-sre-patterns-dark.png)
+![Agent Learning → Logs during training: learned log patterns grouped by service, each with its count, usual rate and the verdict Known](../docs/images/quickstart-sre-patterns-dark.png)
 
 ### Switch to detect mode
 

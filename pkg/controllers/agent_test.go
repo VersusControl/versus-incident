@@ -193,8 +193,8 @@ func TestServiceDetail_UnknownReturns404(t *testing.T) {
 	if code != fiber.StatusNotFound {
 		t.Fatalf("status = %d, want 404", code)
 	}
-	if body["error"] != "service not found" {
-		t.Errorf("error = %v, want \"service not found\"", body["error"])
+	if body["code"] != "service_not_found" {
+		t.Errorf("code = %v, want service_not_found", body["code"])
 	}
 }
 

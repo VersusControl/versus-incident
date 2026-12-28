@@ -40,7 +40,7 @@ describe("Sync state indicator", () => {
   it.each([
     ["ready", "Last synced 4s ago"],
     ["preparing", "Preparing"],
-    ["degraded", "Sync degraded"],
+    ["degraded", "Sync incomplete"],
     ["failed", "Sync failed"],
   ] as const)("writes out the %s state at every width", (state, expected) => {
     const { container } = render(<KubernetesSyncStateIndicator state={state} streamState="live" ageSeconds={4} />);
@@ -76,7 +76,7 @@ describe("Sync state indicator", () => {
 
 it.each([
   ["failed", "Sync failed"],
-  ["degraded", "Sync degraded"],
+  ["degraded", "Sync incomplete"],
 ] as const)("dates the data on screen when a published cluster's sync is %s", (state, head) => {
   const lastSyncedAt = "2026-11-02T09:00:00Z";
   render(<KubernetesSyncStateIndicator state={state} firstReadyAt={published} streamState="live" lastSyncedAt={lastSyncedAt} />);
@@ -113,7 +113,7 @@ it("does not describe a credential denial as an active renewal", () => {
 
 it("words an unreachable cluster the same way as any other failed sync", () => {
   render(<KubernetesSyncStateIndicator state="degraded" streamState="live" firstReadyAt={published} syncReason="cluster_unreachable" ageSeconds={60} />);
-  expect(label()).toMatch(/^Sync degraded — showing data from \d{2}:\d{2}/);
+  expect(label()).toMatch(/^Sync incomplete — showing data from \d{2}:\d{2}/);
   expect(label()).not.toContain("unreachable");
 });
 
@@ -140,15 +140,15 @@ describe("sync failure details", () => {
   it("opens on hover with one line per failing kind and Retry sync", () => {
     const onRetry = vi.fn();
     render(<KubernetesSyncStateIndicator state="failed" firstReadyAt={published} streamState="live"
-      problems={[problem("Secret", "permission denied", minutesAgo(5)), problem("Node", "the cluster read failed")]} onRetry={onRetry} />);
+      problems={[problem("Secret", "permission denied", minutesAgo(5)), problem("Node", "The cluster could not be read.")]} onRetry={onRetry} />);
     expect(screen.queryByRole("region", { name: "Sync status details" })).toBeNull();
     fireEvent.mouseEnter(screen.getByRole("button", { name: /^Sync failed/ }));
     const details = screen.getByRole("region", { name: "Sync status details" });
     expect(within(details).getByText("Sync failed")).toBeTruthy();
     const rows = details.querySelectorAll("[data-sync-problem]");
     expect(rows).toHaveLength(2);
-    expect(rows[0].textContent).toBe("Secret: permission denied · since 5 minutes ago");
-    expect(rows[1].textContent).toBe("Node: the cluster read failed");
+    expect(rows[0].textContent).toBe("Secret: permission denied since 5 minutes ago");
+    expect(rows[1].textContent).toBe("Node: The cluster could not be read.");
     fireEvent.click(within(details).getByRole("button", { name: "Retry sync" }));
     expect(onRetry).toHaveBeenCalledTimes(1);
     // The label itself stays the live region; the panel lives outside it.
@@ -160,13 +160,13 @@ describe("sync failure details", () => {
       <KubernetesSyncStateIndicator state="degraded" firstReadyAt={published} streamState="live" staleSeconds={420} onRetry={vi.fn()} />
       <button type="button">Next control</button>
     </>);
-    const trigger = screen.getByRole("button", { name: /^Sync degraded/ });
+    const trigger = screen.getByRole("button", { name: /^Sync incomplete/ });
     act(() => trigger.focus());
     expect(trigger.getAttribute("aria-expanded")).toBe("true");
     const details = screen.getByRole("region", { name: "Sync status details" });
     expect(trigger.getAttribute("aria-controls")).toBe(details.id);
-    expect(within(details).getByText("Sync degraded")).toBeTruthy();
-    expect(details.textContent).toContain("The last snapshot is 7 minutes old.");
+    expect(within(details).getByText("Sync incomplete")).toBeTruthy();
+    expect(details.textContent).toContain("The data shown is 7 minutes old.");
     fireEvent.keyDown(trigger, { key: "Tab" });
     const retry = within(details).getByRole("button", { name: "Retry sync" });
     expect(document.activeElement).toBe(retry);
@@ -243,7 +243,7 @@ it("keeps the refresh note reachable on a phone through an icon that holds its p
 });
 
 it.each([
-  [{ statusStaleSeconds: 200 }, "degraded", "Status may be out of date · last snapshot 3 minutes ago", "text-sev-warning-text"],
+  [{ statusStaleSeconds: 200 }, "degraded", "Status may be out of date, last updated 3 minutes ago", "text-sev-warning-text"],
   [{ statusUnavailable: true }, "preparing", "Couldn't load sync status — try again", "text-ink-300"],
 ] as const)("words a status that could not be read for too long without a failed sync", (props, attribute, text, tone) => {
   const { container } = render(<KubernetesSyncStateIndicator state={"statusUnavailable" in props ? "preparing" : "ready"} streamState="live" ageSeconds={4} refreshNote="Couldn't refresh status — try again in 5s" {...props} />);
@@ -260,11 +260,11 @@ it("counts the refresh note down to the next status read, then says it is retryi
   const retryAt = Date.now() + 5_000;
   const { container } = render(<KubernetesSyncStateIndicator state="ready" streamState="live" ageSeconds={4} firstReadyAt={published} refreshNote="Couldn't refresh status" refreshRetryAt={retryAt} />);
   const note = () => container.querySelector("[data-sync-refresh-note]")?.textContent;
-  expect(note()).toBe("· Couldn't refresh status — try again in 5s");
+  expect(note()).toBe("Couldn't refresh status — try again in 5s");
   act(() => { vi.advanceTimersByTime(1_000); });
-  expect(note()).toBe("· Couldn't refresh status — try again in 4s");
+  expect(note()).toBe("Couldn't refresh status — try again in 4s");
   act(() => { vi.advanceTimersByTime(4_000); });
-  expect(note()).toBe("· Couldn't refresh status — retrying…");
+  expect(note()).toBe("Couldn't refresh status — retrying…");
 });
 
 it("gives the phone refresh icon a touch target larger than 24 px", () => {
@@ -331,7 +331,7 @@ it.each([
 it("words a stale status as possibly out of date, never as a snapshot that is too old", () => {
   const { container } = render(<KubernetesSyncStateIndicator state="ready" streamState="live" ageSeconds={95} firstReadyAt={published} statusStaleSeconds={95} />);
   const line = shownText(container.querySelector("[data-sync-label]"));
-  expect(line).toBe("Status may be out of date · last snapshot 2 minutes ago");
+  expect(line).toBe("Status may be out of date, last updated 2 minutes ago");
   expect(line).not.toMatch(/\bold\b|is \d/);
   expect(announcedText(container)).toBe("Status may be out of date");
 });
@@ -360,12 +360,12 @@ it("shows a short stale label on a phone with the full line one tap away", () =>
   expect(trigger.className.split(/\s+/)).toEqual(expect.arrayContaining(["sm:hidden", "shrink-0"]));
   fireEvent.click(trigger);
   act(() => { vi.advanceTimersByTime(50); });
-  expect(screen.getByRole("region", { name: "Status details" }).textContent).toBe("Status may be out of date · last snapshot 2 minutes ago");
+  expect(screen.getByRole("region", { name: "Status details" }).textContent).toBe("Status may be out of date, last updated 2 minutes ago");
 });
 
 it.each([
   ["a healthy status", {}, "Last synced 39s ago"],
-  ["a stale status", { statusStaleSeconds: 130 }, "Status may be out of date · last snapshot 2 minutes ago"],
+  ["a stale status", { statusStaleSeconds: 130 }, "Status may be out of date, last updated 2 minutes ago"],
 ] as const)("describes %s with its full line, read on demand from outside the live region", (_name, extra, line) => {
   const { container } = render(<KubernetesSyncStateIndicator state="ready" streamState="live" ageSeconds={39} firstReadyAt={published} {...extra} />);
   const live = container.querySelector<HTMLElement>('[role="status"]')!;

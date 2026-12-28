@@ -63,12 +63,12 @@ describe("ServiceHealthExplorer", () => {
     const tiles = screen.getAllByRole("button", { name: tileName("\\S+") });
     for (const tile of tiles) expect(tile.getAttribute("aria-label")).toBeNull();
     expect(screen.queryByText("_unknown")).toBeNull();
-    const bucket = screen.getByRole("button", { name: tileName("Unattributed") });
+    const bucket = screen.getByRole("button", { name: tileName("No service found") });
     fireEvent.click(bucket);
-    expect(screen.getByRole("dialog", { name: "Unattributed" })).toBeTruthy();
+    expect(screen.getByRole("dialog", { name: "No service found" })).toBeTruthy();
     expect(screen.getByRole("link", { name: /Open service/ }).getAttribute("href")).toBe("/agent/services/_unknown");
-    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "unattr" } });
-    expect(screen.getByRole("button", { name: tileName("Unattributed") })).toBe(bucket);
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "no serv" } });
+    expect(screen.getByRole("button", { name: tileName("No service found") })).toBe(bucket);
   });
 
   it("preserves filtering across grid/list changes and orders affected services first", () => {
@@ -122,7 +122,7 @@ describe("ServiceHealthExplorer", () => {
     const dialog = screen.getByRole("dialog");
     expect(within(dialog).getByText("Log patterns and incident records")).toBeTruthy();
     expect(within(dialog).queryByText("Patterns + incidents")).toBeNull();
-    expect(within(dialog).getByText("Not observed")).toBeTruthy();
+    expect(within(dialog).getByText("No data")).toBeTruthy();
     expect(within(dialog).getByRole("link", { name: "Open service" }).getAttribute("href")).toBe("/agent/services/checkout");
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -179,9 +179,9 @@ describe("ServiceHealthExplorer", () => {
   });
 
   it.each([
-    ["metrics", "insufficient_baseline", "collecting", "Learning baseline"],
+    ["metrics", "insufficient_baseline", "collecting", "Learning what is usual"],
     ["traces", "stale_baseline", "stale", "Stale"],
-    ["metrics", "timeout", "error", "Source timeout"],
+    ["metrics", "timeout", "error", "Source took too long"],
     ["traces", "source_not_configured", "not_configured", "Not connected"],
     ["metrics", "permission", "restricted", "Restricted"],
     ["traces", "no_observations_in_window", "no_data", "No recent data"],
@@ -203,9 +203,9 @@ describe("ServiceHealthExplorer", () => {
   });
 
   it.each([
-    ["metrics", "insufficient_baseline", "collecting", "Learning baseline"],
+    ["metrics", "insufficient_baseline", "collecting", "Learning what is usual"],
     ["traces", "stale_baseline", "stale", "Stale"],
-    ["metrics", "timeout", "error", "Source timeout"],
+    ["metrics", "timeout", "error", "Source took too long"],
     ["metrics", "no_observations_in_window", "no_data", "No recent data"],
     ["traces", "unsupported_measure", "unsupported", "Unsupported"],
   ] as const)("labels capability-only %s availability for %s as %s", (family, reason, state, expected) => {
@@ -233,7 +233,7 @@ describe("ServiceHealthExplorer", () => {
       { family: "metrics", measures: { latency: { state: "ready" } } },
       { family: "traces", measures: { latency: { state: "error", reason_code: "timeout" } } },
     ] })} /></MemoryRouter>);
-    expect(screen.getByText("Source timeout")).toBeTruthy();
+    expect(screen.getByText("Source took too long")).toBeTruthy();
   });
 
   it("uses availability priority and metrics as the stable family tie-break for capability-only measures", () => {
@@ -242,7 +242,7 @@ describe("ServiceHealthExplorer", () => {
       { family: "traces", measures: { latency: { state: "error" } } },
     ] });
     fireEvent.change(screen.getByLabelText("Show data"), { target: { value: "latency" } });
-    expect(screen.getByText("Source timeout")).toBeTruthy();
+    expect(screen.getByText("Source took too long")).toBeTruthy();
   });
 
   it("considers metric and trace evidence without conflating sources and operations", () => {
@@ -288,7 +288,7 @@ describe("ServiceHealthExplorer", () => {
 
   it.each([
     [0, true, "0 / 100", true],
-    [null, false, "Assessment withheld", false],
+    [null, false, "Not enough data to judge", false],
     [undefined, null, "Low confidence", false],
   ] as const)("keeps score %s and silent %s distinct", (score, silent, expected) => {
     show([service("checkout", { active_incidents: 0, assessment: {
@@ -312,7 +312,7 @@ describe("ServiceHealthExplorer", () => {
 
   it.each([
     ["stale", "stale_baseline", "Stale"],
-    ["error", "timeout", "Source timeout"],
+    ["error", "timeout", "Source took too long"],
     ["partial", undefined, "Partial"],
   ] as const)("withholds a %s assessment score and confidence in the tile and drawer", (state, reasonCode, expected) => {
     show([service("checkout", {

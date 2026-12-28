@@ -3,6 +3,7 @@ package services
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"github.com/VersusControl/versus-incident/pkg/storage"
 )
@@ -51,27 +52,30 @@ func DefaultIntakeSettings() IntakeSettings {
 }
 
 // LoadIntakeSettings returns the effective intake settings: the stored blob
-// merged over the built-in defaults. A nil store or an absent/empty/corrupt
-// blob yields the built-in defaults (auto-resolve ON) — never an error,
-// mirroring the ReadBlob "fresh start" contract. Callers get a fresh value
-// each time, so there is no shared mutable state to guard.
-func LoadIntakeSettings(st storage.Provider) IntakeSettings {
+// merged over the built-in defaults. Without a store or a stored blob these are
+// the defaults (auto-resolve ON). A blob that can't be read is an error: what
+// it says is not known then, and the defaults may be the opposite. Callers get
+// a fresh value each time, so there is no shared mutable state to guard.
+func LoadIntakeSettings(st storage.Provider) (IntakeSettings, error) {
 	def := DefaultIntakeSettings()
 	if st == nil {
-		return def
+		return def, nil
 	}
 	data, err := st.ReadBlob(IntakeSettingsBlobName)
-	if err != nil || len(data) == 0 {
-		return def
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		return IntakeSettings{}, err
+	}
+	if len(data) == 0 {
+		return def, nil
 	}
 	// Unmarshal onto the defaults so a partial blob keeps the default for any
 	// omitted field. The bool carries no omitempty, so an explicit `false`
 	// round-trips faithfully.
 	got := def
 	if err := json.Unmarshal(data, &got); err != nil {
-		return def
+		return IntakeSettings{}, fmt.Errorf("intake: the saved settings are not valid: %w", err)
 	}
-	return got
+	return got, nil
 }
 
 // SaveIntakeSettings persists the intake settings blob. It returns

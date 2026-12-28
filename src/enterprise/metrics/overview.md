@@ -26,19 +26,22 @@ Versus has learned the error rate's normal band, sees it leave the band on
 three checks in a row, and raises one incident:
 
 ```text
-Anomaly: checkout — error_rate (… above baseline …)
+Spike in checkout: error_rate
 ```
 
+The summary starts with what was measured, for example "Measured error_rate at
+45%, usually 0.49% (92 times as high), in 3 checks in a row."
+
 A single bad sample raises nothing. With a Prometheus source, Versus also
-watches each service's error budget and raises an error-budget burn incident
-when it is spent too fast (see [SLI/SLO](../slo.md)).
+checks each service against a target. In Detect mode, it raises an incident when
+too many requests fail or are too slow (see [SLI/SLO](../slo.md)).
 
 ## What you see in the UI
 
-![Agent Learning → Metrics: the checkout service with its error rate, about 0.3%, and request rate, about 7.6 requests a second, both Ready](../../docs/images/ent-metrics-ui-dark.png)
+![Agent Learning → Metrics for the Prometheus example: the checkout service's error rate, about 0.49%, p99 latency, about 248 ms, and request rate, about 11 requests a second, all Ready](../../docs/images/ent-metrics-ui-dark.png)
 
 - **Agent Learning → Metrics** lists every signal Versus watches, by service,
-  with its source and unit. The **Ready** tab shows signals whose normal is
+  with its normal value and unit. Open a signal to see its source. The **Ready** tab shows signals whose normal is
   learned; **Still learning** shows the rest.
 - **Incidents** shows each metric incident with the source it came from. Open
   one and click **Analyze** to let the AI read the related metrics.
@@ -70,7 +73,7 @@ You can run several sources at once.
          address: http://prometheus:9090
    ```
 
-3. Start in training, check shadow, then arm detect.
+3. Start in training, check shadow, then turn on Detect.
 
 Without a license, a metrics source stops at start with
 `requires Versus Enterprise`, and **Agent Learning → Metrics** shows a locked

@@ -398,6 +398,35 @@ func decodeInventoryRow(id inventoryRowID, data []byte) (any, error) {
 	return value, nil
 }
 
+// InventoryRecordRow decodes one stored inventory row the way this process's
+// reader does. Rows of the cluster-wide and namespace-scoped record parts each
+// hold one indexed object record; for them isRecord is true. A removal row of
+// a record part (row.Data nil) is a record row with no record to decode: it
+// returns isRecord true, a zero record and no error, and the caller drops the
+// row named by InventoryRowID. Every other row is a section or an additional
+// resource and returns isRecord false without being decoded. A record row
+// whose data does not decode returns isRecord true and the decode error.
+func InventoryRecordRow(row storage.KubernetesInventoryRow) (record kubeindex.Record, isRecord bool, err error) {
+	if row.Part != inventoryPartRecord && row.Part != inventoryPartNamespaceRecord {
+		return kubeindex.Record{}, false, nil
+	}
+	if row.Data == nil {
+		return kubeindex.Record{}, true, nil
+	}
+	value, err := decodeInventoryRow(inventoryRowID{row.Part, row.Scope, row.Key}, row.Data)
+	if err != nil {
+		return kubeindex.Record{}, true, err
+	}
+	return *value.(*kubeindex.Record), true, nil
+}
+
+// InventoryRowID names a stored inventory row by its part, scope and key, the
+// identity the store keeps it under. A removal row has the same ID as the row
+// it removes. Scope and key are stored without NUL, so the ID is unambiguous.
+func InventoryRowID(row storage.KubernetesInventoryRow) string {
+	return strconv.Itoa(int(row.Part)) + "\x00" + row.Scope + "\x00" + row.Key
+}
+
 // splitInventoryGeneration returns a generation's rows without encoding
 // them, so the rows a follower reads can be applied to the generation it
 // holds. The generation is in stored order.

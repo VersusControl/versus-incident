@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -16,9 +17,8 @@ import (
 	"github.com/google/uuid"
 )
 
-// While incident writes wait on a locked incident table and other work holds
-// the rest of the shared database connections, an issue alert run cannot
-// read its settings in time:
+// While the incident table is locked and other work holds every shared database
+// connection, an issue alert run cannot read its settings in time:
 // the warning names the database, never the alert channel. Once the table is
 // released, the next run sends every alert, and each alert's notification is
 // claimed exactly once, however many runs see the issue.
@@ -82,8 +82,8 @@ func TestPostgresIssueAlertsWaitOutAnIncidentTableStallAndNotifyOnce(t *testing.
 		return Outcome{NotificationOutcome: "sent"}, nil
 	})
 
-	// Lock the incident table, let blocked incident inserts take every
-	// shared connection they may, and hold the rest.
+	// Lock the incident table and hold every shared connection, so that new
+	// incidents wait as well.
 	admin, err := sql.Open("pgx", dsn)
 	if err != nil {
 		t.Fatal(err)
@@ -93,16 +93,17 @@ func TestPostgresIssueAlertsWaitOutAnIncidentTableStallAndNotifyOnce(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	released := false
+	released := make(chan struct{})
 	var pinned []*sql.Conn
+	var once sync.Once
 	release := func() {
-		if !released {
-			released = true
+		once.Do(func() {
+			close(released)
 			for _, conn := range pinned {
 				_ = conn.Close()
 			}
 			_ = lock.Rollback()
-		}
+		})
 	}
 	defer release()
 	if _, err = lock.ExecContext(t.Context(), `LOCK TABLE vs_incidents IN SHARE MODE`); err != nil {
@@ -110,27 +111,20 @@ func TestPostgresIssueAlertsWaitOutAnIncidentTableStallAndNotifyOnce(t *testing.
 	}
 	pool := base.(storage.SQLAccessor).DB()
 	shared := pool.Stats().MaxOpenConnections
-	writes := storage.IncidentWriteConnections(shared)
-	inserted := make(chan error, shared)
-	for i := range shared {
-		go func() {
-			inserted <- base.SaveIncident(&storage.IncidentRecord{ID: fmt.Sprintf("%s-held-%02d", cluster, i), CreatedAt: time.Now().UTC(), Title: "held"})
-		}()
-	}
-	eventually(t, "the incident inserts' connections waiting on the incident table", func() bool {
-		var waiting int
-		if err := admin.QueryRowContext(t.Context(), `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query ILIKE '%INSERT INTO vs_incidents%'`).Scan(&waiting); err != nil {
-			t.Fatal(err)
-		}
-		return waiting == writes && pool.Stats().InUse == writes
-	})
-	for range shared - writes {
+	for range shared {
 		conn, err := pool.Conn(t.Context())
 		if err != nil {
 			t.Fatal(err)
 		}
 		pinned = append(pinned, conn)
 	}
+	inserted := make(chan error, shared)
+	for i := range shared {
+		go func() {
+			inserted <- saveOnceReleased(base, released, &storage.IncidentRecord{ID: fmt.Sprintf("%s-held-%02d", cluster, i), CreatedAt: time.Now().UTC(), Title: "held"})
+		}()
+	}
+	eventually(t, "the incident inserts waiting for a shared connection", func() bool { return pool.Stats().WaitCount > 0 })
 
 	window := &issueAlertWindow{}
 	stalled := s.emitIssueAlerts(t.Context(), items, owner, time.Now().UTC(), window)
@@ -138,7 +132,8 @@ func TestPostgresIssueAlertsWaitOutAnIncidentTableStallAndNotifyOnce(t *testing.
 		t.Fatal("an alert run with every shared connection held succeeded")
 	}
 	s.logIssueAlertDelivery(stalled)
-	lines := logs.all()
+	// Other parts of the storage log their own trouble with the locked table.
+	lines := slices.DeleteFunc(logs.all(), func(line string) bool { return !strings.Contains(line, "issue alert") })
 	if len(lines) != 1 || !strings.Contains(lines[0], "the database did not answer in time") || strings.Contains(lines[0], "channel") {
 		t.Fatalf("stalled alert run logged %q, want one line naming the database and not the channel", lines)
 	}
@@ -167,6 +162,23 @@ func TestPostgresIssueAlertsWaitOutAnIncidentTableStallAndNotifyOnce(t *testing.
 	for _, item := range items {
 		if claims[item.Root.Name] != 1 {
 			t.Fatalf("notifications claimed per workload %v, want exactly one for each of the %d issues", claims, len(items))
+		}
+	}
+}
+
+// saveOnceReleased saves an incident while the table may be locked. One save
+// ends when its time is up, so it is tried again until the lock is gone, and
+// once more after that.
+func saveOnceReleased(store storage.Provider, released <-chan struct{}, rec *storage.IncidentRecord) error {
+	for {
+		var last bool
+		select {
+		case <-released:
+			last = true
+		default:
+		}
+		if err := store.SaveIncident(rec); err == nil || last {
+			return err
 		}
 	}
 }

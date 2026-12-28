@@ -8,6 +8,7 @@ import (
 
 	"github.com/VersusControl/versus-incident/pkg/config"
 	"github.com/VersusControl/versus-incident/pkg/core"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/VersusControl/versus-incident/pkg/stats"
 )
 
@@ -90,35 +91,31 @@ func (b *logBrain) Group(ctx context.Context, batch []core.Signal) ([]core.Obser
 	buckets := make(map[string]*bucket)
 	order := make([]string, 0, len(batch))
 
-	for _, sig := range batch {
+	add := func(sig core.Signal) {
 		if sig.Message == "" {
-			continue
+			return
 		}
 		// Regex pre-filter: only signals matching at least one rule (named or
 		// default) are worth learning from. To learn from every line, configure
 		// regex.default_pattern: ".*".
 		if b.matcher != nil {
 			if !b.matcher.Match(sig.Message).Matched() {
-				continue
+				return
 			}
 		}
 		id, template, isNew := b.miner.Cluster(sig.Message)
 		if id == "" {
-			continue
+			return
 		}
 		bk := buckets[id]
 		if bk == nil {
-			svc := b.services.Extract(sig.Message)
-			if svc == "" {
-				svc = "_unknown"
-			}
 			// Manual-attribution override (Service-Override seam): an operator's
 			// stored correction WINS over regex detection (and over "_unknown").
 			// The match key is the mined pattern identity or a message substring.
 			// A nil resolver (no override wired) returns svc unchanged.
-			svc = ResolveServiceOverride(ctx, ServiceOverrideInput{
+			svc := ResolveServiceOverride(ctx, ServiceOverrideInput{
 				SourceType: OverrideSourceLog,
-				Service:    svc,
+				Service:    serviceOf(b.services, sig.Message),
 				Pattern:    id,
 				Message:    sig.Message,
 			})
@@ -127,6 +124,10 @@ func (b *logBrain) Group(ctx context.Context, batch []core.Signal) ([]core.Obser
 			order = append(order, id)
 		}
 		bk.signals = append(bk.signals, sig)
+	}
+	// A panic on one signal costs that one only.
+	for _, sig := range batch {
+		safego.Do("agent grouping of a log line", func() { add(sig) })
 	}
 
 	now := time.Now().UTC()
@@ -206,17 +207,17 @@ func (b *logBrain) resolveBaseline(p *Pattern, ts time.Time) (mean, std float64,
 	}
 	switch mode {
 	case baselineModeAverage:
-		return p.BaselineAvg, global.Std(), "the average baseline"
+		return p.BaselineAvg, global.Std(), usualOnAverage
 	case baselineModeTimeOfDay:
 		if len(p.Seasonal) == stats.HoursPerDay {
 			idx := stats.SeasonalIndex(ts, stats.HoursPerDay)
 			bucket := p.Seasonal[idx]
 			if bucket.Count >= b.params.MinBucketSamples {
-				return bucket.Mean, bucket.Std(), fmt.Sprintf("the %02d:00 baseline", idx)
+				return bucket.Mean, bucket.Std(), fmt.Sprintf("between %02d:00 and %02d:00 UTC", idx, (idx+1)%stats.HoursPerDay)
 			}
 		}
 		// Sparse (or not-yet-folded) hour: fall back to the global baseline.
-		return global.Mean, global.Std(), "the baseline"
+		return global.Mean, global.Std(), ""
 	default:
 		return global.Mean, global.Std(), ""
 	}
@@ -309,7 +310,7 @@ func (b *logBrain) Classify(obs core.Observation, mean, std float64, confident b
 				Confident: true,
 				Score:     res.Z,
 				Baseline:  prevBaseline,
-				Reason:    spikeReason(res, mean, std, tickFreq, b.params.PollSeconds, label),
+				Reason:    spikeReason(res, mean, tickFreq, b.params, label, b.checksInARow(obs.Key)),
 			}
 		}
 		return core.TypedVerdict{Class: core.VerdictKnownPattern, Confident: true, Baseline: prevBaseline}
@@ -335,6 +336,13 @@ func (b *logBrain) confirmSpike(key string, res spikeResult) bool {
 	}
 	b.streak[key]++
 	return b.streak[key] >= b.params.SustainTicks
+}
+
+// checksInARow is how many checks in a row the pattern has spiked.
+func (b *logBrain) checksInARow(key string) int {
+	b.spikeMu.Lock()
+	defer b.spikeMu.Unlock()
+	return b.streak[key]
 }
 
 // Promote persists a count-based auto-promotion on the LEARN path so it runs in

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/logging"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 )
 
 // proofOutcome is what one identity proof of one token established.
@@ -322,7 +323,7 @@ func (proofs *credentialProofs) lookup(kind proofKind, header string, run func(c
 			if kind == proofByProvider {
 				timeout = providerProofTimeout
 			}
-			go proofs.run(slot, kind, timeout, run)
+			safego.Go("kubernetes credential proof", func() { proofs.run(slot, kind, timeout, run) })
 		}
 	}
 	snapshot := *slot
@@ -337,7 +338,11 @@ func (proofs *credentialProofs) lookup(kind proofKind, header string, run func(c
 // run performs one proof outside every epoch lock and records its result.
 func (proofs *credentialProofs) run(slot *proofSlot, kind proofKind, timeout time.Duration, run func(context.Context) (string, proofOutcome, error)) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	principal, outcome, err := run(ctx)
+	principal, outcome := "", proofUnavailable
+	err := safego.Call("kubernetes credential proof", func() (err error) {
+		principal, outcome, err = run(ctx)
+		return err
+	})
 	cancel()
 	proofs.mu.Lock()
 	defer proofs.mu.Unlock()
@@ -436,9 +441,11 @@ func credentialFingerprint(header string, certificate *tls.Certificate) [32]byte
 func (service *Service) admitProven(ctx context.Context, source provenCredentialSource, header string) (credentialAdmission, error) {
 	epoch := service.identity
 	for {
-		epoch.mu.Lock()
-		admission, wait, err := service.admitProvenLocked(ctx, source, header, false)
-		epoch.mu.Unlock()
+		admission, wait, err := func() (credentialAdmission, <-chan struct{}, error) {
+			epoch.mu.Lock()
+			defer epoch.mu.Unlock()
+			return service.admitProvenLocked(ctx, source, header, false)
+		}()
 		if errors.Is(err, ErrUnauthorized) {
 			// A definite rejection retired the epoch. The source drops the
 			// token, off the epoch lock, so the next epoch mints and proves

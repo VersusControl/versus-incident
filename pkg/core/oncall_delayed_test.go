@@ -3,161 +3,97 @@ package core_test
 import (
 	"context"
 	"errors"
+	"net/http"
 	"net/url"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/config"
 	"github.com/VersusControl/versus-incident/pkg/core"
-	"github.com/VersusControl/versus-incident/pkg/services"
-	"github.com/VersusControl/versus-incident/pkg/storage"
 	"github.com/redis/go-redis/v9"
 )
 
-// pendingRedis keeps the pending-escalation keys the workflow sets, checks and
-// deletes, in memory.
-type pendingRedis struct {
+// markRedis hands every write of the marks to the test.
+type markRedis struct {
 	redis.UniversalClient
-	mu   sync.Mutex
-	keys map[string]bool
+	set, deleted chan string
+	hold         chan struct{}
 }
 
-func (r *pendingRedis) Set(ctx context.Context, key string, _ interface{}, _ time.Duration) *redis.StatusCmd {
-	r.mu.Lock()
-	r.keys[key] = true
-	r.mu.Unlock()
-	cmd := redis.NewStatusCmd(ctx)
-	cmd.SetVal("OK")
-	return cmd
+func (r *markRedis) Pipelined(ctx context.Context, fill func(redis.Pipeliner) error) ([]redis.Cmder, error) {
+	<-r.hold
+	return nil, fill(&markPipe{set: r.set})
 }
 
-func (r *pendingRedis) Exists(ctx context.Context, keys ...string) *redis.IntCmd {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	var n int64
-	for _, k := range keys {
-		if r.keys[k] {
-			n++
-		}
+type markPipe struct {
+	redis.Pipeliner
+	set chan string
+}
+
+func (p *markPipe) Set(ctx context.Context, key string, _ interface{}, _ time.Duration) *redis.StatusCmd {
+	p.set <- key
+	return redis.NewStatusCmd(ctx)
+}
+
+func (r *markRedis) Del(ctx context.Context, keys ...string) *redis.IntCmd {
+	r.deleted <- keys[0]
+	return redis.NewIntCmd(ctx)
+}
+
+// Replicas with an earlier version read the marks. A Redis that hangs, or none
+// at all, holds up nobody.
+func TestMarksDoNotWaitForRedis(t *testing.T) {
+	client := &markRedis{set: make(chan string, 2), deleted: make(chan string, 1), hold: make(chan struct{})}
+	w := core.NewOnCallWorkflow(client, nil)
+	w.MarkWaiting([]string{"a", "b"}, time.Minute) // returns while Redis hangs
+	close(client.hold)
+	if a, b := <-client.set, <-client.set; a != "a" || b != "b" {
+		t.Fatalf("marked %s and %s", a, b)
 	}
-	cmd := redis.NewIntCmd(ctx)
-	cmd.SetVal(n)
-	return cmd
-}
-
-func (r *pendingRedis) Del(ctx context.Context, keys ...string) *redis.IntCmd {
-	r.mu.Lock()
-	for _, k := range keys {
-		delete(r.keys, k)
+	w.ClearWaiting("a")
+	if got := <-client.deleted; got != "a" {
+		t.Fatalf("cleared %s", got)
 	}
-	r.mu.Unlock()
-	cmd := redis.NewIntCmd(ctx)
-	cmd.SetVal(1)
-	return cmd
+	none := core.NewOnCallWorkflow(nil, nil)
+	none.MarkWaiting([]string{"a"}, time.Minute)
+	none.ClearWaiting("a")
 }
 
-// switchProvider refuses escalations while fail is set, like PagerDuty
-// answering 400, and accepts them otherwise.
-type switchProvider struct{ fail atomic.Bool }
-
-func (p *switchProvider) TriggerOnCall(context.Context, string, *config.OnCallConfig) error {
-	if p.fail.Load() {
-		return errors.New("PagerDuty API returned non-success status: 400")
-	}
-	return nil
-}
-
-func waitForRecord(t *testing.T, store storage.Provider, id string, done func(*storage.IncidentRecord) bool) *storage.IncidentRecord {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		rec, err := store.GetIncident(id)
-		if err != nil {
-			t.Fatalf("GetIncident: %v", err)
-		}
-		if done(rec) {
-			return rec
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("record never reached the expected on-call state: triggered=%v error=%q", rec.OnCallTriggered, rec.OnCallError)
-		}
-		time.Sleep(5 * time.Millisecond)
+// The error of a page is stored on the incident, so it holds no credential.
+func TestPageErrorHoldsNoCredential(t *testing.T) {
+	w := core.NewOnCallWorkflow(nil, funcOnCall(func(context.Context) error {
+		return &url.Error{Op: "Post", URL: "https://events.example.com/v2?token=page-secret", Err: errors.New("connection refused")}
+	}))
+	err := w.Page(t.Context(), "inc", config.OnCallConfig{})
+	if err == nil || strings.Contains(err.Error(), "page-secret") || !strings.Contains(err.Error(), "connection refused") {
+		t.Fatalf("err = %v", err)
 	}
 }
 
-// An escalation that fires after the acknowledgement wait and is refused by
-// the provider is written onto the stored incident, as an intake-time failure
-// is; a later escalation of the same incident that succeeds clears it again.
-// Both a plain webhook incident and a detection incident are covered, since
-// they persist through different store paths.
-func TestDelayedEscalationOutcomeIsWrittenToTheIncident(t *testing.T) {
-	t.Cleanup(core.SetOnCallWaitUnitForTest(5 * time.Millisecond))
-	for _, tc := range []struct {
-		name string
-		rec  *storage.IncidentRecord
+func TestRateLimited(t *testing.T) {
+	refused := errors.New("status 429")
+	for _, test := range []struct {
+		status  int
+		header  string
+		limited bool
+		after   time.Duration
 	}{
-		{"webhook incident", &storage.IncidentRecord{ID: "inc-1", OnCallTriggered: true, NotifyStatus: "failed"}},
-		{"detection incident", &storage.IncidentRecord{ID: "inc-2", OnCallTriggered: true, NotifyStatus: "sent", DetectionFingerprint: "fp", DetectionEpisodeID: "ep-1", OccurrenceCount: 1}},
+		{http.StatusTooManyRequests, "7", true, 7 * time.Second},
+		{http.StatusTooManyRequests, "", true, 0},
+		{http.StatusTooManyRequests, "soon", true, 0},
+		{http.StatusTooManyRequests, "-4", true, 0},
+		{http.StatusBadRequest, "7", false, 0},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			store := storage.NewMemory()
-			tc.rec.CreatedAt = time.Now().UTC()
-			if err := store.SaveIncident(tc.rec); err != nil {
-				t.Fatalf("SaveIncident: %v", err)
-			}
-			services.SetStorage(store)
-			t.Cleanup(func() { services.SetStorage(nil) })
-
-			provider := &switchProvider{}
-			provider.fail.Store(true)
-			w := core.NewOnCallWorkflow(&pendingRedis{keys: map[string]bool{}}, provider)
-			oc := config.OnCallConfig{WaitMinutes: 1}
-
-			if err := w.StartContext(t.Context(), tc.rec.ID, oc); err != nil {
-				t.Fatalf("StartContext: %v (the escalation should only be queued)", err)
-			}
-			failed := waitForRecord(t, store, tc.rec.ID, func(r *storage.IncidentRecord) bool { return r.OnCallError != "" })
-			if failed.OnCallTriggered || failed.OnCallError != "PagerDuty API returned non-success status: 400" {
-				t.Fatalf("after the refused escalation: triggered=%v error=%q, want not triggered with the provider error", failed.OnCallTriggered, failed.OnCallError)
-			}
-
-			provider.fail.Store(false)
-			if err := w.StartContext(t.Context(), tc.rec.ID, oc); err != nil {
-				t.Fatalf("StartContext: %v", err)
-			}
-			waitForRecord(t, store, tc.rec.ID, func(r *storage.IncidentRecord) bool { return r.OnCallTriggered && r.OnCallError == "" })
-		})
+		err := core.RateLimited(&http.Response{StatusCode: test.status, Header: http.Header{"Retry-After": {test.header}}}, refused)
+		var limit *core.RateLimitError
+		if errors.As(err, &limit) != test.limited || test.limited && limit.After != test.after || !errors.Is(err, refused) {
+			t.Errorf("%d %q: %#v", test.status, test.header, err)
+		}
 	}
-}
-
-// leakyProvider fails the way an HTTP provider does when the transport errors:
-// the error carries the full request URL, credential included.
-type leakyProvider struct{}
-
-func (leakyProvider) TriggerOnCall(context.Context, string, *config.OnCallConfig) error {
-	return &url.Error{Op: "Post", URL: "https://user:SECRETPASS@acme.service-now.com/api/now/table/incident?token=SECRETTOKEN", Err: errors.New("connection refused")}
-}
-
-// A delayed escalation failure is stored on the incident with the request URL
-// cut to scheme://host, so no credential reaches the incident or the API.
-func TestDelayedEscalationErrorIsStoredWithoutCredentials(t *testing.T) {
-	t.Cleanup(core.SetOnCallWaitUnitForTest(5 * time.Millisecond))
-	store := storage.NewMemory()
-	if err := store.SaveIncident(&storage.IncidentRecord{ID: "inc-3", OnCallTriggered: true, NotifyStatus: "sent", CreatedAt: time.Now().UTC()}); err != nil {
-		t.Fatalf("SaveIncident: %v", err)
-	}
-	services.SetStorage(store)
-	t.Cleanup(func() { services.SetStorage(nil) })
-
-	w := core.NewOnCallWorkflow(&pendingRedis{keys: map[string]bool{}}, leakyProvider{})
-	if err := w.StartContext(t.Context(), "inc-3", config.OnCallConfig{WaitMinutes: 1}); err != nil {
-		t.Fatalf("StartContext: %v", err)
-	}
-	rec := waitForRecord(t, store, "inc-3", func(r *storage.IncidentRecord) bool { return r.OnCallError != "" })
-	if strings.Contains(rec.OnCallError, "SECRET") || !strings.Contains(rec.OnCallError, `"https://acme.service-now.com"`) {
-		t.Fatalf("OnCallError = %q, want the URL cut to scheme://host", rec.OnCallError)
+	at := time.Now().Add(time.Hour).UTC().Format(http.TimeFormat)
+	var limit *core.RateLimitError
+	if err := core.RateLimited(&http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {at}}}, refused); !errors.As(err, &limit) || limit.After < 59*time.Minute || limit.After > time.Hour {
+		t.Errorf("a date: %#v", err)
 	}
 }

@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { statusSentence } from "@/lib/plainText";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, createKubernetesApi } from "./api";
 
@@ -44,7 +45,7 @@ describe("Resource detail API transport", () => {
       const read = target === "pod"
         ? client.kubernetesPodLogStream("shop", "api", {}, vi.fn(), signal)
         : client.kubernetesWorkloadLogStream("Deployment", "shop", "api", "uid", {}, vi.fn(), signal);
-      await expect(read).rejects.toMatchObject({ status, message: `${target === "pod" ? "Pod" : "Workload"} log stream failed (HTTP ${status}).` });
+      await expect(read).rejects.toMatchObject({ status, message: `${target === "pod" ? "Pod" : "Workload"} logs could not be opened. ${statusSentence(status)}` });
     }
     expect(notify).toHaveBeenCalledTimes(1);
   });

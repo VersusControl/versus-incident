@@ -8,6 +8,8 @@ import {
 } from "lucide-react";
 import clsx from "clsx";
 import type { AnalyzeEvent } from "@/lib/api";
+import { serverError } from "@/lib/plainText";
+import { toolActivity } from "@/lib/toolWords";
 
 // Tool output is a JSON envelope; pretty-print it when it parses so the panel
 // is readable, and fall back to the raw string when it does not.
@@ -66,7 +68,7 @@ function buildBlocks(events: AnalyzeEvent[]): Block[] {
           blocks.push({
             kind: "text",
             key: `t-${ev.seq}`,
-            text: ev.output || ev.error || "",
+            text: ev.output || (ev.error ? serverError(ev.error) : ""),
             streaming: false,
           });
         }
@@ -125,18 +127,14 @@ function Elapsed({ since }: { since: number }) {
     return () => window.clearInterval(iv);
   }, []);
   return (
-    <span className="tabular-nums text-ink-500">
+    <span className="tabular-nums text-ink-400">
       {((now - since) / 1000).toFixed(1)}s
     </span>
   );
 }
 
 function toolThought(ev: AnalyzeEvent): string {
-  const activity =
-    ev.tool_display ||
-    ev.tool?.replaceAll("_", " ").replaceAll("-", " ") ||
-    "Checking another signal";
-  const naturalActivity = activity.charAt(0).toLowerCase() + activity.slice(1);
+  const naturalActivity = toolActivity(ev.tool_display, ev.tool);
   if (ev.kind === "tool_started") {
     return `I'm ${naturalActivity} to understand what happened…`;
   }
@@ -152,7 +150,7 @@ function toolThought(ev: AnalyzeEvent): string {
 function ToolLine({ ev }: { ev: AnalyzeEvent }) {
   const [open, setOpen] = useState(false);
   const running = ev.kind === "tool_started";
-  const body = ev.output || ev.error || "";
+  const body = ev.output || (ev.error ? serverError(ev.error) : "");
   const canOpen = Boolean(body || ev.args);
 
   return (
@@ -169,14 +167,14 @@ function ToolLine({ ev }: { ev: AnalyzeEvent }) {
       >
         {canOpen ? (
           open ? (
-            <ChevronDown size={11} className="shrink-0 text-ink-500" aria-hidden />
+            <ChevronDown size={11} className="shrink-0 text-ink-400" aria-hidden />
           ) : (
-            <ChevronRight size={11} className="shrink-0 text-ink-500" aria-hidden />
+            <ChevronRight size={11} className="shrink-0 text-ink-400" aria-hidden />
           )
         ) : (
           <span className="w-[11px] shrink-0" aria-hidden />
         )}
-        <Wrench size={11} className="shrink-0 text-ink-500" aria-hidden />
+        <Wrench size={11} className="shrink-0 text-ink-400" aria-hidden />
         <span className="text-ink-300">
           {toolThought(ev)}
         </span>
@@ -191,12 +189,13 @@ function ToolLine({ ev }: { ev: AnalyzeEvent }) {
           <CheckCircle2 size={11} className="shrink-0 text-ok" aria-hidden />
         )}
         {!running && ev.duration_ms != null && (
-          <span className="tabular-nums text-ink-500">{ev.duration_ms}ms</span>
+          <span className="tabular-nums text-ink-400">{ev.duration_ms}ms</span>
         )}
       </button>
 
       {open && (
         <div className="mt-1 space-y-1 pl-6">
+          <div className="text-2xs font-medium text-ink-400">Technical details</div>
           {ev.args && (
             <pre className="max-h-40 max-w-full overflow-x-hidden overflow-y-auto whitespace-pre-wrap [overflow-wrap:anywhere] rounded bg-ink-900 p-2 text-[10px] leading-relaxed text-ink-300">
               {pretty(ev.args)}
@@ -291,13 +290,13 @@ export function AnalysisStream({
           <span
             className={clsx(
               "flex items-center gap-1.5",
-              terminal.kind === "run_failed" ? "text-danger" : "text-ink-500",
+              terminal.kind === "run_failed" ? "text-danger" : "text-ink-400",
             )}
           >
             {terminal.kind === "run_failed" ? (
               <>
                 <XCircle size={11} aria-hidden />
-                {terminal.error ?? "Analysis failed"}
+                {serverError(terminal.error, "The analysis failed. Try again.")}
               </>
             ) : (
               <>

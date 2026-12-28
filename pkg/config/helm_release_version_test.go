@@ -15,9 +15,10 @@ import (
 // the committed manifests in step before a tag exists.
 
 var (
-	chartVersionLine    = regexp.MustCompile(`(?m)^version:\s*"?([^"\s]+)"?\s*$`)
-	chartAppVersionLine = regexp.MustCompile(`(?m)^appVersion:\s*"?([^"\s]+)"?\s*$`)
-	renderedImageLine   = regexp.MustCompile(`(?m)^\s*image:\s*"?(ghcr\.io/versuscontrol/versus-incident:[^"\s]+)"?\s*$`)
+	chartVersionLine     = regexp.MustCompile(`(?m)^version:\s*"?([^"\s]+)"?\s*$`)
+	chartAppVersionLine  = regexp.MustCompile(`(?m)^appVersion:\s*"?([^"\s]+)"?\s*$`)
+	renderedImageLine    = regexp.MustCompile(`(?m)^\s*image:\s*"?(ghcr\.io/versuscontrol/versus-incident:[^"\s]+)"?\s*$`)
+	manifestVersionLabel = regexp.MustCompile(`(?m)^\s*(?:helm\.sh/chart|app\.kubernetes\.io/version):.*$`)
 	// Any versus-incident image line, tagged or not, so a tag that comes back
 	// into a one-file manifest is reported rather than skipped.
 	manifestImageLine = regexp.MustCompile(`(?m)^\s*image:\s*"?(ghcr\.io/versuscontrol/versus-incident(?::[^"\s]+)?)"?\s*$`)
@@ -73,8 +74,8 @@ func TestHelmDefaultImageTagFollowsAppVersion(t *testing.T) {
 }
 
 // Every committed one-file kubectl manifest runs the versus-incident image
-// without a tag.
-func TestKubectlManifestsUseTheUntaggedImage(t *testing.T) {
+// without a tag and names no release version.
+func TestKubectlManifestsHoldNoVersion(t *testing.T) {
 	const want = "ghcr.io/versuscontrol/versus-incident"
 	for _, name := range []string{
 		"k8s-connector-in-cluster-enabled.yaml",
@@ -93,6 +94,11 @@ func TestKubectlManifestsUseTheUntaggedImage(t *testing.T) {
 			if image := string(match[1]); image != want {
 				t.Errorf("%s image %q, want %q", name, image, want)
 			}
+		}
+		// A release version in the file would make it out of date at every
+		// release.
+		if line := manifestVersionLabel.Find(manifest); line != nil {
+			t.Errorf("%s holds the version label %q", name, line)
 		}
 	}
 }

@@ -15,8 +15,8 @@ describe("RetryableError for passing Kubernetes answers", () => {
 
   it.each([
     ["connector_reconnecting", "Reconnecting to the cluster…"],
-    ["history_store_unavailable", "Saved history is temporarily unavailable."],
-    ["history_store_timeout", "Saved history is temporarily unavailable."],
+    ["history_store_unavailable", "Saved history could not be read right now."],
+    ["history_store_timeout", "Saved history could not be read right now."],
   ])("reads %s calmly, without the failure lead-in or the server's remedy", (code, text) => {
     vi.useFakeTimers();
     const retry = vi.fn();
@@ -55,7 +55,7 @@ function contrast(a: number[], b: number[]): number {
 describe("RetryableError detail line", () => {
   it("uses the readable critical text token", () => {
     render(<RetryableError error={new Error("boom: upstream refused")} onRetry={vi.fn()} context="Couldn't load issues" />);
-    const detail = screen.getByText("boom: upstream refused");
+    const detail = screen.getByText("Boom: upstream refused");
     expect(detail.className.split(" ")).toContain("text-sev-critical-text");
     expect(detail.className.split(" ")).not.toContain("text-sev-critical");
     expect(screen.getByRole("alert").className.split(" ")).toContain("bg-sev-critical/5");

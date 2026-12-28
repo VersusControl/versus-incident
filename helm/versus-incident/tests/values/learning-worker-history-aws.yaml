@@ -1,0 +1,13 @@
+# History written to AWS S3 with IRSA: the worker runs as its own
+# ServiceAccount carrying the role, and no key is set anywhere.
+learningWorker:
+  serviceAccount:
+    create: true
+    annotations:
+      eks.amazonaws.com/role-arn: arn:aws:iam::111111111111:role/versus-history
+  history:
+    type: s3
+    retention: 2160h
+    s3:
+      bucket: acme-versus-history
+      region: eu-west-1

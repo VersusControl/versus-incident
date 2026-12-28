@@ -157,8 +157,8 @@ func (service *Service) SetChangeStorage(provider storage.Provider) {
 		return
 	}
 	service.changes.mu.Lock()
+	defer service.changes.mu.Unlock()
 	if service.changes.provider == provider || unwrapStore(service.changes.provider) == provider && provider != nil {
-		service.changes.mu.Unlock()
 		return
 	}
 	service.changes.provider = wrapStore(provider)
@@ -168,7 +168,6 @@ func (service *Service) SetChangeStorage(provider storage.Provider) {
 	service.changes.journalFailed = make(map[kubeindex.Scope]bool)
 	// Answers read from the previous store are never served from the new one.
 	service.changes.answers = &historyAnswers{}
-	service.changes.mu.Unlock()
 }
 
 func (state *changeStoreState) captureLock(scope kubeindex.Scope) *sync.Mutex {

@@ -1,10 +1,8 @@
 package utils
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -20,9 +18,9 @@ const (
 	// Microsoft Teams refuses a message over about 28 KB; the budget is
 	// bytes of the JSON payload.
 	MSTeamsAlertBudget = 20000
-	// Lark refuses a card request over 30 KB; the budget is bytes of the
-	// JSON-encoded card text.
-	LarkAlertBudget = 20000
+	// Lark refuses a request over 20 KB; the budget is bytes of the
+	// JSON-encoded card, under what the sender keeps a card to.
+	LarkAlertBudget = 18000
 	// Viber refuses a text message over 7,000 characters.
 	ViberAlertBudget = 6500
 	// Email has no small limit; the budget only stops a runaway body.
@@ -219,46 +217,6 @@ func stepList(value interface{}) []map[string]string {
 		return out
 	}
 	return nil
-}
-
-// AlertTemplate is a parsed channel template, text or HTML.
-type AlertTemplate interface {
-	Execute(w io.Writer, data any) error
-}
-
-// RenderAlert executes a channel template over the data a provider has
-// always given it: the content map, or a pointer to it. The data is passed
-// as it is, so a user template that reads the root with index or len sees
-// what it did before. An AWS issue alert is fitted to the channel's
-// budget, each cut rendered in the same form; anything else renders as it
-// always has.
-func RenderAlert(tmpl AlertTemplate, data any, budget int, measure func(string) int) (string, error) {
-	execute := func(data any) (string, error) {
-		var out bytes.Buffer
-		if err := tmpl.Execute(&out, data); err != nil {
-			return "", fmt.Errorf("failed to execute template: %w", err)
-		}
-		return out.String(), nil
-	}
-	var content map[string]interface{}
-	pointer := false
-	switch value := data.(type) {
-	case map[string]interface{}:
-		content = value
-	case *map[string]interface{}:
-		if value != nil {
-			content, pointer = *value, true
-		}
-	}
-	if !IsAWSIssueIncident(content) {
-		return execute(data)
-	}
-	return FitAWSIssueAlert(content, budget, measure, func(fitted map[string]interface{}) (string, error) {
-		if pointer {
-			return execute(&fitted)
-		}
-		return execute(fitted)
-	})
 }
 
 // CommandShownExactly reports whether every channel shows command, as

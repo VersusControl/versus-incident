@@ -36,6 +36,10 @@ var ErrNotFound = errors.New("teams: not found")
 // ErrInvalid is returned for validation failures (empty name, etc).
 var ErrInvalid = errors.New("teams: invalid input")
 
+// ErrUnknownMember is the ErrInvalid of a team or an assignment that names a
+// member the registry does not have.
+var ErrUnknownMember = fmt.Errorf("%w: unknown member", ErrInvalid)
+
 // Member is an operator-defined person who can be assigned to incidents.
 //
 // Alias is auto-derived from Name on first save when empty, but the UI
@@ -460,10 +464,10 @@ func (s *Store) TeamExists(id string) bool {
 func (s *Store) validateMemberIDsLocked(ids []string) error {
 	for _, id := range ids {
 		if id == "" {
-			return fmt.Errorf("%w: empty member id in list", ErrInvalid)
+			return fmt.Errorf("%w: empty id in list", ErrUnknownMember)
 		}
 		if _, ok := s.members[id]; !ok {
-			return fmt.Errorf("%w: unknown member id %q", ErrInvalid, id)
+			return fmt.Errorf("%w: id %q", ErrUnknownMember, id)
 		}
 	}
 	return nil

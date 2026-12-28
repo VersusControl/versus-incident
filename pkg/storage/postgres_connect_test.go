@@ -7,6 +7,8 @@ package storage
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -164,5 +166,73 @@ func TestNewPostgres_UnreachableIsBounded(t *testing.T) {
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatalf("NewPostgres hung on unreachable host (>%s); bound not enforced", time.Since(start))
+	}
+}
+
+// A provider opened without history maintenance starts no maintenance
+// goroutine and no history pool, and every path it serves stays inside the
+// one pool the caller sized, even when the environment sizes the main server
+// larger. The default provider keeps both.
+func TestPostgresWithoutHistoryMaintenanceStartsNoMaintenanceAndKeepsItsPool(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("explicit isolated harness Postgres required")
+	}
+	t.Setenv("POSTGRES_MAX_OPEN_CONNS", "16")
+	t.Setenv("POSTGRES_HISTORY_READ_CONCURRENCY", "8")
+	open := func(options PostgresOptions) *postgresProvider {
+		options.DSN = dsn
+		provider, err := NewPostgres(options)
+		if err != nil {
+			t.Fatal("isolated Postgres initialization failed")
+		}
+		t.Cleanup(func() { _ = provider.Close() })
+		return provider.(*postgresProvider)
+	}
+
+	defaults := open(PostgresOptions{})
+	if defaults.maintenanceDone == nil || defaults.historyDB == nil {
+		t.Fatal("the default provider no longer runs history maintenance or its read pool")
+	}
+
+	worker := open(PostgresOptions{WithoutHistoryMaintenance: true, MaxOpenConns: 2})
+	if worker.maintenanceDone != nil || worker.maintenanceCancel != nil {
+		t.Fatal("a provider without history maintenance started its maintenance goroutine")
+	}
+	if worker.historyDB != nil || worker.historySaveDB != nil {
+		t.Fatal("a provider without history maintenance opened a history pool")
+	}
+	if got := worker.db.Stats().MaxOpenConnections; got != 2 {
+		t.Fatalf("pool cap = %d, want the 2 the caller gave", got)
+	}
+
+	scope := EvidenceScope{OrgID: "synthetic-worker-pool", ClusterID: fmt.Sprintf("cluster-%d", time.Now().UnixNano()), ClusterUID: "physical"}
+	at := time.Now().UTC().Add(-time.Hour)
+	const callers = 12
+	errs := make(chan error, callers)
+	for i := range callers {
+		go func() {
+			var err error
+			switch i % 3 {
+			case 0:
+				err = worker.SaveIncident(&IncidentRecord{ID: fmt.Sprintf("worker-pool-%d-%d", time.Now().UnixNano(), i), CreatedAt: time.Now().UTC(), Title: "worker pool"})
+			case 1:
+				_, err = worker.ListIncidents(5)
+			default:
+				_, err = worker.QueryEvidence(t.Context(), scope, EvidenceQuery{Since: at, Until: at.Add(2 * time.Hour), Type: "issue", Limit: 1})
+			}
+			errs <- err
+		}()
+	}
+	for range callers {
+		if err := waitFor(t, errs, "a call through the capped pool"); err != nil {
+			t.Fatalf("call through the capped pool: %v", err)
+		}
+	}
+	if stats := worker.db.Stats(); stats.MaxOpenConnections != 2 || stats.OpenConnections > 2 {
+		t.Fatalf("pool after the calls = %+v, want at most 2 connections", stats)
+	}
+	if worker.maintenanceDone != nil || worker.historyDB != nil {
+		t.Fatal("serving calls started history maintenance or a history pool")
 	}
 }

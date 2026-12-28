@@ -197,10 +197,32 @@ describe("reject reason as typed", () => {
     expect(onReject).not.toHaveBeenCalled();
   });
 
-  it("shows the server's refusal as text, markup and all", async () => {
-    const error = new ApiError(400, "bad", { error: "<b>reason</b> must be plain text", code: "invalid_reason" });
+  it.each([
+    [
+      "a role without the issues write permission",
+      new ApiError(403, "insufficient permissions", { error: "insufficient permissions", code: "permission_required" }),
+      "Your role can't reject issues. Ask an Admin or Owner to reject it, or to give you a role that can.",
+    ],
+    [
+      "a refused reason, markup and all",
+      new ApiError(400, "bad", { error: "<b>reason</b> must be plain text", code: "invalid_reason" }),
+      "The reason was not accepted. Use 3 to 500 characters of plain text, then try again.",
+    ],
+    [
+      "a refused review date",
+      new ApiError(400, "bad", { error: "issues: the review date must be a day after today, YYYY-MM-DD", code: "invalid_review_date" }),
+      "The review date was not accepted. Pick a day after today, then try again.",
+    ],
+    ["an issue already rejected", new ApiError(409, "conflict", { error: "the issue is already rejected", code: "already_rejected" }), "This issue is already rejected. Reload the page to see it."],
+    ["an error it does not know", new ApiError(500, "boom", { error: "pq: relation vs_aws_issues does not exist", code: "internal" }), "The issue could not be rejected. Try again."],
+  ])("explains %s in plain words, never the server's text", async (_name, error, sentence) => {
     const { dialog } = await openDialog({ onReject: vi.fn(), error });
-    expect(dialog.querySelector("[data-reject-error]")?.textContent).toBe("<b>reason</b> must be plain text");
+    const shown = dialog.querySelector("[data-reject-error]")?.textContent ?? "";
+    expect(shown).toBe(sentence);
+    const body = error.body as { error: string; code: string };
+    expect(shown).not.toContain(body.error);
+    expect(shown).not.toContain(body.code);
+    expect(shown).not.toMatch(/[·•∙]| \. /);
     expect(dialog.querySelector("[data-reject-error] b")).toBeNull();
   });
 });

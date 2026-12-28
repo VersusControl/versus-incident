@@ -52,6 +52,8 @@ func problemCause(class string, perKind bool) (cause, check string, ok bool) {
 		return "unreachable", "check the cluster endpoint and the network path from Versus to the API server", true
 	case "timeout", "collection_unavailable":
 		return "unreachable", "check the cluster endpoint and the network path from Versus to the API server", true
+	case classInternalError:
+		return "internal error", "Versus tries again on its own; if this repeats, report it with the internal error lines of this log", true
 	case "storage_unavailable":
 		return "storage unavailable", "check the database (or data directory) Versus stores history in is reachable and has free connections and space", true
 	case "storage_rejected":

@@ -27,13 +27,21 @@ storage:
   type: file
   file:
     maxIncidents: 1000
+    maxHistoryBytes: 33554432
 
 alert:
   debugBody: true
+  sendTimeout: 12s
+  maxRequestBytes: 2097152
+  maxAlertsPerRequest: 250
+  maxWaitingAlerts: 20000
+  maxWaitingAlertsPerSource: 5000
+  tokens: ["current-token-0123456789", "next-token-0123456789"]
   slack:
     enable: true
     token: "xoxb-test"
     channelId: "C123"
+    otherChannelIds: ["C456", "C789"]
     messageProperties:
       buttonText: "Acknowledge Alert"
       buttonStyle: "primary"
@@ -42,12 +50,15 @@ alert:
     enable: true
     botToken: "tg-test"
     chatId: "-100123"
+    otherChatIds: [-1001234567890]
     useProxy: true
   viber:
     enable: true
     botToken: "viber-test"
     userId: "viber-user"
     channelId: "viber-channel"
+    otherUserIds: ["viber-user-2"]
+    otherChannelIds: ["viber-channel-2"]
     apiType: "channel"
     useProxy: true
   email:
@@ -57,6 +68,7 @@ alert:
     username: "smtp-user"
     password: "smtp-pass"
     to: "oncall@example.com"
+    otherRecipients: ["db@example.com", "web@example.com"]
     subject: "Incident Alert"
   msteams:
     enable: true

@@ -1,5 +1,6 @@
 import { createContext, useContext } from "react";
 import { ApiError } from "./api";
+import { connectorAction, statusSentence } from "./plainText";
 import { kubernetesErrorCode } from "./kubernetesConnector";
 import { incompleteKubernetesSnapshot } from "./kubernetesContinuity";
 
@@ -16,7 +17,7 @@ export const helmSecretAccessDocsUrl = "https://docs.versusincident.com/#/agent/
 export const historyOffNamespaceAccess = "off_namespace_access";
 
 /** The one sentence every history surface shows when no history is kept. */
-export const historyOffMessage = "History is off for namespace-only access.";
+export const historyOffMessage = "History needs read access to the whole cluster.";
 
 /**
  * Whether the connector identity reads the cluster's namespaced kinds
@@ -148,9 +149,14 @@ export function helmAccessDenial(page: unknown, error?: unknown): KubernetesHelm
     return { message, docsUrl: safeDocsUrl(record.docs_url) };
   }
   if (error instanceof ApiError && kubernetesErrorCode(error.body) === "helm_needs_secret_list") {
-    return { message: error.message && !error.message.startsWith("HTTP ") ? error.message : helmAccessFallback, docsUrl: helmSecretAccessDocsUrl };
+    return { message: ownWords(error) ?? helmAccessFallback, docsUrl: helmSecretAccessDocsUrl };
   }
   return undefined;
+}
+
+/** The server's own message, or undefined when it sent none and the error only describes its status. */
+function ownWords(error: ApiError): string | undefined {
+  return error.message && error.message !== statusSentence(error.status) ? error.message : undefined;
 }
 
 /** A connector fault the server explained with a message and an action. */
@@ -173,8 +179,7 @@ export function connectorSetupDetail(...errors: unknown[]): KubernetesConnectorD
     const code = kubernetesErrorCode(error.body);
     if (!code || !explainedConnectorCodes.has(code)) continue;
     const body = error.body as { action?: unknown };
-    const action = typeof body.action === "string" && body.action.trim() ? body.action.trim() : undefined;
-    return { code, message: error.message && !error.message.startsWith("HTTP ") ? error.message : "The Kubernetes connector could not be started from its configuration.", action };
+    return { code, message: ownWords(error) ?? "These connector settings have a mistake. The Versus server log names the setting.", action: connectorAction(code, body.action) || undefined };
   }
   return undefined;
 }
@@ -183,6 +188,9 @@ export function connectorSetupDetail(...errors: unknown[]): KubernetesConnectorD
 export function notCollectedKinds(value?: readonly unknown[] | null): string[] {
   return [...new Set((value ?? []).filter((kind): kind is string => typeof kind === "string" && kind.trim() !== "").map((kind) => kind.trim()))].sort();
 }
+
+/** The connector settings, in the docs. */
+export const connectorSettingsDocsUrl = "https://docs.versusincident.com/#/agent/kubernetes/configuration";
 
 /** Where to install the Kubernetes Metrics API that CPU and memory usage come from. */
 export const metricsServerInstallUrl = "https://github.com/kubernetes-sigs/metrics-server#installation";

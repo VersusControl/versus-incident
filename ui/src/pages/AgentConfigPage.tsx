@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { Bot, Database, EyeOff, GitFork, Layers, Regex, Sparkles } from "lucide-react";
 import { RetryableError } from "@/components/RetryableError";
-import { CardPad, SettingsCard, SettingsSkeleton } from "@/components/settings/SettingsCard";
+import { SettingsCard, SettingsSkeleton } from "@/components/settings/SettingsCard";
 import {
   EmptyValue,
   EnablePill,
@@ -13,11 +13,12 @@ import { ServicePatternsCard } from "@/components/settings/ServicePatternsCard";
 import { useSectionMeta } from "@/components/settings/sectionMeta";
 import { api } from "@/lib/api";
 import { monoValue, onOff, yesNo } from "@/lib/settingsValues";
+import { readableLabel } from "@/lib/plainText";
 
 export type AgentConfigPart = "runtime" | "sources" | "ai" | "patterns";
 
 const PART_LABELS: Record<AgentConfigPart, string> = {
-  runtime: "Loading runtime",
+  runtime: "Loading agent settings",
   sources: "Loading data sources",
   ai: "Loading AI",
   patterns: "Loading pattern learning",
@@ -59,13 +60,13 @@ export function AgentConfigSection({ part }: { part: AgentConfigPart }) {
           meta={<EnablePill enabled={data.enable} />}
         >
           <ValueList>
-            <ValueRow k="Mode">{data.mode || <EmptyValue />}</ValueRow>
-            <ValueRow k="Poll interval">{data.poll_interval || <EmptyValue />}</ValueRow>
-            <ValueRow k="Lookback">{data.lookback || <EmptyValue />}</ValueRow>
-            <ValueRow k="Batch max">{String(data.batch_max)}</ValueRow>
-            <ValueRow k="Signal max bytes">{String(data.signal_max_bytes)}</ValueRow>
-            <ValueRow k="New service grace">{data.new_service_grace || "0 (disabled)"}</ValueRow>
-            <ValueRow k="Sources file" mono={!!data.sources_path}>{data.sources_path || "(inline)"}</ValueRow>
+            <ValueRow k="Mode">{(data.mode && readableLabel(data.mode)) || <EmptyValue />}</ValueRow>
+            <ValueRow k="Reads every">{data.poll_interval || <EmptyValue />}</ValueRow>
+            <ValueRow k="First read goes back">{data.lookback || <EmptyValue />}</ValueRow>
+            <ValueRow k="Log lines per read">{`Up to ${data.batch_max.toLocaleString()}`}</ValueRow>
+            <ValueRow k="Longest log line">{`${data.signal_max_bytes.toLocaleString()} bytes`}</ValueRow>
+            <ValueRow k="New service grace">{data.new_service_grace || "Off"}</ValueRow>
+            <ValueRow k="Sources file" mono={!!data.sources_path}>{data.sources_path || "In the main config file"}</ValueRow>
           </ValueList>
         </SettingsCard>
         <SettingsCard
@@ -126,9 +127,9 @@ export function AgentConfigSection({ part }: { part: AgentConfigPart }) {
             <SecretValue configured={data.ai.api_key === "set"} />
           </ValueRow>
           <ValueRow k="Temperature">{String(data.ai.temperature)}</ValueRow>
-          <ValueRow k="Max tokens">{String(data.ai.max_tokens)}</ValueRow>
-          <ValueRow k="Max calls/hour">{String(data.ai.max_calls_per_hour)}</ValueRow>
-          <ValueRow k="Cache TTL">{data.ai.cache_ttl || <EmptyValue />}</ValueRow>
+          <ValueRow k="Longest answer (tokens)">{String(data.ai.max_tokens)}</ValueRow>
+          <ValueRow k="Calls per hour, at most">{String(data.ai.max_calls_per_hour)}</ValueRow>
+          <ValueRow k="Reuse answers for">{data.ai.cache_ttl || <EmptyValue />}</ValueRow>
         </ValueList>
       </SettingsCard>
     );
@@ -143,29 +144,29 @@ export function AgentConfigSection({ part }: { part: AgentConfigPart }) {
         description="When a learned pattern counts as known or spiking"
       >
         <ValueList>
-          <ValueRow k="Persist interval">{data.catalog.persist_interval || <EmptyValue />}</ValueRow>
-          <ValueRow k="Auto promote after">{String(data.catalog.auto_promote_after)}</ValueRow>
-          <ValueRow k="Spike multiplier">{String(data.catalog.spike_multiplier)}</ValueRow>
-          <ValueRow k="Spike min frequency">{String(data.catalog.spike_min_frequency)}</ValueRow>
-          <ValueRow k="Spike min baseline">{String(data.catalog.spike_min_baseline_count)}</ValueRow>
+          <ValueRow k="Save every">{data.catalog.persist_interval || <EmptyValue />}</ValueRow>
+          <ValueRow k="Known after">{`${data.catalog.auto_promote_after.toLocaleString()} log lines`}</ValueRow>
+          <ValueRow k="Spike when above">{`${data.catalog.spike_multiplier}× the usual rate`}</ValueRow>
+          <ValueRow k="Fewest log lines for a spike">{String(data.catalog.spike_min_frequency)}</ValueRow>
+          <ValueRow k="Log lines learned before spikes">{String(data.catalog.spike_min_baseline_count)}</ValueRow>
         </ValueList>
       </SettingsCard>
 
       <SettingsCard
         icon={<GitFork size={15} />}
-        title="Miner"
+        title="Pattern grouping"
         description="How log lines are grouped into patterns"
       >
         <ValueList>
           <ValueRow k="Similarity threshold">{String(data.miner.similarity_threshold)}</ValueRow>
-          <ValueRow k="Tree depth">{String(data.miner.tree_depth)}</ValueRow>
-          <ValueRow k="Max children">{String(data.miner.max_children)}</ValueRow>
+          <ValueRow k="Words compared first">{String(data.miner.tree_depth)}</ValueRow>
+          <ValueRow k="Branches per word">{String(data.miner.max_children)}</ValueRow>
         </ValueList>
       </SettingsCard>
 
       <SettingsCard
         icon={<Regex size={15} />}
-        title="Regex pre-filter"
+        title="Log line filter"
         description="Which log lines the agent learns from"
         meta={
           <span className="text-2xs tabular-nums text-ink-300">
@@ -175,7 +176,7 @@ export function AgentConfigSection({ part }: { part: AgentConfigPart }) {
       >
         <ValueList>
           <ValueRow k="Default pattern" mono={!!data.regex.default_pattern}>
-            {data.regex.default_pattern || "(none — strict mode)"}
+            {data.regex.default_pattern || "None. Only the rules below are used."}
           </ValueRow>
         </ValueList>
         {rules.length > 0 && (
@@ -208,7 +209,7 @@ function DetailRows({ details }: { details?: Record<string, unknown> }) {
     ([, v]) => v !== "" && v !== 0 && v != null && v !== false,
   );
   if (entries.length === 0) {
-    return <CardPad className="text-2xs text-ink-400">No details</CardPad>;
+    return null;
   }
   return (
     <ValueList>
@@ -225,8 +226,7 @@ function DetailRows({ details }: { details?: Record<string, unknown> }) {
 }
 
 function prettyKey(k: string): string {
-  const words = k.replace(/_/g, " ");
-  return words.charAt(0).toUpperCase() + words.slice(1);
+  return readableLabel(k);
 }
 
 function formatDetailValue(v: unknown): string {

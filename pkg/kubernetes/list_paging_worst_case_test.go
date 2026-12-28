@@ -387,12 +387,15 @@ func TestHistoryCursorTamperingAndReuseAreRejected(t *testing.T) {
 
 // Thousands of breaks at the same instant share one bounded change read per
 // request, keep a stable order across pages and report the same total on
-// every page.
+// every page. The history read budgets are lifted for the walk, so the page
+// is marked partial only when sharing the read or the partial marking breaks,
+// not when a busy host slows one read. The test is not parallel because it
+// sets those package budgets.
 func TestIssuesThousandsOfSameInstantBreaksShareOneRead(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds a 2,000-issue snapshot")
 	}
-	t.Parallel()
+	liftHistoryReadBudgets(t)
 	brokeAt := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
 	store := newPagingWindowCounter()
 	service := issueHistoryService(t, store)
@@ -657,4 +660,15 @@ func TestHistoryTotalsMatchTheRowsThePagesShow(t *testing.T) {
 			}
 		})
 	}
+}
+
+// liftHistoryReadBudgets raises the persisted history read bounds to an hour
+// for one test, so a slow host never trips them; the go test timeout remains
+// the hang guard. The caller must not be parallel: the bounds are package
+// variables that every history read uses.
+func liftHistoryReadBudgets(t *testing.T) {
+	t.Helper()
+	history, lookup := persistedHistoryReadTimeout, openOccurrenceLookupTimeout
+	persistedHistoryReadTimeout, openOccurrenceLookupTimeout = time.Hour, time.Hour
+	t.Cleanup(func() { persistedHistoryReadTimeout, openOccurrenceLookupTimeout = history, lookup })
 }

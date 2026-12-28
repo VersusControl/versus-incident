@@ -4,6 +4,7 @@ import { historyStoreDownMessage, kubernetesHistoryStoreDown, kubernetesReconnec
 import { kubernetesFailureCode } from "@/lib/kubernetesContinuity";
 import { kubernetesConnectorRetrySoon } from "@/lib/kubernetesFailureBackoff";
 import { busyButtonProps } from "@/lib/busyButton";
+import { connectorAction, errorSentence } from "@/lib/plainText";
 
 /** What a busy read says where the reader set no filter to narrow. */
 export const busyReadMessage = "The cluster read is busy right now. Trying again shortly.";
@@ -50,10 +51,11 @@ export function RetryableError({
       </button>
     </div>
   );
-  const msg = error instanceof Error ? error.message : String(error);
-  const action = error instanceof ApiError && error.body && typeof error.body === "object" && "action" in error.body && typeof error.body.action === "string"
+  const msg = errorSentence(error);
+  const sent = error instanceof ApiError && error.body && typeof error.body === "object" && "action" in error.body && typeof error.body.action === "string"
     ? error.body.action
     : "";
+  const action = connectorAction(kubernetesFailureCode(error), sent);
   return (
     <div
       role="alert"

@@ -162,8 +162,8 @@ func TestWebhookMessageNullParentsStillRender(t *testing.T) {
 		payload map[string]interface{}
 		want    string
 	}{
-		{"custom data null", map[string]interface{}{"title": "x", "data": nil}, "Unknown Alert"},
-		{"custom event null", map[string]interface{}{"title": "x", "event": nil}, "Unknown Alert"},
+		{"custom data null", map[string]interface{}{"title": "Own title", "data": nil}, "Own title"},
+		{"custom event null", map[string]interface{}{"title": "Own title", "event": nil}, "Own title"},
 		{"fluent bit kubernetes null", map[string]interface{}{"log": "ERROR boom", "kubernetes": nil}, "ERROR boom"},
 		{"fluent bit kubernetes labels null", map[string]interface{}{"log": "ERROR boom", "kubernetes": map[string]interface{}{"pod_name": "api-1", "labels": nil}}, "api-1"},
 		{"alertmanager common annotations null", map[string]interface{}{"receiver": "r", "commonAnnotations": nil, "alerts": []interface{}{map[string]interface{}{"status": "firing", "labels": map[string]interface{}{"alertname": "HighLatency"}}}}, "HighLatency"},

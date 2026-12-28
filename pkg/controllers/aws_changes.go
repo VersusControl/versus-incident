@@ -3,6 +3,7 @@ package controllers
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"strconv"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/VersusControl/versus-incident/pkg/aws/snapshot"
 	"github.com/VersusControl/versus-incident/pkg/core"
+	"github.com/VersusControl/versus-incident/pkg/logging"
 	"github.com/VersusControl/versus-incident/pkg/middleware"
 	"github.com/VersusControl/versus-incident/pkg/utils"
 
@@ -63,11 +65,25 @@ func requireChangesView(ctx *fiber.Ctx) error {
 
 // serviceQuery reads the comma-separated service filter.
 func serviceQuery(ctx *fiber.Ctx) ([]string, error) {
-	services, err := snapshot.ParseServices(strings.Clone(ctx.Query("service")))
-	if err != nil {
-		return nil, errors.New("service must be a comma-separated list of service names")
-	}
-	return services, nil
+	return snapshot.ParseServices(strings.Clone(ctx.Query("service")))
+}
+
+// Refusals of a Changes request whose filters the page did not build.
+var (
+	answerBadServiceFilter = refusal{fiber.StatusBadRequest, "invalid_query",
+		"The service filter holds a name that is not a service. Pick the services from the list, or clear the filter."}
+	answerBadChangesWindow = refusal{fiber.StatusBadRequest, "invalid_query",
+		"This time window is not one the Changes page offers. Pick a window from the list."}
+	answerBadRoutineFilter = refusal{fiber.StatusBadRequest, "invalid_query",
+		"The choice to show routine changes is not valid. Reload the page, then choose again."}
+	answerChangesCursorExpired = refusal{fiber.StatusBadRequest, "cursor_expired",
+		"This list changed since you opened it, and the next page is no longer kept. Reload the list."}
+)
+
+// badServiceFilter refuses a service filter; the cause goes to the debug log.
+func badServiceFilter(ctx *fiber.Ctx, err error) error {
+	logging.Debugf("aws changes: service filter refused: %s", utils.SafeErrorText(err))
+	return answerBadServiceFilter.send(ctx)
 }
 
 func (c *AWSChangesController) getPreferences(ctx *fiber.Ctx) error {
@@ -111,7 +127,7 @@ func (c *AWSChangesController) compare(ctx *fiber.Ctx) error {
 	}
 	services, err := serviceQuery(ctx)
 	if err != nil {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+		return badServiceFilter(ctx, err)
 	}
 	request := snapshot.CompareRequest{
 		Account:  strings.Clone(ctx.Query("account")),
@@ -141,8 +157,22 @@ func (c *AWSChangesController) compare(ctx *fiber.Ctx) error {
 // edition's limits; max_window names the longest window it serves (24h in
 // the open-source build).
 func (c *AWSChangesController) changesWindowLocked(ctx *fiber.Ctx) error {
-	return ctx.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "window_locked", "tier": "enterprise",
-		"max_window": snapshot.FormatWindow(c.feed.Limits().MaxWindow)})
+	longest := c.feed.Limits().MaxWindow
+	text := fmt.Sprintf("Changes go back at most %s here. Pick a shorter time window.", windowWords(longest))
+	return refusal{fiber.StatusForbidden, "window_locked", text}.sendWith(ctx, fiber.Map{"tier": "enterprise",
+		"max_window": snapshot.FormatWindow(longest)})
+}
+
+// windowWords names a time window in words: "24 hours", "7 days".
+func windowWords(window time.Duration) string {
+	count, unit := int64(window/time.Hour), "hour"
+	if window > snapshot.FeedWindowDay && window%snapshot.FeedWindowDay == 0 {
+		count, unit = int64(window/snapshot.FeedWindowDay), "day"
+	}
+	if count != 1 {
+		unit += "s"
+	}
+	return fmt.Sprintf("%d %s", count, unit)
 }
 
 func (c *AWSChangesController) changes(ctx *fiber.Ctx) error {
@@ -164,13 +194,14 @@ func (c *AWSChangesController) changes(ctx *fiber.Ctx) error {
 			return c.changesWindowLocked(ctx)
 		}
 		if err != nil {
-			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+			logging.Debugf("aws changes: window refused: %s", utils.SafeErrorText(err))
+			return answerBadChangesWindow.send(ctx)
 		}
 		window = parsed
 	}
 	services, err := serviceQuery(ctx)
 	if err != nil {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+		return badServiceFilter(ctx, err)
 	}
 	request := snapshot.FeedRequest{
 		Window:       window,
@@ -194,7 +225,7 @@ func (c *AWSChangesController) changes(ctx *fiber.Ctx) error {
 	if value := ctx.Query("show_routine"); value != "" {
 		show, err := strconv.ParseBool(value)
 		if err != nil {
-			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "show_routine must be true or false"})
+			return answerBadRoutineFilter.send(ctx)
 		}
 		request.ShowRoutine = show
 	}
@@ -236,7 +267,7 @@ func (c *AWSChangesController) changesError(ctx *fiber.Ctx, err error) error {
 	case errors.Is(err, snapshot.ErrWindowLocked):
 		return c.changesWindowLocked(ctx)
 	case errors.Is(err, snapshot.ErrCursorExpired):
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "cursor_expired"})
+		return answerChangesCursorExpired.send(ctx)
 	case errors.Is(err, snapshot.ErrBadFeedQuery):
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid query"})
 	case errors.Is(err, snapshot.ErrGroupNotFound):

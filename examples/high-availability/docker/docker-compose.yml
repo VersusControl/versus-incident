@@ -60,12 +60,6 @@ services:
     volumes:
       - ./config:/app/config:ro
       - versus-0-data:/app/data
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/healthz"]
-      interval: 10s
-      timeout: 3s
-      retries: 5
-      start_period: 10s
     restart: unless-stopped
 
   # --- Replica 1 (identical config, distinct POD_NAME) -----------------------
@@ -79,6 +73,36 @@ services:
       - ./config:/app/config:ro
       - versus-1-data:/app/data
 
+  # --- Health checks ---------------------------------------------------------
+  # The Versus image has no shell or tools, so these containers check its health.
+  versus-0-health:
+    image: alpine:3.25
+    command: ["sleep", "infinity"]
+    init: true
+    depends_on:
+      - versus-0
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://versus-0:3000/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+  versus-1-health:
+    image: alpine:3.25
+    command: ["sleep", "infinity"]
+    init: true
+    depends_on:
+      - versus-1
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://versus-1:3000/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
   # --- Load balancer ---------------------------------------------------------
   # Round-robins across both replicas. No sticky sessions on purpose — sessions
   # converge via Postgres, so any replica can serve any request.
@@ -86,9 +110,9 @@ services:
     image: nginx:1.27-alpine
     container_name: versus-ha-lb
     depends_on:
-      versus-0:
+      versus-0-health:
         condition: service_healthy
-      versus-1:
+      versus-1-health:
         condition: service_healthy
     ports:
       - "127.0.0.1:${LB_PORT:-8080}:80"

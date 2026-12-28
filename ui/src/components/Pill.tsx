@@ -1,3 +1,5 @@
+import { incidentSourceLabel, isLearningFinding, isSloIncident } from "@/lib/incidentPresentation";
+import { verdictLabel, verdictMeaning } from "@/lib/decisionLabels";
 import clsx from "clsx";
 import { Bot } from "lucide-react";
 
@@ -26,16 +28,21 @@ export function Pill({ children, tone = "default", className, title }: Props) {
   );
 }
 
-// VerdictPill maps the agent's verdict strings to a tone.
+function verdictTone(verdict: string): Props["tone"] {
+  switch ((verdict || "").toLowerCase()) {
+    case "spike": return "bad";
+    case "known":
+    case "known_pattern": return "good";
+    case "unknown": return "warn";
+    case "": return "default";
+    default: return "accent";
+  }
+}
+
+// VerdictPill shows what the agent decided about a pattern, in words, with
+// the meaning on hover. An empty verdict is a pattern still being learned.
 export function VerdictPill({ verdict }: { verdict: string }) {
-  const v = (verdict || "").toLowerCase();
-  if (v === "spike") return <Pill tone="bad">spike</Pill>;
-  if (v === "known") return <Pill tone="good">known</Pill>;
-  if (v === "unknown") return <Pill tone="warn">unknown</Pill>;
-  // Empty verdict = a pattern the agent is still figuring out. Label it
-  // "learning" (matching the column help) instead of a bare "—".
-  if (v === "") return <Pill>learning</Pill>;
-  return <Pill tone="accent">{verdict}</Pill>;
+  return <Pill tone={verdictTone(verdict)} title={verdictMeaning(verdict)}>{verdictLabel(verdict)}</Pill>;
 }
 
 // SourceBadge surfaces where an incident came from so operators can tell
@@ -45,8 +52,9 @@ export function VerdictPill({ verdict }: { verdict: string }) {
 // the tooltip. External transports (http/sns/sqs/...) render a plain
 // neutral pill with the transport name. An empty source renders nothing.
 export function SourceBadge({ source }: { source?: string }) {
-  const s = (source || "").trim();
-  if (!s) return null;
+  const s = source ?? "";
+  if (!s.trim()) return null;
+  if (isSloIncident(s)) return <Pill>{incidentSourceLabel(s)}</Pill>;
   if (s === "agent" || s.startsWith("agent:")) {
     return (
       <Pill tone="accent" className="inline-flex items-center gap-1">
@@ -55,6 +63,6 @@ export function SourceBadge({ source }: { source?: string }) {
       </Pill>
     );
   }
-  return <Pill title={s}>{s}</Pill>;
+  return <Pill title={isLearningFinding(s) ? undefined : s}>{incidentSourceLabel(s)}</Pill>;
 }
 

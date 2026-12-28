@@ -87,7 +87,7 @@ async function watchHistorySkeletons(page: Page) {
   await page.evaluate(() => {
     document.documentElement.dataset.historySkeletons = "0";
     new MutationObserver(() => {
-      if (document.querySelector('[aria-label="Loading projected change history"], [aria-label="Loading related root change history"], [aria-label="Loading break timeline"]')) {
+      if (document.querySelector('[aria-label="Loading change history"], [aria-label="Loading related changes"], [aria-label="Loading break timeline"]')) {
         document.documentElement.dataset.historySkeletons = String(Number(document.documentElement.dataset.historySkeletons) + 1);
       }
     }).observe(document.body, { childList: true, subtree: true });
@@ -177,7 +177,7 @@ test("real short outage captions the actual last-good time", async ({ page }, te
     await overviewPage.addInitScript(() => localStorage.setItem("versus.theme", "dark"));
     await openApp(overviewPage, "/agent/kubernetes");
     await expect(overviewPage.locator(CAPTION)).toContainText(/Last synced|Updates disconnected/, { timeout: 60_000 });
-    const snapshotLine = overviewPage.getByText(/^Snapshot \d{1,2}:\d{2}:\d{2}$/).first();
+    const snapshotLine = overviewPage.getByText(/^Updated \d{1,2}:\d{2}:\d{2}$/).first();
     await expect(snapshotLine, "the Overview view must state its own snapshot time").toBeVisible({ timeout: 60_000 });
     const snapshotBefore = (await snapshotLine.textContent()) ?? "";
     await watchHistorySkeletons(overviewPage);
@@ -192,7 +192,7 @@ test("real short outage captions the actual last-good time", async ({ page }, te
     const shownTime = captionTime(firstText);
     expect(shownTime, "caption must carry an absolute time").toMatch(/\d{1,2}:\d{2}/);
     const expectedTimes = await page.evaluate(
-      list => [...new Set(list.map(iso => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })))],
+      list => [...new Set(list.map(iso => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })))],
       observedBefore.map(entry => entry.observed_at),
     );
     expect(expectedTimes, "the fixture must have a real last-good observation").not.toHaveLength(0);
@@ -212,7 +212,7 @@ test("real short outage captions the actual last-good time", async ({ page }, te
       const [hour, minute] = time.split(":").map(Number);
       const clock = new Date();
       clock.setHours(hour, minute, 0, 0);
-      return clock.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      return clock.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
     }, snapshotTime);
     expect(snapshotTime, "the Overview view must keep stating its snapshot time during the outage").toMatch(/\d{1,2}:\d{2}:\d{2}/);
     const overviewCaption = (await overviewPage.locator(CAPTION).textContent()) ?? "";
@@ -226,7 +226,7 @@ test("real short outage captions the actual last-good time", async ({ page }, te
     // Let the outage age past a whole minute so "not the current clock" is a
     // real assertion rather than a same-minute coincidence.
     await page.waitForTimeout(60_000);
-    const clock = await page.evaluate(() => new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
+    const clock = await page.evaluate(() => new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }));
     const aged = (await page.locator(CAPTION).textContent()) ?? "";
     expect(captionTime(aged), "the caption must still name the last-good time").toBe(shownTime);
     expect(captionTime(aged), `caption must not be the current clock (${clock})`).not.toBe(clock);

@@ -1,12 +1,12 @@
-{{ if eq .IssueAlert "coverage" }}⚪ *Not read*{{ else if eq .IssueAlert "first_read" }}🔵 *First read*{{ else if eq .Severity "critical" }}🔴 *Critical*{{ else }}🟠 *High*{{ end }} {{ escapeSlack (or .AlertName "AWS issue") }}
-{{ if .Where }}{{ escapeSlack .Where }}
-{{ end }}{{ if .Reopened }}*Why it reopened:* {{ escapeSlack .Reopened }}
-{{ end }}{{ range .Evidence }}• {{ escapeSlack . }}
-{{ end }}{{ if .LikelyCause }}*Likely cause:* {{ escapeSlack .LikelyCause }}
+{{ if eq .IssueAlert "coverage" }}⚪ *Not read*{{ else if eq .IssueAlert "first_read" }}🔵 *First read*{{ else if eq .Severity "critical" }}🔴 *Critical*{{ else }}🟠 *High*{{ end }} {{ escapeSlackPlain (or .AlertName "AWS issue") }}
+{{ if .Where }}{{ escapeSlackPlain .Where }}
+{{ end }}{{ if .Reopened }}*Why it reopened:* {{ escapeSlackPlain .Reopened }}
+{{ end }}{{ range .Evidence }}• {{ escapeSlackPlain . }}
+{{ end }}{{ if .LikelyCause }}*Likely cause:* {{ escapeSlackPlain .LikelyCause }}
 {{ end }}{{ if .Steps }}*What to do*
-{{ range .Steps }}• {{ escapeSlack .text }}{{ if .command }}
+{{ range .Steps }}• {{ escapeSlackPlain .text }}{{ if .command }}
 {{ slackCode .command }}{{ end }}
-{{ end }}{{ end }}{{ range .Notes }}• {{ escapeSlack . }}
+{{ end }}{{ end }}{{ range .Notes }}• {{ escapeSlackPlain . }}
 {{ end }}{{ if .AckURL }}<{{ .AckURL }}|Acknowledge>
-{{ end }}{{ range .Links }}<{{ .url }}|{{ escapeSlack .label }}>
+{{ end }}{{ range .Links }}<{{ .url }}|{{ escapeSlackPlain .label }}>
 {{ end }}

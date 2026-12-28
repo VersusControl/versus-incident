@@ -114,7 +114,7 @@ test("patterns list: whole-set total, load-more appends next page, sort works, n
 
   // 2) The header shows the TRUE whole-set count, not the loaded count.
   await expect(
-    page.getByText(`${total.toLocaleString()} log templates learned`),
+    page.getByText(`${total.toLocaleString()} log patterns learned`),
   ).toBeVisible({ timeout: 15_000 });
 
   // 3) The "Load more (N total)" control renders the TRUE total.
@@ -207,7 +207,7 @@ test("services list: whole-set total, load-more appends next page, sort works, n
 
   // Header total is the whole estate, not the loaded count.
   await expect(
-    page.getByText(`${total.toLocaleString()} discovered`),
+    page.getByText(`${total.toLocaleString()} services`),
   ).toBeVisible({ timeout: 15_000 });
 
   const loadMore = page.getByTestId("service-load-more");

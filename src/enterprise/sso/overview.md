@@ -9,10 +9,9 @@ Google Workspace, Microsoft Entra ID, or any OpenID Connect provider such as
 Okta, Auth0 or Keycloak. Each provider you add becomes a **Sign in with …**
 button on the Versus login screen.
 
-You set it up in the UI. There is nothing to add to a config file and no SSO
-secret in the environment. Each provider has a list of allowed email domains,
-so only your own people get in, and every new user starts read-only until an
-owner gives them more.
+You set it up entirely in the UI. Each provider has a list of allowed email
+domains, so only your own people get in, and every new user starts read-only
+until an owner gives them more.
 
 ## Example
 
@@ -38,16 +37,16 @@ adds Google with the allowed domain `acme.com`, and shares the URL.
   (**Enabled** or **Disabled**), an **Add identity provider** form, and the
   **Login enforcement** switches once a provider is enabled.
 
-  ![Admin → Identity providers: a Google provider, Enabled, with issuer https://accounts.google.com, the Add identity provider button and the Enforce SSO checkbox](../../docs/images/admin-identity-providers-ui-dark.png)
+  ![Admin → Identity providers: a Google provider, Enabled, with issuer https://accounts.google.com, the Add button and the Enforce single sign-on (SSO) switch](../../docs/images/admin-identity-providers-ui-dark.png)
 
 - **Admin → Members & roles** lists everyone who has signed in, with their
-  email, name, connection and role, and the **Disable default admin** button.
+  email, name, connection and role, and the **Disable default admin user** button.
 
 ## Turn it on
 
 1. Sign in as the built-in `admin` (see [Getting Started](../getting-started.md)).
-2. Open **Admin → Identity providers** and click **Add identity provider**.
-   Copy the **Redirect URL (callback)** shown in the form.
+2. Open **Admin → Identity providers**. At the top right of the Identity
+   providers card, click **Add**. Copy the **Redirect URL (callback)** shown in the form.
 3. Register an app at your provider with that redirect URL. Follow the page for
    your provider:
 
@@ -57,13 +56,13 @@ adds Google with the allowed domain `acme.com`, and shares the URL.
    | Microsoft Entra ID (Azure AD) | Microsoft Entra (Azure AD) | [Microsoft Entra ID](./azure.md) |
    | Okta, Auth0, Keycloak, any OIDC provider | Generic OIDC (issuer URL) | [Generic OIDC](./oidc.md) |
 
-4. Paste the client ID and secret, set the allowed email domains, tick
+4. Paste the client ID and secret, set the allowed email domains, turn on
    **Enabled** and save.
 5. Sign out and test the new button.
-6. Promote a real user to **admin** or **owner**, then **Disable default
-   admin**.
+6. Promote a real user to **admin** or **owner**, then click **Disable
+   default admin user** in **Admin → Members & roles**.
 
-Versus supports these three provider types. There is no SAML or LDAP option.
+Versus supports Google, Microsoft Entra ID and any OIDC provider.
 
 ## Reference
 
@@ -100,7 +99,7 @@ there.
 |---|---|
 | `viewer` | Read incidents. Every new SSO user starts here. |
 | `responder` | Viewer, plus act on incidents. |
-| `admin` | Responder, plus manage SSO, roles, runtime mode, AI and channels. |
+| `admin` | Responder, plus manage SSO, roles, agent mode, AI and channels. |
 | `owner` | Everything. The built-in `admin` account is an owner. |
 
 ### Login enforcement
@@ -129,4 +128,4 @@ A sign-in lasts 12 hours. Users can sign out at any time. In
 | **requires the admin role** | You are signed in as viewer or responder. Ask an owner to promote you. |
 | The provider rejects the redirect | The redirect URL registered at the provider differs from the one in the form. They must match exactly. |
 | You sign in at the provider but Versus refuses you | Your email domain is not in **Allowed email domains**. |
-| **Disable default admin** is refused | No other owner or admin exists yet. Promote one first. |
+| **Disable default admin user** is refused | No other owner or admin exists yet. Promote one first. |

@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiError, type KubernetesPodLogLine, type KubernetesWorkloadLogEvent, type KubernetesWorkloadLogPod } from "@/lib/api";
 import { useKubernetesCluster } from "@/lib/useKubernetesCluster";
+import { isBareCode, sentenceFor, serverText } from "@/lib/plainText";
 import { SSELimitError } from "@/lib/sse";
-import { clockLabel } from "@/lib/kubernetesClock";
+import { clockLabel, fullClock } from "@/lib/kubernetesClock";
 
 export const POD_LOG_MAX_LINES = 10_000;
 export const POD_LOG_MAX_BYTES = 4 << 20;
@@ -32,26 +33,20 @@ export const POD_LOG_MAX_STALLED_ROTATIONS = 3;
 // server's own message is preferred when it sent one, because it carries the
 // detail (which namespace, which node); the class sentence covers a failure
 // that arrived without one.
-const logFailureSentences: Record<string, string> = {
-  invalid_arguments: "The log request did not name a container this Pod accepts. Pick a container and retry.",
-  forbidden: "Permission to read these logs was denied.",
-  cluster_permission_denied: "Permission to read these logs was denied.",
-  unauthorized: "Cluster credentials are unavailable or were rejected.",
-  credential_unavailable: "Cluster credentials are unavailable or were rejected.",
-  previous_unavailable: "Previous container logs are unavailable because no previous container instance exists.",
-  log_stream_busy: "Too many log reads are open right now.",
-  upstream_unavailable: "The node serving these logs could not be reached.",
-  inventory_not_ready: "The cluster inventory is still syncing.",
-  not_found: "This Pod or container no longer exists.",
-  timeout: "The cluster took too long to answer.",
+const cannotContinue = "Connection lost. Reload logs to continue; some lines may be missing.";
+const readLimits = {
+  duration: "Versus stops live logs after a while. Reload logs to continue.",
+  total: "Too many logs to show at once. Reload logs to continue.",
+  other: "Versus stopped reading these logs because they are very large. Reload logs to continue.",
 };
 
 /** A failure as one plain sentence: never the raw failure class. */
 export function logFailureSentence(code?: string, message?: string): string {
-  const text = message?.trim();
-  // A bare machine word — the class repeated, or another code — is not a message.
-  if (text && text !== code && !/^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/.test(text)) return text;
-  return logFailureSentences[code ?? ""] ?? "Logs are unavailable right now.";
+  // A code sent as the message is not a message.
+  const words = sentenceFor("podLog", code, "Logs could not be read right now.");
+  const text = message && isBareCode(message.trim()) ? words : serverText(message, words);
+  // What to do next follows this text, so it always ends as a sentence.
+  return /[.!?]$/.test(text) ? text : `${text}.`;
 }
 
 type DisplayLine = Pick<KubernetesPodLogLine, "text" | "container" | "timestamp"> & { pod?: string; pod_uid?: string; source_id?: string; neutral?: boolean };
@@ -255,7 +250,7 @@ export function usePodLogStream(options: ResourceLogOptions) {
       }
       if (newest !== undefined && cursorTime !== undefined && newest - cursorTime > POD_LOG_CURSOR_MAX_LAG_MS) {
         session.current.clampedResume = true;
-        setGap(`resumed at ${clockLabel(newest, {})}; lines before that time may be missing`);
+        setGap(`resumed at ${clockLabel(newest, fullClock)}; lines before that time may be missing`);
         return { since_time: sinceTime(newest) };
       }
       return { cursor };
@@ -314,9 +309,7 @@ export function usePodLogStream(options: ResourceLogOptions) {
     }
     if (session.current.received && !resumePoint()) {
       setStatus("error");
-      setMessage(workload
-        ? "Logs cannot resume without a line time. Reload logs to start a new read; a gap may exist."
-        : "Logs cannot resume without a cursor. Reload logs to start a new read; a gap may exist.");
+      setMessage(cannotContinue);
       return;
     }
     session.current.connectionStart ??= Date.now();
@@ -432,7 +425,7 @@ export function usePodLogStream(options: ResourceLogOptions) {
                 uncertaintyIdentities.add(uncertaintyIdentity);
                 if (uncertaintyIdentities.size > 1000) uncertaintyIdentities.delete(uncertaintyIdentities.values().next().value!);
               }
-              pending.push({ text: `${workload ? "reconnected" : "resumed after reconnect"} at ${new Date().toLocaleTimeString()}`, container: "", neutral: true });
+              pending.push({ text: `${workload ? "reconnected" : "resumed after reconnect"} at ${clockLabel(Date.now(), fullClock)}`, container: "", neutral: true });
               scheduleFlush();
             }
           }
@@ -509,7 +502,7 @@ export function usePodLogStream(options: ResourceLogOptions) {
             if (event.event === "error" && event.replay_uncertain && !event.code && session.current.clampedResume) {
               session.current.replayUncertain = true;
               setReplayUncertain(true);
-              setGap((current) => current || `resumed at ${new Date().toLocaleTimeString()}; lines before that time may be missing`);
+              setGap((current) => current || `resumed at ${clockLabel(Date.now(), fullClock)}; lines before that time may be missing`);
               return;
             }
             terminal = true;
@@ -542,10 +535,10 @@ export function usePodLogStream(options: ResourceLogOptions) {
             retryable = event.event === "error" && event.code !== "previous_unavailable" && event.code !== "forbidden" && event.code !== "unauthorized" && event.code !== "invalid_arguments" && (admissionBusy || event.retryable === true);
             const stoppedStatus = event.event === "limit" ? "limited" : "error";
             const stoppedMessage = event.event === "limit"
-              ? `Log read reached its ${event.reason === "duration" ? "duration safety limit" : event.reason === "bytes" || event.reason === "byte_limit" ? "byte safety limit" : "safety limit"}. Reload logs to start a new read.`
+              ? event.reason === "duration" ? readLimits.duration : event.reason === "bytes" || event.reason === "byte_limit" ? readLimits.total : readLimits.other
               : event.code || event.message
                 ? [logFailureSentence(event.code, event.message), event.action].filter(Boolean).join(" ")
-                : "Pod log stream stopped.";
+                : "The logs stopped. Reload logs to continue.";
             failureMessage = stoppedMessage;
             if (event.event === "error") setFailureCode(event.code ?? "");
             if (!retryable) session.current.stopped = { status: stoppedStatus, message: failureMessage };
@@ -554,7 +547,7 @@ export function usePodLogStream(options: ResourceLogOptions) {
           } else if (event.event === "end") {
             if (!terminal) {
               terminal = true;
-              const stoppedMessage = previous ? "Previous container log read completed." : "Pod log stream ended.";
+              const stoppedMessage = previous ? "All logs of the previous container are shown." : "The logs ended.";
               session.current.stopped = { status: "ended", message: stoppedMessage };
               setStatus("ended");
               setMessage(stoppedMessage);
@@ -568,7 +561,7 @@ export function usePodLogStream(options: ResourceLogOptions) {
           retryable = !previous;
           if (previous) {
             setStatus("error");
-            setMessage("Previous container log read was interrupted before completion. Reload logs to retry.");
+            setMessage("The connection was lost before all logs were read. Reload logs to retry.");
           }
         }
       } catch (failure) {
@@ -576,7 +569,7 @@ export function usePodLogStream(options: ResourceLogOptions) {
         if (failure instanceof SSELimitError) {
           terminal = true;
           retryable = false;
-          const stoppedMessage = `Pod log stream exceeded its ${failure.code} safety limit. Reload logs to start a new read.`;
+          const stoppedMessage = failure.code === "duration" ? readLimits.duration : failure.code === "total" ? readLimits.total : readLimits.other;
           session.current.stopped = { status: "limited", message: stoppedMessage };
           setStatus("limited");
           setMessage(stoppedMessage);
@@ -644,9 +637,7 @@ export function usePodLogStream(options: ResourceLogOptions) {
       if (!retryable || previous && !admissionBusy) return;
       if (session.current.received && !resumePoint()) {
         setStatus("error");
-        setMessage(workload
-          ? "Connection interrupted without a line time. Reload logs to start a new read; a gap may exist."
-          : "Connection interrupted without a resume cursor. Reload logs to start a new read; a gap may exist.");
+        setMessage(cannotContinue);
         return;
       }
       if (admissionBusy) {
@@ -654,7 +645,7 @@ export function usePodLogStream(options: ResourceLogOptions) {
         current.admissionStartedAt ??= Date.now();
         const delay = Math.max(500 * 2 ** current.admissionRetries, Math.min(retryAfterMs ?? 0, 2000));
         if (current.admissionRetries >= 3 || Date.now() - current.admissionStartedAt + delay > 10_000) {
-          const exhaustedMessage = `${failureMessage} Admission retry attempts exhausted. Reload logs to retry.`;
+          const exhaustedMessage = `${failureMessage} Reload logs to try again.`;
           current.stopped = { status: "error", message: exhaustedMessage };
           setStatus("error");
           setMessage(exhaustedMessage);
@@ -662,22 +653,22 @@ export function usePodLogStream(options: ResourceLogOptions) {
         }
         current.admissionRetries++;
         setStatus("reconnecting");
-        setMessage(`${failureMessage} Retrying log stream admission.`);
+        setMessage(`${failureMessage} Trying again.`);
         retryTimer = setTimeout(() => void run(), delay);
         return;
       }
       if (retries >= 3) {
-        const exhaustedMessage = `${failureMessage ? `${failureMessage} ` : ""}Reconnect attempts exhausted. Reload logs to retry from a new read.`;
+        const exhaustedMessage = `${failureMessage ? `${failureMessage} ` : ""}Could not reconnect. Reload logs to try again.`;
         session.current.stopped = { status: "error", message: exhaustedMessage };
         setStatus("error");
         setMessage(exhaustedMessage);
         return;
       }
       setStatus("reconnecting");
-      setMessage(`${failureMessage ? `${failureMessage} ` : ""}Connection interrupted. ${resumePoint() ? "Resuming from the last line read." : "Retrying the log connection."}`);
+      setMessage(`${failureMessage ? `${failureMessage} ` : ""}Connection lost. ${resumePoint() ? "Continuing from the last line." : "Trying again."}`);
       const delay = Math.max(1000 * 2 ** retries, retryAfterMs ?? 0);
       if (delay > 60_000) {
-        const stoppedMessage = `${failureMessage} Retry delay exceeds this log read budget. Reload logs to retry.`;
+        const stoppedMessage = `${failureMessage} Wait a minute, then reload logs.`;
         session.current.stopped = { status: "error", message: stoppedMessage };
         setStatus("error");
         setMessage(stoppedMessage);

@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 	"text/template"
-	"unicode/utf16"
+	"time"
 
 	"github.com/slack-go/slack"
 
@@ -127,7 +127,7 @@ func sentPayloads(t *testing.T, content map[string]interface{}) map[string]strin
 			t.Fatalf("%s: %v", name, err)
 		}
 	}
-	email, err := NewEmailProvider(config.EmailConfig{}).renderAlertTemplate(&m.Incident{ID: "incident-1", Content: &content})
+	email, err := NewEmailProvider(config.EmailConfig{}).renderAlertTemplate(&m.Incident{ID: "incident-1", Content: &content}, time.Now().Add(utils.MaxRenderTime))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,8 +144,6 @@ func (target rewriteTo) RoundTrip(r *http.Request) (*http.Response, error) {
 	clone.RequestURI = ""
 	return http.DefaultTransport.RoundTrip(clone)
 }
-
-func utf16Length(text string) int { return len(utf16.Encode([]rune(text))) }
 
 // slackSection is the text Slack checks against its section limit.
 func slackSection(t *testing.T, attachments string) (string, map[string]interface{}) {
@@ -350,9 +348,8 @@ func TestWebhookContentCannotPickTheIssueTemplates(t *testing.T) {
 	}
 }
 
-// A user's own channel template reads the content the provider has always
-// given it: Slack the content map, the others a pointer to it. A template
-// that indexes or counts the root renders exactly as it did.
+// A user's own channel template reads the content map on every channel, so a
+// template that indexes or counts the root renders the same everywhere.
 func TestUserTemplatesReadTheRootAsBefore(t *testing.T) {
 	const source = `{{ index . "service-name" }} {{ len . }}`
 	path := filepath.Join(t.TempDir(), "user.tmpl")
@@ -408,14 +405,14 @@ func TestUserTemplatesReadTheRootAsBefore(t *testing.T) {
 	if text := attachments[0]["text"]; text != "checkout 2" || text != before(content) {
 		t.Errorf("slack renders %q; want %q, as before", text, before(content))
 	}
-	pointer := before(&content)
+	want := before(content)
 	for channel, text := range map[string]string{
 		"telegram": jsonField(t, got["telegram"], "text"),
 		"viber":    jsonField(t, got["viber"], "text"),
 		"msteams":  jsonField(t, got["msteams"], "messageText"),
 	} {
-		if text != pointer {
-			t.Errorf("%s renders %q; want %q, as before", channel, text, pointer)
+		if text != want {
+			t.Errorf("%s renders %q; want %q, as before", channel, text, want)
 		}
 	}
 	var card struct {
@@ -423,16 +420,16 @@ func TestUserTemplatesReadTheRootAsBefore(t *testing.T) {
 			Elements []struct{ Content string } `json:"elements"`
 		} `json:"card"`
 	}
-	if err := json.Unmarshal([]byte(got["lark"]), &card); err != nil || len(card.Card.Elements) != 1 || card.Card.Elements[0].Content != strings.TrimSpace(pointer) {
-		t.Errorf("lark renders %s; want %q, as before (%v)", got["lark"], pointer, err)
+	if err := json.Unmarshal([]byte(got["lark"]), &card); err != nil || len(card.Card.Elements) != 1 || card.Card.Elements[0].Content != strings.TrimSpace(want) {
+		t.Errorf("lark renders %s; want %q, as before (%v)", got["lark"], want, err)
 	}
-	email, err := NewEmailProvider(config.EmailConfig{TemplatePath: path}).renderAlertTemplate(&m.Incident{ID: "incident-1", Content: &content})
+	email, err := NewEmailProvider(config.EmailConfig{TemplatePath: path}).renderAlertTemplate(&m.Incident{ID: "incident-1", Content: &content}, time.Now().Add(utils.MaxRenderTime))
 	if err != nil {
 		t.Fatal(err)
 	}
 	emailTemplate := htmltemplate.Must(htmltemplate.New("user.tmpl").Funcs(htmltemplate.FuncMap(utils.GetTemplateFuncMaps())).Parse(source))
 	var emailBefore bytes.Buffer
-	if err := emailTemplate.Execute(&emailBefore, &content); err != nil {
+	if err := emailTemplate.Execute(&emailBefore, content); err != nil {
 		t.Fatal(err)
 	}
 	if email != emailBefore.String() {

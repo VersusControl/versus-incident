@@ -104,8 +104,8 @@ describe("CountSettingsControl", () => {
   });
 
   it("surfaces a load failure instead of rendering a wrong window", async () => {
-    vi.mocked(api.getCountSettings).mockRejectedValue(new Error("boom"));
+    vi.mocked(api.getCountSettings).mockRejectedValue(new Error("settings store is down"));
     renderControl();
-    expect(await screen.findByText(/boom/i)).toBeTruthy();
+    expect(await screen.findByText(/Settings store is down/)).toBeTruthy();
   });
 });

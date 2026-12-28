@@ -273,7 +273,7 @@ export function SidebarContent({
   // When the agent is disabled, lock only execution-backed destinations. The
   // Tool catalog remains readable so operators can inspect and configure it.
   const AGENT_OFF_HINT =
-    "AI agent is disabled — set agent.enable to use these views";
+    "Turn on the AI agent to use this page";
   const applyAgentOff = (items: SideItem[]): SideItem[] =>
     agentOff
       ? items.map((it) =>
@@ -617,7 +617,7 @@ function CollapsedZone({
       ) : (
         <div
           aria-label={title}
-          className="mx-auto my-0.5 flex h-9 w-9 items-center justify-center rounded-control text-ink-500"
+          className="mx-auto my-0.5 flex h-9 w-9 items-center justify-center rounded-control text-ink-400"
         >
           <Icon size={18} aria-hidden />
         </div>
@@ -699,7 +699,7 @@ export function SideLink({
     return (
       <div
         aria-disabled="true"
-        title="In development — coming soon"
+        title="Preview"
         data-testid={`nav-indev-${indevSlug}`}
         className="group flex min-h-9 cursor-default items-center gap-2 rounded-control px-3 py-2 text-xs text-ink-400"
       >
@@ -708,7 +708,7 @@ export function SideLink({
         <span className="flex-1">{label}</span>
         <span
           data-testid="nav-indev-indicator"
-          className="rounded-full bg-ink-800 px-1.5 py-px text-2xs font-medium uppercase tracking-wider text-ink-500"
+          className="rounded-full bg-ink-800 px-1.5 py-px text-2xs font-medium uppercase tracking-wider text-ink-400"
         >
           Dev
         </span>
@@ -748,7 +748,7 @@ export function SideLink({
           <span className="flex-1">{label}</span>
           <NavBadge>{badge}</NavBadge>
           {locked && (
-            <Lock size={12} className="text-ink-500" aria-label="Enterprise" />
+            <Lock size={12} className="text-ink-400" aria-label="Enterprise" />
           )}
         </>
       )}

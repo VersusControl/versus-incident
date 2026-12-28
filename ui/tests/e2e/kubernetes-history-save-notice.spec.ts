@@ -316,7 +316,7 @@ async function expectedLabel(page: Page, config: Config): Promise<string> {
     if (!save.saved_through) return `${lead} — showing the last saved data`;
     const saved = new Date(save.saved_through);
     const today = new Date();
-    const time = saved.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const time = saved.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
     if (saved.toDateString() === today.toDateString()) return `${lead} — showing data from ${time}`;
     const date = saved.toLocaleDateString([], { month: "short", day: "numeric", ...(saved.getFullYear() !== today.getFullYear() ? { year: "numeric" } : {}) });
     return `${lead} — showing data from ${date}, ${time}`;

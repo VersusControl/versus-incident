@@ -7,6 +7,7 @@ import (
 
 	"github.com/VersusControl/versus-incident/pkg/core"
 	"github.com/VersusControl/versus-incident/pkg/storage"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 // handleObservation runs the mode-specific tail for one ALREADY-FOLDED
@@ -118,7 +119,7 @@ func (w *Worker) recordKnownDetectionContinuation(source, signalKind string, obs
 	}
 	emission := &core.DetectionEmissionResult{NotificationOutcome: "not_applicable"}
 	if err != nil {
-		message := err.Error()
+		message := utils.SafeErrorText(err)
 		if len(message) > 256 {
 			message = message[:256]
 		}

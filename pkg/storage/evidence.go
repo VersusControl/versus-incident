@@ -509,8 +509,8 @@ func validEvidenceBatch(batch EvidenceBatch) error {
 // A capture is held whole in memory, published with the inventory and saved in
 // bounded parts, so these limits bound memory, not the length of one save
 // transaction. They keep one capture's history within 16 MiB of the published
-// inventory blob and its validation, publication and database save within
-// 128 MiB of transient heap (measured by TestCaptureMemoryAtTheHistorySaveLimits).
+// inventory blob, and what its validation, publication and database save each
+// hold on top of it within 40 MiB (TestCaptureMemoryAtTheHistorySaveLimits).
 // A store refuses a batch over either limit; a producer fits its capture to
 // them before publishing it.
 const (

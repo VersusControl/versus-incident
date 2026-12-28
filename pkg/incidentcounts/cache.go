@@ -27,11 +27,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/logging"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/VersusControl/versus-incident/pkg/storage"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 const (
@@ -206,12 +209,20 @@ func (c *Cache) startLocked(e *entry, count Counter, now time.Time) {
 	f := &flight{started: now, marks: c.marks, done: make(chan struct{})}
 	e.flight = f
 	e.notBefore = now.Add(MinRecountGap)
-	go c.refresh(e, f, count)
+	safego.Go("incident counts", func() { c.refresh(e, f, count) })
 }
 
 // refresh runs one count without the caller's context: the requests that
 // share it come and go, and none of them may cancel it for the others.
 func (c *Cache) refresh(e *entry, f *flight, count Counter) {
+	// The refresh ends after its log lines, so whoever sees it end also sees
+	// what it logged.
+	defer func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		e.flight = nil
+		close(f.done)
+	}()
 	counts, err := runCount(count)
 
 	c.mu.Lock()
@@ -228,14 +239,6 @@ func (c *Cache) refresh(e *entry, f *flight, count Counter) {
 	hasLast := e.has
 	c.mu.Unlock()
 
-	// The refresh ends after its log lines, so whoever sees it end also sees
-	// what it logged.
-	defer func() {
-		c.mu.Lock()
-		e.flight = nil
-		close(f.done)
-		c.mu.Unlock()
-	}()
 	if err == nil {
 		c.throttle.Clear(panicThrottleKey, "incident counts: counting no longer panics")
 		if c.throttle.Clear(throttleKey, "incident counts: counting works again") {
@@ -248,7 +251,7 @@ func (c *Cache) refresh(e *entry, f *flight, count Counter) {
 		// A panic is a bug, not load: say so at once, then at most once per
 		// throttle window while it keeps happening.
 		c.throttle.Fail(slog.LevelError, panicThrottleKey, "panicked",
-			"incident counts: counting incidents in storage panicked; pages show the last count or unknown; report this as a bug: %v", err)
+			"incident counts: counting incidents in storage panicked; pages show the last count or unknown; report this as a bug: %v", utils.SafeErrorText(err))
 	}
 	if errors.Is(err, storage.ErrCountTimeout) || errors.Is(err, context.DeadlineExceeded) {
 		cause = "timed out"
@@ -257,7 +260,7 @@ func (c *Cache) refresh(e *entry, f *flight, count Counter) {
 	if hasLast {
 		served = "pages show the count from " + last.UTC().Format(time.RFC3339)
 	}
-	logging.Debugf("incident counts: count %s (%d in a row); %s: %v", cause, failures, served, err)
+	logging.Debugf("incident counts: count %s (%d in a row); %s: %v", cause, failures, served, utils.SafeErrorText(err))
 	if failures >= warnAfterFailures {
 		c.throttle.Fail(slog.LevelWarn, throttleKey, cause,
 			"incident counts: counting incidents in storage %s %d times in a row (limit %s each); %s; check the database load (long queries in pg_stat_activity on vs_incidents) and that the incident count index exists",
@@ -271,13 +274,13 @@ func (c *Cache) refresh(e *entry, f *flight, count Counter) {
 var errCountPanicked = errors.New("count panicked")
 
 // runCount runs one count with the refresh deadline, turning a panic into an
-// error.
+// error that says where it happened, without the text it was made of.
 func runCount(count Counter) (counts storage.IncidentStatusCounts, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), storage.IncidentCountTimeout+refreshGrace)
 	defer cancel()
 	defer func() {
 		if r := recover(); r != nil {
-			counts, err = storage.IncidentStatusCounts{}, fmt.Errorf("%w: %v", errCountPanicked, r)
+			counts, err = storage.IncidentStatusCounts{}, fmt.Errorf("%w (%s):\n%s", errCountPanicked, safego.Reason(r), debug.Stack())
 		}
 	}()
 	return count(ctx)

@@ -1,0 +1,2 @@
+# EXPECT_FAIL
+needs an Enterprise license\. Set enterprise.licenseKey or enterprise.existingSecret

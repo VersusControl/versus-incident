@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/VersusControl/versus-incident/pkg/agent/detectemit"
 	"github.com/VersusControl/versus-incident/pkg/config"
 	"github.com/VersusControl/versus-incident/pkg/stats"
 )
@@ -124,10 +125,11 @@ func (p spikeParams) fold() BaselineFold {
 // z-score of its rate, the rate itself, and whether it tripped the absolute
 // ceiling (which bypasses the sustained-tick debounce, being the hard net).
 type spikeResult struct {
-	Spike   bool
-	Ceiling bool
-	Z       float64
-	Rate    float64
+	Spike     bool
+	Ceiling   bool
+	Confident bool // the baseline has enough sightings to compare with
+	Z         float64
+	Rate      float64
 }
 
 // evalSpike scores one tick against the pre-fold baseline (mean/std for the
@@ -153,7 +155,9 @@ func evalSpikeOver(mean, std float64, prevCount, tickFreq int, window time.Durat
 	if secs := rateSeconds(p.PollSeconds, window); secs > 0 {
 		rate = float64(tickFreq) / secs
 	}
-	res := spikeResult{Z: stats.ZScore(rate, mean, std), Rate: rate}
+	// Warmup/confidence gate + real baseline.
+	confident := prevCount >= p.MinBaselineCount && mean > 0
+	res := spikeResult{Z: stats.ZScore(rate, mean, std), Rate: rate, Confident: confident}
 
 	// Absolute ceiling — the deterministic "always page above N" net, valid
 	// even during warmup.
@@ -167,8 +171,6 @@ func evalSpikeOver(mean, std float64, prevCount, tickFreq int, window time.Durat
 	if tickFreq < p.MinFrequency {
 		return res
 	}
-	// Warmup/confidence gate + real baseline, then the z-score bar.
-	confident := prevCount >= p.MinBaselineCount && mean > 0
 	if confident && res.Z >= p.Z {
 		res.Spike = true
 	}
@@ -193,28 +195,45 @@ func rateSeconds(pollSeconds float64, window time.Duration) float64 {
 	return pollSeconds
 }
 
-// spikeReason renders the deterministic, human-readable explanation stored in
-// the detect audit log, e.g. "47.3/s = 4.2σ above the 02:00 baseline 38.4/s
-// ± 3.1". The baselineLabel names which baseline was scored (empty for the
-// global default, "the average baseline", or "the HH:00 baseline"); it is fully
-// reconstructable from the stored numbers.
-func spikeReason(res spikeResult, mean, std float64, tickFreq int, pollSeconds float64, baselineLabel string) string {
-	if res.Ceiling && !(pollSeconds > 0 && res.Z >= 0) {
-		// Ceiling fired during warmup (no trustworthy baseline to compare σ to).
-		if pollSeconds > 0 {
-			return fmt.Sprintf("%.1f/s (%d matches) at or above the absolute ceiling", res.Rate, tickFreq)
-		}
-		return fmt.Sprintf("%d matches at or above the absolute ceiling", tickFreq)
+// usualOnAverage is the baseline label of the average mode.
+const usualOnAverage = "on average"
+
+// spikeReason says in a sentence what the detector counted, what is usual and
+// how far apart they are, for the alert and the detect log. label is
+// resolveBaseline's name for the baseline that was scored; checks is how many
+// checks in a row spiked.
+func spikeReason(res spikeResult, mean float64, tickFreq int, p spikeParams, label string, checks int) string {
+	period, value, usual := "a check", float64(tickFreq), mean
+	if p.PollSeconds > 0 {
+		period, value, usual = readablePeriod(res.Rate, mean)
 	}
-	// A named baseline (average / time-of-day) is inserted between "above" and
-	// the numbers so the operator can see which normal the tick was judged
-	// against; the global default carries no label and reads as before.
-	label := ""
-	if baselineLabel != "" {
-		label = baselineLabel + " "
+	word, when := "usually", label
+	if label == usualOnAverage {
+		word, when = usualOnAverage, ""
 	}
-	if pollSeconds > 0 {
-		return fmt.Sprintf("%.1f/s = %.1fσ above %s%.1f/s ± %.1f", res.Rate, res.Z, label, mean, std)
+	seen := detectemit.RateText(value, usual, period, word, when)
+	if !res.Ceiling {
+		return fmt.Sprintf("Seen %s, %s.", seen, detectemit.InChecks(checks))
 	}
-	return fmt.Sprintf("%d = %.1fσ above %s%.1f ± %.1f", tickFreq, res.Z, label, mean, std)
+	limit := fmt.Sprintf("Seen %s in the last check, at or above your limit of %s in one check.", detectemit.Times(tickFreq), detectemit.Times(p.AbsCeiling))
+	if !res.Confident {
+		return limit
+	}
+	return fmt.Sprintf("%s That is %s.", limit, seen)
+}
+
+// readablePeriod turns two per-second rates into counts per second, minute or
+// hour: the shortest period in which the usual one is not a tiny fraction.
+func readablePeriod(rate, mean float64) (period string, value, usual float64) {
+	level := mean
+	if level <= 0 {
+		level = rate
+	}
+	switch {
+	case level >= 0.1:
+		return "a second", rate, mean
+	case level*60 >= 0.1:
+		return "a minute", rate * 60, mean * 60
+	}
+	return "an hour", rate * 3600, mean * 3600
 }

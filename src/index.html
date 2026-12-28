@@ -690,6 +690,53 @@
       border-radius: 999px;
     }
 
+    /* Enterprise label. Pages write it as a plain "_Enterprise_" line under the
+       title, or "> **Enterprise**" under a section heading, so it still reads
+       well on GitHub; markEnterprise turns it into a button to the plans. */
+    .markdown-section p.enterprise-badge {
+      display: flex;
+    }
+
+    .markdown-section .enterprise-badge a {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 12px 4px 10px;
+      font-size: 14px;
+      font-weight: 700;
+      line-height: 1.5;
+      color: #fff !important;
+      background: var(--accent);
+      border: 1px solid var(--accent) !important;
+      border-radius: 999px;
+      transition: background 0.15s, border-color 0.15s !important;
+    }
+
+    .markdown-section .enterprise-badge a:hover {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover) !important;
+    }
+
+    .markdown-section .enterprise-badge a:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .markdown-section .enterprise-badge svg {
+      width: 14px;
+      height: 14px;
+      flex-shrink: 0;
+    }
+
+    /* Browsers drop backgrounds in print, which would leave white on white. */
+    @media print {
+      .markdown-section .enterprise-badge a {
+        color: var(--text) !important;
+        background: none;
+        border-color: var(--text) !important;
+      }
+    }
+
     .markdown-section table {
       display: block;
       width: 100% !important;
@@ -729,6 +776,12 @@
        the tertiary text token keeps them muted while meeting AA contrast. */
     .markdown-section em {
       color: var(--text-tertiary) !important;
+    }
+
+    /* An image with a caption line below it: both are centered. */
+    .markdown-section p.image-with-caption,
+    .markdown-section p.image-caption {
+      text-align: center !important;
     }
 
     /* Diagrams paint their own white card, so they get no rounded frame or
@@ -985,6 +1038,19 @@
             });
           }
 
+          // markCaptions finds the captions: a paragraph that is one line of
+          // italics and nothing else, right below a paragraph with an image.
+          function markCaptions() {
+            document.querySelectorAll(".markdown-section p > em:only-child").forEach(function (em) {
+              var caption = em.parentElement;
+              var image = caption.previousElementSibling;
+              if (caption.textContent.trim() !== em.textContent.trim()) return;
+              if (!image || image.tagName !== "P" || !image.querySelector("img") || image.textContent.trim()) return;
+              image.classList.add("image-with-caption");
+              caption.classList.add("image-caption");
+            });
+          }
+
           // hashId reads docsify's ?id=<heading> off the current route.
           function hashId() {
             var m = /[?&]id=([^&]+)/.exec(location.hash || "");
@@ -1171,7 +1237,44 @@
             });
           }
 
+          // showEnterprise replaces the label's text with a button to the page the
+          // header's Enterprise button opens.
+          function showEnterprise(label) {
+            var plans = document.createElement("a");
+            plans.href = document.querySelector(".topbar .cta").href;
+            plans.target = "_blank";
+            plans.rel = "noopener";
+            plans.setAttribute("aria-label", "Enterprise: see plans");
+            plans.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></svg>';
+            plans.appendChild(document.createTextNode("Enterprise"));
+            label.className = "enterprise-badge";
+            label.replaceChildren(plans);
+          }
+
+          // isLabel reports whether el holds only the word "Enterprise" in one
+          // <tag>, so a sentence that mentions Enterprise is left alone.
+          function isLabel(el, tag) {
+            return !!el && el.tagName === "P" && el.childNodes.length === 1 &&
+              el.firstChild.nodeName === tag && el.textContent === "Enterprise";
+          }
+
+          function markEnterprise() {
+            var title = document.querySelector(".markdown-section > h1");
+            var label = title && title.nextElementSibling;
+            // The docs build can put the "In development" pill in between.
+            if (label && label.classList.contains("dev-badge")) label = label.nextElementSibling;
+            if (isLabel(label, "EM")) showEnterprise(label);
+            document.querySelectorAll(".markdown-section > blockquote").forEach(function (quote) {
+              var p = quote.firstElementChild;
+              if (quote.children.length !== 1 || !isLabel(p, "STRONG")) return;
+              quote.replaceWith(p);
+              showEnterprise(p);
+            });
+          }
+
           hook.doneEach(function () {
+            markCaptions();
+            markEnterprise();
             buildToc();
             markActive();
             setupSidebar();

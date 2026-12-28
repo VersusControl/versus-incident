@@ -32,7 +32,7 @@ A kind Versus is not allowed to read is greyed out with **no access** and has no
 
 ## See Your Namespaces
 
-The map opens on one card per namespace. Each card shows the namespace name and its largest resource kinds with counts, for example `Pod 12 · Deployment 4`. Only the kinds shown in **Filters** are counted. A namespace with nothing to open under the current filters is greyed out and can't be selected, for example one that reads **No shown kinds**. Lines between namespaces are routes and Services that cross from one namespace to another.
+The map opens on one card per namespace. Each card shows the namespace name and its largest resource kinds with counts, for example `Pod 12, Deployment 4`. Only the kinds shown in **Filters** are counted. A namespace with nothing to open under the current filters is greyed out and can't be selected, for example one that reads **No shown kinds**. Lines between namespaces are routes and Services that cross from one namespace to another.
 
 Select a namespace card to see its apps.
 
@@ -54,9 +54,9 @@ A workload card shows its replicas on the line under its name:
 
 | Workload | Line under the name | Turns red when |
 | --- | --- | --- |
-| Deployment, StatefulSet, ReplicaSet | `Deployment · 2/3 ready` (ready / desired replicas) | Fewer are ready than desired. |
-| DaemonSet | `DaemonSet · 4/5 ready` (ready / scheduled Pods) | Fewer are ready than scheduled. |
-| Job | `Job · 1/3 done` (succeeded / completions), or `Job · 2 done` when the Job sets no completions | The Job has failed Pods. A Job that is still running is not red. |
+| Deployment, StatefulSet, ReplicaSet | `Deployment, 2/3 ready` (ready / desired replicas) | Fewer are ready than desired. |
+| DaemonSet | `DaemonSet, 4/5 ready` (ready / scheduled Pods) | Fewer are ready than scheduled. |
+| Job | `Job, 1/3 done` (succeeded / completions), or `Job, 2 done` when the Job sets no completions | The Job has failed Pods. A Job that is still running is not red. |
 
 A number the cluster does not report reads 0. Open a workload to see its ReplicaSets and Pods.
 
@@ -99,7 +99,7 @@ Under a workload in focus, the map draws the chain of what it owns. The chain fo
 | CronJob | Its recent Jobs, when **Job** is shown, then their Pods. |
 | Pod | Its owners above it: ReplicaSet and Deployment, or Job and CronJob. |
 
-- **Pods** are drawn while **Pod** is shown. Each Pod card shows its status and restarts, for example `Pod · CrashLoopBackOff · 4 restarts`.
+- **Pods** are drawn while **Pod** is shown. Each Pod card shows its status and restarts, for example `Pod, CrashLoopBackOff, 4 restarts`.
 - **Up to 30 Pods** per workload are drawn, broken ones first. The rest are one card, **+*N* more Pods**. Select it to open **Workloads**, filtered to the Pods that workload runs. A CronJob's Jobs work the same way, with **+*N* more Jobs**.
 - **Older revisions:** ReplicaSets a Deployment no longer uses are one muted card, ***N* older revisions**, while **ReplicaSet** is shown.
 - Pod and ReplicaSet cards show the part of the name after the workload's name, for example `7d9f6c8b5-x2k4p` under `web`. The details show the full name.
@@ -136,7 +136,7 @@ At the focus level, select a card to open its details on the right side of the m
 | Folded kinds | How many ReplicaSets, Pods or Jobs the card includes. |
 | Members | For **Shared config**: each ConfigMap or Secret it holds. |
 
-![Details for Deployment web in the storefront namespace: Kind Deployment, Health ok, Replicas 3/3 ready and a Details button, beside the focused Deployment with its Service and three Running Pods, 5 of 18 resources shown](../../docs/images/kubernetes-topology-details.png)
+![Details for Deployment web in the storefront namespace: Kind Deployment, Health Healthy, Replicas 3/3 ready and a Details button, beside the focused Deployment with its Service and three Running Pods, 5 of 18 resources shown](../../docs/images/kubernetes-topology-details.png)
 
 *The details panel for the resource in focus.*
 
@@ -170,7 +170,7 @@ The key under the map lists the line styles drawn on the current view.
 | **Config** (dashed) | **Configures** (a ConfigMap or Secret) and **Uses** (a volume claim, for example). |
 | **Not read** (faint, dashed) | One end could not be read, such as **Other namespaces (not readable)**. |
 
-Hover a line, or tap it on a touch screen, to see its label, such as `Routes to`. A line that joins several links shows a count, such as `Configures · 3`. Hovering or selecting a card shows the labels of its lines.
+Hover a line, or tap it on a touch screen, to see its label, such as `Routes to`. A line that joins several links shows a count, such as `Configures (3)`. Hovering or selecting a card shows the labels of its lines.
 
 ## Move Around The Map
 

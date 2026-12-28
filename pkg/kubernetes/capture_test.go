@@ -1077,7 +1077,9 @@ func TestDeregisterDrainsDemandAndContinuousAliases(t *testing.T) {
 }
 
 func TestRegistrySlowCredentialRefreshDoesNotBlockOtherCluster(t *testing.T) {
-	started, release := make(chan struct{}), make(chan struct{})
+	// The refresh signals without blocking, so the buffer keeps a signal sent
+	// before the test starts waiting.
+	started, release := make(chan struct{}, 1), make(chan struct{})
 	var blocked atomic.Bool
 	source := &credentialSource{authorization: func(ctx context.Context) (string, error) {
 		if blocked.Load() {

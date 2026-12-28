@@ -31,7 +31,7 @@ describe("Sync health surface", () => {
     expect(block.querySelectorAll("[data-step]")).toHaveLength(4);
     expect(Array.from(block.querySelectorAll("[data-step]"), row => row.getAttribute("data-state"))).toEqual(["waiting", "waiting", "waiting", "waiting"]);
     expect(block.querySelector('[aria-current="step"]')).toBeNull();
-    const bar = screen.getByRole("progressbar", { name: "Waiting for preparation progress" });
+    const bar = screen.getByRole("progressbar", { name: "Waiting for the first read to start" });
     expect(block.querySelectorAll("[role=progressbar]")).toHaveLength(1);
     expect(bar.hasAttribute("aria-valuenow")).toBe(false);
     expect(block.textContent).not.toMatch(/under a minute|Step 1|ETA|%/);
@@ -50,13 +50,13 @@ describe("Sync health surface", () => {
     render(<KubernetesSyncHealthSurface health={health} onRetry={onRetry} cluster="vikki-mobile-dev-cluster" />);
     const block = document.querySelector('[data-sync-health="degraded"]')!;
     expect(screen.getByRole("heading", { name: "Cannot finish syncing this cluster" })).toBeTruthy();
-    expect(block.textContent).toContain("Degraded");
+    expect(block.textContent).toContain("Incomplete");
     expect(block.textContent).toContain("Some resource types did not finish their first sync. Cluster data appears here once they do.");
     expect(block.textContent).not.toContain("stays hidden");
     const problem = block.querySelector('[data-sync-problem]')!;
     expect(problem.getAttribute("data-sync-problem")).toBe("Node");
-    expect(problem.textContent).toContain("some objects could not be indexed, everything else is current");
-    expect(problem.textContent).toContain("3 objects skipped");
+    expect(problem.textContent).toContain("Some objects could not be read. Everything else is up to date.");
+    expect(problem.textContent).toContain("3 objects not shown");
     expect(problem.textContent).toContain("since 3 minutes ago");
     expect(problem.textContent).not.toContain("507");
     expect(block.textContent).not.toMatch(/loading/i);
@@ -80,7 +80,7 @@ describe("Sync health surface", () => {
     expect(block.textContent).not.toContain("stays hidden");
     expect(screen.getByRole("button", { name: "Retry sync" })).toBeTruthy();
     expect(block.querySelectorAll("[data-sync-problem]")).toHaveLength(2);
-    expect(block.textContent).toContain("permission denied");
+    expect(block.textContent).toContain("The connector has no permission to read this.");
     // The zero time is never rendered as a date.
     expect(block.textContent).not.toContain("0001");
     expect(block.textContent).not.toMatch(/loading/i);
@@ -90,7 +90,7 @@ describe("Sync health surface", () => {
     const health = syncHealth({ sync: { state: "stale", age_s: 420, partial: true } });
     render(<KubernetesSyncHealthSurface health={health} />);
     const block = document.querySelector('[data-sync-health="degraded"]')!;
-    expect(block.textContent).toContain("The last cluster snapshot is 7 minutes old. Cluster data appears here after a fresh sync lands.");
+    expect(block.textContent).toContain("The data shown is 7 minutes old. New data appears after the next successful sync.");
     expect(block.querySelectorAll("[data-sync-problem]")).toHaveLength(0);
   });
 
@@ -126,7 +126,7 @@ describe("Sync health surface", () => {
     expect(screen.getByRole("heading", { name: "Cannot read this cluster right now" })).toBeTruthy();
     const block = document.querySelector('[data-sync-health="failed"]')!;
     expect(block.textContent).toContain("This cluster synced before, but Versus cannot read it now.");
-    expect(block.querySelector('[data-sync-problem="Secret"]')?.textContent).toContain("credentials are unavailable or rejected");
+    expect(block.querySelector('[data-sync-problem="Secret"]')?.textContent).toContain("credentials are missing or were rejected");
     fireEvent.click(screen.getByRole("button", { name: "Retry sync" }));
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
@@ -142,11 +142,11 @@ it("uses one listing bar measured in types, not overall startup percent", () => 
   const health = syncHealth({ sync: { state: "syncing", age_s: 0, partial: false, progress: { step: "listing", step_index: 2, step_total: 4, steps_done: ["connected"], counts: {}, kinds_done: 12, kinds_total: 20, started_at: "2026-10-27T08:00:00Z", updated_at: "2026-10-27T08:00:01Z" } } });
   const { container } = render(<KubernetesSyncHealthSurface health={health} />);
   expect(container.querySelectorAll("[data-step]")).toHaveLength(4);
-  const bar = screen.getByRole("progressbar", { name: "Listing resource types: 12 / 20" });
+  const bar = screen.getByRole("progressbar", { name: "Read 12 of 20 resource types" });
   expect(container.querySelectorAll("[role=progressbar]")).toHaveLength(1);
   expect(bar.getAttribute("aria-valuenow")).toBe("12");
   expect(bar.getAttribute("aria-valuemax")).toBe("20");
-  expect(bar.getAttribute("aria-valuetext")).toBe("12 / 20 resource types checked");
+  expect(bar.getAttribute("aria-valuetext")).toBe("12 of 20 resource types read");
   expect(bar.getAttribute("aria-valuetext")).not.toContain("types listed");
   expect(container.textContent).not.toMatch(/60%|Usually under|ETA/);
   expect(container.querySelector("ol")?.hasAttribute("aria-live")).toBe(false);

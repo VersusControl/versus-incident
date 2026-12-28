@@ -133,8 +133,9 @@ func TestChatModel_Gemini_EgressUsesAPIKeyHeader(t *testing.T) {
 	if seenBear != "" {
 		t.Errorf("unexpected Authorization header for gemini: %q", seenBear)
 	}
-	if !strings.Contains(gotPath, ":generateContent") {
-		t.Errorf("request path = %q, want it to target :generateContent", gotPath)
+	// v1 does not serve the gemini-*-latest aliases, so the version is pinned.
+	if gotPath != "/v1beta/models/gemini-1.5-flash:generateContent" {
+		t.Errorf("request path = %q, want the v1beta generateContent endpoint", gotPath)
 	}
 
 	got, err := detect.ParseFinding(msg.Content)

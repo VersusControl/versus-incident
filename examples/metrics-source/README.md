@@ -159,7 +159,7 @@ running. After three agent ticks above the learned band (`poll_interval: 15s`)
 Versus raises an incident, about a minute into the spike:
 
 ```text
-Anomaly: checkout — error_rate (... above baseline ...)
+Spike in checkout: error_rate
 ```
 
 It appears in the Incidents list with source `demo-prom`. A spike fired
@@ -179,8 +179,8 @@ docker compose -f docker-compose.yml -f docker-compose.traces.yml run --rm metri
 With the overlay both generators also send one span to Tempo per push
 (`POST /checkout` and `GET /orders`), about half of them errors during the
 spike. The `demo-traces` source reads the spans its `query` selects and learns
-their error rate and p99 latency. These baselines are listed under the service
-`_custom_` with the operation `service request`, and the logs show
+their error rate and p99 latency. The UI lists them under "Your trace query"
+with the operation `service request`; the API calls that service `_custom_`. The logs show
 `agent: tick demo-traces signals=2 ...` every 15 seconds:
 
 ```bash
@@ -228,7 +228,8 @@ and the `signoz_metrics` and `signoz_traces` sources
 ([config/agent_sources.signoz.yaml](config/agent_sources.signoz.yaml)). It is
 heavy (ClickHouse, ZooKeeper, a collector and the SigNoz server; budget at
 least 4 GB of Docker memory) and must not be combined with the traces overlay,
-since both publish OTLP on `:4318`.
+since both publish OTLP on `:4318`. This overlay needs Docker Compose 2.24.4 or
+later; check yours with `docker compose version`.
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.signoz.yml up -d
@@ -238,7 +239,8 @@ docker compose -f docker-compose.yml -f docker-compose.signoz.yml down -v
 
 A `signoz-bootstrap` one-shot creates the SigNoz admin
 (`admin@versus.local` / `Versus-Dev-12345` by default) and a read-only API key
-for Versus. The SigNoz UI is on <http://localhost:8080>.
+for Versus. After you change a file in `config/`, run `up -d` again and restart
+`versus`. The SigNoz UI is on <http://localhost:8080>.
 
 ## Clean up
 

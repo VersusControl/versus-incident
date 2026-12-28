@@ -27,7 +27,7 @@ export function KubernetesHelmAccessNotice({ access, className = "p-4" }: { acce
 /** CPU and memory usage need the Metrics API; a calm setup line, not a failure. */
 export function KubernetesMetricsServerNotice({ className = "" }: { className?: string }) {
   return <p role="status" data-metrics-server-missing className={`text-xs text-ink-300 ${className}`}>
-    CPU and memory need metrics-server.{" "}
+    Install metrics-server in the cluster to see CPU and memory.{" "}
     <a className="text-link inline-flex items-center gap-1" href={metricsServerInstallUrl} target="_blank" rel="noopener noreferrer">How to install it <ExternalLink size={12} aria-hidden="true" /></a>
   </p>;
 }

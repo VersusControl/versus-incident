@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -249,10 +250,10 @@ func TestServicePersistsActionableModelResponseFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	last := session.Turns[len(session.Turns)-1]
-	if last.Role != TurnCompaction || !strings.Contains(last.Content, "Verify the configured AI provider credentials") {
+	if last.Role != TurnCompaction || !strings.Contains(last.Content, "Check the API key and the model") {
 		t.Fatalf("failure turn = %+v", last)
 	}
-	if len(last.Events) == 0 || last.Events[len(last.Events)-1].Error != "model response unavailable" {
+	if len(last.Events) == 0 || last.Events[len(last.Events)-1].Error != RunFailedText {
 		t.Fatalf("failure events = %+v", last.Events)
 	}
 }
@@ -268,7 +269,7 @@ func TestServicePersistsSafeModelResponseDetail(t *testing.T) {
 		t.Fatal(err)
 	}
 	last := session.Turns[len(session.Turns)-1]
-	want := `Claude model "claude-sonnet-5" was not found or is unavailable to this account.`
+	want := `Claude model "claude-sonnet-5" was not found, or this account can't use it. Choose another model.`
 	if last.Content != want || len(last.Events) == 0 || last.Events[len(last.Events)-1].Error != want {
 		t.Fatalf("failure turn = %+v, want safe provider detail %q", last, want)
 	}
@@ -288,7 +289,7 @@ func TestServicePersistsTemperatureOmissionGuidance(t *testing.T) {
 		t.Fatal(err)
 	}
 	last := session.Turns[len(session.Turns)-1]
-	for _, required := range []string{"AGENT_AI_TEMPERATURE=-1", "restart Versus"} {
+	for _, required := range []string{"Set the temperature to -1", "restart Versus"} {
 		if !strings.Contains(last.Content, required) || len(last.Events) == 0 || !strings.Contains(last.Events[len(last.Events)-1].Error, required) {
 			t.Fatalf("failure turn = %+v, want guidance containing %q", last, required)
 		}
@@ -759,5 +760,141 @@ func TestServiceGetAndListReconcileExpiredRunningStatus(t *testing.T) {
 	listed, err := service.List()
 	if err != nil || len(listed) != 1 || listed[0].Status != SessionFailed || listed[0].Turns != nil {
 		t.Fatalf("list=%+v err=%v", listed, err)
+	}
+}
+
+// panickingProvider panics in the calls that match, while broken is set.
+type panickingProvider struct {
+	storage.Provider
+	broken atomic.Bool
+	match  func(call, name string) bool
+}
+
+func (provider *panickingProvider) check(call, name string) {
+	if provider.broken.Load() && provider.match(call, name) {
+		panic("broken store")
+	}
+}
+
+func (provider *panickingProvider) CompareAndSwapBlob(name string, expected, replacement []byte) (bool, error) {
+	if len(replacement) == 0 {
+		provider.check("delete", name)
+	} else {
+		provider.check("write", name)
+	}
+	return provider.Provider.(storage.BlobCAS).CompareAndSwapBlob(name, expected, replacement)
+}
+
+type breakingRunner struct{ provider *panickingProvider }
+
+func (runner breakingRunner) RunChat(ctx context.Context, task core.ChatTask) (*core.ChatTurnResult, error) {
+	runner.provider.broken.Store(true)
+	return fixedRunner{}.RunChat(ctx, task)
+}
+
+func newPanickingService(t *testing.T, match func(call, name string) bool) (*Service, *panickingProvider, string) {
+	t.Helper()
+	provider := &panickingProvider{Provider: storage.NewMemory(), match: match}
+	service := NewService(NewSessionStore(provider, tenancy.DefaultOrgScope(), time.Now), breakingRunner{provider}, nil, time.Now)
+	session, err := service.Create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return service, provider, session.ID
+}
+
+// A store that panics while a turn ends still gives the caller a failure, and
+// the session takes the next message.
+func TestDetachedTurnReportsAPanicWhileItEnds(t *testing.T) {
+	discardExpectedLogs(t)
+	for name, match := range map[string]func(call, name string) bool{
+		"every write":       func(string, string) bool { return true },
+		"the lease release": func(call, _ string) bool { return call == "delete" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			service, provider, id := newPanickingService(t, match)
+			outcomes, err := service.Start(context.Background(), id, "run", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if outcome, sent := <-outcomes; !sent || outcome.Err == nil {
+				t.Fatalf("outcome = %+v, sent = %v, want a failure", outcome, sent)
+			}
+			requireSessionFree(t, service, provider, id)
+		})
+	}
+}
+
+// requireSessionFree checks that this process holds nothing for the session.
+// The lease the broken store kept ends by itself.
+func requireSessionFree(t *testing.T, service *Service, provider *panickingProvider, id string) {
+	t.Helper()
+	provider.broken.Store(false)
+	service.mu.Lock()
+	_, active := service.active[id]
+	service.mu.Unlock()
+	if active {
+		t.Fatal("the session stays active")
+	}
+	service.now = func() time.Time { return time.Now().Add(time.Hour) }
+	service.store.now = service.now
+	service.router = fixedRunner{}
+	if _, err := service.Send(context.Background(), id, "again", nil); err != nil {
+		t.Fatalf("the next message: %v", err)
+	}
+}
+
+func TestTurnThatPanicsFreesItsSession(t *testing.T) {
+	discardExpectedLogs(t)
+	panics := func(t *testing.T, call func()) {
+		t.Helper()
+		defer func() {
+			if recover() == nil {
+				t.Fatal("the call did not panic")
+			}
+		}()
+		call()
+	}
+	t.Run("while it runs", func(t *testing.T) {
+		service, provider, id := newPanickingService(t, func(string, string) bool { return false })
+		service.router = panicRunner{}
+		panics(t, func() { _, _ = service.Send(context.Background(), id, "run", nil) })
+		requireSessionFree(t, service, provider, id)
+	})
+	t.Run("while it takes the lease", func(t *testing.T) {
+		service, provider, id := newPanickingService(t, func(_, name string) bool { return strings.Contains(name, "/leases/") })
+		provider.broken.Store(true)
+		panics(t, func() { _, _ = service.Start(context.Background(), id, "run", nil) })
+		requireSessionFree(t, service, provider, id)
+	})
+	t.Run("while its ledger opens", func(t *testing.T) {
+		service, provider, id := newPanickingService(t, func(string, string) bool { return false })
+		writer := service.ledger
+		service.SetLedgerWriter(panickingLedger{writer})
+		panics(t, func() { _, _ = service.Start(context.Background(), id, "run", nil) })
+		service.SetLedgerWriter(writer)
+		requireSessionFree(t, service, provider, id)
+	})
+}
+
+type panickingLedger struct{ ledger.Writer }
+
+func (panickingLedger) Begin(context.Context, ledger.Trigger) error { panic("broken ledger") }
+
+// The stack is logged once in a while, so every failed session is named on a
+// line of its own.
+func TestPanickingTurnNamesItsSession(t *testing.T) {
+	output := captureExpectedLogs(t)
+	for range 2 {
+		service, id := newTestService(t, panicRunner{})
+		outcomes, err := service.Start(context.Background(), id, "run", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range outcomes {
+		}
+		if !strings.Contains(output.String(), `session_id="`+id+`" code=panic`) {
+			t.Fatalf("log = %q, want session %s", output.String(), id)
+		}
 	}
 }

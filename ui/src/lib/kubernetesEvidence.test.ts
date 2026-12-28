@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { KubernetesIssue } from "@/lib/api";
-import { counted, crashDetail, evidencePills, historyCount, terminationKey, warningSummary } from "./kubernetesEvidence";
+import { counted, crashDetail, evidencePills, historyCount, terminationKey, warningSummary, changeText, restartsText, ruleDetail, ruleText } from "./kubernetesEvidence";
 
 const evidence: NonNullable<KubernetesIssue["evidence"]> = { warning_events: 0, from: "", to: "" };
 const termination = { reason: "Error", exit_code: 137, count: 1, last: "2026-10-16T12:00:00Z" };
@@ -32,13 +32,13 @@ describe("Kubernetes evidence", () => {
   });
 
   it.each([["SIGKILL", "SIGKILL"], ["not_executable", "not executable"], ["not_found", "command not found"]])("qualifies conventional exit hint %s", (exit_hint, label) => {
-    expect(evidencePills({ ...evidence, terminations: [{ ...termination, exit_hint }] })[0].text).toBe(`Error exit 137 (exit hint: ${label}) on 1 pod`);
+    expect(evidencePills({ ...evidence, terminations: [{ ...termination, exit_hint }] })[0].text).toBe(`Error exit 137 (${label}) on 1 pod`);
   });
 
   it("does not invent a signal, hint, or unknown restart count from exit codes", () => {
     expect(crashDetail(termination)).toBe("Crash: Error exit 137 on 1 pod (last occurrence)");
-    expect(crashDetail({ ...termination, restarts: 41 })).toBe("Crash: Error exit 137 on 1 pod, 41 lifetime restarts (last occurrence)");
-    expect(crashDetail({ ...termination, init: true, restarts: 1 })).toContain("Init Error exit 137 on 1 pod, 1 lifetime restart");
+    expect(crashDetail({ ...termination, restarts: 41 })).toBe("Crash: Error exit 137 on 1 pod, 41 restarts since the Pod was created (last occurrence)");
+    expect(crashDetail({ ...termination, init: true, restarts: 1 })).toContain("Init Error exit 137 on 1 pod, 1 restart since the Pod was created");
   });
 
   it("keeps same-reason buckets separate by exit, init, actual signal and hint", () => {
@@ -63,5 +63,22 @@ describe("Kubernetes evidence", () => {
     expect(counted(1, "captured crash")).toBe("1 captured crash");
     expect(counted(2400, "captured crash")).toBe("2400 captured crashes");
     expect(counted(1, "pod")).toBe("1 pod");
+  });
+});
+
+describe("names in words", () => {
+  it("names every rule an issue can have, with the Kubernetes reason only in the detail", () => {
+    const rules = ["pod.crash_loop", "pod.image_pull", "pod.config_error", "pod.evicted", "pod.failed", "pod.pending", "pod.unschedulable", "workload.rollout_stalled", "workload.unavailable", "job.failed", "node.not_ready", "node.pressure", "event.warning", "container.termination"];
+    for (const rule of rules) expect.soft(ruleText(rule), rule).toMatch(/^[A-Z][A-Za-z -]+$/);
+    expect(ruleText("event.warning")).toBe("Warning events");
+    expect(ruleText("workload.rollout_stalled")).toBe("Rollout is stuck");
+    expect(ruleDetail("workload.rollout_stalled")).toBe("Rollout is stuck. Kubernetes reports ProgressDeadlineExceeded.");
+    expect(ruleText("pod.something_new")).toBe("Pod something new");
+  });
+
+  it("says what a change is and since when restarts are counted", () => {
+    expect(["image_changed", "warning_burst", "config_ref_changed"].map(changeText)).toEqual(["image changed", "more warning events than usual", "uses a different ConfigMap or Secret"]);
+    expect(restartsText(1)).toBe("1 restart since the Pod was created");
+    expect(restartsText(44, 6)).toBe("44 restarts since the Pods were created");
   });
 });

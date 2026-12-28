@@ -2,10 +2,13 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"log"
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/core"
+	"github.com/VersusControl/versus-incident/pkg/redisconn"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 )
 
 // readRange is the cursor range one pull covered: the cursor the read started
@@ -91,7 +94,8 @@ func (w *Worker) saveCursor(ctx context.Context, name string, t time.Time) {
 	if w.cursors == nil {
 		return
 	}
-	if err := w.cursors.Set(ctx, name, t); err != nil {
-		log.Printf("agent: failed to persist cursor for %s: %v", name, err)
+	// The Redis connection logs its own outage, and the cursor is kept in memory.
+	if err := w.cursors.Set(ctx, name, t); err != nil && !errors.Is(err, redisconn.ErrUnavailable) {
+		log.Printf("agent: failed to persist cursor for %s: %v", name, utils.SafeErrorText(err))
 	}
 }

@@ -45,20 +45,20 @@ func (sc *SpikeAdminController) getSettings(c *fiber.Ctx) error {
 func (sc *SpikeAdminController) putSettings(c *fiber.Ctx) error {
 	var s agent.SpikeSettings
 	if err := c.BodyParser(&s); err != nil {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid settings body"})
+		return answerBadBody.send(c)
 	}
 	// Copy the string off the pooled request buffer before it outlives the
 	// request.
 	mode := strings.Clone(strings.TrimSpace(s.BaselineMode))
 	if !agent.KnownBaselineMode(mode) {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid baseline mode (want default|average|time_of_day)"})
+		return refusal{fiber.StatusBadRequest, "invalid_baseline_mode", "Choose one of the offered ways to compare: default, average or time of day."}.send(c)
 	}
 	s.BaselineMode = mode
 	if err := agent.SaveSpikeSettings(services.Storage(), s); err != nil {
 		if errors.Is(err, agent.ErrSpikeNoStorage) {
-			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "storage not configured"})
+			return answerNoStorage.send(c)
 		}
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		return answerInternal.sendFailure(c, "save the spike settings", err)
 	}
 	// Return the effective (sanitized) settings after the write.
 	return c.JSON(agent.LoadSpikeSettings(services.Storage()))

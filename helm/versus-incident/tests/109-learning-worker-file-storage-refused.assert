@@ -1,0 +1,2 @@
+# EXPECT_FAIL
+needs Postgres main storage, but storage.type=file\. Set storage.type=postgres

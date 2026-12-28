@@ -32,7 +32,7 @@ func TestAWSConnectorSharesOneLimiter(t *testing.T) {
 
 // TestShutdownWaitsForCollectorsBeforeClosingStorage: once the root context
 // is cancelled the collectors and the cost refresh stop, and shutdown waits
-// for that before the store is closed, bounded by a grace period.
+// for that before the store is closed, bounded by the drain budget.
 func TestShutdownWaitsForCollectorsBeforeClosingStorage(t *testing.T) {
 	cfg := &c.Config{}
 	cfg.Connectors.AWS.Budgets.MaxRequestsPerSecond = 2
@@ -40,9 +40,10 @@ func TestShutdownWaitsForCollectorsBeforeClosingStorage(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	connector.Start(ctx)
 	cancel()
-	started := time.Now()
-	connector.Wait(5 * time.Second)
-	if time.Since(started) >= 5*time.Second {
+	budget, stop := context.WithTimeout(context.Background(), time.Minute)
+	defer stop()
+	connector.Wait(budget)
+	if budget.Err() != nil {
 		t.Fatal("collectors or the cost refresh did not stop after the root context ended")
 	}
 	select {

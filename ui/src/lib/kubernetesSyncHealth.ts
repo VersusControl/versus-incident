@@ -1,6 +1,7 @@
 import type { KubernetesFailingKind, KubernetesKindStatus, KubernetesSync, KubernetesSyncHealthReport, KubernetesSyncProgress, KubernetesUnreadableKind } from "./api";
 import { pendingKindNames } from "./kubernetesPending";
 import { datedClockTime } from "./kubernetesClock";
+import { codeText, sentenceFor } from "./plainText";
 
 /**
  * The four states a cluster sync can be in. Every Kubernetes data view reads
@@ -80,36 +81,10 @@ export interface KubernetesSyncHealth {
   namespaceScoped?: KubernetesUnreadableSummary[];
 }
 
-const defaultFailureReason = "the last sync attempt at this resource type failed";
+const defaultFailureReason = "The last read of this resource type failed. Versus tries again on the next sync.";
 
 /** A partial kind whose class was never reported still says what is wrong with it. */
-const partialWithoutClass = "it holds only part of what the cluster returned";
-
-const failureReasons: Record<string, string> = {
-  record_rejected: "some objects could not be indexed, everything else is current",
-  record_limit: "too many objects for the safety limit",
-  incomplete_pages: "the listing could not be paged through",
-  commit_conflict: "credentials rotated mid-sync, retrying",
-  forbidden: "permission denied",
-  unauthorized: "cluster credentials are unavailable or rejected",
-  credential_unavailable: "cluster credentials are unavailable or rejected",
-  proof_unreachable: "can't reach the cloud identity service to confirm this cluster's credential; check outbound access to the provider's sign-in or token-info host",
-  proof_unavailable: "the cloud identity service couldn't confirm this cluster's credential yet; check the server clock and the identity review permission",
-  proof_host_not_allowed: "the cloud identity service host is not on the allowed list for this cloud",
-  token_endpoint_unreachable: "can't reach the cloud token endpoint to get this cluster's credential; check outbound access (DNS, egress, proxy) to the provider's token host, Versus keeps retrying",
-  publication_failed: "the latest snapshot could not be published",
-  storage_unavailable: "the history database is unavailable, so the latest read could not be saved",
-  storage_rejected: "the history database refused to save the latest read",
-  timeout: "the cluster is slow or rate-limiting reads",
-  throttled: "the cluster is slow or rate-limiting reads",
-  unavailable: "the cluster read failed",
-  read_failed: "the cluster read failed",
-  budget_exhausted: "the read budget for this sync ran out",
-  namespace_scope: "readable only in some namespaces",
-  unsupported: "the cluster does not support this read",
-  syncing: "it is still being listed",
-  authority_pending: "checking access to this resource type after a permission change",
-};
+const partialWithoutClass = "Only part of what the cluster returned could be read.";
 
 /**
  * Classes that mean the kind is on its way rather than broken: it is still being
@@ -128,14 +103,14 @@ export function historyStoreFailure(health: Pick<KubernetesSyncHealth, "problems
   return health.problems.length > 0 && health.problems.every((problem) => historyStoreClasses.has(problem.error));
 }
 
-/** The phrase for a known failure class, or undefined for an unknown one. */
+/** The sentence for a known failure class, or undefined for an unknown one. */
 export function knownFailureReason(failureClass?: string): string | undefined {
-  return failureReasons[failureClass ?? ""];
+  return (failureClass && Object.hasOwn(codeText.clusterRead, failureClass) ? sentenceFor("clusterRead", failureClass) : undefined);
 }
 
-/** One failure class as a phrase an operator can act on. */
+/** One failure class as a sentence an operator can act on. */
 export function kindFailureReason(failure: { error?: string }): string {
-  return failureReasons[failure.error ?? ""] ?? defaultFailureReason;
+  return sentenceFor("clusterRead", failure.error, defaultFailureReason);
 }
 
 /** The zero time the stream emits for a kind that was never observed. */
@@ -452,7 +427,7 @@ export function syncHealthStateLabel(state: KubernetesSyncHealthState): string {
     case "preparing":
       return "Preparing";
     case "degraded":
-      return "Degraded";
+      return "Incomplete";
     case "failed":
       return "Failed";
   }
@@ -494,7 +469,7 @@ export function syncDataTime(observedAt?: string | null, ageSeconds?: number, no
  * without names only the state, because there is nothing to date.
  */
 export function syncFailureLabel(state: "failed" | "degraded", data: { onScreen: boolean; time?: string }): string {
-  const head = state === "failed" ? "Sync failed" : "Sync degraded";
+  const head = state === "failed" ? "Sync failed" : "Sync incomplete";
   if (!data.onScreen) return head;
   return `${head} — ${data.time ? `showing data from ${data.time}` : "showing last saved data"}`;
 }
@@ -549,7 +524,7 @@ export function historySaveDelay(...pages: unknown[]): KubernetesHistorySaveDela
  * today's data.
  */
 function savedTime(savedThrough: string, now: number): string {
-  return datedClockTime(new Date(savedThrough), now, { hour: "2-digit", minute: "2-digit" });
+  return datedClockTime(new Date(savedThrough), now, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 }
 
 /** The one-line notice for a delayed or rejected history save. */

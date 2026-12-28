@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,11 +15,14 @@ import (
 	"github.com/VersusControl/versus-incident/pkg/agent"
 	"github.com/VersusControl/versus-incident/pkg/config"
 	"github.com/VersusControl/versus-incident/pkg/core"
+	"github.com/VersusControl/versus-incident/pkg/httpserver"
 	"github.com/VersusControl/versus-incident/pkg/incidentcounts"
 	"github.com/VersusControl/versus-incident/pkg/middleware"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/VersusControl/versus-incident/pkg/services"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 	"github.com/VersusControl/versus-incident/pkg/tenancy"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/google/uuid"
@@ -35,11 +39,14 @@ func NewIncidentAdminController() *IncidentAdminController {
 	return &IncidentAdminController{}
 }
 
-const internalServerErrorMessage = "internal server error"
-
 func incidentStorageError(c *fiber.Ctx, operation string, err error) error {
-	log.Printf("incident admin storage failure: operation=%q error=%v", operation, err)
-	return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": internalServerErrorMessage})
+	log.Printf("incident admin storage failure: operation=%q error=%v", operation, utils.SafeErrorText(err))
+	if errors.Is(err, storage.ErrListTimeout) {
+		c.Set(fiber.HeaderRetryAfter, incidentListRetryAfter)
+		return refusal{fiber.StatusServiceUnavailable, "timeout", "This is taking too long to load. Try again in a moment."}.
+			sendWith(c, fiber.Map{"retryable": true})
+	}
+	return answerInternal.send(c)
 }
 
 // incidentListRetryAfter is the Retry-After a timed-out list page answers
@@ -51,10 +58,8 @@ const incidentListRetryAfter = "5"
 // read as the complete list.
 func incidentListTimedOut(c *fiber.Ctx) error {
 	c.Set(fiber.HeaderRetryAfter, incidentListRetryAfter)
-	return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
-		"error":     "the incident list is taking too long to load; try again shortly",
-		"retryable": true,
-	})
+	return refusal{fiber.StatusServiceUnavailable, "timeout", "The incident list is taking too long to load. Try again in a moment."}.
+		sendWith(c, fiber.Map{"retryable": true})
 }
 
 // Register attaches the admin endpoints under /api/admin/incidents.
@@ -72,10 +77,10 @@ func (i *IncidentAdminController) Register(router fiber.Router) {
 	router.Group("/admin/capabilities", adminGatewayGuard).Get("/", i.capabilities)
 
 	g := router.Group("/admin/incidents", adminGatewayGuard)
-	g.Get("/", i.list)
+	g.Get("/", httpserver.LargeRead(httpserver.ListMemory), i.list)
 	// /search MUST be registered before /:id so the literal path is not
 	// swallowed by the :id parameter route.
-	g.Get("/search", i.search)
+	g.Get("/search", httpserver.SlowRead(httpserver.ListMemory), i.search)
 	// /counts is the cheap, rows-free per-origin × per-status tally the Now
 	// page and header badge read; like /search it MUST precede /:id so the
 	// literal path is not captured as an incident id.
@@ -84,15 +89,15 @@ func (i *IncidentAdminController) Register(router fiber.Router) {
 	// path is not captured as an incident id.
 	g.Get("/intake-settings", i.getIntakeSettings)
 	g.Put("/intake-settings", i.putIntakeSettings)
-	g.Get("/:id", i.get)
+	g.Get("/:id", httpserver.LargeRead(httpserver.RecordMemory), i.get)
 	g.Post("/:id/resolve", i.resolve)
 	g.Post("/:id/analyze", i.analyze)
 	g.Post("/:id/analyze/stream", i.analyzeStream)
-	g.Get("/:id/analyses", i.listAnalyses)
+	g.Get("/:id/analyses", httpserver.LargeRead(httpserver.RecordMemory), i.listAnalyses)
 
 	a := router.Group("/admin/analyses", adminGatewayGuard)
-	a.Get("/", i.listAllAnalyses)
-	a.Get("/:analysis_id", i.getAnalysis)
+	a.Get("/", httpserver.LargeRead(httpserver.RecordMemory), i.listAllAnalyses)
+	a.Get("/:analysis_id", httpserver.LargeRead(httpserver.RecordMemory), i.getAnalysis)
 	a.Delete("/:analysis_id", i.deleteAnalysis)
 }
 
@@ -233,10 +238,8 @@ func (i *IncidentAdminController) search(c *fiber.Ctx) error {
 	}
 	searcher, ok := store.(storage.Searcher)
 	if !ok {
-		return c.Status(fiber.StatusNotImplemented).JSON(fiber.Map{
-			"error":  "search not supported by the configured storage backend",
-			"search": false,
-		})
+		return refusal{fiber.StatusNotImplemented, "search_needs_postgres", "Searching all incidents needs Postgres storage. Set it up in the Versus configuration to use this."}.
+			sendWith(c, fiber.Map{"search": false})
 	}
 	query := c.Query("q")
 	origin := c.Query("origin")
@@ -263,7 +266,7 @@ func (i *IncidentAdminController) search(c *fiber.Ctx) error {
 	// Fallback: a Searcher without the pager capability. Bound the read to
 	// one page so it can never load the whole match set; counts are computed
 	// over that bounded page.
-	recs, err := searcher.SearchIncidents(query, storage.DefaultIncidentPageSize)
+	recs, err := searcher.SearchIncidents(query, maxIncidentPageSize)
 	if err != nil {
 		return incidentStorageError(c, "search incidents", err)
 	}
@@ -335,20 +338,33 @@ func (i *IncidentAdminController) counts(c *fiber.Ctx) error {
 func (i *IncidentAdminController) get(c *fiber.Ctx) error {
 	store := services.Storage()
 	if store == nil {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "storage not configured"})
+		return answerNoStorage.send(c)
 	}
 	rec, err := store.GetIncident(c.Params("id"))
 	if errors.Is(err, storage.ErrNotFound) {
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not found"})
+		return answerIncidentNotFound.send(c)
 	}
 	if err != nil {
 		return incidentStorageError(c, "get incident", err)
 	}
-	return c.JSON(incidentDetail{
-		IncidentRecord: rec,
+	return sendRecord(c, incidentDetail{
+		IncidentRecord: storage.ShownIncident(rec),
 		OnCallError:    rec.OnCallError,
 		Severity:       services.ExtractSeverity(rec.Content),
 	})
+}
+
+// sendRecord answers with the text of an alert as it is. c.JSON writes each <, >
+// and & as six characters, which makes a large alert many times larger.
+func sendRecord(c *fiber.Ctx, record any) error {
+	var body bytes.Buffer
+	encoder := json.NewEncoder(&body)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(record); err != nil {
+		return err
+	}
+	c.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
+	return c.Send(bytes.Clone(bytes.TrimSpace(body.Bytes())))
 }
 
 // incidentDetail is the single-record response. It always carries
@@ -363,7 +379,8 @@ type incidentDetail struct {
 	Severity    string `json:"severity"`
 }
 
-// summarize drops the heavy Content map from a record for list views.
+// summarize renders one list row. It works on the content-free records list
+// reads return.
 func summarize(r *storage.IncidentRecord) fiber.Map {
 	return fiber.Map{
 		"id":                        r.ID,
@@ -372,7 +389,7 @@ func summarize(r *storage.IncidentRecord) fiber.Map {
 		"source":                    r.Source,
 		"origin":                    r.EffectiveOrigin(),
 		"service":                   services.ServiceLabel(r),
-		"severity":                  services.ExtractSeverity(r.Content),
+		"severity":                  r.SeverityLabel(),
 		"resolved":                  r.Resolved,
 		"channels_enabled":          r.ChannelsEnabled,
 		"channels_notified":         r.ChannelsNotified,
@@ -380,6 +397,7 @@ func summarize(r *storage.IncidentRecord) fiber.Map {
 		"oncall_error":              r.OnCallError,
 		"notify_status":             r.NotifyStatus,
 		"notify_error":              r.NotifyError,
+		"notify_notes":              r.NotifyNotes,
 		"created_at":                r.CreatedAt,
 		"acked_at":                  r.AckedAt,
 		"resolved_at":               r.ResolvedAt,
@@ -439,10 +457,18 @@ func filterByOrigin(recs []*storage.IncidentRecord, origin string) []*storage.In
 // to the browser in one response.
 const defaultIncidentPageSize = 100
 
-// maxIncidentPageSize caps the caller-requested page_size so one request can
-// never ask the backend for an unbounded window and reintroduce the
-// load-everything problem the pager exists to fix.
-const maxIncidentPageSize = 5000
+// maxIncidentPageSize is the largest page of incidents and of analyses, and the
+// one a caller gets that asks for no size. next_offset leads to the rest.
+const maxIncidentPageSize = 200
+
+const (
+	// A page of analyses is loaded in steps, first a few and then as many as
+	// their size allows. Each has the output of every tool the agent used.
+	firstAnalysisStep   = 4
+	largestAnalysisStep = 50
+	// maxAnalysisPageBytes ends a page of analyses early.
+	maxAnalysisPageBytes = 2 << 20
+)
 
 // parseLimit parses a positive integer limit query param, returning 0 (no
 // limit) for a missing, empty, non-numeric, or non-positive value.
@@ -468,39 +494,14 @@ func parseNonNegInt(v string) int {
 	return 0
 }
 
-// parsePageSize resolves the requested page size for the bounded list/search
-// read: the storage default (1000) when unset, clamped to
-// [1, maxIncidentPageSize] otherwise so a single request stays bounded.
+// parsePageSize resolves the requested page size of a list or search: the
+// largest page unless the caller asks for a smaller one.
 func parsePageSize(v string) int {
-	if v == "" {
-		return storage.DefaultIncidentPageSize
-	}
-	n, err := strconv.Atoi(v)
-	if err != nil || n <= 0 {
-		return storage.DefaultIncidentPageSize
-	}
-	if n > maxIncidentPageSize {
+	n := parseLimit(v)
+	if n == 0 {
 		return maxIncidentPageSize
 	}
-	return n
-}
-
-// parseAnalysisPageSize resolves the requested page size for the bounded
-// analyses read: the storage default (1000) when unset, clamped to
-// [1, maxIncidentPageSize] otherwise so a single request stays bounded — the
-// analyses twin of parsePageSize.
-func parseAnalysisPageSize(v string) int {
-	if v == "" {
-		return storage.DefaultAnalysisPageSize
-	}
-	n, err := strconv.Atoi(v)
-	if err != nil || n <= 0 {
-		return storage.DefaultAnalysisPageSize
-	}
-	if n > maxIncidentPageSize {
-		return maxIncidentPageSize
-	}
-	return n
+	return min(n, maxIncidentPageSize)
 }
 
 // pageOffset resolves the starting row offset and the 1-based page number for
@@ -632,7 +633,7 @@ func filteredTotal(c storage.IncidentCounts, origin string) int {
 // all-incidents so resolved rows stay reachable). "Has more" is therefore
 // driven off PAGE-FULLNESS: a full page (len == size) implies at least one
 // more page, an underfull page is the last one. This lets the operator page
-// past the unresolved count — and past row 1000 — through the entire history.
+// past the unresolved count — and past the first page — through the entire history.
 func pagedIncidentResponse(recs []*storage.IncidentRecord, counts incidentcounts.Result, origin string, offset, size, page int, countWindow string) fiber.Map {
 	var total any
 	if !counts.Unknown {
@@ -665,22 +666,17 @@ func pagedIncidentResponse(recs []*storage.IncidentRecord, counts incidentcounts
 // count and ONE bounded page of rows. It preserves the existing `analyses`
 // array and adds total + offset-based continuation (offset / next_offset /
 // page / page_size), mirroring pagedIncidentResponse: the UI shows the true
-// total, renders the first page, and fetches the next chunk only on demand. A
-// full page (len == size) implies at least one more page; an underfull page is
-// the last one.
-func pagedAnalysisResponse(recs []*storage.AnalysisRecord, total, offset, size, page int) fiber.Map {
-	out := recs
-	if out == nil {
-		out = []*storage.AnalysisRecord{}
-	}
+// total, renders the first page, and fetches the next chunk only on demand.
+// more says whether another page may follow.
+func pagedAnalysisResponse(recs []*storage.AnalysisRecord, more bool, total, offset, size, page int) fiber.Map {
 	resp := fiber.Map{
-		"analyses":  out,
+		"analyses":  recs,
 		"total":     total,
 		"offset":    offset,
 		"page":      page,
 		"page_size": size,
 	}
-	if len(recs) == size {
+	if more {
 		resp["next_offset"] = offset + len(recs)
 	} else {
 		resp["next_offset"] = nil
@@ -693,8 +689,8 @@ func pagedAnalysisResponse(recs []*storage.AnalysisRecord, total, offset, size, 
 // set (so the top-bar shows both feeds regardless of the active tab),
 // applies the optional origin filter, then paginates. pageParam /
 // pageSizeParam are the raw query strings; when pageParam is empty the
-// endpoint returns the full origin-filtered window capped at limit — the
-// back-compat shape existing callers depend on. countWindow bounds the
+// endpoint returns the first rows of the origin-filtered window, at most limit
+// and at most one page — the back-compat shape existing callers depend on. countWindow bounds the
 // by_status tally and carries the matching response metadata; search passes
 // the explicit unbounded "all" value with a zero cutoff.
 func incidentListResponse(recs []*storage.IncidentRecord, origin, pageParam, pageSizeParam string, limit int, countWindow countWindow) fiber.Map {
@@ -715,8 +711,8 @@ func incidentListResponse(recs []*storage.IncidentRecord, origin, pageParam, pag
 			page = n
 		}
 		size := defaultIncidentPageSize
-		if n, err := strconv.Atoi(pageSizeParam); err == nil && n > 0 {
-			size = n
+		if n := parseLimit(pageSizeParam); n > 0 {
+			size = min(n, maxIncidentPageSize)
 		}
 		start := (page - 1) * size
 		if start > total {
@@ -729,8 +725,11 @@ func incidentListResponse(recs []*storage.IncidentRecord, origin, pageParam, pag
 		recs = recs[start:end]
 		resp["page"] = page
 		resp["page_size"] = size
-	} else if limit > 0 && len(recs) > limit {
-		recs = recs[:limit]
+	} else {
+		if limit <= 0 || limit > maxIncidentPageSize {
+			limit = maxIncidentPageSize
+		}
+		recs = recs[:min(limit, len(recs))]
 	}
 
 	// Strip the (potentially large) Content blob from list responses; the
@@ -748,20 +747,20 @@ func incidentListResponse(recs []*storage.IncidentRecord, origin, pageParam, pag
 func (i *IncidentAdminController) resolve(c *fiber.Ctx) error {
 	store := services.Storage()
 	if store == nil {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "storage not configured"})
+		return answerNoStorage.send(c)
 	}
 	rec, err := store.GetIncident(c.Params("id"))
 	if errors.Is(err, storage.ErrNotFound) {
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not found"})
+		return answerIncidentNotFound.send(c)
 	}
 	if err != nil {
 		return incidentStorageError(c, "get incident for resolve", err)
 	}
 	if checker, ok := store.(storage.IncidentMutationChecker); ok {
 		if err := checker.CheckIncidentMutable(rec.ID); errors.Is(err, storage.ErrNotFound) {
-			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not found"})
+			return answerIncidentNotFound.send(c)
 		} else if errors.Is(err, storage.ErrReadOnlyIncident) {
-			return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": err.Error()})
+			return answerReadOnlyIncident.send(c)
 		} else if err != nil {
 			return incidentStorageError(c, "check incident mutable for resolve", err)
 		}
@@ -770,9 +769,9 @@ func (i *IncidentAdminController) resolve(c *fiber.Ctx) error {
 	if !rec.Resolved {
 		rec.Resolved = true
 		rec.ResolvedAt = &now
-		if err := store.SaveIncident(rec); err != nil {
+		if err := services.ResolveIncident(store, rec.ID, now); err != nil {
 			if errors.Is(err, storage.ErrReadOnlyIncident) {
-				return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": err.Error()})
+				return answerReadOnlyIncident.send(c)
 			}
 			return incidentStorageError(c, "save resolved incident", err)
 		}
@@ -800,7 +799,11 @@ func (i *IncidentAdminController) resolve(c *fiber.Ctx) error {
 // X-Gateway-Secret guard as the other admin settings routes (the group's
 // authMiddleware).
 func (i *IncidentAdminController) getIntakeSettings(c *fiber.Ctx) error {
-	return c.JSON(services.LoadIntakeSettings(services.Storage()))
+	settings, err := services.LoadIntakeSettings(services.Storage())
+	if err != nil {
+		return incidentStorageError(c, "read intake settings", err)
+	}
+	return c.JSON(settings)
 }
 
 // putIntakeSettings persists updated runtime intake settings. The whole
@@ -809,16 +812,16 @@ func (i *IncidentAdminController) getIntakeSettings(c *fiber.Ctx) error {
 func (i *IncidentAdminController) putIntakeSettings(c *fiber.Ctx) error {
 	var s services.IntakeSettings
 	if err := c.BodyParser(&s); err != nil {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid settings body"})
+		return answerBadBody.send(c)
 	}
 	if err := services.SaveIntakeSettings(services.Storage(), s); err != nil {
 		if errors.Is(err, services.ErrIntakeNoStorage) {
-			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "storage not configured"})
+			return answerNoStorage.send(c)
 		}
 		return incidentStorageError(c, "save intake settings", err)
 	}
-	// Return the effective settings after the write.
-	return c.JSON(services.LoadIntakeSettings(services.Storage()))
+	// The whole object was replaced, so this is what counts now.
+	return c.JSON(s)
 }
 
 // ---------------------------------------------------------------------------
@@ -831,6 +834,8 @@ type analyzeRequest struct {
 	RequestedBy string `json:"requested_by"`
 }
 
+var answerAnalysisOff = refusal{fiber.StatusServiceUnavailable, "analysis_disabled", "AI analysis is off. Turn on the agent and its AI in the Versus configuration, then restart Versus. If they are on, check the server log."}
+
 // analyze runs the analyze-kind AI agent against one stored incident
 // and persists the resulting AnalysisRecord. Returns 503 when either
 // storage or the analyze agent is not configured, and 409 without calling the
@@ -838,16 +843,16 @@ type analyzeRequest struct {
 func (i *IncidentAdminController) analyze(c *fiber.Ctx) error {
 	store := services.Storage()
 	if store == nil {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "storage not configured"})
+		return answerNoStorage.send(c)
 	}
 	ag := services.AnalyzeAgent()
 	if ag == nil {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "analyze agent not enabled"})
+		return answerAnalysisOff.send(c)
 	}
 
 	rec, err := store.GetIncident(c.Params("id"))
 	if errors.Is(err, storage.ErrNotFound) {
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not found"})
+		return answerIncidentNotFound.send(c)
 	}
 	if err != nil {
 		return incidentStorageError(c, "get incident for analysis", err)
@@ -855,7 +860,7 @@ func (i *IncidentAdminController) analyze(c *fiber.Ctx) error {
 	requestOrg := storage.NormalizeOrgID(middleware.OrgFromContext(c))
 	requestScope := tenancy.ScopeForWrite(store, requestOrg)
 	if !requestScope.Contains(rec.OrgID) {
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not found"})
+		return answerIncidentNotFound.send(c)
 	}
 
 	var body analyzeRequest
@@ -899,7 +904,13 @@ func analyzeAIEnabled(ctx context.Context) bool {
 // aiOffResponse answers an analyze request while AI is off. Nothing is run
 // and no analysis record is written.
 func aiOffResponse(c *fiber.Ctx) error {
-	return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": "AI is off: enable AI and configure a model credential to run an analysis"})
+	return withTurnOnHelp(answerAIOff).send(c)
+}
+
+// withTurnOnHelp adds why AI is off and what turns it on here.
+func withTurnOnHelp(r refusal) refusal {
+	r.text = agent.HowToTurnOnAI()
+	return r
 }
 
 // analyzeRunTimeout is the hard ceiling on one analyze run, shared by the
@@ -941,7 +952,8 @@ func runAndPersistAnalysis(
 	}
 	if runErr != nil {
 		analysis.Status = "error"
-		analysis.Error = runErr.Error()
+		analysis.Error = analysisFailure(runErr)
+		logFailure("finish an incident analysis", runErr)
 	}
 
 	saveErr = store.SaveAnalysis(analysis)
@@ -984,15 +996,15 @@ func sendTerminalAnalyzeEvent(ctx context.Context, ch chan<- core.AnalyzeEvent, 
 func (i *IncidentAdminController) analyzeStream(c *fiber.Ctx) error {
 	store := services.Storage()
 	if store == nil {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "storage not configured"})
+		return answerNoStorage.send(c)
 	}
 	if services.AnalyzeAgent() == nil {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "analyze agent not enabled"})
+		return answerAnalysisOff.send(c)
 	}
 
 	rec, err := store.GetIncident(c.Params("id"))
 	if errors.Is(err, storage.ErrNotFound) {
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not found"})
+		return answerIncidentNotFound.send(c)
 	}
 	if err != nil {
 		return incidentStorageError(c, "get incident for analysis stream", err)
@@ -1000,7 +1012,7 @@ func (i *IncidentAdminController) analyzeStream(c *fiber.Ctx) error {
 	requestOrg := storage.NormalizeOrgID(middleware.OrgFromContext(c))
 	requestScope := tenancy.ScopeForWrite(store, requestOrg)
 	if !requestScope.Contains(rec.OrgID) {
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not found"})
+		return answerIncidentNotFound.send(c)
 	}
 
 	var body analyzeRequest
@@ -1015,12 +1027,17 @@ func (i *IncidentAdminController) analyzeStream(c *fiber.Ctx) error {
 		cancel()
 		return aiOffResponse(c)
 	}
-	go func() {
+	safego.Go("incident analysis", func() {
 		defer cancel()
 		defer close(events)
 
 		obsCtx := core.WithAnalyzeObserver(runCtx, streamObserver{ch: events})
-		analysis, runErr, saveErr := runAndPersistAnalysis(obsCtx, rec, requestedBy)
+		var analysis *storage.AnalysisRecord
+		var saveErr error
+		runErr := safego.Call("incident analysis", func() (err error) {
+			analysis, err, saveErr = runAndPersistAnalysis(obsCtx, rec, requestedBy)
+			return err
+		})
 
 		term := core.AnalyzeEvent{At: time.Now().UTC(), Kind: core.AnalyzeEventRunFinished}
 		if analysis != nil {
@@ -1029,15 +1046,15 @@ func (i *IncidentAdminController) analyzeStream(c *fiber.Ctx) error {
 		}
 		switch {
 		case saveErr != nil:
-			log.Printf("incident admin storage failure: operation=%q error=%v", "save streamed analysis", saveErr)
+			log.Printf("incident admin storage failure: operation=%q error=%v", "save streamed analysis", utils.SafeErrorText(saveErr))
 			term.Kind = core.AnalyzeEventRunFailed
 			term.Error = internalServerErrorMessage
 		case runErr != nil:
 			term.Kind = core.AnalyzeEventRunFailed
-			term.Error = runErr.Error()
+			term.Error = analysisFailure(runErr)
 		}
 		sendTerminalAnalyzeEvent(runCtx, events, term)
-	}()
+	})
 
 	c.Set(fiber.HeaderContentType, "text/event-stream")
 	c.Set(fiber.HeaderCacheControl, "no-cache")
@@ -1046,7 +1063,7 @@ func (i *IncidentAdminController) analyzeStream(c *fiber.Ctx) error {
 	// the whole stream until the run ends and defeat the point.
 	c.Set("X-Accel-Buffering", "no")
 
-	c.Context().SetBodyStreamWriter(func(w *bufio.Writer) {
+	c.Context().SetBodyStreamWriter(safego.Stream("incident analysis stream", func(w *bufio.Writer) {
 		for ev := range events {
 			b, mErr := json.Marshal(ev)
 			if mErr != nil {
@@ -1063,7 +1080,7 @@ func (i *IncidentAdminController) analyzeStream(c *fiber.Ctx) error {
 		// never left blocked on a channel nobody reads.
 		for range events {
 		}
-	})
+	}))
 	return nil
 }
 
@@ -1072,17 +1089,15 @@ func (i *IncidentAdminController) listAnalyses(c *fiber.Ctx) error {
 	if store == nil {
 		return c.JSON(fiber.Map{"analyses": []any{}})
 	}
-	limit := 0
-	if v := c.Query("limit"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			limit = n
-		}
-	}
-	recs, err := store.ListAnalysesByIncident(c.Params("id"), limit)
+	id := c.Params("id")
+	recs, more, err := readAnalyses(parsePageSize(c.Query("limit")), func(from, count int) ([]*storage.AnalysisRecord, error) {
+		recs, err := store.ListAnalysesByIncident(id, from+count)
+		return recs[min(from, len(recs)):], err
+	})
 	if err != nil {
 		return incidentStorageError(c, "list incident analyses", err)
 	}
-	return c.JSON(fiber.Map{"analyses": recs})
+	return sendRecord(c, fiber.Map{"analyses": recs, "more": more})
 }
 
 func (i *IncidentAdminController) listAllAnalyses(c *fiber.Ctx) error {
@@ -1099,54 +1114,92 @@ func (i *IncidentAdminController) listAllAnalyses(c *fiber.Ctx) error {
 		if err != nil {
 			return incidentStorageError(c, "count analyses", err)
 		}
-		size := parseAnalysisPageSize(c.Query("page_size"))
+		size := parsePageSize(c.Query("page_size"))
 		offset, page := pageOffset(c.Query("page"), c.Query("offset"), size)
-		recs, err := pager.ListAnalysesPage(offset, size)
+		recs, more, err := readAnalyses(size, func(from, count int) ([]*storage.AnalysisRecord, error) {
+			return pager.ListAnalysesPage(offset+from, count)
+		})
 		if err != nil {
 			return incidentStorageError(c, "list analyses page", err)
 		}
-		return c.JSON(pagedAnalysisResponse(recs, total, offset, size, page))
+		return sendRecord(c, pagedAnalysisResponse(recs, more, total, offset, size, page))
 	}
 	// Fallback for backends without the pager capability (the redis stub): a
 	// BOUNDED read so it can never load the whole table. Legacy shape (just
-	// analyses) — the caller-supplied limit is clamped to the default page.
-	limit := parseLimit(c.Query("limit"))
-	if limit <= 0 || limit > storage.DefaultAnalysisPageSize {
-		limit = storage.DefaultAnalysisPageSize
-	}
-	recs, err := store.ListAnalyses(limit)
+	// analyses) — the caller-supplied limit is clamped to one page.
+	recs, _, err := readAnalyses(parsePageSize(c.Query("limit")), func(from, count int) ([]*storage.AnalysisRecord, error) {
+		recs, err := store.ListAnalyses(from + count)
+		return recs[min(from, len(recs)):], err
+	})
 	if err != nil {
 		return incidentStorageError(c, "list analyses", err)
 	}
-	return c.JSON(fiber.Map{"analyses": recs, "total": len(recs)})
+	return sendRecord(c, fiber.Map{"analyses": recs, "total": len(recs)})
+}
+
+// readAnalyses loads one page of at most size analyses, a few at a time, and
+// ends it early when it has enough bytes. more reports that others may follow.
+func readAnalyses(size int, read func(from, count int) ([]*storage.AnalysisRecord, error)) (page []*storage.AnalysisRecord, more bool, err error) {
+	page = []*storage.AnalysisRecord{}
+	for used := 0; len(page) < size; {
+		step := firstAnalysisStep
+		if len(page) > 0 {
+			step = min(max((maxAnalysisPageBytes-used)/(used/len(page)), 1), largestAnalysisStep)
+		}
+		step = min(step, size-len(page))
+		recs, err := read(len(page), step)
+		if err != nil {
+			return nil, false, err
+		}
+		for _, rec := range recs {
+			if used += analysisBytes(rec); used > maxAnalysisPageBytes && len(page) > 0 {
+				return page, true, nil
+			}
+			page = append(page, rec)
+		}
+		if len(recs) < step {
+			return page, false, nil
+		}
+	}
+	return page, true, nil
+}
+
+// analysisBytes is about the size of an analysis in an answer. The finding is
+// taken from the response, so it is counted as another one.
+func analysisBytes(rec *storage.AnalysisRecord) int {
+	size := 1<<10 + 2*len(rec.RawResponse)
+	for _, call := range rec.ToolCalls {
+		size += len(call.Args) + len(call.Output)
+	}
+	return size
 }
 
 func (i *IncidentAdminController) getAnalysis(c *fiber.Ctx) error {
 	store := services.Storage()
 	if store == nil {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "storage not configured"})
+		return answerNoStorage.send(c)
 	}
 	rec, err := store.GetAnalysis(c.Params("analysis_id"))
 	if errors.Is(err, storage.ErrNotFound) {
-		return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not found"})
+		return answerAnalysisNotFound.send(c)
 	}
 	if err != nil {
 		return incidentStorageError(c, "get analysis", err)
 	}
-	return c.JSON(rec)
+	return sendRecord(c, rec)
 }
 
 func (i *IncidentAdminController) deleteAnalysis(c *fiber.Ctx) error {
 	store := services.Storage()
 	if store == nil {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": "storage not configured"})
+		return answerNoStorage.send(c)
 	}
 	if err := store.DeleteAnalysis(c.Params("analysis_id")); err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
-			return c.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "not found"})
+			return answerAnalysisNotFound.send(c)
 		}
 		if errors.Is(err, storage.ErrReadOnlyAnalysis) {
-			return c.Status(fiber.StatusConflict).JSON(fiber.Map{"error": err.Error()})
+			return refusal{fiber.StatusConflict, "read_only", "This analysis belongs to an earlier installation and can't be changed."}.send(c)
 		}
 		return incidentStorageError(c, "delete analysis", err)
 	}
@@ -1154,7 +1207,7 @@ func (i *IncidentAdminController) deleteAnalysis(c *fiber.Ctx) error {
 }
 
 // snapshotFromIncident flattens a stored IncidentRecord into the
-// analyze agent's input contract. Service and severity go through the shared
+// analyze agent's input contract, without the acknowledge link. Service and severity go through the shared
 // extraction so the snapshot matches what the list and the detail show.
 func snapshotFromIncident(rec *storage.IncidentRecord, requestedBy string) core.AnalyzeIncidentSnapshot {
 	return core.AnalyzeIncidentSnapshot{
@@ -1167,7 +1220,7 @@ func snapshotFromIncident(rec *storage.IncidentRecord, requestedBy string) core.
 		CreatedAt:   rec.CreatedAt,
 		AckedAt:     rec.AckedAt,
 		ResolvedAt:  rec.ResolvedAt,
-		Content:     rec.Content,
+		Content:     storage.ShownContent(rec.Content),
 		RequestedBy: requestedBy,
 	}
 }

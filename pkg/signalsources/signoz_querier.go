@@ -156,6 +156,9 @@ type SigNozQuerier struct {
 	retryBase time.Duration
 	// sleep is the delay used between attempts; nil ⇒ time.Sleep.
 	sleep func(time.Duration)
+	// attempts bounds the requests one call issues; zero means
+	// sigNozMaxAttempts.
+	attempts int
 }
 
 // SigNozNetworkPolicy explicitly trusts local or private destinations while
@@ -206,6 +209,15 @@ func NewSigNozQuerierWithPolicy(address, apiKey string, insecureSkipVerify bool,
 // tests) can assert the path allowlist without reaching into the struct.
 func (q *SigNozQuerier) Endpoint() string { return q.address + SigNozQueryRangePath }
 
+// SingleAttempt returns a copy of the querier whose calls issue exactly one
+// request and never retry, for callers that own their own back-off between
+// calls.
+func (q *SigNozQuerier) SingleAttempt() *SigNozQuerier {
+	single := *q
+	single.attempts = 1
+	return &single
+}
+
 // QueryRange issues one v5 query and returns the validated response body. It is
 // the general entry point: `time_series` and `scalar` request types decode from
 // the same body, so a metric or trace consumer can build on this without the
@@ -241,7 +253,11 @@ func (q *SigNozQuerier) post(ctx context.Context, body []byte) ([]byte, error) {
 	u := q.Endpoint()
 	var lastErr error
 
-	for attempt := 0; attempt < sigNozMaxAttempts; attempt++ {
+	attempts := q.attempts
+	if attempts <= 0 {
+		attempts = sigNozMaxAttempts
+	}
+	for attempt := 0; attempt < attempts; attempt++ {
 		if attempt > 0 {
 			if err := q.backoff(ctx, attempt); err != nil {
 				return nil, err

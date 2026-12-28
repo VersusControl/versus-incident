@@ -3,6 +3,7 @@ package services
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -284,7 +285,7 @@ func TestCreateIncidentFromFinding_BatchIndependentCoalescing(t *testing.T) {
 				}
 			}
 
-			incidents, err := mem.ListIncidents(0)
+			incidents, err := storedIncidents(mem)
 			if err != nil {
 				t.Fatalf("ListIncidents: %v", err)
 			}
@@ -330,7 +331,7 @@ func TestContinueDetectionEpisode_ExistingOnlyWithoutFanout(t *testing.T) {
 	if _, err := ContinueDetectionEpisode(occurrence); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("ContinueDetectionEpisode(without active episode) = %v, want ErrNotFound", err)
 	}
-	incidents, err := provider.ListIncidents(0)
+	incidents, err := storedIncidents(provider)
 	if err != nil || len(incidents) != 0 || orchestrations.Load() != 0 {
 		t.Fatalf("known no-episode state: incidents=%d orchestrations=%d err=%v", len(incidents), orchestrations.Load(), err)
 	}
@@ -350,7 +351,7 @@ func TestContinueDetectionEpisode_ExistingOnlyWithoutFanout(t *testing.T) {
 	if decision.Action != storage.DetectionEpisodeCoalesced || decision.NotificationClaimed || decision.OccurrenceCount != 5 {
 		t.Fatalf("continuation decision = %+v", decision)
 	}
-	incidents, err = provider.ListIncidents(0)
+	incidents, err = storedIncidents(provider)
 	if err != nil || len(incidents) != 1 || incidents[0].OccurrenceCount != 5 ||
 		incidents[0].Content["Frequency"] != int64(5) || orchestrations.Load() != 1 {
 		t.Fatalf("continued incident=%+v orchestrations=%d err=%v", incidents, orchestrations.Load(), err)
@@ -380,7 +381,7 @@ func TestCreateIncidentFromFinding_EscalatesSameIncidentOnce(t *testing.T) {
 			t.Fatalf("CreateIncidentFromFinding(%s): %v", severity, err)
 		}
 	}
-	incidents, err := mem.ListIncidents(0)
+	incidents, err := storedIncidents(mem)
 	if err != nil {
 		t.Fatalf("ListIncidents: %v", err)
 	}
@@ -492,7 +493,7 @@ func TestCreateIncidentFromFinding_RenewsLiveClaimDuringFanout(t *testing.T) {
 			if ownerErr != nil {
 				t.Fatalf("owner CreateIncidentFromFinding: %v", ownerErr)
 			}
-			incidents, err := provider.ListIncidents(0)
+			incidents, err := storedIncidents(provider)
 			if err != nil || len(incidents) != 1 {
 				t.Fatalf("incidents=%+v err=%v", incidents, err)
 			}
@@ -647,7 +648,7 @@ func TestCreateIncidentFromFinding_RenewalErrorStillCompletesClaim(t *testing.T)
 	if err := createIncidentFromFindingWithLease(finding, result, "loki", "checkout", 30*time.Millisecond); err != nil {
 		t.Fatalf("post-completion occurrence: %v", err)
 	}
-	incidents, err := base.ListIncidents(0)
+	incidents, err := storedIncidents(base)
 	if err != nil || len(incidents) != 1 || incidents[0].HighestNotifiedSeverity != "low" {
 		t.Fatalf("completed incident=%+v err=%v", incidents, err)
 	}
@@ -771,10 +772,7 @@ func TestDetectionClaimHeartbeatPreservesClaimLossAfterTransientError(t *testing
 }
 
 func TestCreateIncidentFromFinding_PostgresLiveOwnerExactlyOnce(t *testing.T) {
-	dsn := os.Getenv("TEST_POSTGRES_DSN")
-	if dsn == "" {
-		t.Skip("TEST_POSTGRES_DSN not set; skipping postgres live-owner test")
-	}
+	dsn := isolatedPostgresDSN(t)
 	loadAgentTestConfig(t)
 	cfg := config.GetConfig()
 	cfg.OnCall.Enable = true
@@ -792,8 +790,15 @@ func TestCreateIncidentFromFinding_PostgresLiveOwnerExactlyOnce(t *testing.T) {
 		t.Fatalf("NewPostgres: %v", err)
 	}
 	t.Cleanup(func() { _ = provider.Close() })
+	// Claim time moves only on observed heartbeats: a lease cannot run out
+	// because the scheduler was slow, only because no renewal came.
+	clocked := &clockedDetectionStore{
+		Provider: provider, DetectionEpisodeStore: provider.(storage.DetectionEpisodeStore),
+		DetectionIncidentStore: provider.(storage.DetectionIncidentStore),
+		now:                    time.Now().UTC(), renewed: make(chan time.Time, 64),
+	}
 	previousStore := Storage()
-	SetStorage(provider)
+	SetStorage(clocked)
 	t.Cleanup(func() { SetStorage(previousStore) })
 
 	var notifications atomic.Int64
@@ -814,7 +819,7 @@ func TestCreateIncidentFromFinding_PostgresLiveOwnerExactlyOnce(t *testing.T) {
 	result := core.AgentResult{PatternID: condition, Frequency: 1, AgentKind: "detect", SignalKind: "logs"}
 	initial := &core.AIFinding{Title: condition, Severity: "low"}
 	const workers = 24
-	const claimLease = 300 * time.Millisecond
+	const claimLease = 30 * time.Millisecond
 	runConcurrent := func(finding *core.AIFinding) {
 		t.Helper()
 		errorsCh := make(chan error, workers)
@@ -839,6 +844,18 @@ func TestCreateIncidentFromFinding_PostgresLiveOwnerExactlyOnce(t *testing.T) {
 		t.Fatalf("initial notifications=%d, want one", notifications.Load())
 	}
 
+	// The escalation claims at the store's current time; its claim would run
+	// out at claimedAt+claimLease without a heartbeat.
+	for drained := false; !drained; {
+		select {
+		case <-clocked.renewed:
+		default:
+			drained = true
+		}
+	}
+	clocked.mu.Lock()
+	claimedAt := clocked.now
+	clocked.mu.Unlock()
 	blockEscalation.Store(true)
 	escalationDone := make(chan error, 1)
 	go func() {
@@ -847,20 +864,24 @@ func TestCreateIncidentFromFinding_PostgresLiveOwnerExactlyOnce(t *testing.T) {
 			"postgres-review", "checkout", claimLease,
 		)
 	}()
-	<-escalationStarted
-	time.Sleep(800 * time.Millisecond)
+	awaitDetectionEvent(t, escalationStarted, "the escalation owner to start its send")
+	// Wait until the live owner's heartbeat has carried its claim past the
+	// time the claim alone would have run out.
+	for renewedAt := claimedAt; !renewedAt.After(claimedAt.Add(claimLease)); {
+		renewedAt = awaitDetectionEvent(t, clocked.renewed, "the escalation owner's heartbeat to renew past its first lease")
+	}
 	runConcurrent(initial)
 	if notifications.Load() != 2 {
 		t.Fatalf("notifications while escalation owner alive=%d, want two total", notifications.Load())
 	}
 	close(releaseEscalation)
-	if err := <-escalationDone; err != nil {
+	if err := awaitDetectionEvent(t, escalationDone, "the escalation owner to finish"); err != nil {
 		t.Fatalf("escalation owner: %v", err)
 	}
 	if onCallProvider.calls.Load() != 1 {
 		t.Fatalf("on-call triggers=%d, want one", onCallProvider.calls.Load())
 	}
-	incidents, err := provider.ListIncidents(0)
+	incidents, err := storedIncidents(provider)
 	if err != nil {
 		t.Fatalf("ListIncidents: %v", err)
 	}
@@ -923,7 +944,7 @@ func TestCreateIncidentFromFinding_EscalationDoesNotRestartOnCall(t *testing.T) 
 			if err := CreateIncidentFromFinding(finding, result, "loki", "checkout"); err != nil {
 				t.Fatalf("initial CreateIncidentFromFinding: %v", err)
 			}
-			initial, err := store.ListIncidents(0)
+			initial, err := storedIncidents(store)
 			if err != nil || len(initial) != 1 {
 				t.Fatalf("initial incidents=%d err=%v", len(initial), err)
 			}
@@ -932,7 +953,7 @@ func TestCreateIncidentFromFinding_EscalationDoesNotRestartOnCall(t *testing.T) 
 			if err := CreateIncidentFromFinding(finding, result, "loki", "checkout"); err != nil {
 				t.Fatalf("escalation CreateIncidentFromFinding: %v", err)
 			}
-			incidents, err := store.ListIncidents(0)
+			incidents, err := storedIncidents(store)
 			if err != nil || len(incidents) != 1 {
 				t.Fatalf("escalated incidents=%d err=%v", len(incidents), err)
 			}
@@ -1017,7 +1038,7 @@ func TestCreateIncidentFromFinding_ConcurrentEscalationClaimsOnce(t *testing.T) 
 	if err := CreateIncidentFromFinding(low, result, "loki", "checkout"); err != nil {
 		t.Fatalf("initial CreateIncidentFromFinding: %v", err)
 	}
-	initial, err := provider.ListIncidents(0)
+	initial, err := storedIncidents(provider)
 	if err != nil || len(initial) != 1 {
 		t.Fatalf("initial incidents=%d err=%v", len(initial), err)
 	}
@@ -1041,7 +1062,7 @@ func TestCreateIncidentFromFinding_ConcurrentEscalationClaimsOnce(t *testing.T) 
 	for err := range errorsCh {
 		t.Errorf("concurrent CreateIncidentFromFinding: %v", err)
 	}
-	incidents, err := provider.ListIncidents(0)
+	incidents, err := storedIncidents(provider)
 	if err != nil {
 		t.Fatalf("ListIncidents: %v", err)
 	}
@@ -1090,7 +1111,7 @@ func TestCreateIncidentFromFinding_ConcurrentFirstOwnerExactCount(t *testing.T) 
 	for err := range errorsCh {
 		t.Errorf("CreateIncidentFromFinding: %v", err)
 	}
-	incidents, err := provider.ListIncidents(0)
+	incidents, err := storedIncidents(provider)
 	if err != nil {
 		t.Fatalf("ListIncidents: %v", err)
 	}
@@ -1116,10 +1137,7 @@ func TestCreateIncidentFromFinding_CoalescedSavePreservesConcurrentOperatorState
 			return provider
 		}},
 		{name: "postgres", open: func(t *testing.T) storage.Provider {
-			dsn := os.Getenv("TEST_POSTGRES_DSN")
-			if dsn == "" {
-				t.Skip("TEST_POSTGRES_DSN not set; skipping postgres tests")
-			}
+			dsn := isolatedPostgresDSN(t)
 			provider, err := storage.NewPostgres(storage.PostgresOptions{DSN: dsn})
 			if err != nil {
 				t.Fatalf("NewPostgres: %v", err)
@@ -1221,7 +1239,7 @@ func TestCreateIncidentFromFinding_EpisodeErrorFailsOpen(t *testing.T) {
 	if err := CreateIncidentFromFinding(finding, result, "loki", "checkout"); err != nil {
 		t.Fatalf("CreateIncidentFromFinding: %v", err)
 	}
-	incidents, err := base.ListIncidents(0)
+	incidents, err := storedIncidents(base)
 	if err != nil || len(incidents) != 1 {
 		t.Fatalf("fail-open incidents=%d err=%v", len(incidents), err)
 	}
@@ -1305,7 +1323,7 @@ func TestCreateIncidentFromFinding_InterceptorCompletionIsTerminal(t *testing.T)
 				t.Fatalf("repeat metadata=%+v, first outcome should have completed as %q", result.DetectionEmission, testCase.want)
 			}
 			if testCase.action == EmitSuppress || testCase.action == EmitGroup {
-				incidents, err := provider.ListIncidents(0)
+				incidents, err := storedIncidents(provider)
 				if err != nil || len(incidents) != 1 {
 					t.Fatalf("terminal incidents=%+v err=%v", incidents, err)
 				}
@@ -1403,5 +1421,237 @@ func TestCreateIncidentFromFinding_RawSampleAbsentFromEpisodeState(t *testing.T)
 	}
 	if strings.Contains(string(episodeData), rawSample) {
 		t.Fatalf("raw sample leaked into detection episode state: %s", episodeData)
+	}
+}
+
+// A finding with a claim guard is notified only when the guard accepts the
+// claim: a refusal, or a store with no claim for the guard to run in, sends
+// nothing and returns the error instead of falling back to an unclaimed send.
+func TestCreateIncidentFromFinding_ClaimGuard(t *testing.T) {
+	loadAgentTestConfig(t)
+	errStale := errors.New("claimer no longer holds its lease")
+	emit := func(t *testing.T, store storage.Provider, guard func(context.Context, *sql.Tx) error) (int64, *core.DetectionEmissionResult, error) {
+		t.Helper()
+		previousStore := Storage()
+		SetStorage(store)
+		var notified atomic.Int64
+		SetEmitInterceptor(func(map[string]interface{}, string) EmitDecision {
+			notified.Add(1)
+			return EmitDecision{Action: EmitProceed}
+		})
+		t.Cleanup(func() {
+			SetEmitInterceptor(nil)
+			SetStorage(previousStore)
+		})
+		result := core.AgentResult{
+			Verdict: core.VerdictUnknown, PatternID: "guarded-condition", Frequency: 1,
+			AgentKind: "detect", SignalKind: "metrics", DetectionEmission: &core.DetectionEmissionResult{},
+			ClaimGuard: guard,
+		}
+		finding := &core.AIFinding{Title: "Guarded finding", Summary: "fenced", Severity: "medium"}
+		err := CreateIncidentFromFinding(finding, result, "prom", "checkout")
+		return notified.Load(), result.DetectionEmission, err
+	}
+	openEpisodes := func(t *testing.T, store storage.Provider) int {
+		t.Helper()
+		open, err := store.(storage.OpenDetectionEpisodeReader).ListOpenDetectionEpisodes(t.Context(), storage.OpenDetectionEpisodeQuery{Since: time.Now().Add(-time.Hour)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(open)
+	}
+
+	t.Run("refused", func(t *testing.T) {
+		store := storage.NewMemory()
+		calls := 0
+		notified, emission, err := emit(t, store, func(context.Context, *sql.Tx) error { calls++; return errStale })
+		if !errors.Is(err, errStale) || !errors.Is(err, storage.ErrDetectionClaimFenced) {
+			t.Fatalf("refused guard error = %v", err)
+		}
+		incidents, listErr := storedIncidents(store)
+		if calls != 1 || notified != 0 || listErr != nil || len(incidents) != 0 || openEpisodes(t, store) != 0 {
+			t.Fatalf("refused guard: calls=%d notified=%d incidents=%d episodes=%d", calls, notified, len(incidents), openEpisodes(t, store))
+		}
+		if emission.EpisodeError == "" {
+			t.Fatalf("refused guard left no episode error: %+v", emission)
+		}
+	})
+	t.Run("accepted", func(t *testing.T) {
+		store := storage.NewMemory()
+		calls := 0
+		notified, emission, err := emit(t, store, func(context.Context, *sql.Tx) error { calls++; return nil })
+		incidents, listErr := storedIncidents(store)
+		if err != nil || calls != 1 || notified != 1 || listErr != nil || len(incidents) != 1 || emission.EpisodeAction != "opened" {
+			t.Fatalf("accepted guard: err=%v calls=%d notified=%d incidents=%d emission=%+v", err, calls, notified, len(incidents), emission)
+		}
+	})
+	t.Run("store without an episode claim", func(t *testing.T) {
+		base := storage.NewMemory()
+		notified, _, err := emit(t, failingDetectionEpisodeStore{Provider: base, err: storage.ErrUnsupported}, func(context.Context, *sql.Tx) error { return nil })
+		incidents, listErr := storedIncidents(base)
+		if err == nil || notified != 0 || listErr != nil || len(incidents) != 0 {
+			t.Fatalf("unfenceable store: err=%v notified=%d incidents=%d", err, notified, len(incidents))
+		}
+	})
+}
+
+// claimContext is a context with a deadline that passes when the test calls
+// expire, not on a clock: it then ends with context.DeadlineExceeded.
+type claimContext struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+}
+
+func newClaimContext(parent context.Context) *claimContext {
+	return &claimContext{Context: parent, done: make(chan struct{})}
+}
+
+func (c *claimContext) Deadline() (time.Time, bool) { return time.Now().Add(time.Hour), true }
+func (c *claimContext) Done() <-chan struct{}       { return c.done }
+func (c *claimContext) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+func (c *claimContext) expire() { c.once.Do(func() { close(c.done) }) }
+
+type claimContextKey struct{}
+
+// The caller's context reaches the claim guard, and a completion after the
+// send is recorded even when the caller's deadline has passed: the claim
+// would otherwise expire and the notification be sent again.
+func TestCreateIncidentFromFindingContext_GuardAndCompletion(t *testing.T) {
+	loadAgentTestConfig(t)
+	store := storage.NewMemory()
+	previousStore := Storage()
+	SetStorage(store)
+	t.Cleanup(func() { SetStorage(previousStore) })
+
+	ctx := context.WithValue(t.Context(), claimContextKey{}, "caller")
+	var guardSaw any
+	result := core.AgentResult{
+		Verdict: core.VerdictUnknown, PatternID: "context-condition", Frequency: 1,
+		AgentKind: "detect", SignalKind: "metrics", DetectionEmission: &core.DetectionEmissionResult{},
+		ClaimGuard: func(ctx context.Context, _ *sql.Tx) error { guardSaw = ctx.Value(claimContextKey{}); return nil },
+	}
+	finding := &core.AIFinding{Title: "Context finding", Summary: "ctx", Severity: "medium"}
+	if err := CreateIncidentFromFindingContext(ctx, finding, result, "prom", "checkout"); err != nil {
+		t.Fatal(err)
+	}
+	if guardSaw != "caller" {
+		t.Fatalf("guard saw context value %v, want the caller's", guardSaw)
+	}
+
+	episodes := store.(storage.DetectionEpisodeStore)
+	decision, err := episodes.RecordDetectionOccurrence(storage.DetectionOccurrence{
+		Identity:  storage.DetectionIdentity{AgentKind: "detect", Source: "prom", Service: "checkout", SignalKind: "metrics", ConditionKey: "completed-late"},
+		Frequency: 1, Severity: "high", ReceivedAt: time.Now().UTC(),
+	})
+	if err != nil || !decision.NotificationClaimed {
+		t.Fatalf("claim = %+v (%v)", decision, err)
+	}
+	ended := newClaimContext(t.Context())
+	ended.expire()
+	completion := storage.DetectionNotificationCompletion{EpisodeID: decision.EpisodeID, ClaimToken: decision.ClaimToken, Outcome: "sent", CompletedAt: time.Now().UTC()}
+	if err := completeDetectionNotification(ended, time.Minute, episodes, completion); err != nil {
+		t.Fatalf("completion after the caller's deadline: %v", err)
+	}
+	// A recorded completion ends the claim, so its renewal is refused; an
+	// unrecorded one would leave the claim pending and the renewal succeed.
+	if err := episodes.RenewDetectionNotificationClaim(storage.DetectionNotificationRenewal{
+		EpisodeID: decision.EpisodeID, ClaimToken: decision.ClaimToken, ClaimLease: time.Minute, RenewedAt: time.Now().UTC(),
+	}); !errors.Is(err, storage.ErrDetectionClaimLost) {
+		t.Fatalf("renewal after the completion = %v, want the claim gone", err)
+	}
+}
+
+// A finding whose claim is held by a lock on Postgres returns once the
+// caller's deadline passes, with no episode, incident or notification.
+func TestCreateIncidentFromFindingContext_HeldClaimEndsAtTheDeadline(t *testing.T) {
+	dsn := isolatedPostgresDSN(t)
+	loadAgentTestConfig(t)
+	provider, err := storage.NewPostgres(storage.PostgresOptions{DSN: dsn})
+	if err != nil {
+		t.Fatalf("NewPostgres: %v", err)
+	}
+	t.Cleanup(func() { _ = provider.Close() })
+	previousStore := Storage()
+	SetStorage(provider)
+	var notified atomic.Int64
+	SetEmitInterceptor(func(map[string]interface{}, string) EmitDecision {
+		notified.Add(1)
+		return EmitDecision{Action: EmitProceed}
+	})
+	t.Cleanup(func() {
+		SetEmitInterceptor(nil)
+		SetStorage(previousStore)
+	})
+
+	source := fmt.Sprintf("held-claim-%d", time.Now().UnixNano())
+	identity := storage.DetectionIdentity{AgentKind: "detect", Source: source, Service: "checkout", SignalKind: "metrics", ConditionKey: "held"}
+	fingerprint, err := storage.DetectionIdentityFingerprint(identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	// The claim serializes on this identity's advisory lock; holding it
+	// holds the claim and nothing else.
+	holder, err := db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Rollback() }()
+	if _, err := holder.ExecContext(t.Context(), `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, storage.DefaultOrgID+":"+fingerprint); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := newClaimContext(t.Context())
+	guardCalls := atomic.Int64{}
+	result := core.AgentResult{
+		Verdict: core.VerdictUnknown, PatternID: "held", Frequency: 1,
+		AgentKind: "detect", SignalKind: "metrics", DetectionEmission: &core.DetectionEmissionResult{},
+		ClaimGuard: func(context.Context, *sql.Tx) error { guardCalls.Add(1); return nil },
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- CreateIncidentFromFindingContext(ctx, &core.AIFinding{Title: "Held", Severity: "high"}, result, source, "checkout")
+	}()
+	for deadline, pause := time.Now().Add(detectionHangGuard), time.Millisecond; ; pause = min(2*pause, 10*time.Millisecond) {
+		var waiting int
+		if err := db.QueryRowContext(t.Context(), `SELECT count(*) FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%pg_advisory_xact_lock%' AND pid <> pg_backend_pid()`).Scan(&waiting); err != nil {
+			t.Fatalf("read lock waiters: %v", err)
+		}
+		if waiting > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("hang guard reached: the claim never waited on the held advisory lock")
+		}
+		time.Sleep(pause) // testlint:allow poll pause of the lock-waiter wait; pg_stat_activity has no notification
+	}
+	ctx.expire()
+	err = awaitDetectionEvent(t, done, "the held claim to return once its deadline passed")
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, storage.ErrDetectionClaimInterrupted) || guardCalls.Load() != 0 || notified.Load() != 0 {
+		t.Fatalf("held claim: err=%v guard=%d notified=%d; want DeadlineExceeded, no guard, no notification", err, guardCalls.Load(), notified.Load())
+	}
+	if err := holder.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	var episodes, incidents int
+	if err := db.QueryRowContext(t.Context(), `SELECT (SELECT count(*) FROM vs_detection_episodes WHERE source = $1),
+		(SELECT count(*) FROM vs_incidents WHERE source = $1)`, source).Scan(&episodes, &incidents); err != nil {
+		t.Fatal(err)
+	}
+	if episodes != 0 || incidents != 0 {
+		t.Fatalf("held claim left episodes=%d incidents=%d", episodes, incidents)
 	}
 }

@@ -10,42 +10,20 @@ import {
   SettingsSkeleton,
 } from "@/components/settings/SettingsCard";
 import { FormRow, SETTINGS_INPUT } from "@/components/settings/FormControls";
+import { ReadOnlyPill, ValueList, ValueRow } from "@/components/settings/ReadOnlyValues";
+import { usePermission } from "@/lib/usePermission";
 import { useSettingsForm } from "@/lib/useSettingsForm";
 import { useToast } from "@/components/toastContext";
+import { errorSentence } from "@/lib/plainText";
+import { usualRateOf, usualRates } from "@/lib/usualRates";
 
 // SPIKE_DOCS is the docsify docs page the info icon points to (hash routing).
 const SPIKE_DOCS = "https://docs.versusincident.com/#/agent/spike";
 
-// SPIKE_BASELINE_MODES are the three baseline modes the detector can score a
-// volume spike against, with a one-line description of each. The GLOBAL default
-// picked here applies to every learned pattern that does not carry its own
-// per-pattern override.
-const SPIKE_BASELINE_MODES: {
-  value: string;
-  label: string;
-  description: string;
-}[] = [
-  {
-    value: "default",
-    label: "Default (global baseline)",
-    description: "Global EWMA rate baseline: the smoothed normal rate",
-  },
-  {
-    value: "average",
-    label: "Average (cumulative mean)",
-    description: "Cumulative mean of the rate as the center; never decays",
-  },
-  {
-    value: "time_of_day",
-    label: "Time of day (hour-of-day)",
-    description: "Per-hour baseline",
-  },
-];
-
 const CARD = {
   icon: <TrendingUp size={15} />,
-  title: "Baseline",
-  description: "Global default, a pattern's own override wins over it",
+  title: "Spikes",
+  description: "Applies to every log pattern",
 };
 
 // SpikeSettingsControl — the runtime settings panel for the spike detector's
@@ -56,6 +34,7 @@ const CARD = {
 export function SpikeSettingsControl() {
   const qc = useQueryClient();
   const toast = useToast();
+  const canChange = usePermission("runtime:manage");
 
   const settings = useQuery({
     queryKey: ["spike-settings"],
@@ -76,7 +55,7 @@ export function SpikeSettingsControl() {
       toast.push({
         tone: "error",
         title: "Couldn't save spike settings",
-        description: err instanceof Error ? err.message : String(err),
+        description: errorSentence(err),
       });
     },
   });
@@ -96,10 +75,23 @@ export function SpikeSettingsControl() {
     );
   }
   if (settings.isLoading || !form) {
-    return <SettingsSkeleton label="Loading spike baseline" rows={1} />;
+    return <SettingsSkeleton label="Loading spike settings" rows={1} />;
   }
 
-  const active = SPIKE_BASELINE_MODES.find((m) => m.value === form.baseline_mode);
+  if (!canChange) {
+    const mode = (settings.data ?? form).baseline_mode;
+    return (
+      <SettingsCard {...CARD} meta={<ReadOnlyPill />}>
+        <ValueList>
+          <ValueRow k="Compare log volume with">
+            {usualRates.find((rate) => rate.id === usualRateOf(mode))?.label}
+          </ValueRow>
+        </ValueList>
+      </SettingsCard>
+    );
+  }
+
+  const active = usualRates.find((rate) => rate.id === usualRateOf(form.baseline_mode));
 
   return (
     <SettingsCard
@@ -111,13 +103,12 @@ export function SpikeSettingsControl() {
       }
     >
       <FormRow
-        label="Default baseline mode"
+        label="Compare log volume with"
         htmlFor="spike-baseline-mode"
-        help="Default for every learned pattern"
         info={
           <InfoHint
-            label="About the spike baseline mode"
-            text="Which learned baseline a volume spike is scored against. This is the global default; a pattern's own override wins over it."
+            label="About finding spikes"
+            text="What the agent compares log volume with to find a spike."
             href={SPIKE_DOCS}
             linkLabel="Read the spike detection docs"
           />
@@ -129,13 +120,13 @@ export function SpikeSettingsControl() {
           value={form.baseline_mode}
           onChange={(e) => setForm((f) => (f ? { ...f, baseline_mode: e.target.value } : f))}
         >
-          {SPIKE_BASELINE_MODES.map((m) => (
-            <option key={m.value} value={m.value}>
-              {m.label}
+          {usualRates.map((rate) => (
+            <option key={rate.id} value={rate.id}>
+              {rate.label}
             </option>
           ))}
         </select>
-        {active && <p className="mt-1.5 text-2xs text-ink-400">{active.description}</p>}
+        {active && <p className="mt-1.5 text-2xs text-ink-400">{active.meaning}</p>}
       </FormRow>
     </SettingsCard>
   );

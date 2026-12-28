@@ -1,0 +1,7 @@
+# An endpoint carrying a user name.
+-f
+values/learning-worker.yaml
+-f
+values/learning-worker-history-minio.yaml
+--set
+learningWorker.history.s3.endpoint=http://admin@minio:9000

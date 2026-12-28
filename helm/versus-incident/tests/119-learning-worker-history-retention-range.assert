@@ -1,0 +1,2 @@
+# EXPECT_FAIL
+learningWorker\.history\.retention must be a duration from 1d to 3650d

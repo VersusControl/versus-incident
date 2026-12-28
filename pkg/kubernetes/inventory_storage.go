@@ -13,6 +13,7 @@ import (
 	kubechanges "github.com/VersusControl/versus-incident/pkg/kubernetes/changes"
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
 	"github.com/VersusControl/versus-incident/pkg/logging"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 	"github.com/VersusControl/versus-incident/pkg/storage"
 	"github.com/google/uuid"
 )
@@ -857,22 +858,28 @@ func (lease *inventoryLease) commitJournal(parent context.Context, service *Serv
 	// The lease lock is held only to read and renew the lease, never while
 	// the store works: a cycle publishing live data takes the same lock.
 	short := func() bool { return lease.cas != nil && lease.remaining() < lease.leaseTTL()/2 }
-	lease.mu.Lock()
-	if lease.remaining() <= 0 {
-		lease.mu.Unlock()
-		return kubechanges.ErrLeaseLost
-	}
-	// A large capture is saved in several transactions. Start it with at least
-	// half a lease ahead, and confirm the lease before each transaction, so
-	// every part is fenced by a lease that is still held.
-	if short() {
-		if err := lease.renewHeld(parent, service); err != nil {
-			lease.mu.Unlock()
-			return err
+	var left time.Duration
+	var expected []byte
+	var owner string
+	if err := func() error {
+		lease.mu.Lock()
+		defer lease.mu.Unlock()
+		if lease.remaining() <= 0 {
+			return kubechanges.ErrLeaseLost
 		}
+		// A large capture is saved in several transactions. Start it with at
+		// least half a lease ahead, and confirm the lease before each
+		// transaction, so every part is fenced by a lease that is still held.
+		if short() {
+			if err := lease.renewHeld(parent, service); err != nil {
+				return err
+			}
+		}
+		left, expected, owner = lease.remaining(), append([]byte(nil), lease.expected...), lease.record.Owner
+		return nil
+	}(); err != nil {
+		return err
 	}
-	left, expected, owner := lease.remaining(), append([]byte(nil), lease.expected...), lease.record.Owner
-	lease.mu.Unlock()
 	// The save stops when the lease runs out; each renewal between its
 	// transactions moves that point, so a long save that keeps its lease is
 	// not cut at the expiry it started with.
@@ -1186,11 +1193,11 @@ func (service *Service) startHistorySave(lease *inventoryLease, cache *inventory
 	ctx, running := pending.ctx, pending.running
 	running.Add(1)
 	cache.mu.Unlock()
-	go func() {
+	safego.Go("kubernetes history save", func() {
 		defer running.Done()
-		err := lease.commitJournal(ctx, service, generation)
+		err := safego.Call("kubernetes history save", func() error { return lease.commitJournal(ctx, service, generation) })
 		service.finishHistorySave(cache, generation, err)
-	}()
+	})
 }
 
 // finishHistorySave records how a save ended. A saved capture becomes the

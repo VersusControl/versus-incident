@@ -9,6 +9,7 @@ import (
 
 	"github.com/VersusControl/versus-incident/pkg/config"
 	"github.com/VersusControl/versus-incident/pkg/core"
+	"github.com/VersusControl/versus-incident/pkg/utils"
 
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
@@ -187,7 +188,7 @@ func (s *CloudWatchLogsSource) Pull(ctx context.Context, since time.Time) ([]cor
 	// failure here costs duplicates, never events, so it is logged and the tick
 	// continues.
 	if err := s.dedup.Load(ctx); err != nil {
-		log.Printf("agent: %s: loading the persisted dedup set failed: %v (this tick may re-emit up to one reorder window)", s.Name(), err)
+		log.Printf("agent: %s: loading the persisted dedup set failed: %v (this tick may re-emit up to one reorder window)", s.Name(), utils.SafeErrorText(err))
 	}
 
 	limit := int32(s.cfg.PageSize)

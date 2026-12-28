@@ -167,18 +167,27 @@ func (m *Mounted) Start(ctx context.Context) {
 	}
 }
 
-// Wait waits, after the context given to Start ended, for the collectors and
-// the cost refresh to stop, each bounded by grace, so storage is not closed
-// under a write. It logs whichever did not stop in time.
-func (m *Mounted) Wait(grace time.Duration) {
-	if !waitForStop(m.Collectors.Stopped(), grace) {
-		log.Printf("aws collect: collectors did not stop within %s", grace)
+// Wait waits, after the context given to Start ended, for the collectors,
+// the cost refresh and the issue evaluation to stop, so storage is not closed
+// under a write. All three share the one deadline of ctx: the caller passes
+// its shutdown budget, and Wait never holds shutdown past it. It logs
+// whichever did not stop in time.
+func (m *Mounted) Wait(ctx context.Context) {
+	type part struct {
+		stopped <-chan struct{}
+		warning string
 	}
-	if !waitForStop(m.Cost.Stopped(), grace) {
-		log.Printf("aws cost: refresh did not stop within %s", grace)
+	parts := []part{
+		{m.Collectors.Stopped(), "aws collect: collectors did not stop before the shutdown deadline; the last collection may be incomplete"},
+		{m.Cost.Stopped(), "aws cost: refresh did not stop before the shutdown deadline; the last cost refresh may be incomplete"},
 	}
-	if m.Issues != nil && !waitForStop(m.Issues.Stopped(), grace) {
-		log.Printf("aws issues: evaluation did not stop within %s", grace)
+	if m.Issues != nil {
+		parts = append(parts, part{m.Issues.Stopped(), "aws issues: evaluation did not stop before the shutdown deadline; the issue list may miss the last evaluation"})
+	}
+	for _, p := range parts {
+		if !waitForStop(ctx, p.stopped) {
+			logging.Warnf("%s", p.warning)
+		}
 	}
 }
 
@@ -204,15 +213,13 @@ func (m *Mounted) CostStorageRetentionMonths() int {
 // retention, which follows the license.
 func (m *Mounted) costVisibleMonths() int { return m.FinOpsOptions().RetentionMonths }
 
-// waitForStop waits for done or grace, whichever comes first, and reports
-// whether done closed.
-func waitForStop(done <-chan struct{}, grace time.Duration) bool {
-	timer := time.NewTimer(grace)
-	defer timer.Stop()
+// waitForStop waits for done or the end of ctx, whichever comes first, and
+// reports whether done closed.
+func waitForStop(ctx context.Context, done <-chan struct{}) bool {
 	select {
 	case <-done:
 		return true
-	case <-timer.C:
+	case <-ctx.Done():
 		return false
 	}
 }

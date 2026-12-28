@@ -115,8 +115,8 @@ type ingestItem struct {
 // its cached vector instead of calling the embedder. When embedder is nil
 // the records are still stored (so the corpus and the runbooks UI work
 // without embeddings configured) but without vectors — they become
-// searchable only once embeddings are configured and the corpus is
-// re-ingested.
+// searchable only once embeddings are configured. The same goes for records
+// that come in while AI is off (core.ErrAIOff).
 func ingestItems(ctx context.Context, store *Store, embedder core.Embedder, items []ingestItem) (int, error) {
 	if store == nil {
 		return 0, fmt.Errorf("runbook: nil store")
@@ -141,7 +141,22 @@ func ingestItems(ctx context.Context, store *Store, embedder core.Embedder, item
 		}
 	}
 
-	// Embed only the changed/new items, in bounded batches.
+	if err := embedItems(ctx, embedder, items, toEmbed); err != nil && !errors.Is(err, core.ErrAIOff) {
+		return 0, err
+	}
+
+	for _, it := range items {
+		store.Upsert(it.rec)
+	}
+	if persistErr := store.Persist(); persistErr != nil {
+		return 0, persistErr
+	}
+	return len(items), nil
+}
+
+// embedItems gives the items at toEmbed their vector, in bounded batches. An
+// error leaves the batches before it with theirs.
+func embedItems(ctx context.Context, embedder core.Embedder, items []ingestItem, toEmbed []int) error {
 	for start := 0; start < len(toEmbed); start += embedBatchMax {
 		end := start + embedBatchMax
 		if end > len(toEmbed) {
@@ -154,23 +169,16 @@ func ingestItems(ctx context.Context, store *Store, embedder core.Embedder, item
 		}
 		vecs, embErr := embedder.Embed(ctx, texts)
 		if embErr != nil {
-			return 0, fmt.Errorf("runbook: embed batch: %w", embErr)
+			return fmt.Errorf("runbook: embed batch: %w", embErr)
 		}
 		if len(vecs) != len(batch) {
-			return 0, fmt.Errorf("runbook: embedder returned %d vectors for %d inputs", len(vecs), len(batch))
+			return fmt.Errorf("runbook: embedder returned %d vectors for %d inputs", len(vecs), len(batch))
 		}
 		for j, idx := range batch {
 			items[idx].rec.Vector = vecs[j]
 		}
 	}
-
-	for _, it := range items {
-		store.Upsert(it.rec)
-	}
-	if persistErr := store.Persist(); persistErr != nil {
-		return 0, persistErr
-	}
-	return len(items), nil
+	return nil
 }
 
 // parseRunbook turns one runbook file into a Record. It honours optional

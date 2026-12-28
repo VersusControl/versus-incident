@@ -1,6 +1,27 @@
 package utils
 
-import "strings"
+import (
+	"strings"
+	"unicode/utf8"
+)
+
+// ValidText returns s as text that every store and channel takes: what is not
+// UTF-8 and zero characters are replaced by the sign for an unknown character.
+func ValidText(s string) string {
+	return strings.ReplaceAll(strings.ToValidUTF8(s, "\uFFFD"), "\x00", "\uFFFD")
+}
+
+// FirstBytes returns at most limit bytes of s, never half a character. What it
+// cuts does not keep the rest in memory.
+func FirstBytes(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return strings.Clone(s[:limit])
+}
 
 // NormalizeSeverity coerces a free-form severity string into one of the
 // canonical alert severities (`critical`, `high`, `medium`, `low`).
@@ -80,14 +101,14 @@ func ExtractJSONObject(s string) string {
 }
 
 // OneLine collapses newlines into spaces and truncates to maxLen
-// runes (well, bytes — callers pass log lines that are ASCII-dominant).
+// bytes, never inside a character.
 // A trailing ellipsis "…" is appended on truncation. maxLen <= 0
 // disables truncation.
 func OneLine(s string, maxLen int) string {
 	s = strings.ReplaceAll(s, "\n", " ")
 	s = strings.ReplaceAll(s, "\r", " ")
 	if maxLen > 0 && len(s) > maxLen {
-		s = s[:maxLen] + "…"
+		s = FirstBytes(s, maxLen) + "…"
 	}
 	return s
 }

@@ -1,9 +1,8 @@
 # Admin Dashboard
 
 Versus Incident ships with a built-in **admin dashboard** — a single-page
-React app embedded directly into the Go binary. There is no separate UI
-process to run; once the server is up, the dashboard is available at the
-root path.
+React app embedded directly into the Go binary. Once the server is up, the
+dashboard is available at the root path.
 
 ![Versus](../docs/images/versus-dashboard.svg)
 
@@ -57,10 +56,10 @@ curating the agent's pattern catalog.
 |------|------|----------------|
 | Dashboard | `/dashboard` | At-a-glance metrics + Agent runtime bar chart, recent incidents, top patterns, recent shadow events. |
 | Incidents | `/incidents` | Full incident history (newest first) with filters for open / acked / resolved and a free-text search. |
-| Incident detail | `/incidents/:id` | Single incident: title, service, channels notified, on-call status, notify outcome, raw payload. |
+| Incident detail | `/incidents/:id` | Single incident: title, service, channels notified, on-call status, notify outcome, and the alert as received. |
 | Agent status | `/status` | Worker mode, source count, catalog size, dirty flag. |
-| Patterns | `/patterns` | Every pattern the miner has learned (count, verdict, service, rule, last seen). |
-| Pattern detail | `/patterns/:id` | One pattern: full template, sample message, edit verdict / tags, delete. |
+| Logs | `/agent/logs` | Every log pattern the agent has learned (service, count, last seen, usual rate, verdict). |
+| Log pattern | `/agent/logs/:id` | One pattern: full text, usual rates, example log line, **Edit pattern** (verdict, tags, service), delete. |
 | Shadow | `/shadow` | NDJSON log of "would-have-alerted" events recorded in shadow mode. |
 | Shadow detail | `/shadow/:patternId` | Drill into one shadow event with the matching catalog entry side-by-side. |
 | Services | `/services` | Every service the agent has discovered, with first-seen timestamps and grace controls. |
@@ -69,8 +68,8 @@ curating the agent's pattern catalog.
 
 ### Incident lifecycle
 
-Every incident received via `POST /api/incidents` (or the SNS / SQS
-listeners) is persisted to the configured storage backend immediately —
+Every incident received via `POST /api/incidents` (or the SNS
+listener) is persisted to the configured storage backend immediately —
 **before** the alert fan-out — so a downstream channel failure never
 loses the record. Each incident carries:
 
@@ -88,8 +87,8 @@ loses the record. Each incident carries:
 When `agent.enable: true`, the dashboard exposes the agent's full admin
 surface without you needing `curl`:
 
-- Browse the **pattern catalog** and assign verdicts (`known`, `spike`,
-  custom) or tags so detect-mode emissions stay quiet for the things
+- Browse the **pattern catalog** and assign verdicts (Still learning, Known or
+  Spike) or tags so detect-mode emissions stay quiet for the things
   you've already triaged.
 - Inspect every **shadow event** — one click takes you from the recent
   feed to a detail page that shows the exact log line, the cluster
@@ -102,10 +101,9 @@ surface without you needing `curl`:
 - Manage the **runbook corpus** that powers the `find_runbook` tool:
   upload one or more `.md` files at once, view a runbook's contents, or
   delete it. Uploads share the same corpus as the `runbooks/` source
-  folder, and re-uploading a file with the same name replaces it. When
-  an embedding model is configured (`tools.find_runbook.embedding_model`)
-  uploads are embedded and searchable immediately; otherwise they are
-  stored but flagged as not yet searchable.
+  folder, and re-uploading a file with the same name replaces it. To make
+  uploads searchable, set an embedding model
+  (`tools.find_runbook.embedding_model`) before you upload.
 
 #### Connectors & Tools
 
@@ -181,9 +179,8 @@ In Enterprise, PUT requires the `runtime:manage` permission and emits the
 targets and outcomes are bounded and contain no secrets. GET remains the
 read-only inspection surface.
 
-This catalog does not create, edit, test, or bind data sources. Its actions link
-to existing setup screens or documentation; source binding remains a separate
-future workflow.
+To set up a data source, follow the catalog's links to its setup screen or
+documentation.
 
 ## Where the data lives
 
@@ -192,7 +189,7 @@ JSON to a directory on disk:
 
 ```yaml
 storage:
-  type: file              # file | redis | database (env: STORAGE_TYPE)
+  type: file              # file | postgres (env: STORAGE_TYPE)
   file:
     max_incidents: 1000   # rolling cap on persisted incidents
 ```
@@ -205,7 +202,5 @@ Files inside the `./data` directory (`/app/data` in the container image):
 | `patterns.json` | The agent's pattern catalog and the services map. |
 | `shadow.json` | Append-only NDJSON log of shadow events. |
 
-> **Heads-up.** Setting `storage.type: redis` or `database` is currently
-> a **config stub** — the provider returns `storage: backend not
-> implemented`. Stick with `file` (the default) in production until
-> these land.
+To keep this data in PostgreSQL instead, see
+[PostgreSQL Storage](/configuration/postgres-storage).

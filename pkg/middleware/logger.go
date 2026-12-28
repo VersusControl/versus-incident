@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"github.com/VersusControl/versus-incident/pkg/utils"
 	"log"
 	"strings"
 
@@ -46,7 +47,7 @@ func Logger() fiber.Handler {
 				status,
 				clientIP,
 				userAgent,
-				c.Response().Body(),
+				utils.RedactSecrets(string(c.Response().Body())),
 			)
 		} else {
 			log.Printf(
@@ -60,7 +61,7 @@ func Logger() fiber.Handler {
 		}
 
 		if err != nil {
-			log.Printf("Error: %v", err)
+			log.Printf("Error: %v", utils.SafeErrorText(err))
 		}
 
 		return err

@@ -24,8 +24,17 @@ import {
   SegmentedRadios,
   Switch,
 } from "@/components/settings/FormControls";
+import {
+  EmptyValue,
+  EnablePill,
+  ReadOnlyPill,
+  ValueList,
+  ValueRow,
+} from "@/components/settings/ReadOnlyValues";
+import { usePermission } from "@/lib/usePermission";
 import { useSettingsForm } from "@/lib/useSettingsForm";
 import { useToast } from "@/components/toastContext";
+import { errorSentence } from "@/lib/plainText";
 
 // INCIDENT_REPORT_DOCS is the docsify docs page the info icon points to. The
 // docs site uses hash routing, so the route `/agent/incident-report` resolves
@@ -48,6 +57,7 @@ const CARD = {
 export function ReportSettingsControl() {
   const qc = useQueryClient();
   const toast = useToast();
+  const canChange = usePermission("runtime:manage");
 
   const settings = useQuery({
     queryKey: ["report-settings"],
@@ -78,7 +88,7 @@ export function ReportSettingsControl() {
       toast.push({
         tone: "error",
         title: "Couldn't save report settings",
-        description: err instanceof Error ? err.message : String(err),
+        description: errorSentence(err),
       });
     },
   });
@@ -99,6 +109,33 @@ export function ReportSettingsControl() {
   }
   if (settings.isLoading || !form) {
     return <SettingsSkeleton label="Loading incident report" rows={4} />;
+  }
+
+  if (!canChange) {
+    const saved = settings.data ?? form;
+    return (
+      <SettingsCard {...CARD} meta={<ReadOnlyPill />}>
+        <ValueList>
+          <ValueRow k="Report action"><EnablePill enabled={saved.enable} /></ValueRow>
+          <ValueRow k="Report title">{saved.title || "Incident report"}</ValueRow>
+          <ValueRow k="Default channel">{saved.default_channel || <EmptyValue />}</ValueRow>
+          <ValueRow k="Default window">
+            {REPORT_WINDOWS.find((w) => w.value === saved.default_window)?.label ?? saved.default_window}
+          </ValueRow>
+          <ValueRow k="Include charts"><EnablePill enabled={saved.include_chart} /></ValueRow>
+          <ValueRow k="Rate limit">
+            {saved.rate_per_minute > 0 ? `${saved.rate_per_minute} per minute` : "No limit"}
+          </ValueRow>
+          <ValueRow k="Daily delivery"><EnablePill enabled={saved.schedule_enabled} /></ValueRow>
+          {saved.schedule_enabled && (
+            <>
+              <ValueRow k="Send time">{saved.send_time}</ValueRow>
+              <ValueRow k="Time zone">{saved.timezone || "UTC"}</ValueRow>
+            </>
+          )}
+        </ValueList>
+      </SettingsCard>
+    );
   }
 
   const channels = cap.data?.report?.channels ?? [];
@@ -171,7 +208,7 @@ export function ReportSettingsControl() {
           {/* Preserve a stored channel that isn't currently enabled so the
               select doesn't silently drop it. */}
           {form.default_channel && !channels.includes(form.default_channel) && (
-            <option value={form.default_channel}>{form.default_channel} (not enabled)</option>
+            <option value={form.default_channel}>{form.default_channel} (off)</option>
           )}
         </select>
         {disabledHint && (

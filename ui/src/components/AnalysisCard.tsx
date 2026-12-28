@@ -1,11 +1,14 @@
 import { useState } from "react";
-import { Link } from "react-router-dom";
 import { Brain, ChevronDown, ChevronRight } from "lucide-react";
 import type { AnalysisRecord } from "@/lib/api";
-import { fmtAbs, fmtRel, formatDuration, jsonString } from "@/lib/format";
+import { confidenceLabel, fmtAbs, fmtRel, formatDuration, jsonString } from "@/lib/format";
+import { PatternLink } from "@/components/PatternLink";
 import { Pill } from "@/components/Pill";
 import { SeverityBadge } from "@/components/SeverityBadge";
 import { ErrorBox } from "@/components/feedback";
+import { isLearningFindingKey } from "@/lib/incidentPresentation";
+import { evidenceSource } from "@/lib/kubernetesLearning";
+import { analysisStatusLabel, categoryLabel, serverError } from "@/lib/plainText";
 
 // AnalysisCard renders one AnalysisRecord. The header leads with the
 // finding's own conclusion — Title, SeverityBadge, Category and
@@ -23,6 +26,8 @@ export function AnalysisCard({
   title: string;
 }) {
   const finding = rec.finding;
+  // A learning finding's key can come back among the patterns; it has no pattern page.
+  const relatedPatterns = (finding?.related_pattern_ids ?? []).filter((id) => !isLearningFindingKey(id));
   const status = rec.status;
   const statusTone =
     status === "ok" ? "good" : status === "error" ? "bad" : "warn";
@@ -35,13 +40,13 @@ export function AnalysisCard({
         </span>
         <div className="flex flex-wrap items-center justify-end gap-1.5">
           {finding?.Severity && <SeverityBadge severity={finding.Severity} />}
-          {finding?.Category && <Pill tone="accent">{finding.Category}</Pill>}
-          {finding?.Confidence !== undefined && (
+          {finding?.Category && <Pill tone="accent">{categoryLabel(finding.Category)}</Pill>}
+          {confidenceLabel(finding?.Confidence) && (
             <Pill title="Model confidence">
-              {confidencePct(finding.Confidence)}% conf
+              {confidenceLabel(finding?.Confidence)} confident
             </Pill>
           )}
-          <Pill tone={statusTone}>{status}</Pill>
+          <Pill tone={statusTone}>{analysisStatusLabel(status)}</Pill>
           {rec.model && <Pill tone="accent">{rec.model}</Pill>}
           {rec.duration_ms !== undefined && (
             <Pill>{formatDuration(rec.duration_ms)}</Pill>
@@ -89,7 +94,7 @@ export function AnalysisCard({
                             {h.hypothesis}
                           </span>
                           <span className="font-mono text-2xs text-ink-300">
-                            {(h.confidence * 100).toFixed(0)}%
+                            {confidenceLabel(h.confidence)}
                           </span>
                         </div>
                         {h.rationale && (
@@ -135,20 +140,13 @@ export function AnalysisCard({
           </div>
         )}
 
-        {finding?.related_pattern_ids &&
-          finding.related_pattern_ids.length > 0 && (
+        {relatedPatterns.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="text-2xs uppercase tracking-wider text-ink-400">
                 Related patterns
               </span>
-              {finding.related_pattern_ids.map((pid) => (
-                <Link
-                  key={pid}
-                  to={`/agent/logs/${pid}`}
-                  className="font-mono text-2xs text-link hover:underline"
-                >
-                  {pid.slice(0, 12)}
-                </Link>
+              {relatedPatterns.map((pid) => (
+                <PatternLink key={pid} id={pid} max={13} className="text-2xs" />
               ))}
             </div>
           )}
@@ -176,8 +174,8 @@ export function AnalysisCard({
                   className="rounded-md border border-ink-600 bg-surface-raised p-2 text-2xs"
                 >
                   <div className="flex min-w-0 items-start justify-between gap-2">
-                    <span className="min-w-0 [overflow-wrap:anywhere] font-mono text-ink-50">
-                      {tc.name}
+                    <span className="min-w-0 [overflow-wrap:anywhere] text-ink-50">
+                      {evidenceSource(tc.name)}
                     </span>
                     {tc.duration_ms !== undefined && (
                       <span className="shrink-0 text-ink-300">
@@ -186,16 +184,19 @@ export function AnalysisCard({
                     )}
                   </div>
                   {tc.error && (
-                    <p className="mt-1 text-sev-critical">error: {tc.error}</p>
+                    <p className="mt-1 text-sev-critical">Error: {serverError(tc.error)}</p>
+                  )}
+                  {((tc.args !== undefined && tc.args !== null) || (tc.output !== undefined && tc.output !== null)) && (
+                    <div className="mt-1 font-medium text-ink-400">Technical details</div>
                   )}
                   {tc.args !== undefined && tc.args !== null && (
                     <pre className="mt-1 max-h-32 max-w-full overflow-x-hidden overflow-y-auto whitespace-pre-wrap [overflow-wrap:anywhere] font-mono text-ink-200">
-                      args: {jsonString(tc.args)}
+                      Request: {jsonString(tc.args)}
                     </pre>
                   )}
                   {tc.output !== undefined && tc.output !== null && (
                     <pre className="mt-1 max-h-32 max-w-full overflow-x-hidden overflow-y-auto whitespace-pre-wrap [overflow-wrap:anywhere] font-mono text-ink-200">
-                      output: {jsonString(tc.output)}
+                      Answer: {jsonString(tc.output)}
                     </pre>
                   )}
                 </li>
@@ -206,12 +207,6 @@ export function AnalysisCard({
       </div>
     </div>
   );
-}
-
-// confidencePct mirrors the incident detail page's tolerance for models
-// that report confidence as 0..1 or already as a percentage.
-function confidencePct(c: number): string {
-  return (c * (c <= 1 ? 100 : 1)).toFixed(0);
 }
 
 type AIFindingEvidence = NonNullable<AnalysisRecord["finding"]>["evidence"];
@@ -257,7 +252,7 @@ function EvidenceList({ items }: { items: NonNullable<AIFindingEvidence> }) {
                 </span>
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-baseline gap-2">
-                    <Pill tone="accent">{e.source}</Pill>
+                    <Pill tone="accent">{evidenceSource(e.source)}</Pill>
                     <span className="text-ink-100">{e.summary}</span>
                   </div>
                   {expanded && e.detail && (

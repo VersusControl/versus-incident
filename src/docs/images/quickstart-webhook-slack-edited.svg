@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="214" viewBox="0 0 760 214" style="max-width:100%;height:auto" role="img" aria-label="The same Slack message after the template edit: the first line now reads a fire emoji, FIRING in bold, then [checkout] HighErrorRate (1 alert), with [checkout] highlighted as the change; the second line is unchanged, a bullet, CRITICAL in bold, on, checkout-api:8080 in inline code, then 5xx error rate above 5% for 5 minutes; the third line is unchanged, in italics, checkout-api is returning 503 on POST /api/orders">
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="214" viewBox="0 0 760 214" style="max-width:100%;height:auto" role="img" aria-label="The same Slack message after the template edit: the first line now reads a fire emoji, FIRING: [checkout] HighErrorRate in bold, then (1 alert), with [checkout] highlighted as the change; the second line is unchanged, CRITICAL in bold, on, checkout-api:8080 in inline code, then 5xx error rate above 5% for 5 minutes; the third line is unchanged, in italics, checkout-api is returning 503 on POST /api/orders">
   <title>Slack message after the template edit</title>
   <desc>The sample Alertmanager alert rendered again after adding [checkout] before the alert name on the first line of templates/slack_message.tmpl; the rest of the message is unchanged</desc>
   <defs>
@@ -35,13 +35,13 @@
   <rect x="72" y="96" width="4" height="72" rx="2" fill="#C70039"/>
 
   <!-- highlight on the edited text, and inline code background -->
-  <rect x="166" y="100" width="70" height="19" rx="3" fill="#BACFE3"/>
-  <rect class="code" x="185.5" y="125" width="129" height="18" rx="3"/>
+  <rect x="163" y="100" width="77" height="19" rx="3" fill="#BACFE3"/>
+  <rect class="code" x="176.5" y="125" width="129" height="18" rx="3"/>
 
   <!-- message -->
   <text x="88" y="114">🔥</text>
-  <text x="110" y="114"><tspan class="b">FIRING</tspan> · [checkout] HighErrorRate (1 alert)</text>
-  <text x="88" y="138">• <tspan class="b">CRITICAL</tspan> on <tspan class="ic" dx="4">checkout-api:8080</tspan><tspan dx="4">: 5xx error rate above 5% for 5 minutes</tspan></text>
+  <text x="110" y="114"><tspan class="b">FIRING: [checkout] HighErrorRate</tspan> (1 alert)</text>
+  <text x="88" y="138"><tspan class="b">CRITICAL</tspan> on <tspan class="ic" dx="4">checkout-api:8080</tspan><tspan dx="4">: 5xx error rate above 5% for 5 minutes</tspan></text>
   <text class="i" x="96" y="160">checkout-api is returning 503 on POST /api/orders.</text>
 
   <text class="s" x="24" y="196">Highlighted: the template edit adds [checkout] before the alert name on the first line</text>

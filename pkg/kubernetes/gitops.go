@@ -141,7 +141,7 @@ func (service *Service) GitOpsApps(ctx context.Context, options GitOpsAppOptions
 		}
 	}
 	if !result.Available {
-		result.Reason = "GitOps APIs are not discovered"
+		result.Reason = "Argo CD and Flux were not found in this cluster, so there are no GitOps applications to show."
 	}
 	if result.Available && len(result.Items) == 0 && onlyDenied(result.Partial) {
 		result.Access, result.AccessMessage = AccessNotReadable, "GitOps applications are installed but not readable with this connector's permissions."
@@ -256,7 +256,7 @@ func (service *Service) Rollouts(ctx context.Context, options RolloutListOptions
 		result.Partial = append(result.Partial, page.Partial...)
 		return result, nil
 	}
-	result.Reason = "Argo Rollouts CRD is not discovered"
+	result.Reason = "Argo Rollouts was not found in this cluster, so there are no rollouts to show."
 	return result, nil
 }
 
@@ -407,7 +407,8 @@ func scrubbedBounded(message string, scrubber Scrubber, maxBytes int) string {
 		for maxBytes > 0 && !utf8.RuneStart(message[maxBytes]) {
 			maxBytes--
 		}
-		message = message[:maxBytes]
+		// Copied, so the cut text does not keep the whole message alive.
+		message = strings.Clone(message[:maxBytes])
 	}
 	return message
 }

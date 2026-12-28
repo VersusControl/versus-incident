@@ -1,0 +1,5 @@
+# The learning worker on the file storage backend.
+-f
+values/learning-worker.yaml
+--set
+storage.type=file

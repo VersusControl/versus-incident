@@ -88,9 +88,10 @@ func incidentInsertsWaiting(t *testing.T, admin *sql.DB) int {
 // Incident writes stalled on a locked incident table hold at most their
 // share of the shared pool: other work keeps reading and writing settings
 // blobs on the rest, at once, while the stall lasts. Every kind of incident
-// write counts against that share: creations, detection incidents, an
-// acknowledgement, a detection occurrence of a known incident, a detection
-// notification's completion, a retention purge and a delete by id. Each
+// write counts against that share: creations, detection incidents, a
+// detection occurrence of a known incident, a detection notification's
+// completion, a retention purge and a delete by id. An acknowledgement must not
+// wait behind them, so it has a connection of its own. Each
 // waiting write returns once the table is unlocked, without an error, and
 // only after its change is stored.
 func TestPostgresStalledIncidentWritesLeaveSharedConnectionsFree(t *testing.T) {
@@ -214,7 +215,7 @@ func TestPostgresStalledIncidentWritesLeaveSharedConnectionsFree(t *testing.T) {
 		}
 	}
 	eventually(t, "the incident writes' connections waiting on the incident table", func() bool {
-		return incidentInsertsWaiting(t, admin) == writes && p.db.Stats().InUse == writes
+		return incidentInsertsWaiting(t, admin) == writes+1 && p.db.Stats().InUse == writes && p.deliveryDB.Stats().InUse == 1
 	})
 
 	// Settings reads and writes, each under the deadline a scheduled job
@@ -230,8 +231,8 @@ func TestPostgresStalledIncidentWritesLeaveSharedConnectionsFree(t *testing.T) {
 			t.Fatalf("settings round %d while incident writes stall: %q %v", round, data, err)
 		}
 	}
-	if got, waiting, inUse := returned.Load(), incidentInsertsWaiting(t, admin), p.db.Stats().InUse; got != 0 || waiting != writes || inUse != writes {
-		t.Fatalf("%d incident writes returned, %d wait and %d shared connections are in use during the stall, want none returned, %d waiting and %d in use", got, waiting, inUse, writes, writes)
+	if got, waiting, inUse := returned.Load(), incidentInsertsWaiting(t, admin), p.db.Stats().InUse; got != 0 || waiting != writes+1 || inUse != writes {
+		t.Fatalf("%d incident writes returned, %d wait and %d shared connections are in use during the stall, want none returned, %d waiting and %d in use", got, waiting, inUse, writes+1, writes)
 	}
 
 	_ = lock.Rollback()
@@ -319,8 +320,9 @@ func TestPostgresHistorySavesCommitWhileIncidentWritesHoldTheSharedPool(t *testi
 		t.Fatal("history saves share the pool with every other write")
 	}
 	shared, saves := p.db.Stats().MaxOpenConnections, p.historySaveDB.Stats().MaxOpenConnections
-	if shared+saves != defaultPostgresMaxOpenConns || saves != historySaveConnections(defaultPostgresMaxOpenConns) {
-		t.Fatalf("shared pool %d and history save pool %d connections, want %d in all with %d for saves", shared, saves, defaultPostgresMaxOpenConns, historySaveConnections(defaultPostgresMaxOpenConns))
+	urgent := p.deliveryDB.Stats().MaxOpenConnections
+	if shared+saves+urgent != defaultPostgresMaxOpenConns || saves != historySaveConnections(defaultPostgresMaxOpenConns) {
+		t.Fatalf("shared pool %d, history save pool %d and urgent calls %d connections, want %d in all with %d for saves", shared, saves, urgent, defaultPostgresMaxOpenConns, historySaveConnections(defaultPostgresMaxOpenConns))
 	}
 	leaseKey, owner := "kubernetes/inventory-lease/save-pool", "replica-a"
 	lease := mustHistoryLease(t, owner, time.Now().Add(time.Minute))

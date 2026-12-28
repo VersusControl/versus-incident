@@ -2,11 +2,13 @@ package services
 
 import (
 	"bytes"
+	"errors"
 	neturl "net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -246,6 +248,70 @@ func TestInitAckSigningKey_FallsBackToGatewaySecret(t *testing.T) {
 	key := InitAckSigningKey(store, &config.Config{GatewaySecret: "shared-secret"})
 	if string(key) != "shared-secret" {
 		t.Fatalf("fallback key = %q, want the gateway secret", string(key))
+	}
+}
+
+// flakyKeyStore fails the creates and reads of the key while told to.
+type flakyKeyStore struct {
+	storage.Provider
+	noCreate, noRead atomic.Bool
+	tries            atomic.Int32
+}
+
+func (s *flakyKeyStore) CreateBlobIfAbsent(name string, data []byte) (bool, error) {
+	s.tries.Add(1)
+	if s.noCreate.Load() {
+		return false, errors.New("connection refused")
+	}
+	return s.Provider.(storage.BlobCreator).CreateBlobIfAbsent(name, data)
+}
+
+func (s *flakyKeyStore) ReadBlob(name string) ([]byte, error) {
+	if s.noRead.Load() {
+		return nil, errors.New("connection refused")
+	}
+	return s.Provider.ReadBlob(name)
+}
+
+// While the storage can't give the shared key, the process neither makes links
+// with another one nor stops trying.
+func TestInitAckSigningKey_TriesAgainAfterAFailure(t *testing.T) {
+	for _, fails := range []string{"create", "read"} {
+		t.Run(fails, func(t *testing.T) {
+			loadAgentTestConfig(t)
+			previous, pause := AckSigningKey(), ackKeyRetry
+			ackKeyRetry = time.Millisecond
+			t.Cleanup(func() { SetAckSigningKey(previous); ackKeyRetry = pause })
+
+			mem := storage.NewMemory()
+			if _, err := mem.(storage.BlobCreator).CreateBlobIfAbsent(ackSigningKeyBlob, testAckKey); err != nil {
+				t.Fatal(err)
+			}
+			saved := &flakyKeyStore{Provider: mem}
+			broken := &saved.noCreate
+			if fails == "read" {
+				broken = &saved.noRead
+			}
+			broken.Store(true)
+			if key := InitAckSigningKey(saved, &config.Config{GatewaySecret: "shared-secret"}); key != nil || AckSigningKey() != nil {
+				t.Fatal("a key the other instances don't have was installed")
+			}
+			cfg := *config.GetConfig()
+			cfg.OnCall.Enable, cfg.OnCall.WaitMinutes, cfg.PublicHost = true, 3, "https://versus.example"
+			link := func() any {
+				return draftIncident("", map[string]interface{}{"title": "a"}, &cfg, "", "", false).content["AckURL"]
+			}
+			if link() != nil {
+				t.Fatalf("link = %v, want none that would be refused", link())
+			}
+			tries := saved.tries.Load()
+			eventually(t, "it tried again", func() bool { return saved.tries.Load() > tries+1 })
+			broken.Store(false)
+			eventually(t, "the shared key is in use", func() bool { return bytes.Equal(AckSigningKey(), testAckKey) })
+			if link() == nil {
+				t.Fatal("alerts have no link although the key is there")
+			}
+		})
 	}
 }
 

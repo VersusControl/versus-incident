@@ -348,7 +348,7 @@ describe("Collection cost read plan by account", () => {
     await screen.findByText("Calls by source");
     const prod = document.querySelector(`[data-account="${PROD}"]`) as HTMLElement;
     expect(prod.querySelector("[data-projected]")?.textContent).toBe("projected 31,200/day");
-    expect(prod.querySelector("[data-plan-slowed]")?.textContent).toBe("quiet reads ×4 · healthy target groups ×2 · inventory ×8");
+    expect([...prod.querySelectorAll("[data-plan-slowed] [data-plan-item]")].map((el) => el.textContent)).toEqual(["quiet reads ×4", "healthy target groups ×2", "inventory ×8"]);
     expect(prod.querySelector("[data-plan-reason]")?.textContent).toBe("Slowed to fit the daily target");
     const network = document.querySelector(`[data-account="${NETWORK}"]`) as HTMLElement;
     expect(network.querySelector("[data-projected]")).toBeNull();
@@ -367,12 +367,14 @@ describe("Collection cost read plan by account", () => {
     await screen.findByText("Calls by source");
     const prod = document.querySelector(`[data-account="${PROD}"]`) as HTMLElement;
     const items = [...prod.querySelectorAll("[data-plan-item]")];
-    expect(items.map((el) => el.textContent)).toEqual(["quiet reads ×4 ·", "healthy target groups ×2 ·", "rotation ×4 ·", "inventory ×8"]);
+    expect(items.map((el) => el.textContent)).toEqual(["quiet reads ×4", "healthy target groups ×2", "rotation ×4", "inventory ×8"]);
     for (const el of items) expect(el.className).toContain("whitespace-nowrap");
-    // The only break points are the plain spaces between items.
+    // The reads are set apart by a gap, never a dot, and wrap only between reads.
     const slowed = prod.querySelector("[data-plan-slowed]") as HTMLElement;
-    const loose = [...slowed.childNodes].filter((n) => n.nodeType === Node.TEXT_NODE).map((n) => n.textContent);
-    expect(loose).toEqual([" ", " ", " "]);
+    expect(slowed.className).toContain("flex-wrap");
+    expect(slowed.className).toContain("gap-x-3");
+    expect(slowed.textContent).not.toMatch(/[·•∙]/);
+    expect([...slowed.childNodes].filter((n) => n.nodeType === Node.TEXT_NODE)).toEqual([]);
     // The plan column shows from the small breakpoint up; on a phone the plan sits on its own row under the account.
     const column = (prod.querySelector("[data-plan]") as HTMLElement).classList;
     expect(column.contains("hidden") && column.contains("sm:table-cell")).toBe(true);
@@ -381,7 +383,7 @@ describe("Collection cost read plan by account", () => {
     expect(under.className).toContain("sm:hidden");
     const cell = under.querySelector("td") as HTMLTableCellElement;
     expect(cell.colSpan).toBe(prod.querySelectorAll("td").length - 1);
-    expect(cell.textContent).toBe("quiet reads ×4 · healthy target groups ×2 · rotation ×4 · inventory ×8Over the target at the most slowed plan");
+    expect(cell.textContent).toBe("quiet reads ×4healthy target groups ×2rotation ×4inventory ×8Over the target at the most slowed plan");
   });
 
   it("shows no projected line while the reads are measured, and keeps the reason", async () => {

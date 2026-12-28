@@ -71,7 +71,7 @@ function SortChevron({ active, dir }: { active: boolean; dir: SortDir }) {
       <ChevronDown
         size={12}
         aria-hidden
-        className="text-ink-500/70"
+        className="text-ink-400"
       />
     );
   }

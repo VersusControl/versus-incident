@@ -109,18 +109,20 @@ Create a custom MS Teams template in `config/msteams_message.tmpl`, for example,
 Now, create a rich MS Teams template in `config/msteams_message.tmpl`:
 
 ```markdown
-**🚨 Sentry Alert: {{.data.issue.title}}**
+{{- $issue := fields (fields .data).issue -}}
+**🚨 Sentry Alert: {{ escapeTeams $issue.title }}**
 
-**Project**: {{.data.issue.project.name}}
-
-**Issue URL**: {{.data.issue.url}}
+**Project**: {{ escapeTeams (fields $issue.project).name }}
+{{ with markdownURL (or $issue.web_url $issue.url) }}
+**Issue URL**: [Open in Sentry]({{ . }})
+{{ end }}
 
 Please investigate this issue immediately.
 ```
 
-This template uses Markdown to format the alert in MS Teams. It pulls data from the Sentry webhook payload (e.g., `{{.data.issue.title}}`).
+This template uses Markdown to format the alert in MS Teams. It takes its data from the Sentry webhook payload. Escape alert text with `escapeTeams`, and put links through `markdownURL`.
 
-**Note about MS Teams notifications (April 2025)**: The system will automatically extract "Sentry Alert: {{.data.issue.title}}" as the summary for Microsoft Teams notifications, and generate a plain text version as a fallback. You don't need to add these fields manually - Versus Incident handles this to ensure proper display in Microsoft Teams.
+**Note about MS Teams notifications (April 2025)**: The system will automatically use the first line, "Sentry Alert" with the issue title, as the summary for Microsoft Teams notifications, and generate a plain text version as a fallback. You don't need to add these fields manually - Versus Incident handles this to ensure proper display in Microsoft Teams.
 
 Run Versus Incident using Docker, mounting your configuration files and setting the MS Teams Power Automate URL as an environment variable:
 
@@ -154,6 +156,21 @@ Versus Incident is specifically designed to work with **Sentry Integration Webho
 6. Under **Alerts**, make sure **Issue Alerts** is checked.
 7. Under **Services**, check **Issue** to receive issue-related events.
 8. Click **Save Changes**.
+
+If Versus asks senders for a
+[token](../configuration/configuration.md#ask-senders-for-a-token), send the
+Sentry webhook through a reverse proxy that adds it. For example, with nginx:
+
+```nginx
+location = /sentry/incidents {
+    allow <Sentry address>;
+    deny all;
+    proxy_set_header X-Alert-Token "<your alert token>";
+    proxy_pass http://versus-host:3000/api/incidents;
+}
+```
+
+Use the address of the proxy as the webhook URL in Sentry.
 
 ### Create Alert Rules with the Webhook Integration
 

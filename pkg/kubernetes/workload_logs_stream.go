@@ -16,6 +16,7 @@ import (
 
 	"github.com/VersusControl/versus-incident/pkg/core"
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 )
 
 const (
@@ -307,18 +308,23 @@ func (service *Service) OpenWorkloadLogStream(ctx context.Context, options Workl
 		options.SinceSeconds, options.TailLines = logBounds(options.SinceSeconds, options.TailLines)
 	}
 	session := &WorkloadLogSession{service: service, options: options, ctx: parent, cancel: func() { stopService(); cancel(); stopCredential(); stopAuthorization() }, release: release, workers: map[string]*workloadSourceWorker{}, resume: map[string]string{}, resumeTime: workloadResumeTime(options), queue: make(chan workloadSourceMessage, 64), statuses: make(map[string]bool)}
+	opened := false
+	defer func() {
+		if !opened {
+			session.Close()
+		}
+	}()
 	if err := session.reconcile(pods); err != nil {
-		session.Close()
 		return nil, err
 	}
 	if len(session.workers) == 0 {
 		for _, pod := range session.pods {
 			if pod.Reason == "source_limit" {
-				session.Close()
 				return nil, ErrLogStreamBusy
 			}
 		}
 	}
+	opened = true
 	return session, nil
 }
 
@@ -489,8 +495,11 @@ func retireInitForCompletion(worker *workloadSourceWorker) {
 func (session *WorkloadLogSession) reconcile(records []kubeindex.Record) error {
 	wanted := make(map[string]*workloadSourceWorker)
 	success := false
+	// reserved is the slot of a source not yet in wanted.
+	reserved := func() {}
 	defer func() {
 		if !success {
+			reserved()
 			for id, worker := range wanted {
 				if session.workers[id] != worker {
 					worker.release()
@@ -582,6 +591,7 @@ func (session *WorkloadLogSession) reconcile(records []kubeindex.Record) error {
 						pod.Reason = "source_limit"
 						continue
 					}
+					reserved = release
 					checkpoint := session.resume[id]
 					if checkpoint == "" {
 						checkpoint = migrated
@@ -598,7 +608,6 @@ func (session *WorkloadLogSession) reconcile(records []kubeindex.Record) error {
 					if position != "" {
 						options.SinceSeconds, options.TailLines = 0, 0
 						if _, err := session.service.logCursor(options); err != nil {
-							release()
 							return err
 						}
 						session.resume[id] = position
@@ -609,7 +618,7 @@ func (session *WorkloadLogSession) reconcile(records []kubeindex.Record) error {
 					}
 					worker = &workloadSourceWorker{source: WorkloadLogSource{SourceID: id, PodUID: record.UID, Pod: record.Name, Namespace: record.Namespace, Container: container.Name, Incarnation: incarnation, Admitted: true}, options: options, release: release, done: make(chan struct{}), expected: record, observation: observation}
 				}
-				wanted[id] = worker
+				wanted[id], reserved = worker, func() {}
 				pod.Admitted = true
 				pod.Reason = ""
 			}
@@ -696,12 +705,14 @@ func (session *WorkloadLogSession) startWorkers() {
 		worker.started = true
 		ctx, cancel := context.WithCancel(session.ctx)
 		worker.cancel = cancel
-		go func(id string, worker *workloadSourceWorker) {
+		safego.Go("workload log reader", func() {
 			defer close(worker.done)
 			defer worker.release()
-			err := session.service.validateWorkloadSource(ctx, worker)
-			if err == nil {
-				err = session.service.readPodLogs(ctx, worker.options, func(event PodLogStreamEvent) error {
+			err := safego.Call("workload log reader", func() error {
+				if err := session.service.validateWorkloadSource(ctx, worker); err != nil {
+					return err
+				}
+				return session.service.readPodLogs(ctx, worker.options, func(event PodLogStreamEvent) error {
 					select {
 					case session.queue <- workloadSourceMessage{id: id, event: event}:
 						return nil
@@ -709,7 +720,7 @@ func (session *WorkloadLogSession) startWorkers() {
 						return ctx.Err()
 					}
 				}, MaxLogStreamDuration, LogStreamIdleTimeout, LogStreamHeartbeat, MaxLogStreamBytes)
-			}
+			})
 			if errors.Is(err, ErrNotFound) {
 				err = errWorkloadSourceGone
 			}
@@ -717,7 +728,7 @@ func (session *WorkloadLogSession) startWorkers() {
 			case session.queue <- workloadSourceMessage{id: id, err: err, finished: true}:
 			case <-ctx.Done():
 			}
-		}(id, worker)
+		})
 	}
 }
 

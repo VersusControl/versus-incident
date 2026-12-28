@@ -10,7 +10,8 @@ matches wins.
 The service name is what lets the agent say "there's a spike in
 `checkout-api`" instead of "there's a spike somewhere". Incidents, the
 [Service Heatmap](./service-heatmap.md) and the new-service grace all work per
-service. A line that matches no pattern lands in `_unknown`.
+service. Lines that match no pattern are kept together under "No service found".
+The API calls that service `_unknown`.
 
 > A service here is just a label taken from the log line. It does not have to
 > match anything in Kubernetes or a service mesh.
@@ -30,26 +31,30 @@ throwing a new timeout, the incident title, the Slack message and the heatmap
 all say `checkout-api`.
 
 A fourth app writes `ERROR [1210] cache miss` with no service field. Nothing
-matches it, so its lines land in `_unknown` until you add a pattern for it.
+matches it, so its lines show under "No service found" until you add a pattern
+for it.
 
 ## What you see in the UI
 
 Open **Agent Learning → Services** to see every service the agent has found.
 
-![Agent Learning → Services: 14 discovered services with first seen time, origin, status and grace; checkout-api is Auto and tracked, payments-api is Manual and tracked, orders is Auto and in grace with 59 seconds left, and _unknown is marked fallback; Add service and Clear all services buttons at the top](../docs/images/sre-services-ui-dark.png)
+![Agent Learning → Services: 14 services with first seen time, origin, status and grace left; payments-api is Manual, orders is In grace with 22 h 13 min left, the others are Tracked, and No service found stands for log lines without a service name; Add service and Clear all services are at the top](../docs/images/sre-services-ui-dark.png)
 
 | Column | What it shows |
 |---|---|
 | **First seen** | When the agent first saw the service. |
 | **Origin** | **Auto** when found in the logs, **Manual** when you added it. |
-| **Status** | **in grace** while a new service is still being learned quietly, **tracked** once it can raise incidents. |
-| **Grace** | Time left in the grace window. |
+| **Status** | **In grace** while the agent learns a new service and sends no alerts about it. **Tracked** once the service can raise alerts in Detect mode. |
+| **Grace left** | How long until the service can raise alerts. Empty once grace is over. |
 
 Select services to **End grace** early or **Restart grace**. **Add service**
 creates one by hand; services you added can be renamed or deleted.
 _Enterprise_ adds **Ignore learning** for a service you never want the agent
 to learn from. On **Agent Learning → Logs** you can select patterns and use
 **Assign to service** when a line was attributed to the wrong service.
+
+Open "No service found" and follow the link to see its patterns in Logs. Select
+the ones you recognize and choose **Assign to service**.
 
 ## Turn it on
 
@@ -83,10 +88,10 @@ separated by commas. A regex that contains a comma must go in YAML instead.
 |---|---|
 | Specific patterns first | The first match wins, so a loose pattern can grab a thread or logger name before yours is tried. |
 | Prefer `\b` over `.*` | `\b(checkout-api)\b` is tighter and faster than `.*(checkout-api).*`. |
-| Test with a real line | Use a Go (RE2) regex tester and check that group 1 is the service name. |
+| Test with a real line | Paste it under **Service patterns** in **Settings → Agent → Pattern learning** and click **Test patterns**. |
 
-To turn detection off, set `service_patterns: []`; every line then lands in
-`_unknown`.
+To turn detection off, set `service_patterns: []`; every line then shows under
+"No service found".
 
 ## Reference
 

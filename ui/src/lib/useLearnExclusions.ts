@@ -15,6 +15,7 @@ import {
 } from "@/lib/learnExclude";
 import { useEffectiveRole } from "@/lib/useEffectiveRole";
 import { useToast } from "@/components/toastContext";
+import { errorSentence } from "@/lib/plainText";
 
 // useLearnExclusions — the shared control state behind the Disable-Learn
 // (learn-exclusion) action on the three learned-signal LIST pages: logs
@@ -146,7 +147,7 @@ export function useLearnExclusions(licensed: boolean): LearnExclusionControls {
     toast.push({
       tone: "error",
       title: "Couldn't update learning policy",
-      description: err instanceof Error ? err.message : String(err),
+      description: errorSentence(err),
     });
 
   const servicesMut = useMutation({

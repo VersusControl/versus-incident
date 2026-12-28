@@ -7,6 +7,7 @@ import { useAnchoredPopover } from "@/lib/useAnchoredPopover";
 import { namespaceAccessDocsUrl, namespaceAccessLabel } from "@/lib/kubernetesNamespaceAccess";
 import { retryCountdown } from "@/lib/kubernetesLiveFailure";
 import { busyButtonProps } from "@/lib/busyButton";
+import { dateTimeLabel } from "@/lib/kubernetesClock";
 
 /** How the index record feed is doing, which only matters once the sync is ready. */
 /** "polling": live updates are unavailable by design for this identity; views refresh on a timer. */
@@ -85,7 +86,7 @@ export function KubernetesSyncStateIndicator({ refreshNote, refreshRetryAt, stat
   // The status is a live region, announced on a change of state only. A label
   // that carries a ticking age is shown as is but hidden from assistive
   // technology, and a stable spoken form stands in for it.
-  const staleLine = readStale ? `Status may be out of date · last snapshot ${syncDuration(statusStaleSeconds!)} ago` : undefined;
+  const staleLine = readStale ? `Status may be out of date, last updated ${syncDuration(statusStaleSeconds!)} ago` : undefined;
   const ticking = !failing && !readStale && !readUnavailable && state === "ready" && !renewing
     && !(syncState === "refreshing" || syncState === "syncing" && firstReadyAt)
     && (streamState === "live" || streamState === "connecting") && ageSeconds !== undefined;
@@ -129,7 +130,7 @@ export function KubernetesSyncStateIndicator({ refreshNote, refreshRetryAt, stat
     {failing
       ? <SyncFailureDetails state={state} label={label} marker={marker} problems={problems} staleSeconds={staleSeconds} onRetry={onRetry} retrying={retrying} coverage={coverageSummary && coverage} />
       : namespaceView
-        ? <NamespaceAccessDetails namespaces={readableNamespaces} marker={marker} freshness={streamState === "polling" ? "Live updates are off for namespace access; this view refreshes every 30 seconds." : label} coverage={coverageSummary && coverage} />
+        ? <NamespaceAccessDetails namespaces={readableNamespaces} marker={marker} freshness={streamState === "polling" ? "This view refreshes every 30 seconds." : label} coverage={coverageSummary && coverage} />
         : staleLine
           ? <>{marker}<span data-sync-label title={staleLine} className="min-w-0 truncate">
             <span aria-hidden="true" className="hidden sm:inline">{staleLine}</span>
@@ -188,7 +189,7 @@ function RefreshNoteText({ note: cause, retryAt }: { note: string; retryAt?: num
   const countdown = retryAt === undefined ? undefined : retryCountdown(retryAt, now);
   return <>
     <span className="sr-only">; {cause}</span>
-    <span aria-hidden="true" data-sync-refresh-note title={cause} className="hidden min-w-0 truncate font-normal text-ink-300 sm:inline">· {cause}{countdown && <span data-sync-refresh-countdown> — {countdown}</span>}</span>
+    <span aria-hidden="true" data-sync-refresh-note title={cause} className="ml-1.5 hidden min-w-0 truncate font-normal text-ink-300 sm:inline">{cause}{countdown && <span data-sync-refresh-countdown> — {countdown}</span>}</span>
   </>;
 }
 
@@ -239,7 +240,7 @@ function readCoverageSummary(unreadable: readonly KubernetesUnreadableSummary[],
   const scoped = namespaceScoped.filter((kind) => !excluded.has(kind.kind)).length;
   const skipped = notCollected.length;
   if (!refused && !skipped && !scoped) return undefined;
-  const parts = [refused ? `${refused} not readable` : "", scoped ? `${scoped} readable only in some namespaces` : "", skipped ? `${skipped} not collected` : ""].filter(Boolean);
+  const parts = [refused ? `${refused} not readable` : "", scoped ? `${scoped} readable only in some namespaces` : "", skipped ? `${skipped} turned off` : ""].filter(Boolean);
   const total = refused + scoped + skipped;
   return { count: total, text: parts.length > 1 ? `${total} limited` : scoped ? `${scoped} partly readable` : parts[0], label: `Resource types not fully shown: ${parts.join(", ")}` };
 }
@@ -260,7 +261,7 @@ function NamespaceAccessDetails({ namespaces, marker, freshness, coverage }: { n
     {open && createPortal(<div {...panelProps} role="region" aria-label="Namespace access details" data-namespace-access-details
       className="fixed overflow-auto whitespace-normal rounded-control border border-ink-600 bg-surface-raised p-3 text-xs text-ink-200 shadow-overlay">
       <p className="font-medium">Namespace access</p>
-      <p className="mt-2">This connector reads only {namespaces.length === 1 ? "the namespace" : "the namespaces"} it was granted{namespaces.length ? <>: <span className="text-ink-100">{namespaces.join(", ")}</span></> : ""}. Cluster-wide resources such as Nodes are not shown, and history is not saved for this role.</p>
+      <p className="mt-2">This connector reads only {namespaces.length === 1 ? "the namespace" : "the namespaces"} it was granted{namespaces.length ? <>: <span className="text-ink-100">{namespaces.join(", ")}</span></> : ""}. To also see Nodes and saved history, give it read access to the whole cluster.</p>
       <p data-namespace-freshness className="mt-2 text-ink-300">{freshness}</p>
       <a className="text-link mt-2 inline-flex items-center gap-1" href={namespaceAccessDocsUrl} target="_blank" rel="noopener noreferrer">About namespace-only access <ExternalLink size={12} aria-hidden="true" /></a>
       {coverage}
@@ -284,8 +285,8 @@ function SyncFailureDetails({ state, label, marker, problems, staleSeconds, onRe
   const summary = failed
     ? "The cluster cannot be read right now."
     : staleSeconds !== undefined
-      ? `The last snapshot is ${syncDuration(staleSeconds)} old.`
-      : "Some resource types did not finish syncing.";
+      ? `The data shown is ${syncDuration(staleSeconds)} old.`
+      : "Some resource types could not be read.";
   return <>
     <button {...triggerProps} type="button" data-sync-details-trigger
       className="inline-flex min-h-8 min-w-0 max-w-full items-center gap-1.5 rounded-control px-1.5 hover:bg-ink-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-link">
@@ -293,16 +294,16 @@ function SyncFailureDetails({ state, label, marker, problems, staleSeconds, onRe
     </button>
     {open && createPortal(<div {...panelProps} role="region" aria-label="Sync status details" data-sync-details={state}
       className="fixed overflow-auto rounded-control border border-ink-600 bg-surface-raised p-3 text-xs text-ink-200 shadow-overlay">
-      <p className="font-medium">{failed ? "Sync failed" : "Sync degraded"}</p>
+      <p className="font-medium">{failed ? "Sync failed" : "Sync incomplete"}</p>
       {problems.length > 0
         ? <ul tabIndex={problems.length > 6 ? 0 : undefined} aria-label="Resource types that could not sync" className="mt-2 max-h-48 space-y-1.5 overflow-y-auto break-words">
           {problems.map((problem) => {
             const seen = syncSince(problem.since);
             return <li key={problem.kind} data-sync-problem={problem.kind}>
               <span className="font-medium text-ink-100">{problem.kind}</span>
-              <span>: {problem.reason}{problem.namespaces?.length ? ` in ${problem.namespaces.join(", ")}` : ""}</span>
-              {problem.skipped > 0 && <span className="tabular-nums text-ink-300"> ({problem.skipped} {problem.skipped === 1 ? "object" : "objects"} skipped)</span>}
-              {seen && <> <time dateTime={seen.iso} title={new Date(seen.iso).toLocaleString()} className="whitespace-nowrap text-ink-300">· {problem.sinceBasis === "attempt" ? "last tried" : "since"} {seen.age} ago</time></>}
+              <span>: {problem.reason}{problem.namespaces?.length ? ` Affects ${problem.namespaces.join(", ")}.` : ""}</span>
+              {problem.skipped > 0 && <span className="tabular-nums text-ink-300"> ({problem.skipped} {problem.skipped === 1 ? "object" : "objects"} not shown)</span>}
+              {seen && <> <time dateTime={seen.iso} title={dateTimeLabel(seen.iso)} className="ml-1 whitespace-nowrap text-ink-300">{problem.sinceBasis === "attempt" ? "last tried" : "since"} {seen.age} ago</time></>}
             </li>;
           })}
         </ul>

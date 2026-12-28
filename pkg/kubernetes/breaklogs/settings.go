@@ -33,8 +33,12 @@ func (scope Scope) Allows(namespace string) bool {
 	return len(scope.Include) == 0 || slices.Contains(scope.Include, namespace)
 }
 
+// Learning holds a cluster's learning switches, one per lane, and the
+// namespace scope they read. Events covers Warning events; it needs no
+// Metrics API and is switched on its own.
 type Learning struct {
 	Logs    bool  `json:"logs"`
+	Events  bool  `json:"events"`
 	Metrics bool  `json:"metrics"`
 	Traces  bool  `json:"traces"`
 	Scope   Scope `json:"scope"`
@@ -105,13 +109,37 @@ func LoadSettings(provider storage.Provider, key string) (SettingsState, error) 
 	if len(encoded) == 0 {
 		return state, nil
 	}
-	if len(encoded) > 64<<10 || json.Unmarshal(encoded, &state) != nil {
+	if len(encoded) > 64<<10 || decodeSettingsState(encoded, &state) != nil {
 		return SettingsState{}, ErrInvalid
 	}
 	if state.Health == nil {
 		state.Health = map[string]Health{}
 	}
 	return state, nil
+}
+
+// decodeSettingsState decodes a stored record into state. A record written
+// before Warning events had their own switch has no events value: events
+// then ran with metrics, so the record reads events as its metrics value.
+// The next save writes the field.
+func decodeSettingsState(encoded []byte, state *SettingsState) error {
+	if err := json.Unmarshal(encoded, state); err != nil {
+		return err
+	}
+	var stored struct {
+		Settings struct {
+			Learning struct {
+				Events *bool `json:"events"`
+			} `json:"learning"`
+		} `json:"settings"`
+	}
+	if err := json.Unmarshal(encoded, &stored); err != nil {
+		return err
+	}
+	if stored.Settings.Learning.Events == nil {
+		state.Settings.Learning.Events = state.Settings.Learning.Metrics
+	}
+	return nil
 }
 
 func UpdateSettings(provider storage.Provider, key string, update func(*SettingsState) error) error {
@@ -135,7 +163,7 @@ func UpdateSettingsContext(ctx context.Context, provider storage.Provider, key s
 		}
 		state := SettingsState{Settings: Settings{Learning: Learning{Scope: Scope{Include: []string{}, Exclude: []string{}}}, BreakLogs: CaptureSettings{Fields: map[string]Fields{}}}, Health: map[string]Health{}}
 		state.Settings.Alerts.Level = "critical"
-		if len(encoded) > 64<<10 || len(encoded) > 0 && json.Unmarshal(encoded, &state) != nil {
+		if len(encoded) > 64<<10 || len(encoded) > 0 && decodeSettingsState(encoded, &state) != nil {
 			return ErrInvalid
 		}
 		if err := update(&state); err != nil {
@@ -172,6 +200,7 @@ func SettingsChanges(before, after Settings) []string {
 		before, after bool
 	}{
 		{"learning.logs", before.Learning.Logs, after.Learning.Logs},
+		{"learning.events", before.Learning.Events, after.Learning.Events},
 		{"learning.metrics", before.Learning.Metrics, after.Learning.Metrics},
 		{"learning.traces", before.Learning.Traces, after.Learning.Traces},
 	} {

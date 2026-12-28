@@ -83,8 +83,8 @@ could learn the same signal.
 The OSS image does not split work. Every instance would read every source and
 page for the same incident, and the instances would overwrite each other's
 learned log patterns. Run OSS as a single instance. Run HA on the Enterprise
-image with a license key: without one, there is no built-in admin and the
-Enterprise screens stay locked.
+image with a license key, which creates the built-in admin and unlocks the
+Enterprise screens.
 
 ### Encryption key
 

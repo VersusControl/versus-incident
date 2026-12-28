@@ -3,12 +3,14 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, Trash2 } from "lucide-react";
 import { api } from "@/lib/api";
+import { usePermission } from "@/lib/usePermission";
 import { TopBar } from "@/components/TopBar";
 import { SkCard } from "@/components/Skeleton";
 import { RetryableError } from "@/components/RetryableError";
 import { AnalysisCard } from "@/components/AnalysisCard";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { useToast } from "@/components/toastContext";
+import { errorSentence } from "@/lib/plainText";
 
 // AnalysisDetailPage renders a single persisted analysis in full. The
 // record (including its finding) goes straight into AnalysisCard, whose
@@ -22,6 +24,7 @@ export function AnalysisDetailPage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const toast = useToast();
+  const canAct = usePermission("incidents:act");
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   const { data, isLoading, isError, error, refetch, isFetching } = useQuery({
@@ -41,7 +44,7 @@ export function AnalysisDetailPage() {
       toast.push({
         tone: "error",
         title: "Couldn't delete the analysis",
-        description: err instanceof Error ? err.message : String(err),
+        description: errorSentence(err),
       });
     },
   });
@@ -60,18 +63,20 @@ export function AnalysisDetailPage() {
             <Link to={`/incidents/${id}`} className="btn">
               Incident
             </Link>
-            <button
-              className="btn btn-danger"
-              aria-label="Delete this analysis"
-              onClick={() => {
-                del.reset();
-                setConfirmDelete(true);
-              }}
-              disabled={del.isPending || !data}
-            >
-              <Trash2 size={12} aria-hidden />
-              Delete
-            </button>
+            {canAct && (
+              <button
+                className="btn btn-danger"
+                aria-label="Delete this analysis"
+                onClick={() => {
+                  del.reset();
+                  setConfirmDelete(true);
+                }}
+                disabled={del.isPending || !data}
+              >
+                <Trash2 size={12} aria-hidden />
+                Delete
+              </button>
+            )}
           </div>
         }
       />

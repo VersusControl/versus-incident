@@ -16,6 +16,7 @@ import { Modal } from "./Modal";
 import { Dropdown } from "./Dropdown";
 import { Spinner } from "./feedback";
 import { useToast } from "./toastContext";
+import { errorSentence } from "@/lib/plainText";
 
 // ServiceCell renders a signal's Service column: the effective service name plus
 // a "pending" chip when a just-created reassignment is still settling.
@@ -68,7 +69,7 @@ export function ServiceCell({
     <span className="inline-flex items-center gap-1.5">
       <span
         className="truncate text-ink-100"
-        title={resolved.service ?? undefined}
+        title={displayService(resolved.service)}
       >
         {displayService(resolved.service)}
       </span>
@@ -150,7 +151,7 @@ export function ReassignModal({
         title: "Couldn't reassign service",
         // Surface the verbatim backend message (e.g. 400 "unknown target
         // service; create it first").
-        description: err.message,
+        description: errorSentence(err),
       }),
   });
 
@@ -183,9 +184,9 @@ export function ReassignModal({
     >
       <div className="space-y-3 text-xs text-ink-200">
         <p>
-          Re-point{" "}
+          Move{" "}
           <span className="font-medium text-ink-100">{countLabel}</span> to the
-          service you pick. This creates a durable attribution override.
+          service you pick. New ones follow it too.
         </p>
         <div>
           <label
@@ -205,7 +206,7 @@ export function ReassignModal({
                 ? "No services to assign to yet"
                 : "Choose a service…"
             }
-            options={names.map((n) => ({ value: n, label: n }))}
+            options={names.map((n) => ({ value: n, label: displayService(n) }))}
           />
         </div>
       </div>

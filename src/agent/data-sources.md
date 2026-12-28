@@ -62,6 +62,26 @@ sources:
 file. A misspelled key in a log source block stops Versus at startup with an
 error that names the key.
 
+To turn a source off, set `enable: false`. To read fewer logs, narrow the
+source's search, for example to errors only:
+
+```yaml
+    loki:
+      address: http://loki:3100
+      query: '{app="checkout"} |= "error"'
+```
+
+The search setting is `query` for Loki, Elasticsearch, Graylog and SigNoz.
+
+| Source | Narrow it with |
+|---|---|
+| Splunk | `search` |
+| CloudWatch Logs | `filter_pattern` |
+| File | One source per file, so turn off the files you don't need |
+
+Restart Versus after you change the file. Versus can't alert on logs it no
+longer reads.
+
 Two agent settings apply to every source:
 
 | Setting | Default | What it does |
@@ -76,17 +96,17 @@ data nor learns it twice.
 
 **Settings → Data sources** shows one card per configured source, read-only:
 its name, its type and whether it is enabled. Some source types also list their
-settings; others show "No details." The example below is from a stack with a
+settings. The example below is from a stack with a
 Prometheus source and a traces source, both _Enterprise_.
 
-![Settings → Data sources on an example Enterprise stack: two read-only cards, demo-prom of type prometheus and demo-traces of type traces, both Enterprise source types, both marked Enabled and both reading No details.](../docs/images/ds-settings-ui-dark.png)
+![Settings → Data sources on an example Enterprise stack: two read-only cards, demo-prom of type prometheus and demo-traces of type traces, both marked Enabled](../docs/images/ds-settings-ui-dark.png)
 
 What each source learns shows up under **Agent Learning**: **Logs** for log
 sources, and _Enterprise_ **Metrics** and **Traces** for metric and trace
 sources. Every incident names the source it came from, for example
 `via loki:checkout-logs`.
 
-![Agent Learning → Logs: learned log templates grouped by service, each with its count, normal rate and a known verdict](../docs/images/quickstart-sre-patterns-dark.png)
+![Agent Learning → Logs: learned log patterns grouped by service, each with its count, usual rate and the verdict Known](../docs/images/quickstart-sre-patterns-dark.png)
 
 ## Troubleshooting
 

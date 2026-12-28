@@ -56,7 +56,7 @@ A typical rollout:
 In OSS you set the mode with `agent.mode` in `config.yaml` or the `AGENT_MODE`
 environment variable, then restart. What the agent has learned is kept across
 the switch. _Enterprise_ admins can also switch the mode from **Admin →
-Runtime mode** in the UI.
+Agent mode** in the UI.
 
 ```yaml
 agent:

@@ -25,6 +25,9 @@ type redactRule struct {
 	// read, when set, counts the bytes scanSecrets examines. Tests set it
 	// to bound the work.
 	read *int
+	// apply, when set, does the rule's work instead of an expression; re is
+	// nil for it.
+	apply func(string) string
 }
 
 // condition is a necessary condition for a rule to match: every group must
@@ -229,12 +232,20 @@ var defaultRules = []struct {
 	need                       *condition
 	scan                       bool
 }{
+	// A whole private key encoded in base64, as a Kubernetes Secret holds
+	// one, goes first, before any other rule could take a piece of it.
+	{"private_key_base64", "", PrivateKeyMarker, needs(exact(base64PEMBeginHalves...)), false},
 	{"jwt", `eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+`, "", needs(exact("eyJ")), false},
 	{"aws_key", `\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`, "", needs(exact("AKIA", "ASIA")), false},
 	{"openai_key", `\bsk-[A-Za-z0-9_\-]{20,}`, "", needs(exact("sk-")), false},
 	{"slack_token", `\bxox[abcdeprs]-[A-Za-z0-9\-]{10,}`, "", needs(exact("xox")), false},
 	{"basic_auth", `(://)[^/\s:@]+:[^/\s@]+(@)`, `${1}<REDACTED:basic_auth>${2}`, needs(exact("://"), exact("@")), false},
 	{"private_key", privateKeyPattern, "", needs(exact("-----BEGIN ")), false},
+	// A key printed one log line at a time reaches a value without its
+	// BEGIN line: the END line alone, or body lines after the marker the
+	// BEGIN line became when its own line was scrubbed.
+	{"private_key_end", privateKeyEndPattern, PrivateKeyMarker, needs(exact("-----END ")), false},
+	{"private_key_body", "", PrivateKeyMarker, needs(exact("\n")), false},
 	{"secret", "", "<REDACTED:secret>", secretNeed, true},
 	{"bearer", `(?i)Authorization:\s*Bearer\s+[A-Za-z0-9._\-]+`, "", needs(folded("authorization:"), folded("bearer")), false},
 	// The bearer rule stops at the first character outside its token
@@ -249,6 +260,13 @@ var defaultRules = []struct {
 	{"email", `[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`, "", needs(exact("@")), false},
 	{"uuid", `\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`, "", needs(exact("-")), false},
 	{"user_agent", `Mozilla/[0-9.]+\s*\([^)]*\)(?:[^"\n]*?(?:Gecko|Chrome|Safari|Firefox|Edg|Trident|OPR|MSIE)[^"\n]*)?`, "", needs(exact("Mozilla/")), false},
+}
+
+// ruleWork holds the built-in rules that do their work in code rather than
+// with an expression.
+var ruleWork = map[string]func(string) string{
+	"private_key_base64": scrubBase64PrivateKey,
+	"private_key_body":   scrubPrivateKeyBody,
 }
 
 // secretNeed lists every key word the secret rule looks for (and name and
@@ -286,7 +304,10 @@ func NewRedactor(redactIPs bool, extra []string) (*Redactor, []error) {
 	var errs []error
 	add := func(name, pattern, replacement string, need *condition, scan bool) {
 		rule := redactRule{name: name, repl: replacement, need: need, scan: scan}
-		if !scan {
+		if work, found := ruleWork[name]; found && pattern == "" && !scan {
+			rule.apply = work
+		}
+		if !scan && rule.apply == nil {
 			compiled, err := regexp.Compile(pattern)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("redactor %q: %w", name, err))
@@ -322,9 +343,12 @@ func (redactor *Redactor) Scrub(value string) string {
 		if replacement == "" {
 			replacement = "<REDACTED:" + rule.name + ">"
 		}
-		if rule.scan {
+		switch {
+		case rule.scan:
 			value = scanSecrets(value, replacement, rule.read)
-		} else {
+		case rule.apply != nil:
+			value = rule.apply(value)
+		default:
 			value = rule.re.ReplaceAllString(value, replacement)
 		}
 	}

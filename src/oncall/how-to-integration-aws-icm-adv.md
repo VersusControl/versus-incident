@@ -199,23 +199,34 @@ This approach provides several advantages:
 Create an enhanced Slack template (`config/slack_message.tmpl`) that provides more context:
 
 ```
-🔥 *{{ .commonLabels.severity | upper }} Alert: {{ .commonLabels.alertname }}*
+{{- $labels := fields .commonLabels -}}
+🔥 *{{ escapeSlack (upper (toString (or $labels.severity "unknown"))) }} Alert: {{ escapeSlack $labels.alertname }}*
 
-🌐 *System*: `{{ .commonLabels.system }}`
-🖥️ *Instance*: `{{ .commonLabels.instance }}`
-🚨 *Status*: `{{ .status }}`
-⏱️ *Detected*: `{{ .startsAt | date "Jan 02, 2006 15:04:05 MST" }}`
+🌐 *System*: `{{ escapeSlack (codeSpan $labels.system) }}`
+🖥️ *Instance*: `{{ escapeSlack (codeSpan $labels.instance) }}`
+🚨 *Status*: `{{ escapeSlack (codeSpan .status) }}`
 
-{{ range .alerts }}
-📝 *Description*: {{ .annotations.description }}
-{{ if .annotations.runbook }}📚 *Runbook*: {{ .annotations.runbook }}{{ end }}
-{{ if .annotations.dashboard }}📊 *Dashboard*: {{ .annotations.dashboard }}{{ end }}
+{{ range alertEntries .alerts }}
+{{- $annotations := fields .annotations }}
+{{- with .startsAt }}
+⏱️ *Detected*: {{ . | toString | format "Jan 02, 2006 15:04:05 MST" }}
+{{- end }}
+📝 *Description*: {{ escapeSlack $annotations.description }}
+{{- with slackURL $annotations.runbook }}
+📚 *Runbook*: <{{ . }}|Open>
+{{- end }}
+{{- with slackURL $annotations.dashboard }}
+📊 *Dashboard*: <{{ . }}|Open>
+{{- end }}
 {{ end }}
 
-{{ if .AckURL }}
-⚠️ *Auto-escalation*: This alert will escalate {{ if eq .commonLabels.severity "critical" }}in 2 minutes{{ end }} if not acknowledged.
+{{ with slackURL .AckURL }}
+⚠️ *Auto-escalation*: This alert will escalate{{ if eq $labels.severity "critical" }} in 2 minutes{{ end }} if not acknowledged.
+<{{ . }}|Acknowledge>
 {{ end }}
 ```
+
+Escape alert text with `escapeSlack`, and put links through `slackURL`.
 
 This template provides additional context and clear timing expectations for responders.
 

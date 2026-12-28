@@ -1,5 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
+  alertService,
+  alertServiceWords,
   compactCount,
   fmtRel,
   fmtUntil,
@@ -14,6 +16,19 @@ import {
 //      "< 0.01 req/s" — never a bare, misleading "0".
 //   2. the spread never renders "± 0"; below the smallest step it reads
 //      "± <0.01 …". Together these kill the old "0 ± 0 looks broken" cell.
+
+describe("the service of an alert", () => {
+  it.each([
+    ["checkout", "checkout", "checkout"],
+    ["_unknown", "No service found", "No service found"],
+    ["_custom_", "Your trace query", "Your trace query"],
+    ["", "", "No service"],
+    [undefined, "", "No service"],
+  ])("%j reads %j in a cell and %j where a word is needed", (service, cell, words) => {
+    expect(alertService(service)).toBe(cell);
+    expect(alertServiceWords(service)).toBe(words);
+  });
+});
 
 describe("formatNormalValue", () => {
   it("renders an everyday value at ~2 significant figures with its unit", () => {
@@ -31,8 +46,13 @@ describe("formatNormalValue", () => {
     expect(formatNormalValue(0.4, "")).toBe("≈ 0.4");
   });
 
+  it("reads a zero that isn't traffic as a plain zero", () => {
+    expect(formatNormalValue(0, "%", "errors")).toBe("≈ 0%");
+    expect(formatNormalValue(0, "%", "saturation")).toBe("≈ 0%");
+  });
+
   it("marks a genuinely-idle (exactly zero) signal as idle, never bare 0", () => {
-    expect(formatNormalValue(0, "req/s")).toBe("≈ 0 req/s (idle)");
+    expect(formatNormalValue(0, "req/s", "traffic")).toBe("≈ 0 req/s (idle)");
   });
 
   it("floors a tiny non-zero value to '< 0.01' instead of rounding to 0", () => {
@@ -47,32 +67,28 @@ describe("formatNormalValue", () => {
 });
 
 describe("formatWiggle", () => {
-  it("renders the spread with units in detail form", () => {
-    expect(formatWiggle(0.1, "req/s", true)).toBe("± 0.1 req/s");
-    expect(formatWiggle(12, "ms", true)).toBe("± 12 ms");
-    expect(formatWiggle(5, "%", true)).toBe("± 5%");
-  });
-
-  it("drops the unit in compact (list) form", () => {
-    expect(formatWiggle(0.1, "req/s", false)).toBe("± 0.1");
+  it("renders the spread with its unit", () => {
+    expect(formatWiggle(0.1, "req/s")).toBe("± 0.1 req/s");
+    expect(formatWiggle(12, "ms")).toBe("± 12 ms");
+    expect(formatWiggle(5, "%")).toBe("± 5%");
   });
 
   it("never renders a bare '± 0' — a sub-step spread reads '± <0.01'", () => {
-    expect(formatWiggle(0, "req/s", true)).toBe("± <0.01 req/s");
-    expect(formatWiggle(0.004, "req/s", true)).toBe("± <0.01 req/s");
-    expect(formatWiggle(0, "", false)).toBe("± <0.01");
-    expect(formatWiggle(0, "", false)).not.toBe("± 0");
+    expect(formatWiggle(0, "req/s")).toBe("± <0.01 req/s");
+    expect(formatWiggle(0.004, "req/s")).toBe("± <0.01 req/s");
+    expect(formatWiggle(0, "")).toBe("± <0.01");
+    expect(formatWiggle(0, "")).not.toBe("± 0");
   });
 
   it("treats a non-finite spread as sub-step rather than NaN", () => {
-    expect(formatWiggle(NaN, "ms", true)).toBe("± <0.01 ms");
+    expect(formatWiggle(NaN, "ms")).toBe("± <0.01 ms");
   });
 });
 
 describe("idle signal never renders the broken '0 ± 0'", () => {
   it("combines to a readable idle value, not '0 ± 0'", () => {
-    const value = formatNormalValue(0, "req/s");
-    const wiggle = formatWiggle(0, "req/s", true);
+    const value = formatNormalValue(0, "req/s", "traffic");
+    const wiggle = formatWiggle(0, "req/s");
     const combined = `${value}, usually ${wiggle}`;
     expect(combined).not.toContain("0 ± 0");
     expect(combined).toBe("≈ 0 req/s (idle), usually ± <0.01 req/s");

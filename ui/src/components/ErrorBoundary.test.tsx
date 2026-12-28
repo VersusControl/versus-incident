@@ -48,9 +48,8 @@ describe("ErrorBoundary", () => {
     expect(screen.getByRole("alert").textContent).toContain(
       "Something went wrong on this page",
     );
-    expect(screen.getByTestId("error-boundary-message").textContent).toBe(
-      "cadence is not defined",
-    );
+    expect(screen.getByTestId("error-boundary-message").textContent).toContain("Something on this page failed to load");
+    expect(document.body.textContent).not.toContain("cadence is not defined");
     expect(screen.queryByTestId("child")).toBeNull();
     // The shell outside the boundary survives, so the user can navigate away.
     expect(screen.getByTestId("shell")).toBeTruthy();

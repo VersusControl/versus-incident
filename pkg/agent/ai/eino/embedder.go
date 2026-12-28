@@ -100,7 +100,7 @@ func NewEmbedder(ctx context.Context, cfg config.AgentAIConfig, opts Options) (c
 		apiKey:     apiKey,
 		model:      cfg.Model,
 		baseURL:    baseURL,
-		httpClient: withGuardedRuntimeKeyRoundTripper(opts.HTTPClient, timeout, runtimeKey, chatCredentialPolicy(name), opts.EgressGuard),
+		httpClient: withGuardedRuntimeKeyRoundTripper(opts.HTTPClient, timeout, runtimeKey, chatCredentialPolicy(name), baseURL, opts.EgressGuard),
 		timeout:    timeout,
 	})
 	if err != nil {
@@ -166,6 +166,11 @@ type embedder struct {
 
 // Embed implements core.Embedder.
 func (e *embedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	// Not every SDK keeps the error of the transport, and a caller stores a
+	// text without a vector only when it can tell that AI is off.
+	if !aiAllowed(ctx) {
+		return nil, core.ErrAIOff
+	}
 	if len(texts) == 0 {
 		return [][]float32{}, nil
 	}

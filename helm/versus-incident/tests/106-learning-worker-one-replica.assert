@@ -1,0 +1,19 @@
+# One replica: Recreate, no PodDisruptionBudget, no anti-affinity, the main
+# ServiceAccount, the role and the rollout identity from the downward API.
+name: versus-test-versus-incident-learning-worker$
+type: Recreate
+!type: RollingUpdate
+!kind: PodDisruptionBudget
+!podAntiAffinity
+!kind: NetworkPolicy
+serviceAccountName: versus-test-versus-incident$
+!learning-worker-reader
+- name: VERSUS_ROLE
+value: learning-worker
+- name: VERSUS_POD_TEMPLATE_HASH
+fieldPath: metadata.labels\[.pod-template-hash.\]
+path: /readyz
+readOnlyRootFilesystem: true
+!persistentVolumeClaim
+- name: LICENSE_KEY
+license_key:

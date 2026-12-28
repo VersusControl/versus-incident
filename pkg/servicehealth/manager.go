@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -75,13 +76,13 @@ func DefaultSettings() Settings {
 func ValidateSettings(settings Settings) error {
 	fields := map[string]string{}
 	if settings.IntervalSeconds < MinIntervalSeconds || settings.IntervalSeconds > MaxIntervalSeconds {
-		fields["interval_seconds"] = "must be between 30 and 900"
+		fields["interval_seconds"] = "Enter 30 to 900 seconds."
 	}
 	if settings.WindowSeconds < MinWindowSeconds || settings.WindowSeconds > MaxWindowSeconds {
-		fields["window_seconds"] = "must be between 60 and 3600"
+		fields["window_seconds"] = "Enter 60 to 3600 seconds."
 	}
 	if settings.WindowSeconds < settings.IntervalSeconds {
-		fields["window_seconds"] = "must be greater than or equal to interval_seconds"
+		fields["window_seconds"] = "Look back at least as long as the time between two checks."
 	}
 	if len(fields) > 0 {
 		return &ValidationError{Fields: fields}
@@ -209,6 +210,9 @@ func (manager *Manager) UpdateSettings(orgID string, next Settings) (Settings, e
 type persistedState struct {
 	Buckets []bucketRecord          `json:"buckets"`
 	Sources map[string]SourceStatus `json:"sources"`
+	// LatestDropped is the latest minute that lost logs to keep the state
+	// within MaxStateBytes.
+	LatestDropped time.Time `json:"latest_dropped,omitzero"`
 }
 
 type bucketKey struct {
@@ -220,6 +224,8 @@ type bucketKey struct {
 type pendingState struct {
 	buckets map[bucketKey]*bucketRecord
 	sources map[string]SourceStatus
+	// prunedTo is the time up to which old buckets were last removed.
+	prunedTo time.Time
 }
 
 type bucketRecord struct {
@@ -239,6 +245,7 @@ type bucketRecord struct {
 // SourceStatus is safe operational source coverage with no backend message.
 type SourceStatus struct {
 	SourceID      string    `json:"source_id"`
+	Family        string    `json:"family,omitempty"` // empty means logs
 	LatestAttempt time.Time `json:"latest_attempt"`
 	LatestSuccess time.Time `json:"latest_success,omitempty"`
 	ErrorClass    string    `json:"error_class,omitempty"`
@@ -259,7 +266,12 @@ func (manager *Manager) RecordLogHealth(_ context.Context, observation core.LogH
 	key := bucketKey{service: observation.Service, sourceID: observation.SourceID, start: start.Unix()}
 	bucket := state.buckets[key]
 	if bucket == nil {
-		manager.prunePending(state, observation.ObservedAt.UTC().Add(-MaxLogRetention))
+		// Once a minute: with no collection the buffer grows, and going over all
+		// of it for every new bucket would hold up the workers.
+		if cutoff := start.Add(-MaxLogRetention); cutoff.After(state.prunedTo) {
+			manager.prunePending(state, cutoff)
+			state.prunedTo = cutoff
+		}
 		if len(state.buckets) >= MaxLogBuckets {
 			return ErrBufferFull
 		}
@@ -305,6 +317,10 @@ func (manager *Manager) RecordSourceHealth(_ context.Context, observation core.S
 	}
 	status := state.sources[observation.SourceID]
 	status.SourceID = observation.SourceID
+	status.Family = ""
+	if observation.Family == "metrics" || observation.Family == "traces" {
+		status.Family = observation.Family
+	}
 	status.LatestAttempt = observation.AttemptedAt.UTC()
 	if observation.Succeeded {
 		status.LatestSuccess = observation.AttemptedAt.UTC()
@@ -370,13 +386,23 @@ func (manager *Manager) restorePending(orgID string, pending *pendingState) {
 		}
 	}
 	for sourceID, status := range pending.sources {
-		if current.sources[sourceID].LatestAttempt.Before(status.LatestAttempt) {
-			current.sources[sourceID] = status
-		}
+		current.sources[sourceID] = mergeSource(current.sources[sourceID], status)
 	}
 }
 
-func (manager *Manager) flushPending(orgID string, end time.Time) error {
+// mergeSource keeps the later attempt of the two and the later success, which
+// need not belong to the same one.
+func mergeSource(stored, status SourceStatus) SourceStatus {
+	if !stored.LatestAttempt.Before(status.LatestAttempt) {
+		stored, status = status, stored
+	}
+	if stored.LatestSuccess.After(status.LatestSuccess) {
+		status.LatestSuccess = stored.LatestSuccess
+	}
+	return status
+}
+
+func (manager *Manager) flushPending(orgID string, end time.Time, window time.Duration) error {
 	if manager == nil || manager.store == nil {
 		return ErrNoStorage
 	}
@@ -429,20 +455,20 @@ func (manager *Manager) flushPending(orgID string, end time.Time) error {
 		for _, bucket := range byKey {
 			kept = append(kept, bucket)
 		}
-		sort.Slice(kept, func(i, j int) bool { return kept[i].Start.Before(kept[j].Start) })
-		if len(kept) > MaxLogBuckets {
-			kept = kept[len(kept)-MaxLogBuckets:]
-		}
+		slices.SortFunc(kept, compareUse)
 		state.Buckets = kept
 		for sourceID, status := range pending.sources {
-			if state.Sources[sourceID].LatestAttempt.Before(status.LatestAttempt) {
-				if _, exists := state.Sources[sourceID]; !exists && len(state.Sources) >= MaxStateSources {
-					continue
-				}
-				state.Sources[sourceID] = status
+			if _, exists := state.Sources[sourceID]; !exists && len(state.Sources) >= MaxStateSources {
+				continue
 			}
+			state.Sources[sourceID] = mergeSource(state.Sources[sourceID], status)
 		}
 		replacement, err := json.Marshal(state)
+		if err == nil && len(replacement) > MaxStateBytes {
+			if err = fitState(&state, end.UTC().Add(-window)); err == nil {
+				replacement, err = json.Marshal(state)
+			}
+		}
 		if err != nil {
 			manager.restorePending(orgID, pending)
 			return err
@@ -524,22 +550,29 @@ type WindowAggregate struct {
 
 // QueryWindow sums fixed buckets; catalog lifetime Pattern.Count is never read.
 func (manager *Manager) QueryWindow(orgID string, end time.Time, window time.Duration) ([]WindowAggregate, []SourceStatus, error) {
+	rows, sources, _, err := manager.queryWindow(orgID, end, window)
+	return rows, sources, err
+}
+
+// queryWindow also tells whether logs of the window were dropped to keep the
+// state small. A service without a row may then have had logs.
+func (manager *Manager) queryWindow(orgID string, end time.Time, window time.Duration) (_ []WindowAggregate, _ []SourceStatus, dropped bool, _ error) {
 	if manager == nil || manager.store == nil {
-		return nil, nil, ErrNoStorage
+		return nil, nil, false, ErrNoStorage
 	}
-	if err := manager.flushPending(orgID, end); err != nil {
-		return nil, nil, err
+	if err := manager.flushPending(orgID, end, window); err != nil {
+		return nil, nil, false, err
 	}
 	data, err := manager.store.ReadBlob(stateKey(orgID))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	if len(data) == 0 {
-		return []WindowAggregate{}, []SourceStatus{}, nil
+		return []WindowAggregate{}, []SourceStatus{}, false, nil
 	}
 	var state persistedState
 	if err := decodeState(data, &state); err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	type aggregateState struct {
 		row                              WindowAggregate
@@ -547,6 +580,7 @@ func (manager *Manager) QueryWindow(orgID string, end time.Time, window time.Dur
 	}
 	byKey := map[string]*aggregateState{}
 	start := end.UTC().Add(-window)
+	dropped = !state.LatestDropped.Before(start) && state.LatestDropped.Before(end)
 	for _, bucket := range state.Buckets {
 		if bucket.Start.Before(start) || !bucket.Start.Before(end.UTC()) {
 			continue
@@ -600,6 +634,10 @@ func (manager *Manager) QueryWindow(orgID string, end time.Time, window time.Dur
 		aggregate.row.NewPatterns = len(aggregate.fresh)
 		aggregate.row.UnknownPatterns = len(aggregate.unknown)
 		aggregate.row.SpikingPatterns = len(aggregate.spikes)
+		if dropped {
+			aggregate.row.Truncated = true
+			aggregate.row.PartialReason = reasonOlderLogsDropped
+		}
 		rows = append(rows, aggregate.row)
 	}
 	sort.Slice(rows, func(i, j int) bool {
@@ -613,7 +651,7 @@ func (manager *Manager) QueryWindow(orgID string, end time.Time, window time.Dur
 		sources = append(sources, status)
 	}
 	sort.Slice(sources, func(i, j int) bool { return sources[i].SourceID < sources[j].SourceID })
-	return rows, sources, nil
+	return rows, sources, dropped, nil
 }
 
 func addWindowPattern(patterns map[string]struct{}, id string) bool {
@@ -857,7 +895,7 @@ func (manager *Manager) snapshotOrEmpty(orgID string) (SnapshotEnvelope, error) 
 		GeneratedAt: manager.now().UTC(), SettingsRevision: settings.Revision,
 		WindowSeconds: settings.WindowSeconds, Services: []ServiceSnapshot{},
 		Domains: []DomainSnapshot{}, Facets: map[string]int{},
-		Coverage: CoverageSummary{}, Capabilities: capabilities(false),
+		Coverage: CoverageSummary{}, Capabilities: capabilities(logSourceNotConfigured),
 	}, nil
 }
 
@@ -910,7 +948,7 @@ func stripAccessControlledSnapshot(snapshot *SnapshotEnvelope) {
 			retained = append(retained, capability)
 		}
 	}
-	for _, capability := range capabilities(false) {
+	for _, capability := range capabilities(logSourceNotConfigured) {
 		if capability.Family == "metrics" || capability.Family == "traces" {
 			retained = append(retained, capability)
 		}

@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/VersusControl/versus-incident/pkg/kubernetes/breaklogs"
+	"github.com/VersusControl/versus-incident/pkg/safego"
 
 	kubeindex "github.com/VersusControl/versus-incident/pkg/kubernetes/index"
 	"github.com/VersusControl/versus-incident/pkg/storage"
@@ -288,6 +290,9 @@ type Service struct {
 	// optionalStartWindow bounds how long a cycle starts optional kind reads;
 	// zero means the default window.
 	optionalStartWindow time.Duration
+	// logWindow bounds a log stream by its longest duration; nil is
+	// context.WithTimeout. Tests end the window on an event.
+	logWindow func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	// restoreProofTime replaces the time a stored generation's restore proof
 	// may take, and readerProofTime the time a read waits for that proof,
 	// when set; tests use them to hold a proof open until an event.
@@ -526,16 +531,19 @@ func (registry *ServiceRegistry) resolveContext() (context.Context, context.Canc
 	if registry == nil {
 		return context.WithTimeout(context.Background(), 10*time.Second)
 	}
+	return context.WithTimeout(registry.lifetimeContext(), 10*time.Second)
+}
+
+func (registry *ServiceRegistry) lifetimeContext() context.Context {
 	registry.mu.Lock()
+	defer registry.mu.Unlock()
 	if registry.lifetime == nil {
 		registry.lifetime, registry.stopLifetime = context.WithCancel(context.Background())
 		if registry.closed {
 			registry.stopLifetime()
 		}
 	}
-	lifetime := registry.lifetime
-	registry.mu.Unlock()
-	return context.WithTimeout(lifetime, 10*time.Second)
+	return registry.lifetime
 }
 
 func NewServiceRegistry(base *Service) *ServiceRegistry {
@@ -675,15 +683,19 @@ func (registry *ServiceRegistry) ResolveCluster(orgID, clusterID string) (*Servi
 	held := make(chan error, 1)
 	done := make(chan resolved, 1)
 	ctx, cancel := registry.resolveContext()
-	go func() {
+	safego.Go("kubernetes cluster connection", func() {
 		defer cancel()
-		service, err := registry.resolveCluster(ctx, orgID, clusterID, held)
+		var service *Service
+		err := safego.Call("kubernetes cluster connection", func() (err error) {
+			service, err = registry.resolveCluster(ctx, orgID, clusterID, held)
+			return err
+		})
 		if err != nil && errors.Is(err, context.Canceled) && registry.isClosed() {
 			// Close cancelled the resolve: the cluster is no longer served.
 			err = ErrClusterUnavailable
 		}
 		done <- resolved{service, err}
-	}()
+	})
 	select {
 	case result := <-done:
 		return result.service, result.err
@@ -921,15 +933,15 @@ func (registry *ServiceRegistry) resolveCluster(ctx context.Context, orgID, clus
 		}
 		registry.mu.Unlock()
 		drained := make(chan struct{})
-		go func() {
+		safego.Go("kubernetes collection stop", func() {
 			var workers sync.WaitGroup
 			for _, old := range oldServices {
 				workers.Add(1)
-				go func(old *Service) { defer workers.Done(); old.StopCapture() }(old)
+				safego.Go("kubernetes collection stop", func() { defer workers.Done(); old.StopCapture() })
 			}
 			workers.Wait()
 			close(drained)
-		}()
+		})
 		select {
 		case <-drained:
 		case <-ctx.Done():
@@ -955,7 +967,26 @@ func (registry *ServiceRegistry) resolveCluster(ctx context.Context, orgID, clus
 		clear(previous.client.metadataDenied)
 		previous.client.metadataMu.Unlock()
 	}
+	service, captureContext := registry.install(ctx, orgID, clusterID, previous, fresh)
+	if service == nil {
+		if fresh != previous {
+			fresh.identity.cancel()
+		}
+		return nil, ErrClusterUnavailable
+	}
+	if captureContext != nil {
+		service.StartCapture(captureContext)
+	}
+	return service, nil
+}
+
+// install puts fresh in the place of previous, unless it is the same, and
+// returns the cluster's service for orgID and the context to collect under, if
+// collection has started. The service is nil when previous is no longer the
+// cluster's or ctx has ended.
+func (registry *ServiceRegistry) install(ctx context.Context, orgID, clusterID string, previous, fresh *Service) (*Service, context.Context) {
 	registry.mu.Lock()
+	defer registry.mu.Unlock()
 	current := false
 	for _, entry := range registry.entries {
 		if entry.Info.ID == clusterID && entry.Service == previous {
@@ -964,11 +995,7 @@ func (registry *ServiceRegistry) resolveCluster(ctx context.Context, orgID, clus
 		}
 	}
 	if registry.closed || !current || ctx.Err() != nil {
-		registry.mu.Unlock()
-		if fresh != previous {
-			fresh.identity.cancel()
-		}
-		return nil, ErrClusterUnavailable
+		return nil, nil
 	}
 	if fresh != previous {
 		for key, old := range registry.services {
@@ -996,12 +1023,7 @@ func (registry *ServiceRegistry) resolveCluster(ctx context.Context, orgID, clus
 		service.readOrgs = tenancy.TrustedOrgScope(registry.bootScope, orgID).OrgIDs()
 		registry.services[key] = service
 	}
-	captureContext := registry.captureContext
-	registry.mu.Unlock()
-	if captureContext != nil {
-		service.StartCapture(captureContext)
-	}
-	return service, nil
+	return service, registry.captureContext
 }
 
 // replacedCredentialOffered reports whether a user request may start a
@@ -1157,15 +1179,22 @@ func (service *Service) Discover(ctx context.Context) (result Discovery, resultE
 	call := &discoveryCall{done: make(chan struct{})}
 	service.discoveryCalls[key] = call
 	service.mu.Unlock()
+	finished := false
 	defer func() {
 		// Requests sharing this discovery get exactly what it returns, after
-		// its closing check.
-		result, resultErr = closeDiscovery(result, resultErr)
-		service.mu.Lock()
-		call.result, call.err = cloneDiscovery(result), resultErr
-		delete(service.discoveryCalls, key)
-		close(call.done)
-		service.mu.Unlock()
+		// its closing check, and an error when it panicked.
+		shared, sharedErr := Discovery{}, safego.ErrPanic
+		defer func() {
+			service.mu.Lock()
+			defer service.mu.Unlock()
+			call.result, call.err = cloneDiscovery(shared), sharedErr
+			delete(service.discoveryCalls, key)
+			close(call.done)
+		}()
+		if finished {
+			result, resultErr = closeDiscovery(result, resultErr)
+			shared, sharedErr = result, resultErr
+		}
 	}()
 	discovery := Discovery{ObservedAt: time.Now().UTC()}
 	type apiVersions struct {
@@ -1173,6 +1202,7 @@ func (service *Service) Discover(ctx context.Context) (result Discovery, resultE
 	}
 	var core apiVersions
 	if err := service.client.GetJSON(ctx, "/api", &core); err != nil {
+		finished = true
 		return Discovery{}, err
 	}
 	if containsString(core.Versions, "v1") {
@@ -1222,6 +1252,7 @@ func (service *Service) Discover(ctx context.Context) (result Discovery, resultE
 	service.mu.Lock()
 	service.cache[key] = discoveryCacheEntry{discovery: cloneDiscovery(discovery), expires: time.Now().Add(cacheTTL)}
 	service.mu.Unlock()
+	finished = true
 	return discovery, nil
 }
 
@@ -2094,7 +2125,7 @@ func resourcePath(definition ResourceDefinition, namespace, name string) (string
 
 func (service *Service) projectResource(definition ResourceDefinition, raw map[string]any) ProjectedResource {
 	metadata, _ := raw["metadata"].(map[string]any)
-	labels, labelsTruncated := boundedStringMap(metadata["labels"], kubeindex.MaxLabels)
+	labels, labelsTruncated := boundedLabels(definition.Kind, metadata["labels"])
 	result := ProjectedResource{ResourceID: definition.ID, APIVersion: boundString(stringValue(raw["apiVersion"])), Kind: boundString(stringValue(raw["kind"])), Namespace: boundString(stringValue(metadata["namespace"])), Name: boundString(stringValue(metadata["name"])), UID: boundString(stringValue(metadata["uid"])), Labels: labels}
 	result.CreatedAt, _ = time.Parse(time.RFC3339Nano, stringValue(metadata["creationTimestamp"]))
 	if definition.Kind == "PodMetrics" || definition.Kind == "NodeMetrics" {
@@ -2222,7 +2253,9 @@ func enforceProjectionSize(result ProjectedResource) ProjectedResource {
 // states, and finally container log states. Content that other features
 // correlate on is protected while the record can still fit; it is trimmed only
 // when nothing else is left, and every field that loses content is marked
-// truncated so the loss is visible instead of silent.
+// truncated so the loss is visible instead of silent. A Pod's version labels
+// and a Node's zone are the exception: they never give way (protectedLabels),
+// and are small enough that the fields after them always make the room.
 func enforceIndexedRecordBudget(result ProjectedResource) ProjectedResource {
 	if len(result.Labels) > kubeindex.MaxLabels {
 		result = dropLabelsToBound(result)
@@ -2258,35 +2291,116 @@ func enforceIndexedRecordBudget(result ProjectedResource) ProjectedResource {
 	return result
 }
 
-// dropLabelsToBound keeps the lowest-sorting labels up to the index bound, so the
-// retained set is the same on every cycle.
-func dropLabelsToBound(result ProjectedResource) ProjectedResource {
-	keys := make([]string, 0, len(result.Labels))
-	for key := range result.Labels {
+// protectedLabels are the labels a record of a kind never gives up, because
+// nothing else in the record holds what they say and a reader goes wrong
+// without them.
+//
+// A Pod's say which version of its workload it runs: without pod-template-hash
+// a Pod whose ReplicaSet is not in the inventory cannot be traced to its
+// Deployment, and without controller-revision-hash a StatefulSet's or
+// DaemonSet's Pod has no version at all. A Node's says which zone it is in:
+// without it a zone fault is not seen as one.
+var protectedLabels = map[string][]string{
+	"Pod":  {"controller-revision-hash", "pod-template-hash"},
+	"Node": {"topology.kubernetes.io/zone"},
+}
+
+// podIdentityLabels name the app a Pod belongs to, the most needed first. The
+// topology groups, recorded changes and app keys read them by name, and they
+// are what a Service usually selects Pods by, so a Pod gives them up only
+// after its other labels. They may still go: a Service can select on any
+// label, and an owned Pod falls back to its owner's name.
+var podIdentityLabels = []string{"app.kubernetes.io/name", "app.kubernetes.io/instance", "app", "app.kubernetes.io/component", "k8s-app", "app.kubernetes.io/part-of"}
+
+// maxLabelValueBytes is the longest label value Kubernetes accepts.
+const maxLabelValueBytes = 63
+
+// protectedLabel reports whether a record of this kind must keep the label. A
+// value no cluster accepts is not protected, so what is protected stays under
+// 300 bytes of the record's budget.
+func protectedLabel(kind, key, value string) bool {
+	return len(value) <= maxLabelValueBytes && containsString(protectedLabels[kind], key)
+}
+
+// labelsInTrimOrder lists label keys from the last to give way to the first:
+// protected labels, a Pod's identity labels, then the others in sorted order.
+// The order depends only on the labels, so the retained set is the same on
+// every cycle.
+func labelsInTrimOrder(kind string, labels map[string]string) (keys []string, protected int) {
+	keys = make([]string, 0, len(labels))
+	ranks := make(map[string]int, len(labels))
+	for key, value := range labels {
 		keys = append(keys, key)
+		ranks[key] = len(podIdentityLabels) + 1
+		if protectedLabel(kind, key, value) {
+			ranks[key] = 0
+			protected++
+		} else if position := slices.Index(podIdentityLabels, key); kind == "Pod" && position >= 0 {
+			ranks[key] = position + 1
+		}
 	}
-	sort.Strings(keys)
-	kept := make(map[string]string, kubeindex.MaxLabels)
-	for _, key := range keys[:kubeindex.MaxLabels] {
-		kept[key] = result.Labels[key]
+	sort.Slice(keys, func(i, j int) bool {
+		if left, right := ranks[keys[i]], ranks[keys[j]]; left != right {
+			return left < right
+		}
+		return keys[i] < keys[j]
+	})
+	return keys, protected
+}
+
+// boundedLabels projects an object's labels up to the index bound. An
+// object with more labels than that keeps its protected labels, and a Pod its
+// identity labels, in place of the highest-sorting others.
+func boundedLabels(kind string, raw any) (map[string]string, bool) {
+	labels, truncated := boundedStringMap(raw, kubeindex.MaxLabels)
+	if !truncated {
+		return labels, false
 	}
-	result.Labels = kept
+	values, _ := raw.(map[string]any)
+	wanted := protectedLabels[kind]
+	if kind == "Pod" {
+		wanted = slices.Concat(wanted, podIdentityLabels)
+	}
+	for _, key := range wanted {
+		if value, ok := values[key].(string); ok {
+			if labels == nil {
+				labels = make(map[string]string)
+			}
+			labels[key] = boundString(value)
+		}
+	}
+	return keepLabels(kind, labels, kubeindex.MaxLabels), true
+}
+
+// keepLabels returns the labels that give way last, up to limit.
+func keepLabels(kind string, labels map[string]string, limit int) map[string]string {
+	if len(labels) <= limit {
+		return labels
+	}
+	keys, _ := labelsInTrimOrder(kind, labels)
+	kept := make(map[string]string, limit)
+	for _, key := range keys[:limit] {
+		kept[key] = labels[key]
+	}
+	return kept
+}
+
+// dropLabelsToBound keeps the labels that give way last, up to the index bound.
+func dropLabelsToBound(result ProjectedResource) ProjectedResource {
+	result.Labels = keepLabels(result.Kind, result.Labels, kubeindex.MaxLabels)
 	result.ProjectionTruncated = appendUnique(result.ProjectionTruncated, "labels")
 	return result
 }
 
-// dropLastLabel removes the highest-sorting label and marks the label list as
-// partial. Sorted order keeps the retained set stable between cycles.
+// dropLastLabel removes the label first to give way, never a protected one, and
+// marks the label list as partial. Once only protected labels are left, the
+// next field in the order pays instead.
 func dropLastLabel(result *ProjectedResource) bool {
-	if len(result.Labels) == 0 {
+	keys, protected := labelsInTrimOrder(result.Kind, result.Labels)
+	if len(keys) == protected {
 		return false
 	}
-	keys := make([]string, 0, len(result.Labels))
-	for key := range result.Labels {
-		keys = append(keys, key)
-	}
-	sort.Sort(sort.Reverse(sort.StringSlice(keys)))
-	delete(result.Labels, keys[0])
+	delete(result.Labels, keys[len(keys)-1])
 	result.ProjectionTruncated = appendUnique(result.ProjectionTruncated, "labels")
 	return true
 }
@@ -2800,6 +2914,8 @@ func camelToSnake(value string) string {
 
 func resourceSummary(summary map[string]any, containers []map[string]any) {
 	totals := map[string]*big.Rat{"requested_cpu": new(big.Rat), "requested_memory": new(big.Rat), "limited_cpu": new(big.Rat), "limited_memory": new(big.Rat)}
+	// limited counts the containers that set each limit to a positive value.
+	limited := map[string]int{}
 	for _, container := range containers {
 		resources, _ := container["resources"].(map[string]any)
 		for source, prefix := range map[string]string{"requests": "requested_", "limits": "limited_"} {
@@ -2807,6 +2923,9 @@ func resourceSummary(summary map[string]any, containers []map[string]any) {
 			for _, name := range []string{"cpu", "memory"} {
 				if quantity, err := ParseQuantity(stringValue(values[name])); err == nil {
 					totals[prefix+name].Add(totals[prefix+name], quantity)
+					if source == "limits" && quantity.Sign() > 0 {
+						limited[name]++
+					}
 				}
 			}
 		}
@@ -2814,6 +2933,13 @@ func resourceSummary(summary map[string]any, containers []map[string]any) {
 	for key, value := range totals {
 		if value.Sign() != 0 {
 			summary[key] = value.RatString()
+		}
+	}
+	// The sum of the limits is the Pod's limit only when every container
+	// sets one; a partial sum is marked as such by the missing key.
+	for _, name := range []string{"cpu", "memory"} {
+		if len(containers) > 0 && limited[name] == len(containers) {
+			summary["limited_"+name+"_complete"] = true
 		}
 	}
 }
@@ -2957,7 +3083,7 @@ func discoveryVersionFailure(discovery Discovery, resourceID string) (string, bo
 // credential may read: the cluster did not answer in time or at all.
 func transientInventoryClass(class string) bool {
 	switch class {
-	case "timeout", "unavailable", "throttled", "budget_exhausted":
+	case "timeout", "unavailable", "throttled", "budget_exhausted", classInternalError:
 		return true
 	}
 	return false
@@ -2970,7 +3096,15 @@ func pinnedGroupVersion(resourceID string) string {
 	}
 	return parts[0] + "~" + parts[1]
 }
+
+// classInternalError is the class of work that panicked: neither the cluster
+// nor its settings are at fault.
+const classInternalError = "internal_error"
+
 func errorClass(err error) string {
+	if errors.Is(err, safego.ErrPanic) {
+		return classInternalError
+	}
 	var evidence *evidenceReadError
 	if errors.As(err, &evidence) {
 		return errorClass(evidence.cause)
@@ -3024,10 +3158,14 @@ func safeSegment(value string) bool {
 func safeSelector(value string) bool {
 	return len(value) <= 1024 && !strings.ContainsAny(value, "\x00\r\n")
 }
+
+// boundString makes value valid UTF-8 and cuts it to maxStringBytes. A cut
+// value is copied: a substring would keep the whole decoded text alive, so
+// one huge field in a response could hold megabytes for every value kept.
 func boundString(value string) string {
 	value = strings.ToValidUTF8(value, "")
 	if len(value) > maxStringBytes {
-		return value[:maxStringBytes]
+		return strings.Clone(value[:maxStringBytes])
 	}
 	return value
 }
